@@ -513,6 +513,24 @@ def test_the_mounted_mode_reads_a_folder(tmp_path) -> None:
         hostcheck.mounted_inputs(tmp_path)
 
 
+def test_a_frame_pillow_cannot_open_ends_as_the_probes_error_without_its_path(tmp_path) -> None:
+    """`oriented_size`: a frame Pillow cannot open or read gets the probe's error, the one the check gave before it
+    read the frames with Pillow, and names no file."""
+    from llm_mini_infer.vision.probe import ProbeError
+
+    for name, data in (("junk.jpg", b"not an image at all"), ("cut.jpg", b"\xff\xd8\xff"), ("empty.jpg", b""),
+                       ("png.jpg", b"\x89PNG\r\n\x1a\n" + bytes(30))):
+        f = tmp_path / name
+        f.write_bytes(data)
+        with pytest.raises(ProbeError) as got:
+            hostcheck.oriented_size(f)
+        with pytest.raises(ProbeError) as want:
+            probe(data)
+        assert str(got.value) == str(want.value)
+        assert str(tmp_path) not in str(got.value) and name not in str(got.value)
+        assert got.value.__context__ is None and got.value.__cause__ is None  # no chained Pillow error naming it
+
+
 def test_the_synthetic_workload_written_as_a_mounted_folder(tmp_path) -> None:
     synthetic.write_inputs(tmp_path, 20, lambda t: len(t.split()))
     inp = hostcheck.mounted_inputs(tmp_path)

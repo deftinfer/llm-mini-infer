@@ -48,6 +48,9 @@ MAX_REDIRECTS = 5  # SGLang's
 # The most characters a data URI may hold before its ',' (`data:image/png;base64` and any parameters): the frontend's
 # event loop splits and checks them before it decodes anything
 MAX_DATA_URI_HEAD = 1024
+# The most whitespace characters stripped from each end of a data URI's base64 (`from_data_uri`)
+MAX_DATA_URI_SPACE = 64
+_SPACE = frozenset(" \t\n\r\x0b\x0c\x1c\x1d\x1e\x1f")  # what `str.strip` takes from an ASCII string
 REDIRECTS = frozenset((301, 302, 303, 307, 308))
 MIB = 1 << 20
 log = logging.getLogger(__name__)
@@ -102,7 +105,12 @@ def image_url(part_value: Any) -> str:
 
 
 def from_data_uri(url: str, max_bytes: int) -> bytes:
-    """`data:image/<type>;base64,<data>` → bytes."""
+    """`data:image/<type>;base64,<data>` → bytes. Before anything slices or strips it, a URI with a character outside
+    ASCII is refused: base64 and a data URI's header are ASCII, and such a character widens the whole string, whose
+    copies and decode hold the GIL (on the fetcher's thread too). The body's whitespace is stripped up to
+    `MAX_DATA_URI_SPACE` characters at each end; more fails as invalid base64."""
+    if not url.isascii():
+        raise FetchError("malformed data URI: a character outside ASCII")
     comma = url.find(",")
     if comma < 0:
         raise FetchError("malformed data URI: no ','")
@@ -117,12 +125,17 @@ def from_data_uri(url: str, max_bytes: int) -> bytes:
         raise FetchError("only base64 data URIs are supported for images")
     if (len(url) - comma - 1) * 3 // 4 > max_bytes + 3:
         raise FetchError(f"image larger than {max_bytes} bytes")
-    if not url.isascii() and head.isascii():  # a character past the ',' outside ASCII: never base64. Refused before
-        # the body's copy and decode, which on a string that wide hold the GIL, on the fetcher's thread too
-        raise FetchError("invalid base64 in data URI: string argument should contain only ASCII characters")
-    body = url[comma + 1:]
+    start, end = comma + 1, len(url)
+    for _ in range(MAX_DATA_URI_SPACE):
+        if start == end or url[start] not in _SPACE:
+            break
+        start += 1
+    for _ in range(MAX_DATA_URI_SPACE):
+        if end == start or url[end - 1] not in _SPACE:
+            break
+        end -= 1
     try:
-        data = _b64decode(body.strip())
+        data = _b64decode(url[start:end])
     except (binascii.Error, ValueError) as exc:
         raise FetchError(f"invalid base64 in data URI: {exc}") from exc
     if len(data) > max_bytes:

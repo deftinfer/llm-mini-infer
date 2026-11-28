@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import logging
 import os
 import sys
@@ -11,7 +12,7 @@ from typing import Any
 
 _CAUSE = "\nThe above exception was the direct cause of the following exception:\n\n"  # traceback's own words
 _CONTEXT = "\nDuring handling of the above exception, another exception occurred:\n\n"
-LOG_QUEUE_LINES = 10_000  # the lines a queued process's writer may fall behind by (`Queued`)
+LOG_QUEUE_LINES = 10_000  # the lines (a count, not bytes) a queued process's writer may fall behind by (`Queued`)
 LOG_STOP_S = 10.0  # at a queued process's exit, how long its writer may take to write what is queued
 
 
@@ -38,10 +39,12 @@ def _types() -> dict[str, type]:
 
         class Queued(logging.handlers.QueueHandler):
             """A process's log lines handed to a writer thread (`setup_logging(queued=True)`), so a stderr that stops
-            reading blocks that thread and never the caller: a frontend's event loop. At most `LOG_QUEUE_LINES` wait;
-            past that a line is dropped and counted, and one WARNING with the count takes the place of those dropped:
+            reading blocks that thread and never the caller: a frontend's event loop. At most `LOG_QUEUE_LINES` lines
+            wait (a count of lines: a line's length is the caller's); past that a line is dropped and counted, and one
+            WARNING with the count is queued after the lines already waiting, where those dropped would have been:
             before the next line that finds room, or at the writer's stop. The lines keep their order, and each is
-            written whole by one write, as a direct handler writes it."""
+            written whole by one write, as a direct handler writes it. A process killed (SIGKILL) loses the lines
+            still queued."""
 
             def __init__(self, q: queue.Queue):
                 super().__init__(q)
@@ -75,6 +78,12 @@ def _types() -> dict[str, type]:
             def __init__(self, q: queue.Queue, handler: logging.Handler, front: Queued):
                 super().__init__(q, handler)
                 self.front = front
+
+            def handle(self, record: logging.LogRecord) -> None:
+                # a write that raised past logging's own report (`Handler.handleError` takes only OSError): that line
+                # is lost, and the thread lives on to write the next
+                with contextlib.suppress(Exception):
+                    super().handle(record)
 
             def place(self, cpus: set[int]) -> None:
                 """Run the writer thread on `cpus` (Linux: a thread's own affinity)."""

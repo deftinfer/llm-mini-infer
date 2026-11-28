@@ -106,7 +106,8 @@ A `response_format` nested past 64 JSON levels gets the reference's 400, with it
 - a model's image placeholder (Gemma 4's `<|image|>`) in a message's text is a 400 unless it matches an image; the reference accepts it;
 - the content format (a string or parts) is detected from the template's source as the reference detected it before it tracked `namespace(...)` aliases of `messages`;
 - an image whose header declares more than 178,956,970 pixels is a 400 before any decode; the reference answers 500;
-- a JPEG with more than 4,096 markers or 1 MiB of fill bytes before its frame header, and a data URI with more than 1,024 characters before its `,`, are a 400; the reference reads them (real files hold a few hundred markers at most, and no fill to speak of);
+- a JPEG with more than 4,096 markers and runs of fill bytes (together) or 1 MiB of fill bytes before its frame header, a data URI with more than 1,024 characters before its `,`, and a data URI with a character outside ASCII in its media type or in a parameter before `base64`, are a 400; the reference reads them;
+- at most 64 whitespace characters are stripped from each end of a data URI's base64; the reference strips none, so any is a 400 there;
 - a schema, the tools' included, of more than `structured_output.max_schema_bytes` (1 MiB) is a 400; the reference has no cap;
 - `logit_bias` is accepted under speculative decoding (the bias applies at every verify position); the reference refuses it there;
 - more than 1,024 `logit_bias` entries is a 400 "Too many logit bias tokens: N. The max size is 1024."; the reference's v2 runner raises that text as an engine error;

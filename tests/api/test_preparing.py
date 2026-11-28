@@ -12,16 +12,24 @@ import io
 import json
 import logging
 import shutil
+import threading
+import types
 from collections.abc import Callable, Iterator
 from typing import Any
 
+import blake3
+import numpy as np
 import pytest
 from PIL import Image
 
 from llm_mini_infer import config
+from llm_mini_infer.api import images as api_images
 from llm_mini_infer.api.app import STOPPED, App, Mode
 from llm_mini_infer.engine import ipc
 from llm_mini_infer.grammar.spec import Pending
+from llm_mini_infer.vision import fetch
+from llm_mini_infer.vision.fetch import OFF_LOOP_BYTES
+from llm_mini_infer.vision.pool import Done
 
 from ..support.fixtures import require_qwen
 
@@ -228,6 +236,125 @@ def test_a_client_that_leaves_while_its_request_is_prepared_never_reaches_the_en
         assert added == [] and peer.sent == [] and app.inflight == 0
         assert discarded == ([1] if where in ("images", "wait") else [])
         assert app.metrics.client_disconnects.values == {("/v1/chat/completions", "true" if stream else "false"): 1}
+
+    asyncio.run(main())
+
+
+# -- the work on the fetcher's thread ---------------------------------------------------------------------------------
+
+class StubPool:
+    """Answers every job at once (its pixels unwritten): the request's arena range is allocated as with a pool."""
+
+    on_done = on_restart = None
+
+    def start(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def submit(self, job: Any, data: bytes) -> asyncio.Future:
+        fut = asyncio.get_running_loop().create_future()
+        fut.set_result(Done(jid=0))
+        return fut
+
+
+def offloaded(app: App, monkeypatch, what: str) -> tuple[threading.Event, threading.Event, Peer, list]:
+    """A request with one image of `OFF_LOOP_BYTES` or more whose base64 decode (decode) or hash (hash), on the
+    fetcher's thread, holds until `go`; `entered` once it began. Returns them, its client and the requests the engine
+    got (each finished at once)."""
+    entered, go = threading.Event(), threading.Event()
+    rng = np.random.default_rng(5)
+    buf = io.BytesIO()
+    Image.fromarray(rng.integers(0, 255, (400, 400, 3), np.uint8)).save(buf, "PNG")
+    assert len(buf.getvalue()) >= OFF_LOOP_BYTES
+    url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    if what == "decode":
+        real = fetch.from_data_uri
+
+        def held(u: str, n: int) -> bytes:
+            entered.set()
+            go.wait(10)
+            return real(u, n)
+
+        monkeypatch.setattr(fetch, "from_data_uri", held)
+    else:
+        def hashed(data: bytes) -> Any:
+            entered.set()
+            go.wait(10)
+            return blake3.blake3(data)
+
+        monkeypatch.setattr(api_images, "blake3", types.SimpleNamespace(blake3=hashed))
+    app.images.pool = StubPool()
+    added: list = []
+
+    def add(st: Any, msg: Any) -> None:
+        added.append(msg)
+        app.client.reqs[st.rid] = st
+        asyncio.get_running_loop().call_soon(st.finish, "stop", None)
+
+    app.client.add = add  # type: ignore[method-assign]
+    body = {"messages": [{"role": "user", "content": [{"type": "text", "text": "What is it?"},
+                                                      {"type": "image_url", "image_url": {"url": url}}]}],
+            "max_tokens": 4}
+    return entered, go, Peer(body), added
+
+
+OFFLOADED = [pytest.param("decode", marks=pytest.mark.skipif(fetch._b64.__name__ != "pybase64", reason="pybase64 "
+                                                              "is absent (the images extra): the decode stays inline")),
+             "hash"]
+
+
+@pytest.mark.parametrize("what", OFFLOADED)
+def test_a_client_that_leaves_during_the_off_loop_work_frees_its_arena_range(make_app, monkeypatch, what) -> None:
+    """The client disconnects while its image's base64 decode or hash runs on the fetcher's thread: once that ends the
+    request is never sent to the engine, gets no response, and its arena range (allocated before the hash) is free."""
+    app = make_app(30.0)
+
+    async def main() -> None:
+        entered, go, peer, added = offloaded(app, monkeypatch, what)
+        task = asyncio.create_task(app.http(SCOPE, peer.receive, peer.send))
+        try:
+            await until(entered.is_set)
+            assert (app.images.alloc.used > 0) == (what == "hash")
+            peer.gone.set()
+            await turns()
+        finally:
+            go.set()
+        await asyncio.wait_for(task, 5)
+        assert added == [] and peer.sent == [] and app.inflight == 0
+        await until(lambda: app.images.alloc.used == 0)
+        assert app.metrics.client_disconnects.values == {("/v1/chat/completions", "false"): 1}
+        await app.images.close()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("what", OFFLOADED)
+def test_a_stop_during_the_off_loop_work_answers_503_and_frees_its_arena_range(make_app, monkeypatch, what) -> None:
+    """`stop_now` while a request's image is decoded or hashed on the fetcher's thread: once that ends the request
+    answers 503 at its next checkpoint, never reaches the engine, frees its arena range, and the frontend is drained;
+    the fetcher's close then ends at once."""
+    app = make_app(0.2)
+
+    async def main() -> None:
+        entered, go, peer, added = offloaded(app, monkeypatch, what)
+        drained = asyncio.Event()
+        app.on_drained = drained.set
+        task = asyncio.create_task(app.http(SCOPE, peer.receive, peer.send))
+        try:
+            await until(entered.is_set)
+            app.stop_now()
+            await turns()
+            assert app.inflight == 1 and not drained.is_set()
+        finally:
+            go.set()
+        await asyncio.wait_for(task, 5)
+        await asyncio.wait_for(drained.wait(), 5)
+        assert peer.status() == 503 and peer.json()["error"]["message"] == STOPPED and added == []
+        await until(lambda: app.images.alloc.used == 0)
+        await asyncio.wait_for(app.images.close(), 5)
+        assert app.images.fetcher._decoder is None
 
     asyncio.run(main())
 

@@ -95,6 +95,18 @@ async def _main(cfg: Config, index: int, ipc_path: str, ready: Connection | None
     await server.serve()
 
 
+def place_writer(writer: Any, index: int, own: int, rest: set[int]) -> None:
+    """A pinned frontend's log writer thread (started before the pin, on the process's whole mask): on the cores the
+    engine and the frontends leave, where it never takes turns with an event loop; with none left, or if that fails,
+    on the frontend's own core, never where the engine and the other frontends run."""
+    for cpus in ([rest] if rest else []) + [{own}]:
+        try:
+            writer.place(cpus)
+            return
+        except (AttributeError, OSError) as exc:
+            log.warning("could not place frontend %d's log writer on CPUs %s: %s", index, sorted(cpus), exc)
+
+
 def frontend_main(cfg: Config, index: int, ipc_path: str, ready: Connection | None, pool_state: Any = None) -> None:
     """Process entry point (spawned by the launcher; `pool_state`: the image pool's `vision.pool.PoolState`)."""
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # until `_main` sets its handler: the launcher handles a Ctrl-C
@@ -103,7 +115,7 @@ def frontend_main(cfg: Config, index: int, ipc_path: str, ready: Connection | No
     # queued: a stderr that stops reading blocks the log's writer thread, not the event loop every stream waits on
     writer = setup_logging(cfg.observability.log_level, f"frontend-{index}", without_messages=True, queued=True)
     cpus = cfg.dev.server.cpus
-    rest: set[int] = set()  # the cores the engine and the frontends leave, for this frontend's helper threads
+    rest: set[int] | None = None  # pinned: the cores the engine and the frontends leave, for its helper threads
     if cpus and index < len(cpus):
         try:
             allowed = os.sched_getaffinity(0)
@@ -112,15 +124,10 @@ def frontend_main(cfg: Config, index: int, ipc_path: str, ready: Connection | No
             rest = allowed - set(cpus) - {cfg.dev.engine.cpu}
         except (AttributeError, OSError) as exc:
             log.warning("could not pin frontend %d to CPU %d: %s", index, cpus[index], exc)
-        # the log's writer thread, started before, on the cores the engine and the frontends leave: on the frontend's
-        # own core it would take turns with the loop and its ZMQ threads on every request
-        if writer is not None and rest:
-            try:
-                writer.place(rest)
-            except (AttributeError, OSError) as exc:
-                log.warning("could not place frontend %d's log writer on CPUs %s: %s", index, sorted(rest), exc)
+        if writer is not None and rest is not None:
+            place_writer(writer, index, cpus[index], rest)
     import gc
 
     gc.collect()
     gc.freeze()
-    uvloop.run(_main(cfg, index, ipc_path, ready, pool_state, frozenset(rest)))
+    uvloop.run(_main(cfg, index, ipc_path, ready, pool_state, frozenset(rest or ())))

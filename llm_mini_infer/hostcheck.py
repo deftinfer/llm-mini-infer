@@ -495,12 +495,13 @@ def oriented_size(path: Path | io.BytesIO) -> tuple[int, int]:
             with contextlib.suppress(Exception):  # EXIF that Pillow cannot read: as stored
                 if im.getexif().get(0x0112, 1) in range(5, 9):
                     w, h = h, w
-    except Image.DecompressionBombError:  # past twice Pillow's bound: the server refuses it; its stored size
-        from .vision.probe import probe
+        return w, h
+    except Exception:  # past twice Pillow's bound (the server refuses it), or a file Pillow cannot open or read: the
+        pass  # probe's stored size, or the probe's error as before, outside this block (Pillow's error names the file)
+    from .vision.probe import probe
 
-        head = probe(path.read_bytes() if isinstance(path, Path) else path.getvalue())
-        w, h = head.width, head.height
-    return w, h
+    head = probe(path.read_bytes() if isinstance(path, Path) else path.getvalue())
+    return head.width, head.height
 
 
 def mounted_inputs(folder: Path) -> Inputs:

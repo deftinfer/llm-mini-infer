@@ -5,10 +5,10 @@ vLLM's decode budget and the sizing (`vision.family`). The orientation is the de
 EXIF orientation (`family.decode_rgb`), and the frontend sizes every image as stored, which holds either way round (a
 family's sizing is symmetric under a transpose). The probe runs on the frontend's event loop, so it reads a bounded
 part of the header:
-- **JPEG:** markers up to the first frame header (SOF), at most `MAX_JPEG_MARKERS` before it (a segment, or a
-  standalone marker such as RSTn; the SOF itself is not counted) and `MAX_JPEG_FILL` fill bytes (each 0xFF before a
-  marker's own, skipped a run at a time at C speed). A JPEG past either is a `ProbeError`: real files hold a few hundred
-  markers at most before their frame header (an ICC profile takes up to 255 segments) and no fill to speak of.
+- **JPEG:** markers up to the first frame header (SOF), at most `MAX_JPEG_MARKERS` steps before it (each segment, each
+  standalone marker such as RSTn, and each run of fill bytes counts one; the SOF itself is not counted) and at most
+  `MAX_JPEG_FILL` fill bytes in all (each 0xFF before a marker's own, skipped a run at a time at C speed). A JPEG past
+  either is a `ProbeError`.
 - **PNG:** IHDR, the first chunk. **GIF:** the logical screen. **BMP:** the info header.
 - **WebP:** its first chunk, which must be VP8X (the canvas), VP8 or VP8L (the frame), as Pillow requires.
 
@@ -32,8 +32,8 @@ _FILL = re.compile(rb"\xff+")
 # The most pixels an image may store (images.max_source_pixels' default and bound): Pillow's decompression-bomb bound
 # (2 x Image.MAX_IMAGE_PIXELS)
 MAX_SOURCE_PIXELS = 178_956_970
-# The most markers and fill bytes a JPEG may hold before its frame header (module docstring): together, under a
-# millisecond of the walk
+# The most markers and runs of fill bytes (together), and the most fill bytes, a JPEG may hold before its frame header
+# (module docstring)
 MAX_JPEG_MARKERS = 4096
 MAX_JPEG_FILL = 1 << 20
 
@@ -82,8 +82,8 @@ def check_source_pixels(header: Header, limit: int = MAX_SOURCE_PIXELS) -> None:
 
 
 def _jpeg(b: bytes | memoryview) -> Header:
-    """Markers up to the first SOF, at most `MAX_JPEG_MARKERS` markers and `MAX_JPEG_FILL` fill bytes before it (module
-    docstring)."""
+    """Markers up to the first SOF, at most `MAX_JPEG_MARKERS` markers and fill runs and `MAX_JPEG_FILL` fill bytes
+    before it (module docstring)."""
     n = len(b)
     i = 2
     markers = fill = 0
@@ -92,6 +92,10 @@ def _jpeg(b: bytes | memoryview) -> Header:
             raise ProbeError("broken JPEG header: marker expected")
         marker = b[i + 1]
         if marker == 0xFF:  # fill bytes: the run at once, the last 0xFF the marker's own
+            markers += 1
+            if markers > MAX_JPEG_MARKERS:
+                raise ProbeError(f"broken JPEG header: more than {MAX_JPEG_MARKERS} markers and fill runs before the "
+                                 "frame header")
             end = _FILL.match(b, i + 1, i + 2 + MAX_JPEG_FILL - fill).end()
             fill += end - 1 - i
             i = end - 1
@@ -109,7 +113,8 @@ def _jpeg(b: bytes | memoryview) -> Header:
         else:
             markers += 1
             if markers > MAX_JPEG_MARKERS:
-                raise ProbeError(f"broken JPEG header: more than {MAX_JPEG_MARKERS} markers before the frame header")
+                raise ProbeError(f"broken JPEG header: more than {MAX_JPEG_MARKERS} markers and fill runs before the "
+                                 "frame header")
             i += 2 if marker == 0x01 or 0xD0 <= marker <= 0xD7 else 2 + struct.unpack_from(">H", b, i + 2)[0]
     raise ProbeError("broken JPEG header: no frame header before the scan")
 

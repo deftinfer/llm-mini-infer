@@ -141,7 +141,7 @@ def steps_jpeg(*parts: bytes) -> bytes:
     return b"\xff\xd8" + b"".join(parts) + sof0()
 
 
-MARKERS_TEXT = "more than 4096 markers before the frame header"
+MARKERS_TEXT = "more than 4096 markers and fill runs before the frame header"
 FILL_TEXT = "more than 1 MiB of fill bytes before the frame header"
 
 
@@ -175,14 +175,20 @@ def test_a_jpeg_holds_exactly_1_mib_of_fill_bytes_before_its_frame_header() -> N
         probe(steps_jpeg(*(FILL * 1000 + COM for _ in range(1000)), FILL * (FILL_MAX - 1_000_000 + 1)))
 
 
-def test_fill_bytes_are_not_markers_and_markers_are_not_fill() -> None:
-    """The two counts are separate: 4,096 markers with 4,000 fill bytes before each of several of them (far past 4,096
-    together) are served; 4,096 markers' worth of fill alone is nothing."""
-    parts = [(FILL * 4000 + COM) for _ in range(10)] + [COM] * (MARKERS - 10)
-    assert sum(p.count(COM) for p in parts) == MARKERS
+def test_a_run_of_fill_bytes_is_one_step_toward_the_marker_bound() -> None:
+    """A run of fill bytes counts one toward `MAX_JPEG_MARKERS`, whatever its length, and its bytes toward
+    `MAX_JPEG_FILL`: 10 runs of 4,000 bytes before 10 of 4,086 markers (4,096 steps) are served, one more marker or one
+    more run is refused with the markers' text, and so the walk takes at most 4,096 steps: 2,048 runs each before a
+    marker are served, 2,049 refused. One run of 4,097 bytes is one step."""
+    parts = [(FILL * 4000 + COM) for _ in range(10)] + [COM] * (MARKERS - 20)
+    assert sum(p.count(COM) for p in parts) + 10 == MARKERS
     assert probe(steps_jpeg(*parts)).width == 40
+    for more in (COM, FILL):  # a marker, or a run before the SOF
+        with pytest.raises(ProbeError, match=MARKERS_TEXT):
+            probe(steps_jpeg(*parts, more))
+    assert probe(steps_jpeg((FILL + COM) * (MARKERS // 2))).width == 40
     with pytest.raises(ProbeError, match=MARKERS_TEXT):
-        probe(steps_jpeg(*parts, COM))
+        probe(steps_jpeg((FILL + COM) * (MARKERS // 2 + 1)))
     assert probe(steps_jpeg(FILL * 4097)).width == 40
 
 

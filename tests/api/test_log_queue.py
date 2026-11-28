@@ -40,7 +40,7 @@ class Gate(io.TextIOBase):
 
 
 def test_a_blocked_stderr_holds_the_writer_and_the_lines_past_the_bound_are_dropped_and_counted(monkeypatch) -> None:
-    """With stderr blocked, logging returns at once, at most `LOG_QUEUE_LINES` lines wait (memory is bounded), and
+    """With stderr blocked, logging returns at once, at most `LOG_QUEUE_LINES` lines wait (a count of lines), and
     the rest are dropped and counted; once stderr takes lines again, the next line is preceded by one WARNING with the
     count; the order holds, and the writer's stop (the process's exit) writes every line queued."""
     root = logging.getLogger()
@@ -233,6 +233,74 @@ def test_a_stderr_that_takes_nothing_does_not_hold_the_writers_stop_for_good(mon
         if writer is not None and writer._thread is not None:
             writer._thread.join(5)
         root.handlers[:], root.level = saved
+
+
+class Flaky(io.TextIOBase):
+    """A stderr whose first `n` writes raise `exc`, then takes lines."""
+
+    def __init__(self, n: int, exc: BaseException) -> None:
+        self.n, self.exc = n, exc
+        self.lines: list[str] = []
+
+    def write(self, s: str) -> int:
+        if self.n:
+            self.n -= 1
+            raise self.exc
+        self.lines.append(s)
+        return len(s)
+
+    def flush(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("exc", [ValueError("I/O operation on closed file."), OSError(5, "Input/output error")],
+                         ids=["ValueError", "OSError"])
+def test_the_writer_lives_on_past_a_write_that_raises(monkeypatch, exc) -> None:
+    """A write that raises loses that line, and the writer thread writes the lines after it. Logging's own report of
+    the failure goes to the same stderr and raises there too; `Handler.handleError` takes an OSError itself (that case
+    pins what holds already), so a ValueError is the one the writer's own guard keeps from ending the thread."""
+    root = logging.getLogger()
+    saved = root.handlers[:], root.level
+    flaky = Flaky(2, exc)  # the line's write, then the report's first write
+    monkeypatch.setattr(sys, "stderr", flaky)
+    monkeypatch.setattr(logutil, "LOG_STOP_S", 2.0)
+    log = logging.getLogger("test.log_queue")
+    writer = None
+    try:
+        writer = setup_logging("info", "frontend-0", queued=True)
+        for k in range(3):
+            log.info("line %d x", k)
+        deadline = time.monotonic() + 5
+        while len(flaky.lines) < 2 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert writer._thread.is_alive()
+    finally:
+        if writer is not None:
+            writer.stop()
+        root.handlers[:], root.level = saved
+    assert [int(LINE.fullmatch(x)[2]) for x in flaky.lines] == [1, 2]
+
+
+def test_a_pinned_frontends_writer_goes_on_the_spare_cores_else_on_its_own_core() -> None:
+    """`api.server.place_writer`: the cores the engine and the frontends leave; with none, or when that fails, the
+    frontend's own core, never the process's whole mask (where the engine and the other frontends run)."""
+    from llm_mini_infer.api import server
+
+    class Writer:
+        def __init__(self, refuse: tuple = ()) -> None:
+            self.placed: list[set[int]] = []
+            self.refuse = refuse
+
+        def place(self, cpus: set[int]) -> None:
+            if set(cpus) in self.refuse:
+                raise OSError(22, "Invalid argument")
+            self.placed.append(set(cpus))
+
+    for rest, refuse, want in (({8, 9}, (), [{8, 9}]), (set(), (), [{3}]), ({8, 9}, ({8, 9},), [{3}]),
+                               (set(), ({3},), [])):
+        w = Writer(refuse)
+        server.place_writer(w, 0, 3, rest)
+        assert w.placed == want, (rest, refuse)
 
 
 @pytest.mark.skipif(not hasattr(os, "sched_setaffinity"), reason="no thread affinity on this platform")
