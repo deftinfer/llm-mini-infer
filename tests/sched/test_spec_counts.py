@@ -42,12 +42,12 @@ def verified_rows(h: Harness) -> dict[str, Any]:
         failed.add(int(s.aid[req.slot]))
         return fail(req, *a, **kw)
 
-    def _process(inf: Any, tokens: np.ndarray, n_out: np.ndarray, *a: Any) -> Any:
+    def _process(inf: Any, tokens: np.ndarray, n_out: np.ndarray, *a: Any, **kw: Any) -> Any:
         valid = s.aid[inf.slots] == inf.aids
         held = inf.sample & np.array([(r := s._held.get(x)) is not None and r.status == WAITING
                                       for x in inf.aids.tolist()], bool)
         failed.clear()
-        out = process(inf, tokens, n_out, *a)
+        out = process(inf, tokens, n_out, *a, **kw)
         status = a[1] if len(a) > 1 else None
         ok = status == 0 if status is not None else np.ones(len(n_out), bool)
         rows = inf.device & ok & ((valid & ~np.isin(inf.aids, list(failed))) | held)
