@@ -61,7 +61,7 @@ print("(EngineCore pid=1) INFO 11-12 10:00:00 [kv_cache_utils.py:1147] GPU KV ca
       "Maximum concurrency for 8,192 tokens per request: 150.20x", flush=True)
 scene = (here / "scene.json").read_text()
 lock = threading.Lock()
-state = {"drafts": 0, "tokens": 0}
+state = {"drafts": 0, "tokens": 0, "resets": 0}
 seen = set()
 
 
@@ -90,6 +90,13 @@ class H(BaseHTTPRequestHandler):
             self.send(200, page, "text/plain")
         elif self.path == "/server_info":
             self.send(200, json.dumps({"config": {}}))
+        elif self.path == "/debug/reset" and mode == "debug":
+            with lock:
+                state["resets"] += 1
+            self.send(200, "{}")
+        elif self.path == "/debug/engine" and mode == "debug":
+            with lock:
+                self.send(200, json.dumps({"steps": [[state["tokens"], 1, 2, 3]], "resets": state["resets"]}))
         else:
             self.send(404, "{}")
 
@@ -308,6 +315,21 @@ def test_a_server_without_verify_steps_fails_its_smoke_unless_its_arm_drafts_not
     assert drive.main(out) == 0  # k = 0: its smoke needs no verify step
     m = rig.manifest("ours-k0", "K")
     assert m["smoke"]["ok"] is True and m["smoke"]["verify_steps"] is None and m["k"] == 0
+
+
+def test_a_load_saves_the_engines_step_samples_when_the_server_serves_them(rig):
+    """A server with llm-mini-infer's debug endpoints: its rings are cleared before each load and /debug/engine saved
+    after it; without them (the default rig) no such file."""
+    assert rig.run(family="A1") == 0
+    assert not list(rig.unit(family="A1").glob("debug-engine-*"))
+    rig.mode("debug")
+    out = rig.out / "debug"
+    assert drive.main(["--out", str(out), "--model", "gemma", "--family", "A1", "--engines", "vllm", "--engine-bin",
+                       f"vllm={rig.bin}", "--tokenizer", str(rig.tok), "--arm", "vllm"]) == 0
+    unit = out / "gemma" / "A1" / "vllm"
+    saved = {p.name: json.loads(p.read_text()) for p in unit.glob("debug-engine-*.json")}
+    assert sorted(saved) == ["debug-engine-chat-c2.json", "debug-engine-scene-c2.json"]
+    assert [saved[f"debug-engine-{n}.json"]["resets"] for n in ("scene-c2", "chat-c2")] == [1, 2]
 
 
 @pytest.mark.parametrize(("mode", "failure"), [("spaces", "compact"), ("reasoning", "reasoning")])
@@ -550,18 +572,22 @@ def test_family_i_runs_both_modes_of_each_engine_at_c64(rig, capsys):
     assert "VLLM_USE_DEEP_GEMM" in out
 
 
-def test_family_k_runs_our_own_draft_counts_on_a1s_loads_and_the_mixed_load(rig, capsys):
+def test_family_k_runs_our_own_draft_counts_on_a1s_loads_scene_between_and_the_mixed_load(rig, capsys):
     rig.mp.undo()  # the real loads_for
     assert drive.main(["--out", str(rig.out), "--model", "gemma", "--family", "K", "--dry-run"]) == 0
     out = capsys.readouterr().out
     assert [ln.split(":")[0] for ln in out.splitlines() if ln.startswith("K ")] == [
-        "K ours-k0", "K ours-k1", "K ours-k2", "K ours-k3", "K ours", "K ours-adaptive"]
+        "K ours-k0", "K ours-k1", "K ours-k2", "K ours-k3", "K ours", "K ours-adaptive", "K ours-k7",
+        "K ours-k7-adaptive"]
     assert "speculative.num_speculative_tokens=0" in out and "speculative.num_speculative_tokens=5" in out
-    assert out.count("dev.speculative.adaptive=true") == 1
-    assert out.count("load scene-c1: ") == 6 and out.count("load chat-c64: --workload chat") == 6
+    assert out.count("speculative.num_speculative_tokens=7") == 2
+    assert out.count("dev.speculative.adaptive=true") == 2 and out.count("adaptive_counts=[1,2,3,5]") == 1
+    assert out.count("load scene-c1: ") == 8 and out.count("load chat-c64: --workload chat") == 8
+    assert out.count("load scene-c8: --workload scene --concurrency 8 --first-index 7000000") == 8
+    assert out.count("load scene-c32: --workload scene --concurrency 32 --first-index 7100000") == 8
     assert out.count("load mixed-c64-chat: --workload chat --input-tokens 1024 --max-tokens 256 --ignore-eos "
-                     "--concurrency 32 --first-index 3000000") == 6
-    assert out.count("load mixed-c64-scene: --workload scene --concurrency 32 --first-index 3000000") == 6
+                     "--concurrency 32 --first-index 3000000") == 8
+    assert out.count("load mixed-c64-scene: --workload scene --concurrency 32 --first-index 3000000") == 8
     k = {a.name: a for a in arms.arms("qwen")["K"]}
     assert sorted(k) == ["ours", "ours-k0", "ours-k1", "ours-k2"]
     assert "OURS_OWN_K" in arms.k_source(k["ours-k1"]) and arms.k_source(k["ours"]) == arms.MODELS["qwen"].k_source

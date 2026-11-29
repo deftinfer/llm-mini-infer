@@ -12,16 +12,18 @@ the engine comparison's arms (bench/engines/arms.py), one engine after another, 
 (the highest rate within a latency bound, needs `--bound-file`), `C` (two passes of every arm and the cost of batch
 invariance), `D` (cold and warm start, then the structured-output validity run, and the grammar cost for
 llm-mini-infer), `B` (vLLM's own draft counts), `I` (each engine in both modes, c=64 scene and chat on fresh servers:
-the cost of batch invariance), `K` (llm-mini-infer's own draft counts: A1's loads, then `mixed-c64`, 32 chat and 32
-scene clients at once against one server, each part its own report; the parts start together, but each measures its
-own window after its own warm-up, so the windows differ by the clients' start-up skew), `L` (long contexts, with
-`--context`: family I's arms under decode, prefill and cached-history loads; a load whose prompt and reply do not fit
-the context is skipped and named), `M` (qwen only: multi-turn sessions), `Q` (the head arm of each engine in its vendor
-image), `control` (the GPU control, bench/engines/gpu_control.py). `--load` keeps only the named loads of each unit
-(repeats of a load go to another `--out`); a unit with none of them is left out (not started, not marked done).
+the cost of batch invariance), `K` (llm-mini-infer's own draft counts: A1's loads, scene at 8 and 32 in flight, then
+`mixed-c64`, 32 chat and 32 scene clients at once against one server, each part its own report; the parts start
+together, but each measures its own window after its own warm-up, so the windows differ by the clients' start-up skew),
+`L` (long contexts, with `--context`: family I's arms under decode, prefill and cached-history loads; a load whose
+prompt and reply do not fit the context is skipped and named), `M` (qwen only: multi-turn sessions), `Q` (the head arm
+of each engine in its vendor image), `control` (the GPU control, bench/engines/gpu_control.py). `--load` keeps only the
+named loads of each unit (repeats of a load go to another `--out`); a unit with none of them is left out (not started,
+not marked done).
 
 **Layout** under `--out`: `<model>/<family>/<unit>/` holds `server.log` (private), `startup.json`, `smoke.json`, one
-`<load>.json` per load, the `/metrics` pages around it, `gpu.csv`, `manifest.json` and, last, `done`. A unit whose
+`<load>.json` per load, the `/metrics` pages around it (and `debug-engine-<load>.json`, the load's per-step samples,
+when the server serves llm-mini-infer's `/debug/engine`), `gpu.csv`, `manifest.json` and, last, `done`. A unit whose
 `done` exists is skipped. A unit that did not finish well writes its manifest with the status and no `done`, so a rerun
 tries it again. `<out>/private/` holds the logs of a crashed engine, `<out>/drive.log` the driver's own progress.
 
@@ -75,6 +77,7 @@ CHAT = ["--workload", "chat", "--input-tokens", "1024", "--max-tokens", "256", "
 # earlier one put in the server's prefix cache; the same load starts at the same index on every engine and family (a
 # family C or B load at c=64 sends A1's c=64 requests)
 FIRST = {"c1": ["--first-index", "0"], "c16": ["--first-index", "1000000"], "c64": ["--first-index", "2000000"],
+         "c8": ["--first-index", "7000000"], "c32": ["--first-index", "7100000"],
          "mixed": ["--first-index", "3000000"],
          "h1k": ["--first-index", "3000000"], "h8k": ["--first-index", "3100000"], "h32k": ["--first-index", "3200000"],
          "p32k": ["--first-index", "4000000"], "p128k": ["--first-index", "4100000"],
@@ -332,6 +335,20 @@ def save_metrics(ctx: Ctx, path: Path) -> str:
     text = body.decode(errors="replace") if status == 200 else ""
     path.write_text(text)
     return text
+
+
+def reset_debug(ctx: Ctx) -> bool:
+    """Clear the server's debug rings (llm-mini-infer's `/debug/reset`, with `observability.debug_endpoints`):
+    whether it serves them."""
+    return http(ctx.base_url + "/debug/reset", timeout=30)[0] == 200
+
+
+def save_debug(ctx: Ctx, path: Path) -> None:
+    """`/debug/engine` after a load: the engine's counters and each step's sample since the reset before it (the last
+    100,000)."""
+    status, body = http(ctx.base_url + "/debug/engine", timeout=60)
+    if status == 200:
+        path.write_bytes(body)
 
 
 def alive(h: startup.Handle, ctx: Ctx, wait_s: float = HEALTH_WAIT_S) -> bool:
@@ -646,8 +663,10 @@ def family_loads(ctx: Ctx, unit: Unit) -> list[LoadSpec]:
         return []
     if fam == "A1":
         return a1_loads()
-    if fam == "K":
+    if fam == "K":  # A1's loads, scene between them (where a count's gain and loss turn), and a mixed load
         return [*a1_loads(),
+                LoadSpec("scene-c8", [*SCENE, "--concurrency", "8", *FIRST["c8"]]),
+                LoadSpec("scene-c32", [*SCENE, "--concurrency", "32", *FIRST["c32"]]),
                 LoadSpec("mixed-c64", [], parts=(("chat", [*CHAT, "--concurrency", "32", *FIRST["mixed"]]),
                                                  ("scene", [*SCENE, "--concurrency", "32", *FIRST["mixed"]])))]
     if fam == "A2":
@@ -909,9 +928,10 @@ def run_load(ctx: Ctx, unit: Unit, spec: LoadSpec, udir: Path, bound: Path | Non
     name = spec.name
     parts = spec.parts or (("", spec.args),)
     files = [f"{name}-{part}.json" if part else f"{name}.json" for part, _ in parts]
-    for f in files:
+    for f in [*files, f"debug-engine-{name}.json"]:
         (udir / f).unlink(missing_ok=True)  # a stale report must not pass for this run's
     save_metrics(ctx, udir / f"metrics-{name}-before.txt")
+    debug = reset_debug(ctx)
     fixed = {**FIXED, **spec.fixed}
     cmds = [[sys.executable, str(ctx.client_dir / "bench/load/run.py"), "--base-url", ctx.base_url, "--model",
              ctx.model.id, "--tokenizer", ctx.tokenizer, "--out", str(udir / f),
@@ -926,6 +946,8 @@ def run_load(ctx: Ctx, unit: Unit, spec: LoadSpec, udir: Path, bound: Path | Non
         results = [run_child(cmds[0], client_env(ctx), ctx.client_dir, ctx.out / "drive.log", LOAD_LIMIT_S)]
     t1 = time.monotonic()
     save_metrics(ctx, udir / f"metrics-{name}-after.txt")
+    if debug:
+        save_debug(ctx, udir / f"debug-engine-{name}.json")
     codes = [code for code, _ in results]
     timed_out = any(t for _, t in results)
     ctx.log(f"{unit.name}: load {name} exited {' '.join(map(str, codes))} after {t1 - t0:.0f} s"

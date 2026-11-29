@@ -17,6 +17,7 @@ pytestmark = pytest.mark.gpu(reason="needs a CUDA GPU and the kernel library")
 
 K = 5
 COUNTS = (1, 2, 3)
+K7, COUNTS7 = 7, (1, 2, 3, 5)  # the assistant's deepest k, with count 5 among its counts
 
 
 @pytest.fixture(scope="module")
@@ -98,6 +99,26 @@ def test_the_policy_in_graphs_gives_a_fixed_ks_tokens(pair) -> None:
     assert agree(r.out, want.out, reference(pair[0], want.out)) > 0.8 * sum(len(o) for o in want.out.values())
     assert sum(1 for c in r.sched.count_policy.chosen.values() if c) >= 2
     counters(r.sched, K)
+
+
+def test_k7_with_count_5_in_graphs_gives_a_fixed_k7s_tokens(pair) -> None:
+    """At k = 7 with counts 1, 2, 3 and 5: a forced schedule through 5 and 7 in the decode graphs (count 5's own, the
+    raises' at (v, 7)), the split token buckets' sampling graphs drafting 5 on plans with prefill rows, and the policy
+    give fixed k = 7's tokens, up to a near tie; every step drafts what its plan says."""
+    want = run_prompts(gpu_run(pair, K7, draft_counts=COUNTS7))
+    ref, n = reference(pair[0], want.out), sum(len(o) for o in want.out.values())
+    forced = run_prompts(gpu_run(pair, K7, draft_counts=COUNTS7, count_schedule=(5, 7, 3)).check_drafts())
+    assert forced.modes.count("decode") > 20 and forced.drafts_checked.get(5), forced.drafts_checked
+    split = run_prompts(gpu_run(pair, K7, draft_counts=COUNTS7, count_schedule=(5, 2), grammar=True,
+                                always_split=True).check_drafts())
+    assert split.mixed_drafts.get(5), split.mixed_drafts
+    policy = run_prompts(gpu_run(pair, K7, draft_counts=COUNTS7, adaptive=True).check_drafts(), n=60)
+    assert sum(1 for c in policy.sched.count_policy.chosen.values() if c) >= 2  # k first, then its probes
+    want60 = run_prompts(gpu_run(pair, K7, draft_counts=COUNTS7), n=60)
+    for r, w, rf, m in ((forced, want, ref, n), (split, want, ref, n),
+                        (policy, want60, reference(pair[0], want60.out), sum(len(o) for o in want60.out.values()))):
+        assert agree(r.out, w.out, rf) > 0.8 * m
+        counters(r.sched, K7)
 
 
 def test_the_graphs_of_every_count_are_captured(pair) -> None:

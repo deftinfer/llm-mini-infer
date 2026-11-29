@@ -17,6 +17,7 @@ from ..support.tiny_gemma import make_tiny_assistant, make_tiny_gemma
 
 K = 5
 COUNTS = (1, 2, 3)
+K7, COUNTS7 = 7, (1, 2, 3, 5)  # the assistant's deepest k, with count 5 among its counts
 SCHEDULES = [(1,), (2, 1), (1, 5), (5, 1, 3, 2), (3, 1, 1, 5, 2)]
 
 
@@ -210,6 +211,27 @@ def test_the_policy_gives_fixed_ks_outputs(pair) -> None:
     assert chosen[K] and sum(1 for n in chosen.values() if n) >= 2, chosen  # k first, then its probes
     assert r.drafts_checked.get(K)
     counters(r.sched, K)
+
+
+@pytest.mark.parametrize("schedule", [(5,), (7, 5, 3), (5, 1, 7, 2)])
+def test_k7s_greedy_outputs_equal_under_schedules_through_count_5(pair, schedule) -> None:
+    """At k = 7 with counts 1, 2, 3 and 5: MTP off's greedy outputs under each schedule, with the assistant's drafts
+    and an oracle's (a random number right); count 5 verified and drafted, the counters adding up."""
+    ref = run(pair, 0, greedy()).out
+    for oracle, rng in ((None, None), (ref, np.random.default_rng(len(schedule)))):
+        r = run(pair, K7, greedy(), oracle, rng, draft_counts=COUNTS7, count_schedule=schedule)
+        assert r.out == ref, (schedule, oracle is not None)
+        counters(r.sched, K7)
+        assert r.sched.steps_by_count[5] > 0 and r.drafts_checked.get(5), r.drafts_checked
+
+
+def test_the_policy_at_k7_gives_fixed_ks_outputs(pair) -> None:
+    """The policy at k = 7 choosing among 1, 2, 3 and 5: MTP off's greedy outputs."""
+    ref = run(pair, 0, greedy(max_tokens=40)).out
+    r = run(pair, K7, greedy(max_tokens=40), draft_counts=COUNTS7, adaptive=True)
+    assert r.out == ref
+    assert sum(1 for n in r.sched.count_policy.chosen.values() if n) >= 2 and r.drafts_checked.get(K7)
+    counters(r.sched, K7)
 
 
 def test_plans_with_prefill_rows_draft_the_count(pair) -> None:
