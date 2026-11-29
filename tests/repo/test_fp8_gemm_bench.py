@@ -129,9 +129,12 @@ def test_the_arms() -> None:
     assert fb.parse_ms("1-4,6,144,3") == [1, 2, 3, 4, 6, 144]
     with pytest.raises(ValueError):
         fb.parse_ms("0-3")
-    assert fb.split_arm("default") == ("default", "auto") and fb.split_arm("r1@1") == ("r1", "1")
-    with pytest.raises(SystemExit):
-        fb.split_arm("default@3")
+    assert fb.parse_arm("default") == ("default", "auto", None) and fb.parse_arm("r1@1") == ("r1", "1", None)
+    assert fb.parse_arm("default/0") == ("default", "auto", 0) and fb.parse_arm("c2@8/3") == ("c2", "8", 3)
+    for bad in ("default@3", "default/", "default/x", "default/-1", "default/²"):
+        with pytest.raises(SystemExit):
+            fb.parse_arm(bad)
+    assert fb.arm_waves(fp8, None) == fp8.TAIL_SPLIT_WAVES and fb.arm_waves(fp8, 0) == 0
     tables = {"r1": [[192, fb.BIG, "cutlass", 1]] + [list(r) for r in fp8.DEFAULT_TABLE]}
     assert fb.table_for(fp8, "default", tables) == list(fp8.DEFAULT_TABLE)
     assert fb.table_for(fp8, "c3", tables) == [(fb.BIG, fb.BIG, "cutlass", 3)]
@@ -145,6 +148,13 @@ def test_the_arms() -> None:
                    "256": {"gate_up_proj 43008x5376": 2, "down_proj 5376x21504": 1}}
     assert fp8.table() == before
     assert fb.parse_pdl("on,off") == [True, False]
+    shapes.append({"label": "o_proj 5376x8192", "n": 5376})
+    got = fb.splits(fp8, list(fp8.DEFAULT_TABLE), 3, [512, 640, 1152], shapes, SMS)
+    assert got == {"512": {}, "640": {"down_proj 5376x21504": 512, "o_proj 5376x8192": 512},
+                   "1152": {"down_proj 5376x21504": 1024, "o_proj 5376x8192": 1024}}
+    assert fb.splits(fp8, list(fp8.DEFAULT_TABLE), 1, [1152], shapes, SMS) == {"1152": {}}
+    assert fb.splits(fp8, [(fb.BIG, fb.BIG, "cutlass", 2)], 3, [640], shapes, SMS) == {"640": {}}  # no narrower tail
+    assert fp8.table() == before
 
 
 def test_the_swizzle_policy_replaces_and_restores_the_gemm() -> None:

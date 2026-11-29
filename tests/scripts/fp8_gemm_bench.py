@@ -6,7 +6,9 @@ how fast each CUTLASS configuration runs it, and whether the dispatch table pick
     python3 -m tests.scripts.fp8_gemm_bench ceiling --out ceiling.json
     python3 -m tests.scripts.fp8_gemm_bench shapes --model <dir> --ms 1-32 --ceiling ceiling.json --out shapes.json
     python3 -m tests.scripts.fp8_gemm_bench step --model <dir> --ms 144,192 --arms default,c1,c3 --out step.json
-    python3 -m tests.scripts.fp8_gemm_bench bits --model <dir> [--model <dir>] --max-m 1152 --out bits.json
+    python3 -m tests.scripts.fp8_gemm_bench step --model <dir> --ms 512,640 --arms default/0,default/3 --per-shape all
+        --out split.json
+    python3 -m tests.scripts.fp8_gemm_bench bits --model <dir> [--model <dir>] --max-m 1152 [--split 3] --out bits.json
     python3 -m tests.scripts.fp8_gemm_bench launches --model <dir> --ms 6,640 --out launches.json
 
 Run the GPU modes inside the GPU tests' image in `/opt/llm-mini-infer/test`; `layout` runs anywhere.
@@ -36,17 +38,21 @@ table's pick per shape and M is recorded. `--swizzle` also times other tile orde
 
 **step:** the step's projections (every target GEMM in model order) as one CUDA graph per arm and M: `default` (the
 module's `DEFAULT_TABLE`), `c0`..`c3` (one configuration forced), or a named table from `--tables` (a JSON file of
-{name: [[max M, max N, backend, config], ...]}), each optionally with a swizzle after `@` (`default@1`); each
-arm under each `--pdl` setting. Per M, `--repeats` repeats, the arms in an order rotated each repeat (`tb_s`: the
-weights' bytes over the median replay; `moved_tb_s`: every byte the GEMMs move). `--per-shape` also times each named
-shape's graph under every arm (its layers only), which gives the time of the GEMMs a table changes. `--deadline-min`
-ends the run before the next M once that many minutes have passed, so a cut removes the largest sizes whole.
+{name: [[max M, max N, backend, config], ...]}), each optionally with a swizzle after `@` (`default@1`) and a tail
+split after `/` (`fp8.tail_split`: `default/0` none, `default/3` a first launch of up to 3 rounds; without one the
+module's `TAIL_SPLIT_WAVES`), set before the arm's capture; each arm under each `--pdl` setting. The shapes each arm
+splits, per M, are recorded (`arm_splits`). Per M, `--repeats` repeats, the arms in an order rotated each repeat
+(`tb_s`: the weights' bytes over the median replay; `moved_tb_s`: every byte the GEMMs move). `--per-shape` also times
+each named shape's graph under every arm (its layers only), which gives the time of the GEMMs a table or a split
+changes. `--deadline-min` ends the run before the next M once that many minutes have passed, so a cut removes the
+largest sizes whole.
 
 **bits:** per projection shape, one weight and one input of `--max-m` rows (Student-t with 3 degrees of freedom × 0.5,
 BF16, seeded per shape); for every configuration and every M from 1 to `--max-m`, the GEMM of the first M rows against
 the first M rows of configuration 2 at `--max-m`, byte for byte (and under each `--swizzle` policy where its swizzle
 is not the engine's). Equal to one reference at every M, any two configurations give the same rows at any two sizes,
-so every switch of any table is covered.
+so every switch of any table is covered. `--split` also checks the tail split against the one-launch GEMM at every
+M up to `--max-m` where it applies.
 
 **launches:** each shape's kernel under torch.profiler, per configuration and M: the grid, block, registers and shared
 memory CUPTI records, beside `geometry`'s grid (one block a tile).
@@ -404,8 +410,8 @@ def swizzle_policy(fp8, policy: str) -> Iterator[None]:
     def gemm_cutlass(a, w, ws, config, out=None):
         m, k = a.q.shape
         n = w.shape[0]
-        if a.s.shape[1] != m:
-            raise ValueError(f"the CUTLASS GEMM needs packed scales (ld {a.s.shape[1]} != m {m})")
+        if a.s.shape[1] != m or not a.s.is_contiguous():
+            raise ValueError(f"the CUTLASS GEMM needs packed scales (ld {a.s.stride(0)}, m {m})")
         lib = build.load_cutlass()
         sm, l2 = fp8._device_info(a.q.device)
         out = torch.empty((m, n), dtype=torch.bfloat16, device=a.q.device) if out is None else out
@@ -426,13 +432,22 @@ def swizzle_policy(fp8, policy: str) -> Iterator[None]:
         fp8.gemm_cutlass = orig
 
 
-def split_arm(arm: str) -> tuple[str, str]:
-    """'default@1' -> ('default', '1'): an arm's table and its swizzle policy (`swizzle_for`; auto if none)."""
-    name, _, policy = arm.partition("@")
+def parse_arm(arm: str) -> tuple[str, str, int | None]:
+    """'default@1/0' -> ('default', '1', 0): an arm's table, its swizzle policy (`swizzle_for`; auto if none) and its
+    tail split (`fp8.tail_split`: the most whole rounds before the edge, 0 for none; the module's default if none). A
+    table's name holds no '/'."""
+    head, slash, waves = arm.partition("/")
+    name, _, policy = head.partition("@")
     policy = policy or "auto"
     if policy not in ("auto", "1", "2", "4", "8"):
         raise SystemExit(f"arm {arm!r}: the swizzle after @ is auto, 1, 2, 4 or 8")
-    return name, policy
+    if slash and not (waves.isascii() and waves.isdigit()):
+        raise SystemExit(f"arm {arm!r}: the tail split after / is a number of rounds (0: none)")
+    return name, policy, int(waves) if slash else None
+
+
+def arm_waves(fp8, waves: int | None) -> int:
+    return fp8.TAIL_SPLIT_WAVES if waves is None else waves
 
 
 def parse_pdl(text: str) -> list[bool]:
@@ -489,6 +504,16 @@ def picks(fp8, rows: list, ms: list[int], shapes: list[dict]) -> dict:
     fp8.table(rows)
     try:
         return {str(m): {s["label"]: fp8._pick(m, s["n"])[1] for s in shapes} for m in ms}
+    finally:
+        fp8.table(saved)
+
+
+def splits(fp8, rows: list, waves: int, ms: list[int], shapes: list[dict], sms: int) -> dict:
+    """Per M, the shapes a table and tail split run as two launches, with the first launch's rows (`fp8.split_edge`)."""
+    saved = fp8.table()
+    fp8.table(rows)
+    try:
+        return {str(m): {s["label"]: e for s in shapes if (e := fp8.split_edge(m, s["n"], sms, waves))} for m in ms}
     finally:
         fp8.table(saved)
 
@@ -594,7 +619,7 @@ def shapes(args) -> int:
     info = device_info(torch, dev)
     ms = parse_ms(args.ms)
     pdls = parse_pdl(args.pdl)
-    swizzles = [split_arm(f"x@{z}")[1] for z in args.swizzle.split(",") if z]
+    swizzles = [parse_arm(f"x@{z}")[1] for z in args.swizzle.split(",") if z]
     configs = [int(c) for c in args.configs.split(",")]
     ceil = read_ceiling(args.ceiling)
     wanted = {s for s in args.shapes.split(",") if s}
@@ -692,7 +717,7 @@ def step(args) -> int:
     tables = json.loads(args.tables.read_text()) if args.tables else {}
     arms = [a for a in args.arms.split(",") if a]
     for a in arms:
-        table_for(fp8, split_arm(a)[0], tables)  # refuses an unknown arm before the weights are built
+        table_for(fp8, parse_arm(a)[0], tables)  # refuses an unknown arm before the weights are built
     pdls = parse_pdl(args.pdl)
     runs = [(a, p) for a in arms for p in pdls]
     ms = parse_ms(args.ms)
@@ -711,8 +736,11 @@ def step(args) -> int:
                  "pdl": pdls, "repeats": args.repeats, "reps": args.reps, "warm_s": args.warm_s,
                  "shape_reps": args.shape_reps, "shape_warm_s": args.shape_warm_s, "seed": args.seed,
                  "default_table": [list(r) for r in fp8.DEFAULT_TABLE], "started": time.time(),
-                 "arm_tables": {a: [list(r) for r in table_for(fp8, split_arm(a)[0], tables)] for a in arms},
-                 "arm_picks": {a: picks(fp8, table_for(fp8, split_arm(a)[0], tables), ms, shs) for a in arms},
+                 "arm_tables": {a: [list(r) for r in table_for(fp8, parse_arm(a)[0], tables)] for a in arms},
+                 "arm_picks": {a: picks(fp8, table_for(fp8, parse_arm(a)[0], tables), ms, shs) for a in arms},
+                 "arm_waves": {a: arm_waves(fp8, parse_arm(a)[2]) for a in arms},
+                 "arm_splits": {a: splits(fp8, table_for(fp8, parse_arm(a)[0], tables),
+                                          arm_waves(fp8, parse_arm(a)[2]), ms, shs, info["sms"]) for a in arms},
                  "per_shape": [s["label"] for s in per_shape],
                  "step_bytes": {str(m): step_bytes(projs, m) for m in ms}},
         "cells": [], "per_shape": [], "errors": [], "cut": None, "broken": False}
@@ -730,8 +758,9 @@ def step(args) -> int:
             for rep in range(1, args.repeats + 1):
                 r0 = (rep - 1) % len(runs)
                 for arm, pdl in runs[r0:] + runs[:r0]:
-                    name, policy = split_arm(arm)
+                    name, policy, waves = parse_arm(arm)
                     fp8.table(table_for(fp8, name, tables))
+                    fp8.tail_split(arm_waves(fp8, waves))
                     set_pdl(ops, pdl)
                     limit = power_limit()
                     where = {"repeat": rep, "m": m, "arm": arm, "pdl": pdl, "shape": None}
@@ -759,11 +788,13 @@ def step(args) -> int:
                                                         args.shape_warm_s)
                             res["per_shape"].append({**where, "gemms": len(idx), **stats(pt),
                                                      "config": fp8._pick(m, s["n"])[1],
+                                                     "split_edge": fp8.split_edge(m, s["n"], info["sms"]),
                                                      **conditions(gc, sampler.samples, p0, p1)})
                         except Exception as exc:
                             res["errors"].append({**where, "error": f"{type(exc).__name__}: {exc}"[:500]})
                             recover(torch, res, where)
                 fp8.table(list(fp8.DEFAULT_TABLE))
+                fp8.tail_split(fp8.TAIL_SPLIT_WAVES)
             write_json(args.out, res)
     except Broken:
         res["broken"] = True
@@ -771,6 +802,7 @@ def step(args) -> int:
     finally:
         sampler.stop()
         fp8.table(list(fp8.DEFAULT_TABLE))
+        fp8.tail_split(fp8.TAIL_SPLIT_WAVES)
     res["info"]["finished"] = time.time()
     res["info"]["minutes"] = round((time.monotonic() - t_start) / 60, 1)
     write_json(args.out, res)
@@ -796,15 +828,17 @@ def bits(args) -> int:
     t_start = time.monotonic()
     dev = torch.device("cuda")
     gen = torch.Generator(device=dev).manual_seed(args.seed + 1)
-    configs = [int(c) for c in args.configs.split(",")]
-    policies = [split_arm(f"x@{z}")[1] for z in args.swizzle.split(",") if z]
+    configs = [int(c) for c in args.configs.split(",") if c]
+    policies = [parse_arm(f"x@{z}")[1] for z in args.swizzle.split(",") if z]
     max_m = args.max_m
+    sms = fp8._device_info(dev)[0]
     seen: dict[tuple[int, int], str] = {}
     for _, projs, shs in load_models(args):
         for s in sorted(shs, key=lambda s: layer_order(projs)[s["n"], s["k"]]):
             seen.setdefault((s["n"], s["k"]), s["label"])
     res: dict[str, Any] = {"info": {"gpu": gpu_info(), "max_m": max_m, "ref": {"config": BITS_REF, "m": max_m},
-                                    "configs": configs, "seed": args.seed + 1, "models": [str(p) for p in args.model],
+                                    "configs": configs, "split": args.split, "sms": sms, "seed": args.seed + 1,
+                                    "models": [str(p) for p in args.model],
                                     "input": "Student-t(3) x 0.5, seed = shape index", "started": time.time()},
                            "shapes": {}}
     for si, ((n, k), label) in enumerate(seen.items()):
@@ -833,9 +867,12 @@ def bits(args) -> int:
                 if nb:
                     r["differing"].append(m)
                     r["most_rows"] = max(r["most_rows"], nb)
+        if args.split:
+            rows[f"split/{args.split}"] = split_bits(torch, fp8, x, w, ws, max_m, args.split, sms)
         res["shapes"][label] = {c: {"ms_tested": max_m - len(r["errors"]) - r["skipped"],
                                     "ms_differing": r["differing"], "most_rows_differing": r["most_rows"],
-                                    "errors": r["errors"][:20], "error_count": len(r["errors"])}
+                                    "errors": r["errors"][:20], "error_count": len(r["errors"]),
+                                    **({"edges": r["edges"], "split": r["split"]} if "edges" in r else {})}
                                 for c, r in rows.items()}
         log(f"bits {label}: " + ", ".join(f"{c} {len(r['ms_differing'])} of {r['ms_tested']} differ"
                                           for c, r in res["shapes"][label].items()))
@@ -845,9 +882,56 @@ def bits(args) -> int:
     res["info"]["minutes"] = round((time.monotonic() - t_start) / 60, 1)
     res["all_equal"] = all(not r["ms_differing"] and not r["error_count"] for s in res["shapes"].values()
                            for r in s.values())
+    if args.split and not any(r.get("split") for s in res["shapes"].values() for r in s.values()):
+        res["all_equal"] = False  # nothing split: no check
+        log(f"--split {args.split}: no shape splits at any M up to {max_m}")
     write_json(args.out, res)
     log(f"wrote {args.out}: every configuration equal at every M: {res['all_equal']}")
     return 0 if res["all_equal"] else 1
+
+
+def split_bits(torch, fp8, x, w, ws, max_m: int, waves: int, sms: int) -> dict[str, Any]:
+    """The tail split (`fp8.tail_split(waves)`, the default table) against the one-launch GEMM at each M up to `max_m`
+    where it applies (`fp8.split_edge`); the other M are skipped (one launch, as the configurations' check). `split`
+    counts the M whose GEMM ran as two launches: an M that splits but ran as one is an error."""
+    n = w.shape[0]
+    saved, prev, inner = fp8.table(), fp8.tail_split(), fp8._gemm_split
+    fp8.table(list(fp8.DEFAULT_TABLE))
+    fp8.tail_split(waves)
+    ms = [m for m in range(1, max_m + 1) if fp8.split_edge(m, n, sms)]
+    r: dict[str, Any] = {"differing": [], "most_rows": 0, "errors": [], "skipped": max_m - len(ms), "edges": {},
+                         "split": 0}
+    ran = []
+
+    def counted(*a, **kw):
+        ran.append(1)
+        return inner(*a, **kw)
+
+    fp8._gemm_split = counted
+    try:
+        for m in ms:
+            r["edges"].setdefault(str(fp8.split_edge(m, n, sms)), []).append(m)
+            a = fp8.quant_ref(x[:m])
+            try:
+                one = fp8.gemm_cutlass(a, w, ws, fp8._pick(m, n)[1])
+                ran.clear()
+                got = fp8.gemm(a, w, ws)
+                if len(ran) != 1:
+                    raise RuntimeError(f"ran as {'one launch' if not ran else f'{len(ran)} splits'}")
+                r["split"] += 1
+            except Exception as exc:
+                r["errors"].append({"m": m, "error": f"{type(exc).__name__}: {exc}"[:300]})
+                continue
+            nb = int((got.view(torch.int16) != one.view(torch.int16)).any(dim=1).sum())
+            if nb:
+                r["differing"].append(m)
+                r["most_rows"] = max(r["most_rows"], nb)
+    finally:
+        fp8._gemm_split = inner
+        fp8.table(saved)
+        fp8.tail_split(prev)
+    r["edges"] = {e: [v[0], v[-1]] for e, v in r["edges"].items()}
+    return r
 
 
 # -- launches -------------------------------------------------------------------------------------------------------
@@ -950,8 +1034,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--shape-warm-s", type=float, default=0.25)
     p = add("bits", bits)
     p.add_argument("--max-m", type=int, default=1152)
-    p.add_argument("--configs", default="0,1,2,3")
+    p.add_argument("--configs", default="0,1,2,3", help="configurations to check ('' for none)")
     p.add_argument("--swizzle", default="auto", help="swizzles to check too (auto, 1, 2, 4, 8; comma list)")
+    p.add_argument("--split", type=int, default=0, help="also the tail split of up to this many rounds against one "
+                   "launch, at every M it applies to (0: not checked)")
     p = add("launches", launches)
     p.add_argument("--ms", default="6,144,513,640")
     p.add_argument("--configs", default="0,1,2,3")
