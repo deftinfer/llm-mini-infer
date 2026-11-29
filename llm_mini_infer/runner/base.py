@@ -101,6 +101,9 @@ class Capabilities(msgspec.Struct, frozen=True, kw_only=True):
     draft_counts: tuple[int, ...] = ()
     # ... and a plan with explicit rows may draft one of them too (False: it drafts k, its graphs the token buckets')
     mixed_draft_counts: bool = False
+    # The token counts of the graphs a plan with explicit rows runs on (`sched.draft_counts` prices a count by its
+    # step's); empty: such a plan runs at its own tokens (eager)
+    token_buckets: tuple[int, ...] = ()
     # The MTP drafter writes KV of its own at the target's positions (Qwen's MTP layer; `sched.plan`'s module docstring,
     # "MTP drafting"). False: it reads the target's KV and writes none (Gemma 4's assistant, cross-model KV sharing)
     draft_kv: bool = True

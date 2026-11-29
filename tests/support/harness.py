@@ -197,6 +197,11 @@ class Harness:
             observe = p.observe_cost
             p.observe_cost = lambda rows, v, d, ns, *a: observe(rows, v, d, int((22 + 0.15 * max(0, rows * (1 + v) - 24)
                                                                                  + 0.4 * rows * d) * 1e6), *a)
+            # ... and a plan with explicit rows its step's, from its query tokens and drafts (its sampling part too)
+            mixed = p.observe_mixed
+            p.observe_mixed = lambda rows, tokens, v, d, explicit, *ns: mixed(
+                rows, tokens, v, d, explicit, int((22 + 0.15 * max(0, tokens - 24) + 0.4 * rows * d) * 1e6),
+                int(0.4 * rows * d * 1e6), 0)
             p.explore_every, p.refresh_every, p.min_steps = 2, 16, 1
             schedule = self.sched.schedule
 

@@ -178,7 +178,7 @@ class EngineCore:
             wait_ns = t2 - t1
             ph[P_WAIT] += wait_ns
             outputs = sched.process(prev, res.tokens, res.n_out, res.gpu_busy_ns, res.status, res.drafts,
-                                    res.logprobs)
+                                    res.logprobs, sample_ns=res.gpu_sample_ns, encoder_ns=res.encoder_busy_ns)
             t1 = clock()
             ph[P_PROCESS] += t1 - t2
             self.gpu_busy_ns += res.gpu_busy_ns

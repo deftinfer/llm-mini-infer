@@ -540,7 +540,8 @@ class GemmaRunner(Runner):
                 sample_step_ms=self.stats.get("sample_step_ms", 0.0),
                 launch_step_ms=self.stats.get("launch_step_ms", 0.0), batch_invariant=self.inv,
                 logprobs=self.logprobs, penalties=self.penalties, draft_counts=self.counts,
-                mixed_draft_counts=self.mixed_counts)
+                mixed_draft_counts=self.mixed_counts,
+                token_buckets=tuple(self.token_buckets) if self.use_graphs else ())
         return self._caps
 
     def attention_counters(self) -> AttentionCounters:
