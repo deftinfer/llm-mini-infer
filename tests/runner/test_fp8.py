@@ -413,6 +413,9 @@ def test_dispatch_table_keeps_qwens_choices_and_takes_gemmas() -> None:
     assert fp8._pick(128, 43008) == ("cutlass", 2) and fp8._pick(256, 43008) == ("cutlass", 2)
     assert fp8._pick(256, 18432) == ("cutlass", 2) and fp8._pick(64, 43008) == ("cutlass", 0)
     assert fp8._pick(128, 5376) == ("cutlass", 0) and fp8._pick(256, 5376) == ("cutlass", 1)
+    for n in (5376, 16384, 18432, 43008):  # every Gemma 4 31B N from 129 to 192 rows: the ping-pong 64x128
+        assert {fp8._pick(m, n) for m in range(129, 193)} == {("cutlass", 1)}, n
+    assert fp8._pick(193, 43008) == ("cutlass", 2) and fp8._pick(193, 18432) == ("cutlass", 2)
 
 
 @pytest.mark.parametrize("fused_ops", [True, False])

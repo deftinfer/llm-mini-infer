@@ -55,15 +55,16 @@ FP8 = torch.float8_e4m3fn
 # every decode M; at M = 128 it still beats 128-row tiles on the 5,120-wide outputs (40 N tiles leave most SMs idle)
 # and on gate_up (34,816), while qkv and qkvz (one wave of 128 x 128 tiles) prefer the cooperative 128x128; ping-pong
 # 64x128 wins at M <= 256, cooperative 128x128 above. On Gemma 4 31B's shapes: the same picture at decode M and above
-# 256, but its two N that Qwen has not want the cooperative 128x128 earlier: gate_up (43,008) at M = 128 and 256, the
-# full layers' qkv (18,432) at 256. Those rows only cover N that Qwen's projections do not (5,120, 14,336, 16,384,
-# 34,816), so Qwen's choices stay as above (tests/runner/test_fp8.py). SGLang's swap-AB 128x64 (config 3) is never best
-# by a clear margin.
+# 256, but its two N that Qwen has not want the cooperative 128x128 at M = 128 (gate_up, 43,008) and from 193 to 256
+# (gate_up and the full layers' qkv, 18,432); from 129 to 192 every N runs the ping-pong 64x128 (whole steps:
+# tests/scripts/fp8_gemm_bench.py). The rows for those two N cover no N of Qwen's projections (5,120, 14,336, 16,384,
+# 34,816), and from 129 to 192 Qwen's had the ping-pong already, so Qwen's choices stay as above
+# (tests/runner/test_fp8.py). SGLang's swap-AB 128x64 (config 3) is never best by a clear margin.
 BIG = 1 << 30
 DEFAULT_TABLE: list[tuple[int, int, str, int]] = [
     (96, BIG, "cutlass", 0), (128, 8192, "cutlass", 0), (128, 20480, "cutlass", 2), (128, 36864, "cutlass", 0),
-    (128, BIG, "cutlass", 2), (256, 16384, "cutlass", 1), (256, 20480, "cutlass", 2), (256, 36864, "cutlass", 1),
-    (256, BIG, "cutlass", 2), (BIG, BIG, "cutlass", 2)]
+    (128, BIG, "cutlass", 2), (192, BIG, "cutlass", 1), (256, 16384, "cutlass", 1), (256, 20480, "cutlass", 2),
+    (256, 36864, "cutlass", 1), (256, BIG, "cutlass", 2), (BIG, BIG, "cutlass", 2)]
 CUTLASS_WORKSPACE_BYTES = 32 << 20
 
 

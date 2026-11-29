@@ -1122,13 +1122,17 @@ def test_fp8_gemm_cutlass_matches_reference(config, m) -> None:
         assert (err <= want.abs() * 2 ** -7 + 1e-3).all(), (n, k, float(err.max()))  # within a BF16 rounding
 
 
+GEMMA_SHAPES = [(16384, 5376), (18432, 5376), (5376, 8192), (5376, 16384), (43008, 5376), (5376, 21504)]  # 31B's six
+
+
 @pytest.mark.cutlass(reason="needs the CUTLASS library")
-@pytest.mark.parametrize("m", [1, 7, 64, 100, 128, 257, 1000])
+@pytest.mark.parametrize("m", [1, 7, 64, 100, 128, 129, 144, 192, 257, 513, 640, 1000, 1025, 1152])
 def test_fp8_gemm_configs_give_the_same_bits(m) -> None:
     """Every CUTLASS configuration sums each output in the same order (they give the same bits at every M), so the
-    dispatch table chooses speed only."""
+    dispatch table chooses speed only. Gemma 4 31B's six projection shapes too, at the sizes its steps run either side
+    of the table's rows and of a wave of 188 SMs."""
     torch.manual_seed(13 + m)
-    for n, k in GEMM_SHAPES:
+    for n, k in dict.fromkeys(GEMM_SHAPES + GEMMA_SHAPES):
         w, ws = fp8.quantize_weight(torch.randn(n, k, device=DEV) * 0.05)
         a = ops.quant_fp8(torch.randn(m, k, device=DEV, dtype=BF) * 2)
         outs = [fp8.gemm_cutlass(a, w, ws, c) for c in (0, 1, 2, 3)]
