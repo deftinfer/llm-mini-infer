@@ -190,6 +190,13 @@ class EngineStats(_Msg):
     encoder_hits: int = 0  # image spans prefilled from embeddings already cached
     encoder_ns: int = 0  # device time of the encoder
     step_encoder_ns: int = 0  # the encoder's device time in this step (0: no image encoded)
+    # this step's decode (device) rows, the drafts they verified and those its sample rows made (MTP), its explicit
+    # rows, and its sampling's device time (a split step's; part of step_runner_ns, 0: not split)
+    step_rows: int = 0
+    step_verify: int = 0
+    step_drafts: int = 0
+    step_explicit: int = 0
+    step_sample_ns: int = 0
     # every completed step's decode (verify) rows and encoded images (EngineCore.rows_hist, images_hist): counts per
     # bucket since start (metrics.STEP_ROWS and STEP_IMAGES, the last one +Inf) and sums
     step_rows_counts: list[int] = []

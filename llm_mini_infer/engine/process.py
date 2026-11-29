@@ -228,6 +228,8 @@ class EngineLoop:
                            encoder_images=s.encoder_images, encoder_tokens=s.encoder_tokens,
                            encoder_hits=s.encoder_hits, encoder_ns=c.encoder_ns,
                            step_encoder_ns=c.last_encoder_ns if report else 0,
+                           **(dict(zip(("step_rows", "step_verify", "step_drafts", "step_explicit", "step_sample_ns"),
+                                       c.last_shape, strict=True)) if report and report.step_id else {}),
                            step_rows_counts=list(c.rows_hist), step_rows_sum=c.rows_sum,
                            step_images_counts=list(c.images_hist), step_images_sum=c.images_sum,
                            page_waits=s.page_waits,

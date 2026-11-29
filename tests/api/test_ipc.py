@@ -21,7 +21,8 @@ def make_add(n: int) -> AddRequest:
 def make_outputs() -> StepOutputs:
     stats = EngineStats(running=3, waiting=1, kv_usage=0.5, state_usage=0.25, num_preemptions=2, num_aborts=1,
                         prompt_tokens=100, generation_tokens=20, step_tokens=3, step_cpu_ns=1000,
-                        step_runner_calls_ns=10, step_runner_ns=5000, gpu_busy_ns=10, gpu_idle_ns=1)
+                        step_runner_calls_ns=10, step_runner_ns=5000, gpu_busy_ns=10, gpu_idle_ns=1,
+                        step_rows=2, step_verify=3, step_drafts=5, step_explicit=1, step_sample_ns=700)
     return StepOutputs(step=9, rids=np.array([1, 2, 3], np.int64), n_new=np.array([1, 1, 0], np.int32),
                        tokens=np.array([10, 11], np.int32),
                        finish=np.array([0, FinishReason.STOP, FinishReason.ABORT], np.uint8),

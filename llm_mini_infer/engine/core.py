@@ -79,6 +79,9 @@ class EngineCore:
         self.gpu_sample_ns = 0  # device time of split steps' sampling parts (`StepResult.gpu_sample_ns`)
         self.encoder_ns = 0  # device time of ENCODE sections (images)
         self.last_encoder_ns = 0  # of the step whose results came last
+        # ... and its shape: decode (device) rows, the drafts they verified and those its sample rows made (MTP; 0:
+        # none), its explicit rows, its sampling's device time (`EngineStats.step_rows` ...)
+        self.last_shape = (0, 0, 0, 0, 0)
         self.steps = 0
         # Every completed step's decode (verify) rows and encoded images, as counts per bucket of STEP_ROWS and
         # STEP_IMAGES (llm_mini_infer:step_decode_rows, llm_mini_infer:step_encoder_images): kept here, not observed by
@@ -187,6 +190,10 @@ class EngineCore:
             self.gpu_idle_ns += res.gpu_idle_inside_ns + (res.gpu_idle_before_ns if prev_pipelined else 0)
             self.steps += 1
             rows = int(prev.device.sum())
+            k = sched.k
+            self.last_shape = (rows, sched._v(prev) if k and rows else 0,
+                               sched._d(prev) if k and prev.sample.any() else 0, len(prev.slots) - rows,
+                               res.gpu_sample_ns)
             self.rows_hist[bisect_left(STEP_ROWS, rows)] += 1
             self.rows_sum += rows
             self.images_hist[bisect_left(STEP_IMAGES, prev.n_encode)] += 1

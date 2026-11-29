@@ -426,7 +426,9 @@ class EngineClient:
         self.engine_stats: EngineStats | None = None
         self.records: deque[dict[str, Any]] | None = deque(maxlen=debug_records) if debug_records else None
         self.on_released: Callable[[list[int]], None] | None = None  # pixels the engine no longer needs
-        self.step_samples: deque[tuple[int, int, int, int]] | None = deque(maxlen=100_000) if debug_records else None
+        # /debug/engine's steps: (tokens, CPU ns, runner calls ns, runner ns, decode rows, drafts verified, drafts made,
+        # explicit rows, sampling ns, encoder ns) of each completed step (`EngineStats.step_tokens` ...)
+        self.step_samples: deque[tuple[int, ...]] | None = deque(maxlen=100_000) if debug_records else None
         self._seq = self._acked = 0  # the last StepOutputs processed, and the last acknowledged
         self.gc = GcStats("frontend")  # this process's collections: installed by `start`
 
@@ -690,7 +692,9 @@ class EngineClient:
             m.step_runner_calls.observe(s.step_runner_calls_ns / 1e9)
             m.step_runner.observe(s.step_runner_ns / 1e9)
             if self.step_samples is not None:
-                self.step_samples.append((s.step_tokens, s.step_cpu_ns, s.step_runner_calls_ns, s.step_runner_ns))
+                self.step_samples.append((s.step_tokens, s.step_cpu_ns, s.step_runner_calls_ns, s.step_runner_ns,
+                                          s.step_rows, s.step_verify, s.step_drafts, s.step_explicit,
+                                          s.step_sample_ns, s.step_encoder_ns))
 
     def on_finished(self, st: RequestState) -> None:
         """A request ended: the tokens it generated count, and unless its client abandoned it, the finished-request
