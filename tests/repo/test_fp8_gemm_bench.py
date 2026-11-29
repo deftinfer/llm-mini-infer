@@ -1,6 +1,6 @@
 """The FP8 GEMM bench (tests/scripts/fp8_gemm_bench.py) on the CPU: its projections are the model's own (the tiny FP8
 models, built from their config alone and from their checkpoints), its byte accounting, the launch geometry of
-CUTLASS's persistent scheduler, the arms and tables it runs, and its read of bench/engines/gpu_control.py."""
+CUTLASS's tile scheduler on SM120, the arms and tables it runs, and its read of bench/engines/gpu_control.py."""
 
 from __future__ import annotations
 
@@ -100,44 +100,36 @@ def test_layout_writes_the_shapes_and_the_steps(tiny, tmp_path, capsys) -> None:
 
 
 def test_the_geometry_of_the_n5376_waves() -> None:
-    """Gemma 4's 5,376-wide outputs (42 tiles of 128 columns): one persistent block a tile up to the 188 SMs, then
-    rounds; the cooperative 128 x 128 tiles pass a wave at M = 513 and 1,025 (a last round of 22, then 2 tiles), the
-    ping-pong 64 x 128 ones at M = 513 too; the swap-AB decode tiles leave 146 SMs without a block."""
+    """Gemma 4's 5,376-wide outputs (42 tiles of 128 columns) on 188 SMs, one block a tile and one resident an SM: the
+    cooperative 128 x 128 tiles pass a wave at M = 513 and 1,025 (a last round of 22, then 2 tiles), the ping-pong
+    64 x 128 ones at M = 513 too; the swap-AB decode tiles leave 146 SMs without a block."""
     n, k = 5376, 21504  # down: 116 MB, within the L2: swizzle 1
     g = fb.geometry(512, n, k, 2, SMS, L2)
     assert (g["tiles"], g["grid"], g["rounds"], g["swizzle"]) == (168, 168, 1, 1)
     g = fb.geometry(513, n, k, 2, SMS, L2)
-    assert (g["tiles"], g["grid"], g["rounds"], g["last_round"]) == (210, 188, 2, 22)
+    assert (g["tiles"], g["grid"], g["rounds"], g["last_round"]) == (210, 210, 2, 22)
     g = fb.geometry(1025, n, k, 2, SMS, L2)
     assert (g["tiles"], g["rounds"], g["last_round"]) == (378, 3, 2)
     g = fb.geometry(513, n, k, 1, SMS, L2)
     assert (g["tiles"], g["rounds"], g["last_round"]) == (378, 3, 2)
     g = fb.geometry(6, n, k, 0, SMS, L2)
     assert (g["tiles"], g["grid"], g["rounds"]) == (42, 42, 1)
+    assert fb.geometry(513, n, k, 2, SMS, L2, blocks_per_sm=2)["rounds"] == 1
 
 
-def test_the_swizzle_pads_the_tile_grid() -> None:
-    """gate_up (43,008 x 5,376, 231 MB: beyond the L2, so `gemm_cutlass` passes swizzle 8): at M = 640 its 5 tiles of
-    128 rows round up to 8 (CUTLASS takes swizzle 4 for a smallest count of 3 to 5), 2,688 tiles run for 1,680; `fit`
-    lowers the swizzle until nothing pads."""
-    n, k = 43008, 5376
-    assert fb.swizzle_for(640, n, k, 2, L2) == 8
-    g = fb.geometry(640, n, k, 2, SMS, L2)
-    assert (g["tiles"], g["padded"]) == (1680, 2688)
-    assert fb.swizzle_for(640, n, k, 2, L2, "fit") == 1
-    assert fb.geometry(640, n, k, 2, SMS, L2, "fit")["padded"] == 1680
-    assert fb.swizzle_for(768, n, k, 2, L2, "fit") == 2  # 6 tiles: even
-    assert fb.geometry(512, n, k, 2, SMS, L2)["padded"] == 1344  # 4 tiles: no padding at auto's
-    assert fb.swizzle_for(512, n, k, 2, L2, "fit") == 8
-    assert fb.swizzle_for(640, 5376, 8192, 2, L2, "fit") == 1 == fb.swizzle_for(640, 5376, 8192, 2, L2)
-    assert fb.swizzle_for(640, n, k, 2, L2, "4") == 4
+def test_the_swizzle() -> None:
+    """gate_up (43,008 x 5,376, 231 MB) exceeds the L2, so `gemm_cutlass` passes swizzle 8; every other projection of
+    Gemma 4 31B fits it (down is 116 MB) and gets 1; a number forces one."""
+    assert fb.swizzle_for(43008, 5376, L2) == 8 and fb.swizzle_for(5376, 21504, L2) == 1
+    assert fb.swizzle_for(43008, 5376, L2, "1") == 1 and fb.swizzle_for(43008, 5376, 0) == 1
+    assert fb.geometry(640, 43008, 5376, 2, SMS, L2, "4")["swizzle"] == 4
 
 
 def test_the_arms() -> None:
     assert fb.parse_ms("1-4,6,144,3") == [1, 2, 3, 4, 6, 144]
     with pytest.raises(ValueError):
         fb.parse_ms("0-3")
-    assert fb.split_arm("default") == ("default", "auto") and fb.split_arm("r1@fit") == ("r1", "fit")
+    assert fb.split_arm("default") == ("default", "auto") and fb.split_arm("r1@1") == ("r1", "1")
     with pytest.raises(SystemExit):
         fb.split_arm("default@3")
     tables = {"r1": [[192, fb.BIG, "cutlass", 1]] + [list(r) for r in fp8.DEFAULT_TABLE]}
@@ -159,7 +151,7 @@ def test_the_swizzle_policy_replaces_and_restores_the_gemm() -> None:
     orig = fp8.gemm_cutlass
     with fb.swizzle_policy(fp8, "auto"):
         assert fp8.gemm_cutlass is orig
-    with fb.swizzle_policy(fp8, "fit"):
+    with fb.swizzle_policy(fp8, "1"):
         assert fp8.gemm_cutlass is not orig
     assert fp8.gemm_cutlass is orig
 

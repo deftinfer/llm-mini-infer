@@ -30,14 +30,13 @@ warm-up; the ceiling is the best read.
 **shapes:** per projection shape, one CUDA graph of every layer's GEMM of that shape (distinct weights; an MTP
 layer's too), for every configuration (the table forced to it), PDL on or off (`--pdl`), at each M of `--ms`,
 `--repeats` times with the configurations rotated: µs per GEMM, GB/s, % of the ceiling's best read (`--ceiling`), and
-the launch geometry against the SM count (`geometry`: tiles, the persistent grid, rounds). The default table's pick per
-shape and M is recorded. `--swizzle` also times other tile orders of CUTLASS's scheduler (`swizzle_for`; the bits do
-not change): the engine's swizzle of 8 rounds both tile counts up to a multiple of up to 8, and the scheduler runs the
-padding tiles too.
+the launch geometry against the SM count (`geometry`: tiles, the grid of one block a tile, rounds). The default
+table's pick per shape and M is recorded. `--swizzle` also times other tile orders of CUTLASS's scheduler
+(`swizzle_for`: the engine's 8 for a weight beyond the L2, or a number; the bits do not change).
 
 **step:** the step's projections (every target GEMM in model order) as one CUDA graph per arm and M: `default` (the
 module's `DEFAULT_TABLE`), `c0`..`c3` (one configuration forced), or a named table from `--tables` (a JSON file of
-{name: [[max M, max N, backend, config], ...]}), each optionally with a swizzle policy after `@` (`default@fit`); each
+{name: [[max M, max N, backend, config], ...]}), each optionally with a swizzle after `@` (`default@1`); each
 arm under each `--pdl` setting. Per M, `--repeats` repeats, the arms in an order rotated each repeat (`tb_s`: the
 weights' bytes over the median replay; `moved_tb_s`: every byte the GEMMs move). `--per-shape` also times each named
 shape's graph under every arm (its layers only), which gives the time of the GEMMs a table changes. `--deadline-min`
@@ -50,7 +49,7 @@ is not the engine's). Equal to one reference at every M, any two configurations 
 so every switch of any table is covered.
 
 **launches:** each shape's kernel under torch.profiler, per configuration and M: the grid, block, registers and shared
-memory CUPTI records, beside `geometry`'s grid.
+memory CUPTI records, beside `geometry`'s grid (one block a tile).
 
 **Conditions** (docs/development.md, "Measurement rules"): every cell records the median SM clock and power of the
 nvidia-smi samples taken during it (`bench/engines/gpu_control.py`'s `Sampler` and `summarize`, every 200 ms), the
@@ -210,18 +209,6 @@ def step_bytes(projs: list[Proj], m: int, part: str = "target") -> dict[str, int
     return {"gemms": len(ps), "weights": w, "activations": a, "outputs": o, "total": w + a + o}
 
 
-def _log_swizzle(blocks_a: int, blocks_b: int, swizzle: int) -> int:
-    """CUTLASS's PersistentTileSchedulerSm90Params::get_log_swizzle_size."""
-    least = min(blocks_a, blocks_b)
-    if swizzle >= 8 and least >= 6:
-        return 3
-    if swizzle >= 4 and least >= 3:
-        return 2
-    if swizzle >= 2 and least >= 2:
-        return 1
-    return 0
-
-
 def _blocks(m: int, n: int, config: int) -> tuple[int, int]:
     """The kernel's (M, N) tile counts: a swap-AB configuration's M is the weight's N."""
     _, tm, tn, swap = CONFIGS[config]
@@ -229,38 +216,27 @@ def _blocks(m: int, n: int, config: int) -> tuple[int, int]:
     return (tiles_n, tiles_m) if swap else (tiles_m, tiles_n)
 
 
-def _padded(a: int, b: int, swizzle: int) -> int:
-    """The tile count CUTLASS's persistent scheduler runs: both tile counts rounded up to the swizzle it settles on.
-    The tiles past the problem are valid work to the scheduler (its bound is the padded count): they run the main
-    loop on the out-of-bounds zeros TMA fills in and store nothing."""
-    unit = 1 << _log_swizzle(a, b, swizzle)
-    return (-(-a // unit) * unit) * (-(-b // unit) * unit)
-
-
-def swizzle_for(m: int, n: int, k: int, config: int, l2_bytes: int, policy: str = "auto") -> int:
-    """The scheduler's largest swizzle: `auto` is `fp8.gemm_cutlass`'s (8 when the weight exceeds the L2, else 1);
-    `fit` is auto's, lowered to the largest power of two that pads no tile; a number is that swizzle."""
-    auto = 8 if l2_bytes and n * k > l2_bytes else 1
+def swizzle_for(n: int, k: int, l2_bytes: int, policy: str = "auto") -> int:
+    """The scheduler's largest swizzle: `auto` is `fp8.gemm_cutlass`'s (8 when the weight exceeds the L2, else 1); a
+    number is that swizzle."""
     if policy == "auto":
-        return auto
-    if policy == "fit":
-        a, b = _blocks(m, n, config)
-        return next(s for s in (8, 4, 2, 1) if s <= auto and _padded(a, b, s) == a * b)
+        return 8 if l2_bytes and n * k > l2_bytes else 1
     return int(policy)
 
 
-def geometry(m: int, n: int, k: int, config: int, sms: int, l2_bytes: int, policy: str = "auto") -> dict[str, Any]:
-    """The launch of one GEMM as CUTLASS's persistent scheduler lays it out (1 x 1 clusters): the output tiles, the
-    tiles it runs (rounded up to the swizzle: `_padded`), the grid (min(SMs, tiles): one persistent block per tile
-    up to the SM count) and the rounds of tiles each block runs; the last round's tiles show how full the last wave
-    is."""
+def geometry(m: int, n: int, k: int, config: int, sms: int, l2_bytes: int, policy: str = "auto",
+             blocks_per_sm: int = 1) -> dict[str, Any]:
+    """The launch of one GEMM as CUTLASS 4's SM120 kernels run it: their default tile scheduler on SM120 is the SM100
+    one (cluster launch control), which launches one block per output tile (`tiles`, the grid) and hands each SM's
+    resident block the next tile as it finishes; the swizzle only orders the tiles. With `blocks_per_sm` resident
+    blocks an SM (the occupancy API gives 1 for every configuration on SM120), the tiles run in `rounds` waves, the
+    last holding `last_round` tiles."""
     a, b = _blocks(m, n, config)
-    swizzle = swizzle_for(m, n, k, config, l2_bytes, policy)
-    padded = _padded(a, b, swizzle)
-    grid = min(sms, padded)
-    rounds = -(-padded // grid)
-    return {"tiles": a * b, "padded": padded, "grid": grid, "rounds": rounds,
-            "last_round": padded - (rounds - 1) * grid, "swizzle": swizzle}
+    tiles = a * b
+    resident = sms * blocks_per_sm
+    rounds = -(-tiles // resident)
+    return {"tiles": tiles, "grid": tiles, "rounds": rounds, "last_round": tiles - (rounds - 1) * resident,
+            "swizzle": swizzle_for(n, k, l2_bytes, policy)}
 
 
 def parse_ms(text: str) -> list[int]:
@@ -435,7 +411,7 @@ def swizzle_policy(fp8, policy: str) -> Iterator[None]:
         out = torch.empty((m, n), dtype=torch.bfloat16, device=a.q.device) if out is None else out
         wsp = fp8.cutlass_workspace(a.q.device)
         rc = lib.lmk_fp8_gemm_sm120(fp8._p(a.q), fp8._p(w), fp8._p(a.s), fp8._p(ws), fp8._p(out), m, n, k, config,
-                                    swizzle_for(m, n, k, config, l2, policy), sm, a.q.device.index or 0, fp8._p(wsp),
+                                    swizzle_for(n, k, l2, policy), sm, a.q.device.index or 0, fp8._p(wsp),
                                     wsp.numel(), int(ops._pdl),
                                     ctypes.c_void_p(torch.cuda.current_stream(a.q.device).cuda_stream))
         if rc != 0:
@@ -451,11 +427,11 @@ def swizzle_policy(fp8, policy: str) -> Iterator[None]:
 
 
 def split_arm(arm: str) -> tuple[str, str]:
-    """'default@fit' -> ('default', 'fit'): an arm's table and its swizzle policy (`swizzle_for`; auto if none)."""
+    """'default@1' -> ('default', '1'): an arm's table and its swizzle policy (`swizzle_for`; auto if none)."""
     name, _, policy = arm.partition("@")
     policy = policy or "auto"
-    if policy not in ("auto", "fit") and policy not in ("1", "2", "4", "8"):
-        raise SystemExit(f"arm {arm!r}: the swizzle after @ is auto, fit, 1, 2, 4 or 8")
+    if policy not in ("auto", "1", "2", "4", "8"):
+        raise SystemExit(f"arm {arm!r}: the swizzle after @ is auto, 1, 2, 4 or 8")
     return name, policy
 
 
@@ -662,8 +638,7 @@ def shapes(args) -> int:
                                 where = {"model": path, "shape": s["label"], "m": m, "config": c, "pdl": pdl,
                                          "policy": pol, "repeat": rep}
                                 geo = geometry(m, s["n"], s["k"], c, info["sms"], info["l2_bytes"], pol)
-                                if pol != "auto" and geo["swizzle"] == swizzle_for(m, s["n"], s["k"], c,
-                                                                                   info["l2_bytes"]):
+                                if pol != "auto" and geo["swizzle"] == swizzle_for(s["n"], s["k"], info["l2_bytes"]):
                                     continue  # the same launch as auto's
                                 try:
                                     with swizzle_policy(fp8, pol):
@@ -845,7 +820,7 @@ def bits(args) -> int:
             a = fp8.quant_ref(x[:m])
             for c, pol in arms:
                 r = rows[f"c{c}" + ("" if pol == "auto" else f"@{pol}")]
-                if pol != "auto" and swizzle_for(m, n, k, c, l2, pol) == swizzle_for(m, n, k, c, l2):
+                if pol != "auto" and swizzle_for(n, k, l2, pol) == swizzle_for(n, k, l2):
                     r["skipped"] += 1  # the same launch as auto's
                     continue
                 try:
@@ -963,7 +938,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--deadline-min", type=float, default=60.0)
     p = sub.choices["shapes"]
     p.add_argument("--configs", default="0,1,2,3")
-    p.add_argument("--swizzle", default="auto", help="scheduler swizzle policies (auto, fit, 1, 2, 4, 8; comma list): "
+    p.add_argument("--swizzle", default="auto", help="scheduler swizzles (auto, 1, 2, 4, 8; comma list): "
                    "a policy that gives auto's swizzle for a cell is skipped")
     p.add_argument("--shapes", default="", help="only these shapes (labels or NxK, comma list)")
     p.add_argument("--ceiling", type=Path, help="a `ceiling` report: each cell's % of its best read")
@@ -976,7 +951,7 @@ def main(argv: list[str] | None = None) -> int:
     p = add("bits", bits)
     p.add_argument("--max-m", type=int, default=1152)
     p.add_argument("--configs", default="0,1,2,3")
-    p.add_argument("--swizzle", default="auto", help="swizzle policies to check too (auto, fit, 1, ...; comma list)")
+    p.add_argument("--swizzle", default="auto", help="swizzles to check too (auto, 1, 2, 4, 8; comma list)")
     p = add("launches", launches)
     p.add_argument("--ms", default="6,144,513,640")
     p.add_argument("--configs", default="0,1,2,3")
