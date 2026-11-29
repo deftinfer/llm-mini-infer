@@ -329,7 +329,7 @@ With `dev.runner.cuda.batch_invariant` these parts give a row the same bits what
 - **The forced prefix** goes whole into a request's final prefill chunk: as many tokens as the request decides. A final chunk without room for them beside its prompt's end is cut short of it, and the next chunk takes them.
 - **A count per step** (`dev.speculative.adaptive`) follows the load, so a row's verify window does too. The parts above do not depend on a row's width (the splits are at absolute key positions, and the sparse head's M is k's), so a row's bits hold. Whether a step takes the sparse head follows the union of its masks, which the width changes as the rows beside it do. The dense head's M follows the count too, so on dense-head steps a request's logits can differ in the last bits between runs; sparse-head steps keep a row's bits.
 
-The FP8 projections need no switch: the default `dev.runner.cuda.fp8_gemm` runs CUTLASS, whose bits are the same at every M.
+The FP8 projections need no switch: the default `dev.runner.cuda.fp8_gemm` runs CUTLASS, whose bits are the same at every M. Its tail split runs a GEMM past a wave edge as two launches of those kernels, so it keeps them.
 
 What stays batch-dependent with it on:
 - **The dense head,** which a step takes unless every row it samples has a grammar mask and the masks' union is small enough ([Grammar-aware heads](#grammar-aware-heads)): every step of a request without a grammar, and any step that a constrained request shares with one. It runs at the step's sample rows, on kernels chosen by M.

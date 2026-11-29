@@ -418,6 +418,40 @@ def test_dispatch_table_keeps_qwens_choices_and_takes_gemmas() -> None:
     assert fp8._pick(193, 43008) == ("cutlass", 2) and fp8._pick(193, 18432) == ("cutlass", 2)
 
 
+def test_the_tail_split_takes_the_last_row_of_tiles_past_a_round() -> None:
+    """The tail split (`fp8.split_edge`) on 188 SMs (an RTX PRO 6000), over every output width of Gemma 4 31B and
+    Qwen3.8 27B: by default only N = 5,120 and 5,376 split, at M = 513 to 640, after 512 rows (4 rows of 128-row tiles
+    fill one round, 40 or 42 tiles a row; the fifth spills 12 or 22 tiles into a second), so never at a decode step's M
+    at the default 64 sequences (64 × (1 + k): 384 on Gemma 4, 256 on Qwen3.8; at 96 or more a decode graph of 513
+    to 640 rows splits as a prefill step of that M does). With first launches of up to 3 rounds, at the token
+    buckets (every 128 from 256) the same two widths split one bucket past each round: 1,152 and 1,792 (5,376), 1,280
+    and 1,920 (5,120). Off with `tail_split(0)` and with every backend but auto's."""
+    widths = (5120, 5376, 14336, 16384, 18432, 34816, 43008)
+    fp8.use_backend("auto")
+    try:
+        assert fp8.tail_split() == fp8.TAIL_SPLIT_WAVES == 1
+        got = {(n, m): e for n in widths for m in range(1, 4097) if (e := fp8.split_edge(m, n, 188))}
+        assert got == {(n, m): 512 for n in (5120, 5376) for m in range(513, 641)}
+        buckets = range(256, 2049, 128)
+        got = {(n, m): fp8.split_edge(m, n, 188, 3) for n in widths for m in buckets if fp8.split_edge(m, n, 188, 3)}
+        assert got == {(5376, 640): 512, (5376, 1152): 1024, (5376, 1792): 1664,
+                       (5120, 640): 512, (5120, 1280): 1152, (5120, 1920): 1792}
+        assert fp8.split_edge(288, 18432, 188, 2) == 256  # past buckets: a tail of 32 rows on swap-AB 128x32
+        fp8.tail_split(0)
+        assert not any(fp8.split_edge(m, n, 188) for n in widths for m in range(1, 4097))
+        assert fp8.split_edge(640, 5376, 188, 1) == 512  # an explicit count of rounds overrides the switch
+        for backend in ("cutlass", "sglang", "torch"):
+            fp8.tail_split(1)
+            fp8.use_backend(backend)
+            assert fp8.tail_split() == 0
+        fp8.use_backend("auto")
+        assert fp8.tail_split() == 1 and fp8.describe()["tail_split_waves"] == 1
+        with pytest.raises(ValueError):
+            fp8.tail_split(-1)
+    finally:
+        fp8.use_backend("auto")
+
+
 @pytest.mark.parametrize("fused_ops", [True, False])
 def test_a_cuda_runner_without_the_kernel_library_fails_before_loading(tiny_fp8, monkeypatch, fused_ops) -> None:
     """The Qwen runner's side of tests/models/test_gemma4_fp8.py's test: without the kernel library it refuses to start,
