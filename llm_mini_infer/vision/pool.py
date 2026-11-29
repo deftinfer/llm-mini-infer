@@ -30,6 +30,7 @@ import contextlib
 import faulthandler
 import logging
 import os
+import re
 import signal
 import time
 from collections.abc import Callable
@@ -52,6 +53,13 @@ CLOSED = "the image pool stopped before decoding this image: the server is stopp
 UNSERVED = "two image pool workers stopped before decoding this image; retry it"
 MAX_SENDS = 2  # a job is re-sent once: a worker death that never started it, then another, fails it (UNSERVED)
 REFUSED = "the image reached the worker that replaced the one it was sent to"  # a stateless client's result only
+_OBJECT_REPR = re.compile(r"<[^<>]*\bobject at 0x[0-9a-fA-F]+>")
+
+
+def client_error(exc: Exception) -> str:
+    """The 400 text for a decode failure: the exception's type and message, with any object repr (a worker-local
+    address) removed, so the same bytes read the same on every worker."""
+    return f"{type(exc).__name__}: {_OBJECT_REPR.sub('the image data', str(exc))}"[:500]
 # A job's deadline: the worst job images.max_source_pixels allows, with a wide margin. At 178.9 million pixels, one
 # worker's job took 0.2-1 s on one fast desktop core, and 3.4 s for a JPEG that its EXIF orientation rotates (19 ns a
 # pixel; noisier images, past images.max_bytes at that size, took up to 22). 25 ns a pixel bounds it, and 10 times that
@@ -270,7 +278,7 @@ def worker_main(model_dir: str, min_pixels: int | None, max_pixels: int | None, 
             reply.transposed = out is not size
             reply.decode_ns, reply.write_ns = t1 - t0, time.perf_counter_ns() - t1
         except Exception as exc:  # a corrupt image: the client answers 400
-            reply.error = f"{type(exc).__name__}: {exc}"[:500]
+            reply.error = client_error(exc)
         if state is not None:  # its pixels are written: a death from here on re-sends it (the same pixels again)
             state.finish(index)
         sock.send_multipart([ident, enc.encode(reply)], copy=False)

@@ -168,11 +168,16 @@ def decode_rgb(data: bytes, header: Header) -> Any:
     import io
 
     import torch
-    from PIL import Image, ImageOps
+    from PIL import Image, ImageOps, UnidentifiedImageError
 
     from .probe import ProbeError
 
-    im = Image.open(io.BytesIO(data), formats=(header.format.upper(),))  # the header only (and Pillow's bomb check)
+    try:
+        im = Image.open(io.BytesIO(data), formats=(header.format.upper(),))  # the header only (and Pillow's bomb check)
+    except UnidentifiedImageError:
+        # Pillow's message names the BytesIO it was given, address included; the
+        # client error must read the same for the same bytes on every worker.
+        raise UnidentifiedImageError("cannot identify image file") from None
     if im.size != (header.width, header.height):
         raise ProbeError(f"the decoded image is {im.size[0]}x{im.size[1]}, but its header says "
                          f"{header.width}x{header.height}")
