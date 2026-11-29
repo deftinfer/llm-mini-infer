@@ -195,9 +195,22 @@ class Harness:
         p = self.sched.count_policy
         if p is not None:  # the fake reports no device time: a step's from its rows and counts, probes every 2 steps
             observe = p.observe_cost
-            p.observe_cost = lambda rows, v, d, ns: observe(rows, v, d, int((22 + 0.15 * max(0, rows * (1 + v) - 24)
-                                                                             + 0.4 * rows * d) * 1e6))
+            p.observe_cost = lambda rows, v, d, ns, *a: observe(rows, v, d, int((22 + 0.15 * max(0, rows * (1 + v) - 24)
+                                                                                 + 0.4 * rows * d) * 1e6), *a)
             p.explore_every, p.refresh_every, p.min_steps = 2, 16, 1
+            schedule = self.sched.schedule
+
+            def expecting():  # `Scheduler._expect_decode_only`: a plan expected to carry decode rows alone does
+                out = schedule()
+                if out is not None and out[1].device.any():
+                    inf = out[1]
+                    assert inf.decode_only or not inf.expected, f"step {inf.step_id}: expected to be decode-only"
+                    self.expectations.append((inf.expected, inf.decode_only))
+                return out
+
+            self.sched.schedule = expecting
+        # per plan with decode rows under the policy: whether the scheduler expected it to be decode-only, and was it
+        self.expectations: list[tuple[bool, bool]] = []
         self.runner = FakeRunner(vocab_size=vocab, max_positions=max_model_len, step_ms=0, sample_ms=0, spin_us=0,
                                  eos_at=eos_at, nonfinite_at=nonfinite_at, strict=strict, checkpoint_grid=grid,
                                  state_slot_bytes=153_954_304 if hybrid and not window else 0, mtp_k=mtp_k,

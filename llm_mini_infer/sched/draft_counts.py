@@ -5,25 +5,35 @@ load and the acceptance it measured.
 A count c serves a step of R decode rows with E(c) = R · (1 + s_1 + ... + s_c) tokens, where s_j is the share of
 verify rows that accept at least j drafts (the batch's survival to draft j), at a device time C(R, c). Above the
 step's memory floor C grows with the step's tokens, so the count that delivers the most tokens per device-ms falls as
-the rows grow and as acceptance falls; a step's prefill tokens cost the same at every count, so the decode part's
-time is the one to compare. When the step's token budget cannot hold every row at a count, that count runs the rows
-it holds (R_c), and its rate is theirs. `DraftCounts` keeps:
+the rows grow and as acceptance falls. When the step's token budget cannot hold every row at a count, that count runs
+the rows it holds (R_c), and its rate is theirs. `DraftCounts` keeps:
 - the survival: per position, the verify rows that held it and those that accepted it, both decayed at every verify
   step, over an optimistic prior (`PRIOR_ROWS` rows accepting every draft) and never rising with depth. A step at c
   says nothing of the drafts past c, so their evidence ages while the count runs lower and their estimate drifts back
   to the prior, until a step verifies them again: a run of rejections cannot leave a position's estimate low for good
   (at one decode row a step's share is 0 or 1, and acceptance comes in runs);
 - the time: per decode row bucket (`row_bucket`), and per (v, d) a step ran at, an EMA of the device time of the steps
-  whose rows were all decode rows (`observe_cost`; other steps cost what their prefill tokens cost);
+  whose rows were all decode rows (`observe_cost`). A step with prefill rows is not timed: it runs the graphs of the
+  token bucket of its total query tokens, so its time is not the decode rows' at their count;
 - per bucket (of the rows at the narrowest count) the count it runs (k at first) and its steps.
-Each choice is a function of those alone (`choose`): a count without two measured steps in its rows' bucket is run one
-step, every `EXPLORE_EVERY` of the bucket's steps, nearest first; every `REFRESH_EVERY` steps the bucket runs k once
-(the positions its count does not verify) and one neighbour of its count (their times); otherwise it switches to the
-count with the most tokens per device-ms only when that beats its own by `HYSTERESIS`. A count above what the rows
-hold makes a raise (the scheduler verifies what they hold and drafts k, `raised`), so the bucket's next plan runs that
-count again: it is measured there (a row that sat out the raise still holds less, and makes the follow a raise too:
-then the plan after it, `MAX_FOLLOWS`). Times are measured, so the schedule is not reproducible from run to run; no
-output token depends on it (architecture.md, "Speculative decoding").
+Each choice is a function of those and of whether the scheduler expects the plan to carry decode rows alone, the only
+plans that time a count (`choose`). A count without two measured steps in its rows' bucket is due a probe every
+`EXPLORE_EVERY` of the bucket's steps (the nearest, never the bucket's own count, which its other steps time), and the
+probe waits for the bucket's next plan expected to be decode-only; a bucket with no decode-only step keeps its count.
+Every `REFRESH_EVERY` steps the bucket runs k once, whatever the plan (the positions its count does not verify), and one
+neighbour of its count (their times), which waits like a probe. Otherwise it switches to the count with the most tokens
+per device-ms only when that beats its own by `HYSTERESIS`. A count above what the rows hold makes a raise (the
+scheduler verifies what they hold and drafts k, `raised`), so the bucket's next plan expected to be decode-only runs
+that count again, now held, and measures it (a row that sat out the raise still holds less, and makes the follow a raise
+too: then the next such plan, `MAX_FOLLOWS`). While a follow waits, the bucket's plans draft k (`holds`), so that a plan
+with prefill rows that drafts its count (`Capabilities.mixed_draft_counts`) does not leave its rows short of the
+follow's count; a follow waits for at most `FOLLOW_WAIT` of the bucket's plans. k's refresh, for the positions past the
+count (any verify step measures them), is followed on the bucket's next plan, whatever it holds. So a probe above the
+count runs two steps, the raise and the count; a probe below it runs two too, the count and the raise back (its rows
+then hold the probe's count). A plan the scheduler expects to carry prefill rows may carry none
+(`Scheduler._expect_decode_only`): once `MAX_MISSED` of the bucket's decode-only steps came on plans expected otherwise
+while a probe or a follow waited, it runs on the bucket's next plan. Times are measured, so the schedule is not
+reproducible from run to run; no output token depends on it (architecture.md, "Speculative decoding").
 """
 
 from __future__ import annotations
@@ -34,12 +44,20 @@ SURVIVAL_ALPHA = 0.02  # the survival counts' decay at each verify step
 PRIOR_ROWS = 2.0  # the survival's prior: as many rows accepting every draft (optimistic, as k runs first)
 COST_ALPHA = 0.1  # the time EMA's weight of one step
 HYSTERESIS = 0.03  # a switch must gain this share of tokens per device-ms
-EXPLORE_EVERY = 8  # a bucket's unmeasured count runs one step in every this many of the bucket's steps
+# A bucket's unmeasured count is due a probe in every this many of the bucket's steps; the probe waits for a plan
+# expected to be decode-only and verifies the count on two steps, one of them timed (below the bucket's count: the
+# probe, then the raise back; above it: the raise, then the probe), so a count needs two probes (MIN_STEPS)
+EXPLORE_EVERY = 8
 REFRESH_EVERY = 256  # k and a neighbour of the bucket's count run one step each in every this many
 MIN_STEPS = 2  # measured steps before a (bucket, count)'s time is trusted
 # Plans that run a raised count again (`raised`): a row near its max_tokens sits out the plan after one it ran in, so
 # one that sat out the raise holds less at the first follow; by the second every row has drafted k
 MAX_FOLLOWS = 2
+# A bucket's decode-only steps on plans the scheduler expected to carry prefill rows, while a probe or a follow waited
+# for a decode-only plan: past this many the expectation is taken to be wrong there, and it runs on the next plan
+MAX_MISSED = 2
+# A follow's wait for a plan expected to be decode-only, in the bucket's plans (they draft k meanwhile: `holds`)
+FOLLOW_WAIT = 4 * EXPLORE_EVERY
 
 
 def row_bucket(rows: int) -> int:
@@ -64,12 +82,20 @@ class DraftCounts:
         self.cost: dict[tuple[int, int, int], list[float]] = {}  # (bucket, v, d) -> [device ms, steps]
         self.steps: dict[int, int] = {}  # bucket -> decode steps chosen
         self.current: dict[int, int] = {}  # bucket -> the count it runs
-        # bucket -> (the count its next plan runs again, the follows of that raise so far: `raised`)
-        self.follow: dict[int, tuple[int, int]] = {}
+        # bucket -> (the count its next plan expected to be decode-only runs again, the follows of that raise so far:
+        # `raised`, the bucket's plans it has waited, or -1: its next plan, whatever it holds)
+        self.follow: dict[int, tuple[int, int, int]] = {}
         self.chosen = dict.fromkeys(self.counts, 0)  # steps planned at each count (`choose`)
-        self._last: tuple[int, int, int] | None = None  # the last choice: (bucket, count, the follows it ends)
+        self.due: set[int] = set()  # buckets whose probe waits for a plan expected to be decode-only
+        self.neighbours: dict[int, int] = {}  # bucket -> the refresh's neighbour of its count, waiting likewise
+        # bucket -> its decode-only steps on plans expected to carry prefill rows while a probe or a follow waited
+        self.missed: dict[int, int] = {}
+        # the last choice: (bucket, count, the follows it ends, whether its follow runs on the next plan whatever it
+        # holds: k's refresh)
+        self._last: tuple[int, int, int, bool] | None = None
         # the probe schedule and the trust in a time (the module's constants; tests shorten them)
         self.explore_every, self.refresh_every, self.min_steps = EXPLORE_EVERY, REFRESH_EVERY, MIN_STEPS
+        self.follow_wait = FOLLOW_WAIT
 
     def measured(self, bucket: int, c: int) -> bool:
         e = self.cost.get((bucket, c, c))
@@ -79,18 +105,35 @@ class DraftCounts:
         """Tokens per device-ms of a step of `rows` decode rows at count c (its time measured in their bucket)."""
         return rows * (1.0 + float(self.surv[:c].sum())) / self.cost[(row_bucket(rows), c, c)][0]
 
-    def choose(self, rows: int, tokens: int | None = None) -> int:
+    def choose(self, rows: int, tokens: int | None = None, decode_only: bool = True) -> int:
         """The count for a plan with `rows` decode rows, of which a count c runs as many as `tokens` holds at 1 + c
-        tokens a row (None: all of them at any count; module docstring)."""
+        tokens a row (None: all of them at any count), and which the scheduler expects to carry decode rows alone
+        (`decode_only`: a plan that times its count; module docstring)."""
         at = {x: rows if tokens is None else min(rows, tokens // (1 + x)) for x in self.counts}
         b = row_bucket(max(1, at[self.counts[0]]))
         n = self.steps.get(b, 0)
         self.steps[b] = n + 1
         cur = self.current.get(b, self.k)
-        f = self.follow.pop(b, None)
-        c, depth = f if f is not None and at[f[0]] > 0 else (None, 0)
+        timed = decode_only or self.missed.get(b, 0) >= MAX_MISSED
+        # waited: a follow, the refresh's neighbour or a probe, run on a plan that times it; now: its follow won't wait
+        c, depth, waited, now = None, 0, False, False
+        f = self.follow.get(b)
+        if f is not None:
+            if (timed or f[2] < 0) and at[f[0]]:
+                del self.follow[b]
+                c, depth, waited, now = f[0], f[1], f[2] >= 0, f[2] < 0
+            elif not at[f[0]] or f[2] >= self.follow_wait:  # its rows cannot hold it, or it waited long enough
+                del self.follow[b]
+            else:
+                self.follow[b] = (f[0], f[1], f[2] + 1)
         if c is None:
-            c = self._probe(b, n, cur, at)
+            c = self._refresh(b, n, cur, at)
+            now = c is not None  # k's refresh: for the survival, so its follow does not wait
+        if c is None and b not in self.follow:  # a waiting follow first, then the refresh's neighbour, then a probe
+            c = self._neighbour(b, at, timed)
+            if c is None:
+                c = self._explore(b, n, cur, at, timed)
+            waited = c is not None
         if c is None:
             rates = {x: self.rate(at[x], x) for x in self.counts if at[x] and self.measured(row_bucket(at[x]), x)}
             if rates:
@@ -98,25 +141,33 @@ class DraftCounts:
                 if cur not in rates or rates[best] > rates[cur] * (1.0 + HYSTERESIS):
                     cur = best
             self.current[b] = c = cur
+        if waited or not (b in self.due or b in self.follow or b in self.neighbours):
+            self.missed.pop(b, None)  # nothing waits for a plan that times it
         self.chosen[c] += 1
-        self._last = (b, c, depth)
+        self._last = (b, c, depth, now)
         return c
 
     def raised(self) -> None:
         """The last plan chosen (`choose`) raised its count: its rows held fewer drafts, so it verified those and
-        drafted k. The bucket's next plan runs that count again, now held, and so measures it (a follow that raises
-        again is followed once more: `MAX_FOLLOWS`)."""
+        drafted k. The bucket's next plan expected to be decode-only runs that count again, now held, and so measures
+        it (a follow that raises again is followed once more: `MAX_FOLLOWS`)."""
         if self._last is not None and self._last[2] < MAX_FOLLOWS:
-            b, c, depth = self._last
-            self.follow[b] = (c, depth + 1)
+            b, c, depth, now = self._last
+            self.follow[b] = (c, depth + 1, -1 if now else 0)
 
-    def _probe(self, b: int, n: int, cur: int, at: dict[int, int]) -> int | None:
-        """A count to run once for its measurements, or None (module docstring)."""
-        every, refresh = self.explore_every, self.refresh_every
-        if n % every == every - 1:
-            todo = [x for x in self.counts if at[x] and not self.measured(row_bucket(at[x]), x)]
-            if todo:
-                return min(todo, key=lambda x: (abs(x - cur), x))
+    def holds(self) -> bool:
+        """Whether the last plan chosen drafts k whatever its count: a follow of its bucket waits (module docstring)."""
+        return self._last is not None and self._last[0] in self.follow
+
+    @property
+    def last_bucket(self) -> int:
+        """The bucket of the last plan chosen (`Inflight.bucket`: a misjudged decode-only step counts there)."""
+        return self._last[0] if self._last is not None else 0
+
+    def _refresh(self, b: int, n: int, cur: int, at: dict[int, int]) -> int | None:
+        """k on bucket b's refresh step n, whatever the plan, or None; on the step halfway, the bucket's neighbour
+        below or above its count (alternately) becomes due, and waits for a plan that times it (`_neighbour`)."""
+        refresh = self.refresh_every
         phase = n % refresh
         if phase == refresh - 1 and cur != self.k and at[self.k]:
             return self.k
@@ -124,9 +175,31 @@ class DraftCounts:
             i = self.counts.index(cur)
             side = (n // refresh) % 2  # alternately the count below and the one above
             j = i - 1 if (side == 0 and i > 0) or i == len(self.counts) - 1 else i + 1
-            if 0 <= j < len(self.counts) and j != i and at[self.counts[j]]:
-                return self.counts[j]
+            if 0 <= j < len(self.counts) and j != i:
+                self.neighbours[b] = self.counts[j]
         return None
+
+    def _neighbour(self, b: int, at: dict[int, int], timed: bool) -> int | None:
+        """Bucket b's due neighbour on a plan that times it (`timed`), or None."""
+        c = self.neighbours.get(b)
+        if c is None or not timed:
+            return None
+        del self.neighbours[b]
+        return c if at[c] else None
+
+    def _explore(self, b: int, n: int, cur: int, at: dict[int, int], timed: bool) -> int | None:
+        """The count of bucket b's probe, due on its step n and waiting since for a plan that times it (`timed`), or
+        None (module docstring): the nearest unmeasured count but the bucket's own."""
+        every = self.explore_every
+        if n % every == every - 1:
+            self.due.add(b)
+        if b not in self.due:
+            return None
+        todo = [x for x in self.counts if x != cur and at[x] and not self.measured(row_bucket(at[x]), x)]
+        if todo and not timed:
+            return None
+        self.due.discard(b)
+        return min(todo, key=lambda x: (abs(x - cur), x)) if todo else None
 
     def observe_accept(self, v: int, accepted: np.ndarray, step: int | None = None) -> None:
         """A verify step of v drafts a row: each row's accepted drafts (`accepted`, ints). Every position's counts
@@ -143,8 +216,14 @@ class DraftCounts:
         self.accepted_rows[:v] += (a[:, None] >= np.arange(1, v + 1)[None, :]).sum(axis=0)
         self.surv = np.minimum.accumulate((self.accepted_rows + PRIOR_ROWS) / (self.held_rows + PRIOR_ROWS))
 
-    def observe_cost(self, rows: int, v: int, d: int, busy_ns: int) -> None:
-        """The device time of a step whose `rows` rows were all decode rows, run at (v, d)."""
+    def observe_cost(self, rows: int, v: int, d: int, busy_ns: int, expected: bool = True,
+                     bucket: int | None = None) -> None:
+        """The device time of a step whose `rows` rows were all decode rows, run at (v, d); `expected`: whether the
+        scheduler expected its plan to be (`choose`'s `decode_only`); `bucket`: the one its count was chosen in
+        (`last_bucket`; None: its rows')."""
+        b = row_bucket(rows) if bucket is None else bucket
+        if not expected and (b in self.due or b in self.follow or b in self.neighbours):
+            self.missed[b] = self.missed.get(b, 0) + 1
         if busy_ns <= 0:
             return
         key = (row_bucket(rows), v, d)

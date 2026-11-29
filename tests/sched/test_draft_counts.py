@@ -2,23 +2,29 @@
 scheduler's rule for a count above what the rows hold (a raise: `Scheduler._schedule`): the count with the most tokens
 per device-ms, hysteresis, the deterministic probes, a probe above the count measured at that count (past a row that
 sat out its raise too), the climb back when acceptance rises, the rows each count fits in a tight budget, and the
-survival estimate updated only where a step verified."""
+survival estimate updated only where a step verified; plans with prefill rows, which time no count: a probe waits for
+a decode-only plan, a bucket without one keeps its count, the scheduler's misjudged plans, the refresh on its steps;
+and the scheduler's expectation against the plans it builds."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 
 import numpy as np
+import pytest
 
 from llm_mini_infer.sched.draft_counts import (
     EXPLORE_EVERY,
+    FOLLOW_WAIT,
     HYSTERESIS,
+    MAX_MISSED,
     MIN_STEPS,
     PRIOR_ROWS,
     REFRESH_EVERY,
     DraftCounts,
     row_bucket,
 )
+from tests.support.harness import Harness, Spec
 
 K = 5
 CHAT = np.array([0.46, 0.13, 0.11, 0.10, 0.09])  # the share accepting at least j drafts
@@ -230,3 +236,151 @@ def test_the_choice_is_a_function_of_its_inputs() -> None:
     a, b = DraftCounts((1, 2, 3), K), DraftCounts((1, 2, 3), K)
     surv = np.array([0.6, 0.4, 0.3, 0.2, 0.1])
     assert drive(a, 24, surv, 300) == drive(b, 24, surv, 300)
+
+
+def drive_plans(p: DraftCounts, rows: int, surv: np.ndarray, steps: int, decode_only: Callable[[int], bool],
+                expected: Callable[[int], bool] | None = None, held: int = K,
+                mixed_k: bool = True) -> tuple[list[int], list[tuple[int, int]]]:
+    """`drive` with plans that carry prefill rows: step i's plan carries decode rows alone when `decode_only(i)`,
+    and the scheduler expects so when `expected(i)` (default: the same). Such a plan is not timed
+    (`Scheduler.process`), and drafts k when `mixed_k` (the runners' fused token-bucket graphs), else its count
+    (`Capabilities.mixed_draft_counts`: split graphs, the default with structured output); every plan drafts k while
+    a follow waits (`DraftCounts.holds`). Returns the counts chosen and the (v, d) each step ran."""
+    chosen, ran = [], []
+    for i in range(steps):
+        alone = decode_only(i)
+        guess = alone if expected is None else expected(i)
+        c = p.choose(rows, None, guess)
+        v, d = (c, c) if c <= held else (held, p.k)
+        if c > held:
+            p.raised()
+        elif p.holds():
+            d = p.k
+        if not alone and mixed_k:
+            d = p.k
+        acc = np.zeros(rows, np.int64)
+        for j in range(1, v + 1):
+            acc[: round(float(surv[j - 1]) * rows)] = j
+        p.observe_accept(v, acc)
+        if alone:
+            p.observe_cost(rows, v, d, int(cost_ms(rows, v, d) * 1e6), guess)
+        held = d
+        chosen.append(c)
+        ran.append((v, d))
+    return chosen, ran
+
+
+@pytest.mark.parametrize("mixed_k", [True, False], ids=["mixed-plans-draft-k", "mixed-plans-draft-the-count"])
+@pytest.mark.parametrize("decode_only", [lambda i: i % EXPLORE_EVERY != EXPLORE_EVERY - 1,
+                                         lambda i: i % EXPLORE_EVERY in (2, 5)],
+                         ids=["every-step-but-the-probe-steps", "two-in-eight-neither-a-probe-step"])
+def test_a_probe_waits_for_a_decode_only_plan_and_every_count_is_measured(decode_only, mixed_k) -> None:
+    """Only a decode-only step times a count. Before, a probe ran on its bucket's every `EXPLORE_EVERY`-th step,
+    whatever that plan held: where those plans carried prefill rows, the probed count was never timed and ran on a
+    quarter of the bucket's steps for good (its probe, then the raise back). Now it waits for a decode-only plan:
+    every count is measured within 8 probe periods, and then the bucket runs one count."""
+    p = DraftCounts((1, 2, 3), K)
+    drive_plans(p, 32, np.full(K, 0.5), 8 * EXPLORE_EVERY, decode_only, mixed_k=mixed_k)
+    assert all(p.measured(row_bucket(32), c) for c in (1, 2, 3, K))
+    late, _ = drive_plans(p, 32, np.full(K, 0.5), 1000, decode_only, mixed_k=mixed_k)
+    top = max(set(late), key=late.count)
+    assert late.count(top) > 0.98 * len(late), {c: late.count(c) for c in set(late)}
+
+
+def test_without_a_decode_only_step_a_bucket_keeps_its_count() -> None:
+    """No plan of the bucket is decode-only: nothing is timed, no probe or refresh neighbour runs (they wait for a
+    plan that times them), and the bucket runs k on every step (k's refresh is not needed at k)."""
+    p = DraftCounts((1, 2, 3), K)
+    chosen, _ = drive_plans(p, 64, CHAT, 2 * REFRESH_EVERY, lambda i: False)
+    assert not p.cost and p.current[row_bucket(64)] == K and chosen == [K] * len(chosen)
+
+
+def test_a_probe_on_plans_the_scheduler_misjudged_runs_after_max_missed() -> None:
+    """Every plan is decode-only, but the scheduler expects prefill rows in each (admissions that then fail): a due
+    probe waits until `MAX_MISSED` of the bucket's decode-only steps came on plans expected otherwise, then runs on
+    the next plan, so every count is measured all the same."""
+    p = DraftCounts((1, 2, 3), K)
+    # 8 probe periods, and for each of the three counts' two probes the MAX_MISSED plans it waits
+    chosen, _ = drive_plans(p, 32, np.full(K, 0.5), 8 * EXPLORE_EVERY + 2 * MAX_MISSED * MIN_STEPS * 3,
+                            lambda i: True, expected=lambda i: False)
+    assert all(p.measured(row_bucket(32), c) for c in (1, 2, 3, K))
+    first = next(i for i, c in enumerate(chosen) if c != K)
+    assert first == EXPLORE_EVERY - 1 + MAX_MISSED  # due on the probe step, missed on it and the next
+
+
+def test_a_waiting_probe_leaves_the_refresh_on_its_steps() -> None:
+    """A bucket settled at count 1 with counts 2 and 3 unmeasured, its plans decode-only only at its refreshes and
+    the steps after them: the refreshes run on their steps (a probe of 2 and 3 waits meanwhile), and the waiting probe
+    takes the decode-only plans they leave (the plans with prefill rows drafted k, so neither is a raise)."""
+    p = DraftCounts((1, 2, 3), K)
+    b = row_bucket(64)
+    for c in (1, K):
+        p.cost[(b, c, c)] = [cost_ms(64, c, c), MIN_STEPS]
+    p.surv[:] = CHAT
+    p.current[b] = 1
+    half = REFRESH_EVERY // 2 - 1
+    alone = {half, half + 1, REFRESH_EVERY - 1, REFRESH_EVERY}
+    chosen, _ = drive_plans(p, 64, CHAT, REFRESH_EVERY + 2, lambda i: i in alone, held=1)
+    assert (chosen[half], chosen[half + 1]) == (2, 2)  # the neighbour above, then the probe nearest 1
+    assert (chosen[REFRESH_EVERY - 1], chosen[REFRESH_EVERY]) == (K, 3)  # k's refresh, then the probe of the other
+    assert {c for i, c in enumerate(chosen) if i not in alone} == {1}
+
+
+def test_a_count_above_the_buckets_is_measured_where_plans_draft_their_count() -> None:
+    """Plans with prefill rows draft their count (the default with structured output) and one plan in ten is
+    decode-only. A bucket settled at count 1 probes 2 and 3 above it: the probe raises on a decode-only plan, and its
+    follow waits for the next one while the bucket's plans keep k drafts (before, they drafted 1 again, the follow
+    raised again, and neither count was ever timed)."""
+    p = DraftCounts((1, 2, 3), K)
+    b = row_bucket(64)
+    for c in (1, K):
+        p.cost[(b, c, c)] = [cost_ms(64, c, c), MIN_STEPS]
+    p.surv[:] = CHAT
+    p.current[b] = 1
+    drive_plans(p, 64, CHAT, 4 * EXPLORE_EVERY * 10, lambda i: i % 10 == 3, held=1, mixed_k=False)
+    assert p.measured(b, 2) and p.measured(b, 3)
+
+
+def test_a_follow_keeps_k_drafts_for_a_bounded_wait() -> None:
+    """Plans with prefill rows drafting their count, a bucket settled at count 1. The refresh's neighbour above (a
+    raise from 1) waits for a decode-only plan: with none, the bucket's plans draft k for `FOLLOW_WAIT` plans, then
+    the follow is dropped and they draft 1 again. k's refresh (for the positions past the count) is followed on the
+    next plan, whatever it holds."""
+    def settled() -> DraftCounts:
+        p = DraftCounts((1, 2, 3), K)
+        for c in (1, 2, 3, K):
+            p.cost[(64, c, c)] = [cost_ms(64, c, c), MIN_STEPS]
+        p.surv[:] = CHAT
+        p.current[64] = 1
+        return p
+
+    p = settled()
+    p.steps[64] = REFRESH_EVERY // 2 - 1  # the neighbour's refresh next: 2, a raise from 1
+    chosen, ran = drive_plans(p, 64, CHAT, FOLLOW_WAIT + 8, lambda i: i == 0, held=1, mixed_k=False)
+    assert chosen[0] == 2 and ran[0] == (1, K)
+    assert [d for _, d in ran[:FOLLOW_WAIT + 1]] == [K] * (FOLLOW_WAIT + 1)
+    assert all(r == (1, 1) for r in ran[FOLLOW_WAIT + 1:])
+    p = settled()
+    p.steps[64] = REFRESH_EVERY - 1  # k's refresh next
+    chosen, ran = drive_plans(p, 64, CHAT, 4, lambda i: i == 0, held=1, mixed_k=False)
+    assert ran[:3] == [(1, K), (K, K), (1, 1)]
+
+
+def test_the_scheduler_expects_a_decode_only_plan_only_when_it_is_one() -> None:
+    """`Scheduler._expect_decode_only` on the plans it builds (the harness checks every plan of the policy: a plan
+    expected to carry decode rows alone does): requests decoding while others arrive (plans expected to carry their
+    chunks, which do), arrivals while every slot is taken (expected decode-only: nothing can be admitted), and arrivals
+    the arena cannot hold yet (expected to carry a chunk, decode-only: the misjudged plans `DraftCounts` counts)."""
+    def run(n: int, num_pages: int, max_num_seqs: int) -> list[tuple[bool, bool]]:
+        specs = [Spec(rid=i, prompt_len=24, max_tokens=40, seed=100 + i, arrive=6 * i) for i in range(n)]
+        h = Harness(specs=specs, mtp_k=3, adaptive=True, mixed_draft_counts=False, max_num_seqs=max_num_seqs,
+                    num_pages=num_pages, page_size=4, max_tokens=64, hybrid=False, max_model_len=128)
+        h.run()
+        return h.expectations
+
+    arrivals = run(4, 256, 4)
+    assert (True, True) in arrivals and (False, False) in arrivals and (False, True) not in arrivals
+    full = run(4, 256, 1)  # one slot: the arrivals wait for it, and every plan with decode rows is expected alone
+    assert full and all(e == (True, True) for e in full)
+    short = run(2, 22, 4)  # the second request's pages come only when the first finishes
+    assert (False, True) in short

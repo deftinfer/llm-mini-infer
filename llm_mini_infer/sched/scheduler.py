@@ -394,10 +394,13 @@ class Inflight:
     invalid: np.ndarray | None = None  # MTP, per row: how many drafts its grammar refuses (`fill_masks`), not counted
     n_encode: int = 0  # images the plan encodes (ENCODE sections; llm_mini_infer:step_encoder_images)
     # MTP: the drafts the plan's device rows verify and those its SAMPLE rows make (`sched.plan`; −1: k), and whether
-    # every row of it is a decode row without logprobs (the step's time is the decode part's: `DraftCounts`)
+    # every row of it is a decode row without logprobs (the step's time is the decode part's: `DraftCounts`), and
+    # whether the scheduler expected that when it chose the count (`Scheduler._expect_decode_only`)
     v: int = -1
     d: int = -1
     decode_only: bool = False
+    expected: bool = False
+    bucket: int = 0  # the policy's bucket of the plan's count (`DraftCounts.last_bucket`)
 
 
 @dataclass
@@ -1213,6 +1216,8 @@ class Scheduler:
         order = self._running_order()
         width = 1 + self.k  # tokens of a decode row
         v = d = c = self.k  # the drafts the plan's decode rows verify, those its SAMPLE rows make, the count chosen
+        expect = False  # whether the count was chosen for a plan expected to carry decode rows alone
+        bucket = 0  # ... and the policy's bucket for it (`DraftCounts.last_bucket`)
         if len(order):
             dec = order[self.decoding[order]]
             if len(dec):
@@ -1225,13 +1230,18 @@ class Scheduler:
                     # one count for all the rows, at most what each holds; a count above that verifies what they hold
                     # and drafts k, which every later count can verify (a raise). Decided on every row, then cut for
                     # the width it gives: the rows the cut (or a preemption) keeps hold at least as many
-                    c = self._choose_count(min(len(dec), fit), budget.soft)
+                    expect = self.count_policy is not None and self._expect_decode_only(order, dec)
+                    c = self._choose_count(min(len(dec), fit), budget.soft, expect)
+                    if self.count_policy is not None and not self.count_schedule:
+                        bucket = self.count_policy.last_bucket
                     held = int(self.held[dec].min())
                     v, d = (c, c) if c <= held else (held, self.k)
                     if c > held:
                         self.count_raises += 1
                         if not self.count_schedule:
                             self.count_policy.raised()
+                    elif not self.count_schedule and self.count_policy.holds():
+                        d = self.k  # a follow of the bucket waits: its rows keep k drafts (`DraftCounts.holds`)
                     width = 1 + v
                 if len(dec) * width > budget.soft:
                     dec = dec[:budget.soft // width]
@@ -1311,7 +1321,8 @@ class Scheduler:
         inf = Inflight(step_id=self.step_id, slots=slots, aids=self.aid[slots], sample=sample,
                        device=plan.sched_tok_off < 0, n_tokens=plan.n_query_tokens, admitted=admitted,
                        decode_ckpts=decode_ckpts, n_encode=self.encoder_images - enc0, v=v, d=d,
-                       decode_only=b.n_sched == b.n_device and not (flags & LOGPROBS).any())
+                       decode_only=b.n_sched == b.n_device and not (flags & LOGPROBS).any(), expected=expect,
+                       bucket=bucket)
         if self.n_masked:
             masked = np.flatnonzero(flags & MASKED)
             if len(masked):
@@ -1322,14 +1333,28 @@ class Scheduler:
         self._last_inf = inf  # the EOS-free finish's gate reads the step in flight (`_eos_free`)
         return plan, inf
 
-    def _choose_count(self, rows: int, tokens: int) -> int:
-        """The draft count of a plan with `rows` decode rows and `tokens` of budget for them: the dev schedule's next,
-        else the policy's."""
+    def _choose_count(self, rows: int, tokens: int, decode_only: bool) -> int:
+        """The draft count of a plan with `rows` decode rows and `tokens` of budget for them, expected to carry decode
+        rows alone (`decode_only`): the dev schedule's next, else the policy's."""
         if self.count_schedule:
             c = self.count_schedule[self._schedule_i % len(self.count_schedule)]
             self._schedule_i += 1
             return c
-        return self.count_policy.choose(rows, tokens)
+        return self.count_policy.choose(rows, tokens, decode_only)
+
+    def _expect_decode_only(self, order: np.ndarray, dec: np.ndarray) -> bool:
+        """Whether the plan being built will carry its decode rows `dec` alone (`Inflight.decode_only`, the steps that
+        time a count: `DraftCounts`), as far as the scheduler knows before it plans the prefill: no logprobs row among
+        them, every running request decoding (none with a chunk to come; images are encoded only in chunks), and no
+        waiting request it could admit (a free slot and live state). A plan expected so is one: only chunks and
+        admissions add explicit rows, and a plan that preempts admits nothing. One expected to carry prefill rows may
+        carry none (an admission or a chunk can fail: pages, encoder rows, a held or paused request, a better hit to
+        wait for), so `process` tells the policy which decode-only steps it expected otherwise."""
+        if self.n_lp and (self.lp[dec] >= 0).any():
+            return False
+        if not self.decoding[order].all():
+            return False
+        return not (self.num_waiting and self.slots.num_free and self.states.num_free_live)
 
     def _end_wait(self, order: np.ndarray, dec: np.ndarray) -> bool:
         """Whether this plan skips its decode rows `dec` (architecture.md, "Structured output"): each has a row in
@@ -2564,7 +2589,8 @@ class Scheduler:
         valid = self.aid[slots] == inf.aids
         self._done_step = inf.step_id
         if self.count_policy is not None and inf.decode_only and len(slots) and not inf.n_encode:
-            self.count_policy.observe_cost(len(slots), self._v(inf), self._d(inf), gpu_busy_ns)
+            self.count_policy.observe_cost(len(slots), self._v(inf), self._d(inf), gpu_busy_ns, inf.expected,
+                                           inf.bucket or None)
         if self._orphans:  # unverified writes nothing will verify (`_admit_one`); the plans that read them are built
             for nss, ns, key, aids, ckpts, lo, pages, spans in self._orphans:
                 self._remove_unverified(nss, ns, key, aids, ckpts, lo, spans)

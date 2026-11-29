@@ -107,6 +107,8 @@ def run_window_mtp_workload(w: dict, bidirectional: bool = False) -> Harness:
         event("MTP: steps below k")
     if s.count_raises:
         event("MTP: a raise (k drafted for a higher count)")
+    if (False, True) in h.expectations:
+        event("MTP: a decode-only plan the scheduler expected to carry prefill rows")
     if h.runner.counts["mixed_counts"]:
         event("MTP: a plan with explicit rows drafting a count below k")
     if s.prefix_hits:
