@@ -401,7 +401,6 @@ class Inflight:
     decode_only: bool = False
     expected: bool = False
     bucket: int = 0  # the policy's bucket of the plan's count (`DraftCounts.last_bucket`)
-    plain: bool = False  # no PRECISE or LOGPROBS row: its time is its graphs' (`DraftCounts.observe_mixed`)
 
 
 @dataclass
@@ -675,7 +674,7 @@ class Scheduler:
                  forced_prefix: bool = False, eos_free_finish: bool = False, batch_invariant: bool = False,
                  logprobs: bool = False, penalties_vocab: int = 0, compile_timeout_s: float = COMPILE_TIMEOUT_S,
                  draft_counts: tuple[int, ...] = (), count_schedule: tuple[int, ...] = (),
-                 mixed_draft_counts: bool = False, token_buckets: tuple[int, ...] = ()):
+                 mixed_draft_counts: bool = False):
         self.max_num_seqs = max_num_seqs
         self.max_tokens = max_num_batched_tokens
         self.max_model_len = max_model_len
@@ -688,10 +687,7 @@ class Scheduler:
         # The draft count per step (`dev.speculative.adaptive`, `sched.draft_counts`): the counts below k a plan may
         # verify and draft (`Capabilities.draft_counts`; empty: k on every step), or a schedule of counts cycled per
         # plan with decode rows (`dev.speculative.count_schedule`: tests)
-        self.count_policy = DraftCounts(draft_counts, mtp_k, token_buckets=token_buckets,
-                                        budget=max_num_batched_tokens, row_tokens=mixed_step_row_tokens,
-                                        grid=checkpoint_grid, mixed_draft_counts=mixed_draft_counts) \
-            if mtp_k and draft_counts else None
+        self.count_policy = DraftCounts(draft_counts, mtp_k) if mtp_k and draft_counts else None
         self.count_schedule = tuple(int(c) for c in count_schedule) if mtp_k else ()
         if any(not 1 <= c <= mtp_k for c in self.count_schedule):
             raise ValueError(f"count_schedule {list(count_schedule)}: counts between 1 and k ({mtp_k})")
@@ -1322,12 +1318,11 @@ class Scheduler:
         sample = (flags & SAMPLE) != 0
         if self.k:
             self.held[slots[sample]] = d
-        lp = bool((flags & LOGPROBS).any())
         inf = Inflight(step_id=self.step_id, slots=slots, aids=self.aid[slots], sample=sample,
                        device=plan.sched_tok_off < 0, n_tokens=plan.n_query_tokens, admitted=admitted,
                        decode_ckpts=decode_ckpts, n_encode=self.encoder_images - enc0, v=v, d=d,
-                       decode_only=b.n_sched == b.n_device and not lp, expected=expect,
-                       bucket=bucket, plain=not self._plan_precise and not lp)
+                       decode_only=b.n_sched == b.n_device and not (flags & LOGPROBS).any(), expected=expect,
+                       bucket=bucket)
         if self.n_masked:
             masked = np.flatnonzero(flags & MASKED)
             if len(masked):
@@ -2586,23 +2581,16 @@ class Scheduler:
 
     def process(self, inf: Inflight, tokens: np.ndarray, n_out: np.ndarray, gpu_busy_ns: int,
                 status: np.ndarray | None = None, drafts: np.ndarray | None = None,
-                logprobs: Any = None, sample_ns: int = 0, encoder_ns: int = 0) -> dict[int, FrontendOutputs]:
+                logprobs: Any = None) -> dict[int, FrontendOutputs]:
         """Fold one step's results in (vectorized) and return the outputs for each frontend. `drafts` (MTP): each
         SAMPLE row's drafts for its slot's next step (kept for the masks of structured output). `logprobs`: the
-        LOGPROBS rows' values (`runner.base.LogprobRows`), which go out with their tokens. `sample_ns`, `encoder_ns`:
-        the step's sampling and encoder device time within `gpu_busy_ns` (the draft-count policy's prices)."""
+        LOGPROBS rows' values (`runner.base.LogprobRows`), which go out with their tokens."""
         slots = inf.slots
         valid = self.aid[slots] == inf.aids
         self._done_step = inf.step_id
         if self.count_policy is not None and inf.decode_only and len(slots) and not inf.n_encode:
             self.count_policy.observe_cost(len(slots), self._v(inf), self._d(inf), gpu_busy_ns, inf.expected,
                                            inf.bucket or None)
-        n = int(inf.device.sum()) if self.count_policy is not None and inf.bucket else 0
-        if n:
-            self.count_policy.observe_plan(inf.bucket, n, len(slots) - n)
-            if n < len(slots) and inf.plain:
-                self.count_policy.observe_mixed(n, inf.n_tokens, self._v(inf), self._d(inf), len(slots) - n,
-                                                gpu_busy_ns, sample_ns, encoder_ns)
         if self._orphans:  # unverified writes nothing will verify (`_admit_one`); the plans that read them are built
             for nss, ns, key, aids, ckpts, lo, pages, spans in self._orphans:
                 self._remove_unverified(nss, ns, key, aids, ckpts, lo, spans)
