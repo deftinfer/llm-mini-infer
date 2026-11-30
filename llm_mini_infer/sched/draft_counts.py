@@ -15,7 +15,7 @@ the rows it holds (R_c), and its rate is theirs. `DraftCounts` keeps:
 - the time: per decode row bucket (`row_bucket`), and per (v, d) a step ran at, an EMA of the device time of the steps
   whose rows were all decode rows (`observe_cost`). A step with prefill rows is not timed: it runs the graphs of the
   token bucket of its total query tokens, so its time is not the decode rows' at their count;
-- per bucket (of the rows at the narrowest count) the count it runs (k at first) and its steps.
+- per bucket (of the rows at the narrowest count) the count it runs (k at first, or the cap's) and its steps.
 Each choice is a function of those and of whether the scheduler expects the plan to carry decode rows alone, the only
 plans that time a count (`choose`). A count without two measured steps in its rows' bucket is due a probe every
 `EXPLORE_EVERY` of the bucket's steps (the nearest, never the bucket's own count, which its other steps time), and the
@@ -34,6 +34,15 @@ then hold the probe's count). A plan the scheduler expects to carry prefill rows
 (`Scheduler._expect_decode_only`): once `MAX_MISSED` of the bucket's decode-only steps came on plans expected otherwise
 while a probe or a follow waited, it runs on the bucket's next plan. Times are measured, so the schedule is not
 reproducible from run to run; no output token depends on it (architecture.md, "Speculative decoding").
+
+A cap (`cap`: rows and a count; `dev.speculative.adaptive_cap`) keeps the buckets above its rows to the counts up to
+its count: such a bucket runs the deepest of them at first and at its refreshes, and probes and switches among them
+alone. It covers what the decode-only times miss: a plan with prefill rows runs at the token bucket of its total
+tokens, which a deeper count can cross where a shallower one does not, and where most plans carry prefill rows that
+decides the count. Where that happens depends on the card and on the load's prompts, so the cap is fitted (config.py).
+Raises and the plans a follow holds still draft k (a count's decode graphs are captured at d = v and d = k), as does a
+plan with prefill rows on a runner without `Capabilities.mixed_draft_counts`; the survival stays shared, so the
+buckets below the cap keep measuring the positions past it.
 """
 
 from __future__ import annotations
@@ -70,11 +79,16 @@ def row_bucket(rows: int) -> int:
 
 
 class DraftCounts:
-    """The policy of the module docstring for the counts `counts` (k among them) of a drafter at most k deep."""
+    """The policy of the module docstring for the counts `counts` (k among them) of a drafter at most k deep, and a
+    cap (`cap`: (rows, count): the buckets above `rows` decode rows run no count above `count`; None: none)."""
 
-    def __init__(self, counts: tuple[int, ...] | list[int], k: int):
+    def __init__(self, counts: tuple[int, ...] | list[int], k: int, cap: tuple[int, int] | None = None):
         self.k = k
         self.counts = tuple(sorted({int(c) for c in counts if 1 <= int(c) <= k} | {k}))
+        if cap is not None and not (cap[0] >= 1 and (int(cap[1]) in self.counts or int(cap[1]) >= k)):
+            raise ValueError(f"draft-count cap {cap}: rows of at least 1 and one of the counts {list(self.counts)}")
+        self.cap = None if cap is None or int(cap[1]) >= k else (int(cap[0]), int(cap[1]))
+        self._allowed: dict[int, tuple[int, ...]] = {}  # bucket -> the counts it runs (`allowed`)
         self.surv = np.ones(k, np.float64)  # s_1 .. s_k (optimistic until measured: k runs first)
         self.held_rows = np.zeros(k, np.float64)  # per position: the verify rows that held it, decayed
         self.accepted_rows = np.zeros(k, np.float64)  # ... and those that accepted it
@@ -97,6 +111,14 @@ class DraftCounts:
         self.explore_every, self.refresh_every, self.min_steps = EXPLORE_EVERY, REFRESH_EVERY, MIN_STEPS
         self.follow_wait = FOLLOW_WAIT
 
+    def allowed(self, bucket: int) -> tuple[int, ...]:
+        """The counts bucket `bucket` runs: all of them, or those up to the cap's count above its rows."""
+        a = self._allowed.get(bucket)
+        if a is None:
+            capped = self.cap is not None and bucket > self.cap[0]
+            a = self._allowed[bucket] = tuple(c for c in self.counts if not capped or c <= self.cap[1])
+        return a
+
     def measured(self, bucket: int, c: int) -> bool:
         e = self.cost.get((bucket, c, c))
         return e is not None and e[1] >= self.min_steps
@@ -111,9 +133,10 @@ class DraftCounts:
         (`decode_only`: a plan that times its count; module docstring)."""
         at = {x: rows if tokens is None else min(rows, tokens // (1 + x)) for x in self.counts}
         b = row_bucket(max(1, at[self.counts[0]]))
+        counts = self.allowed(b)
         n = self.steps.get(b, 0)
         self.steps[b] = n + 1
-        cur = self.current.get(b, self.k)
+        cur = self.current.get(b, counts[-1])
         timed = decode_only or self.missed.get(b, 0) >= MAX_MISSED
         # waited: a follow, the refresh's neighbour or a probe, run on a plan that times it; now: its follow won't wait
         c, depth, waited, now = None, 0, False, False
@@ -127,15 +150,15 @@ class DraftCounts:
             else:
                 self.follow[b] = (f[0], f[1], f[2] + 1)
         if c is None:
-            c = self._refresh(b, n, cur, at)
+            c = self._refresh(b, n, cur, at, counts)
             now = c is not None  # k's refresh: for the survival, so its follow does not wait
         if c is None and b not in self.follow:  # a waiting follow first, then the refresh's neighbour, then a probe
             c = self._neighbour(b, at, timed)
             if c is None:
-                c = self._explore(b, n, cur, at, timed)
+                c = self._explore(b, n, cur, at, timed, counts)
             waited = c is not None
         if c is None:
-            rates = {x: self.rate(at[x], x) for x in self.counts if at[x] and self.measured(row_bucket(at[x]), x)}
+            rates = {x: self.rate(at[x], x) for x in counts if at[x] and self.measured(row_bucket(at[x]), x)}
             if rates:
                 best = max(rates, key=lambda x: (rates[x], x))
                 if cur not in rates or rates[best] > rates[cur] * (1.0 + HYSTERESIS):
@@ -164,19 +187,21 @@ class DraftCounts:
         """The bucket of the last plan chosen (`Inflight.bucket`: a misjudged decode-only step counts there)."""
         return self._last[0] if self._last is not None else 0
 
-    def _refresh(self, b: int, n: int, cur: int, at: dict[int, int]) -> int | None:
-        """k on bucket b's refresh step n, whatever the plan, or None; on the step halfway, the bucket's neighbour
-        below or above its count (alternately) becomes due, and waits for a plan that times it (`_neighbour`)."""
+    def _refresh(self, b: int, n: int, cur: int, at: dict[int, int], counts: tuple[int, ...]) -> int | None:
+        """The bucket's deepest count (`counts`, those it runs: k below the cap) on bucket b's refresh step n,
+        whatever the plan, or None; on the step halfway, the bucket's neighbour below or above its count (alternately)
+        becomes due, and waits for a plan that times it (`_neighbour`)."""
         refresh = self.refresh_every
         phase = n % refresh
-        if phase == refresh - 1 and cur != self.k and at[self.k]:
-            return self.k
+        top = counts[-1]
+        if phase == refresh - 1 and cur != top and at[top]:
+            return top
         if phase == refresh // 2 - 1:
-            i = self.counts.index(cur)
+            i = counts.index(cur)
             side = (n // refresh) % 2  # alternately the count below and the one above
-            j = i - 1 if (side == 0 and i > 0) or i == len(self.counts) - 1 else i + 1
-            if 0 <= j < len(self.counts) and j != i:
-                self.neighbours[b] = self.counts[j]
+            j = i - 1 if (side == 0 and i > 0) or i == len(counts) - 1 else i + 1
+            if 0 <= j < len(counts) and j != i:
+                self.neighbours[b] = counts[j]
         return None
 
     def _neighbour(self, b: int, at: dict[int, int], timed: bool) -> int | None:
@@ -187,15 +212,16 @@ class DraftCounts:
         del self.neighbours[b]
         return c if at[c] else None
 
-    def _explore(self, b: int, n: int, cur: int, at: dict[int, int], timed: bool) -> int | None:
+    def _explore(self, b: int, n: int, cur: int, at: dict[int, int], timed: bool,
+                 counts: tuple[int, ...]) -> int | None:
         """The count of bucket b's probe, due on its step n and waiting since for a plan that times it (`timed`), or
-        None (module docstring): the nearest unmeasured count but the bucket's own."""
+        None (module docstring): the nearest unmeasured count of those it runs (`counts`) but the bucket's own."""
         every = self.explore_every
         if n % every == every - 1:
             self.due.add(b)
         if b not in self.due:
             return None
-        todo = [x for x in self.counts if x != cur and at[x] and not self.measured(row_bucket(at[x]), x)]
+        todo = [x for x in counts if x != cur and at[x] and not self.measured(row_bucket(at[x]), x)]
         if todo and not timed:
             return None
         self.due.discard(b)

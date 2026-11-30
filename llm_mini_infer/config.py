@@ -313,6 +313,13 @@ class DevSpeculativeConfig(_Group):
     adaptive: bool = False
     # Its counts below k, each 1 to k - 1 (the runner captures a graph set for each). Default: 1, 2 and 3 below k
     adaptive_counts: list[int] | None = None
+    # [rows, count]: a step whose row bucket is past `rows` runs no count above `count`, one of `adaptive_counts`;
+    # [] none. A deeper count's plans with prefill rows can cross a token bucket where a shallower one's do not, which
+    # the policy's decode-only times miss (`sched.draft_counts`), so a cap is fitted to a card and a load: [24, 5] at
+    # k = 7 over 1, 2, 3 and 5 for Gemma 4 31B FP8 on one RTX PRO 6000 at 600 W under the bench's scene load
+    # (bench/reports/adaptive-drafts/), where a step carrying one arrival's prefill (about 290 tokens) passes token
+    # bucket 512 from 29 rows at 7 and stays in it to 37 rows at 5
+    adaptive_cap: list[int] = []
     # Tests: a schedule of counts (each 1 to k) cycled over the plans with decode rows, instead of the policy
     count_schedule: list[int] | None = None
 
@@ -985,6 +992,10 @@ def _derive_draft_counts(cfg: Config, assistant: bool, reasons: dict[str, str]) 
     if dsp.adaptive and not counts:
         raise ValueError(f"dev.speculative.adaptive: no count below k ({k}) to choose from "
                          "(dev.speculative.adaptive_counts)")
+    cap = [int(x) for x in dsp.adaptive_cap]
+    if cap and (not dsp.adaptive or len(cap) != 2 or cap[0] < 1 or cap[1] not in counts):
+        raise ValueError(f"dev.speculative.adaptive_cap: [rows, count] with rows of at least 1 and count one of "
+                         f"dev.speculative.adaptive_counts ({counts}), with dev.speculative.adaptive; got {cap}")
     cfg.draft_counts = sorted(set(counts) | {c for c in sched if c < k}) if dsp.adaptive or sched else []
 
 

@@ -70,6 +70,25 @@ def test_the_draft_counts_per_step(tmp_path) -> None:
     assert cfg.draft_counts == [1, 2]  # the fake runner takes any count
 
 
+def test_the_draft_count_cap(tmp_path) -> None:
+    """dev.speculative.adaptive_cap: none by default; set, rows of at least 1 and one of the counts below k, with the
+    policy on."""
+    import pytest
+
+    target, asst = _gemma(tmp_path / "g"), _assistant(tmp_path / "a")
+    base = {"model.path": str(target), "speculative.model": str(asst), "dev.speculative.adaptive": True}
+    k7 = {**base, "speculative.num_speculative_tokens": 7, "dev.speculative.adaptive_counts": [1, 2, 3, 5]}
+    for over in (k7, base, {}):
+        assert config.derive(config.load(None, {**base, **over})).dev.speculative.adaptive_cap == []
+    cfg = config.derive(config.load(None, {**k7, "dev.speculative.adaptive_cap": [24, 5]}))
+    assert cfg.dev.speculative.adaptive_cap == [24, 5] and cfg.draft_counts == [1, 2, 3, 5]
+    for over in ({"dev.speculative.adaptive_cap": [24, 4]}, {"dev.speculative.adaptive_cap": [0, 5]},
+                 {"dev.speculative.adaptive_cap": [24]}, {"dev.speculative.adaptive_cap": [24, 7]},
+                 {"dev.speculative.adaptive": False, "dev.speculative.adaptive_cap": [24, 5]}):
+        with pytest.raises(ValueError, match="adaptive_cap"):
+            config.derive(config.load(None, {**k7, **over}))
+
+
 def test_a_drafter_model_turns_mtp_on(tmp_path) -> None:
     """Gemma 4's MTP drafter is its assistant model (`speculative.model`): k = 5 by default with one (its drafts keep
     paying deep into the chain), 0 without, and a set k stays as set; any other pairing is refused at derive time."""
@@ -880,7 +899,7 @@ def test_the_settings_split(tmp_path, monkeypatch, capsys, caplog) -> None:
     from llm_mini_infer import cli, entrypoint
 
     dev = [k.removeprefix("dev.") for k in config.leaves(config.Config) if k.startswith("dev.")]
-    assert len(config.SETTINGS) == 61 < 62 and len(dev) == 63 and not set(dev) & set(config.SETTINGS)
+    assert len(config.SETTINGS) == 61 < 62 and len(dev) == 64 and not set(dev) & set(config.SETTINGS)
     for name, value in (("runner.cuda.fused_ops", False), ("cache.num_pages", 10), ("runner.fake.step_ms", 1.0),
                         ("scheduler.mixed_step_row_tokens", 100)):
         got = config.load(None, {f"dev.{name}": value}).dev

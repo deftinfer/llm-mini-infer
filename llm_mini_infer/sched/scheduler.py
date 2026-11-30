@@ -674,7 +674,7 @@ class Scheduler:
                  forced_prefix: bool = False, eos_free_finish: bool = False, batch_invariant: bool = False,
                  logprobs: bool = False, penalties_vocab: int = 0, compile_timeout_s: float = COMPILE_TIMEOUT_S,
                  draft_counts: tuple[int, ...] = (), count_schedule: tuple[int, ...] = (),
-                 mixed_draft_counts: bool = False):
+                 mixed_draft_counts: bool = False, draft_cap: tuple[int, int] | None = None):
         self.max_num_seqs = max_num_seqs
         self.max_tokens = max_num_batched_tokens
         self.max_model_len = max_model_len
@@ -686,8 +686,9 @@ class Scheduler:
         self.reserve = reserve_positions(steps_in_flight, mtp_k)  # at k, whatever count a step runs (the largest)
         # The draft count per step (`dev.speculative.adaptive`, `sched.draft_counts`): the counts below k a plan may
         # verify and draft (`Capabilities.draft_counts`; empty: k on every step), or a schedule of counts cycled per
-        # plan with decode rows (`dev.speculative.count_schedule`: tests)
-        self.count_policy = DraftCounts(draft_counts, mtp_k) if mtp_k and draft_counts else None
+        # plan with decode rows (`dev.speculative.count_schedule`: tests); `draft_cap`: the policy's cap
+        # (`dev.speculative.adaptive_cap`: no count above its count past its rows)
+        self.count_policy = DraftCounts(draft_counts, mtp_k, draft_cap) if mtp_k and draft_counts else None
         self.count_schedule = tuple(int(c) for c in count_schedule) if mtp_k else ()
         if any(not 1 <= c <= mtp_k for c in self.count_schedule):
             raise ValueError(f"count_schedule {list(count_schedule)}: counts between 1 and k ({mtp_k})")
