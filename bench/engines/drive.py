@@ -77,7 +77,7 @@ CHAT = ["--workload", "chat", "--input-tokens", "1024", "--max-tokens", "256", "
 # earlier one put in the server's prefix cache; the same load starts at the same index on every engine and family (a
 # family C or B load at c=64 sends A1's c=64 requests)
 FIRST = {"c1": ["--first-index", "0"], "c16": ["--first-index", "1000000"], "c64": ["--first-index", "2000000"],
-         "c8": ["--first-index", "7000000"], "c32": ["--first-index", "7100000"],
+         "c8": ["--first-index", "7000000"], "c32": ["--first-index", "7100000"], "c24": ["--first-index", "7200000"],
          "mixed": ["--first-index", "3000000"],
          "h1k": ["--first-index", "3000000"], "h8k": ["--first-index", "3100000"], "h32k": ["--first-index", "3200000"],
          "p32k": ["--first-index", "4000000"], "p128k": ["--first-index", "4100000"],
@@ -666,6 +666,7 @@ def family_loads(ctx: Ctx, unit: Unit) -> list[LoadSpec]:
     if fam == "K":  # A1's loads, scene between them (where a count's gain and loss turn), and a mixed load
         return [*a1_loads(),
                 LoadSpec("scene-c8", [*SCENE, "--concurrency", "8", *FIRST["c8"]]),
+                LoadSpec("scene-c24", [*SCENE, "--concurrency", "24", *FIRST["c24"]]),
                 LoadSpec("scene-c32", [*SCENE, "--concurrency", "32", *FIRST["c32"]]),
                 LoadSpec("mixed-c64", [], parts=(("chat", [*CHAT, "--concurrency", "32", *FIRST["mixed"]]),
                                                  ("scene", [*SCENE, "--concurrency", "32", *FIRST["mixed"]])))]

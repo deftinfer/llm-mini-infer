@@ -88,9 +88,12 @@ VLLM_OWN_K = {
 # runner's MTP layer 0 to 3; k = 0 keeps the drafter configured and drafts nothing
 OURS_OWN_K = {"gemma": (0, 1, 2, 3, 5), "qwen": (0, 1, 2, 3)}
 # ... and a count per step chosen from the load at the headline k (Gemma 4's assistant only); on Gemma 4 also k = 7, the
-# assistant's deepest, fixed and with the count chosen from 1, 2, 3 and 5 (OURS_K7_COUNTS)
+# assistant's deepest, fixed and with the count chosen from 1, 2, 3 and 5 (OURS_K7_COUNTS), without and with a cap of 5
+# past 24 decode rows (OURS_K7_CAP: from 32 rows a scene step with an arrival's prefill takes the next token bucket at
+# 7 and not at 5)
 ADAPTIVE_SET = "dev.speculative.adaptive=true"
 OURS_K7_COUNTS = "dev.speculative.adaptive_counts=[1,2,3,5]"
+OURS_K7_CAP = "dev.speculative.adaptive_cap=[24,5]"
 # ... and the full-attention layers' KV cache in FP8 (family L, Gemma 4 only: Qwen3.8's FP8 KV is not built): a full KV
 # page holds twice the positions, so a long request takes about half the KV arena
 KV_FP8_SET = "cache.kv_cache_dtype=fp8"
@@ -277,7 +280,9 @@ def arms(model: str, context: int = CONTEXT) -> dict[str, list[Arm]]:
            "K": [Arm("ours", model, k=k, context=context) for k in OURS_OWN_K[model]] +
                 ([Arm("ours", model, sets=(ADAPTIVE_SET,), label="adaptive", context=context),
                   Arm("ours", model, k=7, context=context),
-                  Arm("ours", model, k=7, sets=(ADAPTIVE_SET, OURS_K7_COUNTS), label="adaptive", context=context)]
+                  Arm("ours", model, k=7, sets=(ADAPTIVE_SET, OURS_K7_COUNTS), label="adaptive", context=context),
+                  Arm("ours", model, k=7, sets=(ADAPTIVE_SET, OURS_K7_COUNTS, OURS_K7_CAP), label="adaptive-cap",
+                      context=context)]
                  if model == "gemma" else [])}
     # The long contexts: each engine in both modes, usually ours alone (--engines ours); on Gemma 4, llm-mini-infer
     # once more in its default mode with the KV cache in FP8, after its two mode arms
