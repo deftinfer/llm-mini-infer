@@ -65,7 +65,8 @@ class Fp8Runtime:
         if self.precise and self.cuda:
             fp8.reserve_bf16_weight(max(m.weight.numel() for m in lins), device)
         if lins:
-            self.stats.update(fp8_projections=self.n, fp8_gemm=fp8.describe()["table"], fp8_cold_prefill=self.mode)
+            self.stats.update(fp8_projections=self.n, fp8_gemm=fp8.describe()["table"],
+                              fp8_tail_split=fp8.tail_split(), fp8_cold_prefill=self.mode)
         return self.n
 
     def precise_step(self, n_precise: int) -> bool:
@@ -95,3 +96,6 @@ class Fp8Runtime:
             log.info("FP8 GEMMs by M: %s", ", ".join(
                 f"{f'M <= {m}' if m < fp8.BIG else 'larger M'}{f' N <= {n}' if n < fp8.BIG else ''}: "
                 f"{b}{f' {c}' if b == 'cutlass' else ''}" for m, n, b, c in fp8.table()))
+            if fp8.tail_split():
+                log.info("FP8 GEMMs past a wave edge: two launches (the tail split, up to %d rounds before the edge)",
+                         fp8.tail_split())

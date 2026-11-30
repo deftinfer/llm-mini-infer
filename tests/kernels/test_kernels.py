@@ -1139,6 +1139,75 @@ def test_fp8_gemm_configs_give_the_same_bits(m) -> None:
         assert all(torch.equal(outs[0], o) for o in outs[1:]), (n, k)
 
 
+QWEN_SHAPES = [(16384, 5120), (5120, 6144), (34816, 5120), (5120, 17408), (14336, 5120)]  # Qwen3.8 27B's five
+
+
+@pytest.mark.cutlass(reason="needs the CUTLASS library")
+def test_fp8_gemm_tail_split_gives_the_one_launch_bits(pdl, monkeypatch) -> None:
+    """The tail split (`fp8.split_edge`: two launches past a wave edge) gives the one-launch GEMM's bytes on Gemma 4
+    31B's and Qwen3.8 27B's projection shapes: eagerly at every M it applies to on this GPU up to 2,048 rows (first
+    launches of up to 3 rounds), and at one M a shape replayed from a CUDA graph with new inputs (the scales' copies in
+    its pool) and for a step's FP8 rows beside its PRECISE ones, whose count is the M the split sees. Each of those
+    GEMMs ran as two launches."""
+    from llm_mini_infer.models.fp8 import Fp8Linear
+
+    sms = torch.cuda.get_device_properties(DEV).multi_processor_count
+    waves = max(3, fp8.TAIL_SPLIT_WAVES)
+    splits = []
+    inner = fp8._gemm_split
+    monkeypatch.setattr(fp8, "_gemm_split", lambda a, *rest: splits.append(a.m) or inner(a, *rest))
+
+    def one_launch(*args):
+        fp8.tail_split(0)
+        try:
+            return args[0](*args[1:])
+        finally:
+            fp8.tail_split(waves)
+
+    torch.manual_seed(16)
+    tested = 0
+    fp8.use_backend("auto")
+    fp8.tail_split(waves)
+    try:
+        for n, k in dict.fromkeys(GEMMA_SHAPES + QWEN_SHAPES):
+            ms = [m for m in range(1, 2049) if fp8.split_edge(m, n, sms)]
+            if not ms:
+                continue
+            w, ws = fp8.quantize_weight(torch.randn(n, k, device=DEV) * 0.05)
+            x = torch.randn(ms[-1] + 50, k, device=DEV, dtype=BF) * 2
+            for m in ms:
+                a = ops.quant_fp8(x[:m])
+                splits.clear()
+                assert torch.equal(bits(fp8.gemm(a, w, ws)), bits(one_launch(fp8.gemm, a, w, ws))), (n, k, m)
+                assert splits == [m], (n, k, m, splits)
+            tested += len(ms)
+            m = ms[-1]
+            xm = torch.randn(m, k, device=DEV, dtype=BF)
+            g = torch.cuda.CUDAGraph()
+            splits.clear()
+            with no_gc(), torch.cuda.graph(g):
+                y = fp8.gemm(ops.quant_fp8(xm), w, ws)
+            assert splits == [m], (n, k, m, splits)
+            xm.copy_(torch.randn(m, k, device=DEV, dtype=BF))
+            g.replay()
+            assert torch.equal(bits(y), bits(one_launch(fp8.gemm, ops.quant_fp8(xm), w, ws))), (n, k, m)
+            f = ms[len(ms) // 2]  # the FP8 rows of a step whose last 50 tokens are PRECISE
+            with torch.device(DEV):
+                lin = Fp8Linear(k, n)
+            lin.weight.data, lin.weight_scale.data = w, ws
+            splits.clear()
+            with fp8.precise_rows(f + 50, f):
+                y = lin(x[:f + 50])
+                assert splits == [f], (n, k, f, splits)
+                want = one_launch(lin, x[:f + 50])
+            assert torch.equal(bits(y), bits(want)), (n, k, f)
+    finally:
+        fp8.use_backend("auto")
+    assert tested or sms != 188  # an RTX PRO 6000 splits N = 5,120 and 5,376 at M = 513 to 640
+    if not tested:
+        pytest.skip(f"no M up to 2,048 splits on {sms} SMs")
+
+
 def test_dequant_fp8_and_linear_bf16_exact() -> None:
     """PRECISE rows' weight (the precise prefix): w x its block's scale in fp32, rounded once to BF16, as the reference;
     linear_bf16 is then F.linear on it."""
