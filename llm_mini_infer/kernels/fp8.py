@@ -74,8 +74,11 @@ DEFAULT_TABLE: list[tuple[int, int, str, int]] = [
     (256, 36864, "cutlass", 1), (256, BIG, "cutlass", 2), (BIG, BIG, "cutlass", 2)]
 CUTLASS_WORKSPACE_BYTES = 32 << 20
 TILE_M = {0: 32, 1: 64, 2: 128, 3: 64}  # a configuration's rows of M a tile; every tile is 128 of N wide
-# The tail split's largest first launch, in whole rounds of configuration 2's tiles (`tail_split`; 0 is off)
-TAIL_SPLIT_WAVES = 1
+# The tail split's largest first launch, in whole rounds of configuration 2's tiles (`tail_split`; 0 is off). On an RTX
+# PRO 6000 at 600 W every split of up to 3 rounds saved more than 2% of the time of the GEMMs it splits, in each of 5
+# interleaved repeats of whole steps, at every size measured on both models' shapes from 256 to 2,048 rows
+# (tests/scripts/fp8_gemm_bench.py step); the gain falls with each round before the edge.
+TAIL_SPLIT_WAVES = 3
 
 
 @dataclass

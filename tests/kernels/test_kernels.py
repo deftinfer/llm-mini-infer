@@ -1144,10 +1144,11 @@ QWEN_SHAPES = [(16384, 5120), (5120, 6144), (34816, 5120), (5120, 17408), (14336
 
 @pytest.mark.cutlass(reason="needs the CUTLASS library")
 def test_fp8_gemm_tail_split_gives_the_one_launch_bits(pdl, monkeypatch) -> None:
-    """The tail split (`fp8.split_edge`: two launches past a wave edge) gives the one-launch GEMM's bytes at every M it
-    applies to on this GPU up to 2,048 rows (first launches of up to 3 rounds), on Gemma 4 31B's and Qwen3.8 27B's
-    projection shapes; replayed from a CUDA graph with new inputs (the scales' copies in its pool); and for a step's
-    FP8 rows beside its PRECISE ones, whose count is the M the split sees. Each of those GEMMs ran as two launches."""
+    """The tail split (`fp8.split_edge`: two launches past a wave edge) gives the one-launch GEMM's bytes on Gemma 4
+    31B's and Qwen3.8 27B's projection shapes: eagerly at every M it applies to on this GPU up to 2,048 rows (first
+    launches of up to 3 rounds), and at one M a shape replayed from a CUDA graph with new inputs (the scales' copies in
+    its pool) and for a step's FP8 rows beside its PRECISE ones, whose count is the M the split sees. Each of those
+    GEMMs ran as two launches."""
     from llm_mini_infer.models.fp8 import Fp8Linear
 
     sms = torch.cuda.get_device_properties(DEV).multi_processor_count

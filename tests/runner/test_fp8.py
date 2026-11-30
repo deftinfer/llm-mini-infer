@@ -420,32 +420,49 @@ def test_dispatch_table_keeps_qwens_choices_and_takes_gemmas() -> None:
 
 def test_the_tail_split_takes_the_last_row_of_tiles_past_a_round() -> None:
     """The tail split (`fp8.split_edge`) on 188 SMs (an RTX PRO 6000), over every output width of Gemma 4 31B and
-    Qwen3.8 27B: by default only N = 5,120 and 5,376 split, at M = 513 to 640, after 512 rows (4 rows of 128-row tiles
-    fill one round, 40 or 42 tiles a row; the fifth spills 12 or 22 tiles into a second), so never at a decode step's M
-    at the default 64 sequences (64 × (1 + k): 384 on Gemma 4, 256 on Qwen3.8; at 96 or more a decode graph of 513
-    to 640 rows splits as a prefill step of that M does). With first launches of up to 3 rounds, at the token
-    buckets (every 128 from 256) the same two widths split one bucket past each round: 1,152 and 1,792 (5,376), 1,280
-    and 1,920 (5,120). Off with `tail_split(0)` and with every backend but auto's."""
-    widths = (5120, 5376, 14336, 16384, 18432, 34816, 43008)
+    Qwen3.8 27B, M up to 4,096. With first launches of one round only N = 5,120 and 5,376 split, at M = 513 to 640,
+    after 512 rows (4 rows of 128-row tiles fit one round, 40 or 42 tiles a row; the fifth spills 12 or 22 tiles into
+    a second). By default (up to 3 rounds) the same two widths split one row of tiles past each round, at the token
+    buckets 640, 1,152 and 1,792 (5,376) and 640, 1,280 and 1,920 (5,120); the wide projections split where at most 32
+    rows spill (a round of swap-AB 128x32 tiles), between buckets, and at Gemma 4's decode graph of 48 sequences
+    (288 rows: the full layers' qkv); never at a step of one sequence. Off with `tail_split(0)` and with every backend
+    but auto's."""
+    from llm_mini_infer.runner.cuda.runner import default_decode_buckets
+
+    widths = {"gemma": (5376, 16384, 18432, 43008), "qwen": (5120, 14336, 16384, 34816)}
+    every = sorted({n for ns in widths.values() for n in ns})
+
+    def ranges(waves):
+        got: dict[tuple[int, int], list[int]] = {}
+        for n in every:
+            for m in range(1, 4097):
+                if e := fp8.split_edge(m, n, 188, waves):
+                    got.setdefault((n, e), []).append(m)
+        return {k: (v[0], v[-1]) for k, v in got.items()}
+
     fp8.use_backend("auto")
     try:
-        assert fp8.tail_split() == fp8.TAIL_SPLIT_WAVES == 1
-        got = {(n, m): e for n in widths for m in range(1, 4097) if (e := fp8.split_edge(m, n, 188))}
-        assert got == {(n, m): 512 for n in (5120, 5376) for m in range(513, 641)}
+        assert fp8.tail_split() == fp8.TAIL_SPLIT_WAVES == 3
+        assert ranges(1) == {(5120, 512): (513, 640), (5376, 512): (513, 640)}
+        assert ranges(None) == {(5376, 512): (513, 640), (5376, 1024): (1025, 1152), (5376, 1664): (1665, 1792),
+                                (5120, 512): (513, 640), (5120, 1152): (1153, 1280), (5120, 1792): (1793, 1920),
+                                (16384, 512): (513, 544), (18432, 256): (257, 288), (18432, 384): (385, 416),
+                                (14336, 384): (385, 416), (14336, 640): (641, 672)}
         buckets = range(256, 2049, 128)
-        got = {(n, m): fp8.split_edge(m, n, 188, 3) for n in widths for m in buckets if fp8.split_edge(m, n, 188, 3)}
-        assert got == {(5376, 640): 512, (5376, 1152): 1024, (5376, 1792): 1664,
-                       (5120, 640): 512, (5120, 1280): 1152, (5120, 1920): 1792}
-        assert fp8.split_edge(288, 18432, 188, 2) == 256  # past buckets: a tail of 32 rows on swap-AB 128x32
+        assert {(n, m) for n in every for m in buckets if fp8.split_edge(m, n, 188)} == {
+            (5376, 640), (5376, 1152), (5376, 1792), (5120, 640), (5120, 1280), (5120, 1920)}
+        decode = {model: [b * (1 + k) for b in default_decode_buckets(64)] for model, k in (("gemma", 5), ("qwen", 3))}
+        assert {(n, m) for model, ns in widths.items() for n in ns for m in decode[model]
+                if fp8.split_edge(m, n, 188)} == {(18432, 288)}
         fp8.tail_split(0)
-        assert not any(fp8.split_edge(m, n, 188) for n in widths for m in range(1, 4097))
+        assert not any(fp8.split_edge(m, n, 188) for n in every for m in range(1, 4097))
         assert fp8.split_edge(640, 5376, 188, 1) == 512  # an explicit count of rounds overrides the switch
         for backend in ("cutlass", "sglang", "torch"):
             fp8.tail_split(1)
             fp8.use_backend(backend)
             assert fp8.tail_split() == 0
         fp8.use_backend("auto")
-        assert fp8.tail_split() == 1 and fp8.describe()["tail_split_waves"] == 1
+        assert fp8.tail_split() == 3 and fp8.describe()["tail_split_waves"] == 3
         with pytest.raises(ValueError):
             fp8.tail_split(-1)
     finally:
