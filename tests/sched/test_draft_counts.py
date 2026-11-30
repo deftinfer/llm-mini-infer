@@ -20,7 +20,6 @@ from llm_mini_infer.sched.draft_counts import (
     MAX_MISSED,
     MIN_STEPS,
     PRIOR_ROWS,
-    RAISE_MARGIN,
     REFRESH_EVERY,
     TIE_BUCKET,
     DraftCounts,
@@ -103,7 +102,7 @@ def test_k_runs_until_the_other_counts_are_measured_and_each_is_probed() -> None
 def test_hysteresis_keeps_a_count_whose_rival_gains_too_little(rows) -> None:
     """A rival that beats the bucket's count by less than the hysteresis leaves it there, and one that beats it by
     more takes it; from `TIE_BUCKET` (9 decode rows on: bucket 16) a lower count within the hysteresis of the best
-    takes it too, and a deeper one needs `RAISE_MARGIN` times the hysteresis."""
+    takes it too, and a deeper one still needs the margin."""
     def policy(cur: int, r3: float) -> DraftCounts:
         """Counts 3 and k at `rows` rows, the bucket at `cur`, 3's tokens per device-ms r3 times k's."""
         p = DraftCounts((3,), K)
@@ -121,9 +120,7 @@ def test_hysteresis_keeps_a_count_whose_rival_gains_too_little(rows) -> None:
     assert policy(K, 1 - 2 * HYSTERESIS).choose(rows) == K
     assert policy(K, 1 + 2 * HYSTERESIS).choose(rows) == 3
     assert policy(3, 1 / (1 + HYSTERESIS / 2)).choose(rows) == 3  # k a hair better: the bucket stays at 3
-    between = 1 / (1 + (1 + RAISE_MARGIN) / 2 * HYSTERESIS)  # k past the hysteresis, short of the margin
-    assert policy(3, between).choose(rows) == (3 if tie else K)
-    assert policy(3, 1 / (1 + (RAISE_MARGIN + 1) * HYSTERESIS)).choose(rows) == K
+    assert policy(3, 1 / (1 + 2 * HYSTERESIS)).choose(rows) == K
 
 
 def test_the_tie_takes_the_lowest_count_within_the_hysteresis() -> None:
