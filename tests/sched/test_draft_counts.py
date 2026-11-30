@@ -21,6 +21,7 @@ from llm_mini_infer.sched.draft_counts import (
     MIN_STEPS,
     PRIOR_ROWS,
     REFRESH_EVERY,
+    TIE_BUCKET,
     DraftCounts,
     row_bucket,
 )
@@ -41,8 +42,8 @@ def cost_ms(rows: int, v: int, d: int) -> float:
 
 def flat_ms(rows: int, v: int, d: int) -> float:
     """A step's device time that stays near its floor: the deepest count gives the most tokens per device-ms at every
-    row count on decode-only steps (what the cap overrides past its rows)."""
-    return 22.0 + 0.02 * rows * (1 + v) + 0.03 * rows * d
+    row count on decode-only steps, by more than the hysteresis (what the cap overrides past its rows)."""
+    return 22.0 + 0.01 * rows * (1 + v) + 0.01 * rows * d
 
 
 def drive(p: DraftCounts, rows: int | Callable[[int], int], surv: np.ndarray | Callable[[int], np.ndarray],
@@ -87,26 +88,61 @@ def test_low_acceptance_at_high_load_picks_a_low_count_and_high_acceptance_at_lo
 
 
 def test_k_runs_until_the_other_counts_are_measured_and_each_is_probed() -> None:
+    """At 16 rows k gives the most tokens per device-ms by far (at 32 count 3 came within the hysteresis of k, which
+    from `TIE_BUCKET` hands the bucket to 3 once it is measured): k runs, and the other counts only as probes."""
     p = DraftCounts((1, 2, 3), K)
-    chosen = drive(p, 32, np.full(K, 0.5), EXPLORE_EVERY * MIN_STEPS * 3)[0]
+    chosen = drive(p, 16, np.full(K, 0.5), EXPLORE_EVERY * MIN_STEPS * 3)[0]
     assert chosen[0] == K and set(chosen) == {1, 2, 3, K}
-    assert all(p.measured(row_bucket(32), c) for c in (1, 2, 3, K))
+    assert all(p.measured(row_bucket(16), c) for c in (1, 2, 3, K))
     probes = [i for i, c in enumerate(chosen) if c != K]
     assert all(i % EXPLORE_EVERY == EXPLORE_EVERY - 1 for i in probes)  # one step in every EXPLORE_EVERY
 
 
-def test_hysteresis_keeps_a_count_whose_rival_gains_too_little() -> None:
-    p = DraftCounts((3,), K)
-    b = row_bucket(16)
-    p.surv[:] = 0.5
-    p.cost[(b, K, K)] = [10.0, MIN_STEPS]
-    # count 3's rate is a hair above 5's: within the hysteresis, k stays
-    r5 = 16 * (1 + 0.5 * K) / 10.0
-    p.cost[(b, 3, 3)] = [16 * (1 + 0.5 * 3) / (r5 * (1 + HYSTERESIS / 2)), MIN_STEPS]
-    p.steps[b] = 1  # past the first probe phase
-    assert p.choose(16) == K
-    p.cost[(b, 3, 3)] = [16 * (1 + 0.5 * 3) / (r5 * (1 + 2 * HYSTERESIS)), MIN_STEPS]
-    assert p.choose(16) == 3
+@pytest.mark.parametrize("rows", [8, 9, 16])
+def test_hysteresis_keeps_a_count_whose_rival_gains_too_little(rows) -> None:
+    """A rival that beats the bucket's count by less than the hysteresis leaves it there, and one that beats it by
+    more takes it; from `TIE_BUCKET` (9 decode rows on: bucket 16) a lower count within the hysteresis of the best
+    takes it too, and a deeper one still needs the margin."""
+    def policy(cur: int, r3: float) -> DraftCounts:
+        """Counts 3 and k at `rows` rows, the bucket at `cur`, 3's tokens per device-ms r3 times k's."""
+        p = DraftCounts((3,), K)
+        b = row_bucket(rows)
+        p.surv[:] = 0.5
+        p.cost[(b, K, K)] = [10.0, MIN_STEPS]
+        r5 = rows * (1 + 0.5 * K) / 10.0
+        p.cost[(b, 3, 3)] = [rows * (1 + 0.5 * 3) / (r5 * r3), MIN_STEPS]
+        p.steps[b], p.current[b] = 1, cur  # past the first probe phase
+        return p
+
+    tie = row_bucket(rows) >= TIE_BUCKET
+    assert policy(K, 1 + HYSTERESIS / 2).choose(rows) == (3 if tie else K)  # the lower count, a hair better
+    assert policy(K, 1 - HYSTERESIS / 2).choose(rows) == (3 if tie else K)  # ... or a hair worse
+    assert policy(K, 1 - 2 * HYSTERESIS).choose(rows) == K
+    assert policy(K, 1 + 2 * HYSTERESIS).choose(rows) == 3
+    assert policy(3, 1 / (1 + HYSTERESIS / 2)).choose(rows) == 3  # k a hair better: the bucket stays at 3
+    assert policy(3, 1 / (1 + 2 * HYSTERESIS)).choose(rows) == K
+
+
+def test_the_tie_takes_the_lowest_count_within_the_hysteresis() -> None:
+    """From `TIE_BUCKET`: of three counts within the hysteresis of the best, the lowest, from the deepest of them and
+    from a count outside the band; a bucket whose own count is unmeasured takes the lowest within it too; and a cap
+    keeps the band to its counts (k = 7 over 1, 2, 3 and 5, capped at 5 past 24 rows)."""
+    def policy(cur: int, rate: dict[int, float], counts=(1, 2, 3), k: int = K, cap=None) -> DraftCounts:
+        p = DraftCounts(counts, k, cap)
+        b = row_bucket(64)
+        p.surv[:] = 0.5
+        for c, r in rate.items():  # a count's time from the tokens per device-ms wanted
+            p.cost[(b, c, c)] = [64 * (1 + 0.5 * c) / r, MIN_STEPS]
+        p.steps[b], p.current[b] = 1, cur
+        return p
+
+    band = {1: 1.0, 2: 1.01, 3: 1.02, K: 1.025}  # all within the hysteresis of k's
+    assert policy(K, band).choose(64) == 1 and policy(3, band).choose(64) == 1
+    assert policy(K, {2: 1.0, 3: 1.02, K: 1.0 + 2 * HYSTERESIS}).choose(64) == K  # 2 and 3 outside: k
+    assert policy(3, {1: 0.9, 2: 1.0, K: 1.01}).choose(64) == 2  # 3 unmeasured: the lowest within the band
+    seven = {1: 0.5, 2: 0.8, 3: 1.0, 5: 1.02, 7: 1.2}  # 7 best by far, but past the cap's rows not a candidate
+    assert policy(5, seven, K7_COUNTS, K7, CAP).choose(64) == 3
+    assert policy(5, seven, K7_COUNTS, K7).choose(64) == K7
 
 
 def test_the_refresh_runs_k_and_a_neighbour_on_its_schedule() -> None:
@@ -188,13 +224,14 @@ def test_the_counts_compare_the_rows_each_fits_in_a_tight_budget() -> None:
 
 
 def test_survival_gains_evidence_only_where_a_step_verified() -> None:
-    """A step of v drafts adds its rows to the first v positions alone; a position past them keeps no evidence and is
-    capped by the last one verified (a survival never rises with depth)."""
+    """A step of v drafts adds its rows to the first v positions alone; a position past them keeps no evidence and
+    takes its prior: the last verified position's survival continued at its ratio to the one before."""
     p = DraftCounts((1, 2), K)
     p.observe_accept(2, np.array([0, 0, 1, 2]))
     assert (p.held_rows[:2] == 4).all() and (p.held_rows[2:] == 0).all()
     assert p.surv[0] == (2 + PRIOR_ROWS) / (4 + PRIOR_ROWS) and p.surv[1] == (1 + PRIOR_ROWS) / (4 + PRIOR_ROWS)
-    assert (p.surv[2:] == p.surv[1]).all()  # positions 3 to 5: their prior, capped
+    ratio = p.surv[1] / p.surv[0]
+    assert np.allclose(p.surv[2:], p.surv[1] * ratio ** np.arange(1, K - 1))  # positions 3 to 5: their prior
     before = p.surv.copy()
     p.observe_accept(0, np.array([]))  # nothing verified: nothing moves
     assert (p.surv == before).all()
@@ -204,15 +241,44 @@ def test_survival_gains_evidence_only_where_a_step_verified() -> None:
 
 def test_a_positions_evidence_ages_while_the_count_runs_below_it() -> None:
     """Evidence decays at every verify step: a position measured low at k and then no longer verified drifts back
-    towards the optimistic prior, while the positions still verified keep their measured share."""
+    towards what the verified positions imply (here s_1 = 1/2, so s_j = 2^-j), while the positions still verified keep
+    their measured share; when they rise, it rises with them (a run of rejections cannot leave it low for good)."""
     p = DraftCounts((1, 2, 3), K)
-    for _ in range(100):  # k: 64 rows, half accept one draft, none two
-        p.observe_accept(K, np.r_[np.zeros(32, np.int64), np.ones(32, np.int64)])
+    half = np.r_[np.zeros(32, np.int64), np.ones(32, np.int64)]  # 64 rows: half accept one draft, none two
+    for _ in range(100):
+        p.observe_accept(K, half)
     low = p.surv.copy()
     assert abs(low[0] - 0.5) < 0.02 and (low[1:] < 0.02).all()
     for _ in range(400):  # count 1 from here on: positions 2 to 5 are not verified
-        p.observe_accept(1, np.r_[np.zeros(32, np.int64), np.ones(32, np.int64)])
-    assert abs(p.surv[0] - 0.5) < 0.02 and (p.surv[1:] > 0.4).all()  # back to the prior, capped by s_1
+        p.observe_accept(1, half)
+    implied = p.surv[0] ** np.arange(2, K + 1)
+    assert abs(p.surv[0] - 0.5) < 0.02 and (p.surv[1:] > 0.5 * implied).all() and (p.surv[1:] <= implied).all()
+    for _ in range(400):  # count 1, every draft accepted
+        p.observe_accept(1, np.ones(64, np.int64))
+    assert p.surv[0] > 0.98 and (p.surv[1:] > 0.6).all()
+
+
+def test_a_count_the_bucket_stopped_running_is_not_rated_above_what_it_ran() -> None:
+    """Positions 4 and 5, measured at k at 0.5 and 0.4 of the rows (3 at 0.6), then not verified while the bucket runs
+    3 for 1,000 steps: their estimate stays near what positions 1 to 3 imply, so k's tokens a row stay within a few
+    percent of what k delivered. With a prior of every draft accepted it drifted to s_3 (0.6) at both, k came to look
+    7% better than it ran, and a bucket left 3 for it every few hundred steps (#192's flip at 64 rows)."""
+    p = DraftCounts((1, 2, 3), K)
+    surv = np.array([0.9, 0.75, 0.6, 0.5, 0.4])
+
+    def rows(v: int) -> np.ndarray:
+        acc = np.zeros(100, np.int64)
+        for j in range(1, v + 1):
+            acc[: round(surv[j - 1] * 100)] = j
+        return acc
+
+    for _ in range(200):
+        p.observe_accept(K, rows(K))
+    ran = 1 + float(p.surv.sum())
+    assert abs(ran - (1 + surv.sum())) < 0.01
+    for _ in range(1000):
+        p.observe_accept(3, rows(3))
+    assert abs(1 + float(p.surv.sum()) - ran) < 0.03 * ran, p.surv
 
 
 def test_a_run_of_rejections_at_one_row_does_not_leave_the_count_low() -> None:
@@ -241,6 +307,42 @@ def test_a_run_of_rejections_at_one_row_does_not_leave_the_count_low() -> None:
 
     rate, chosen = run()
     assert rate > 0.98 * run(K)[0] and chosen[2000:].count(K) > 0.9 * 4000, (rate, run(K)[0])
+
+
+def test_a_bucket_settles_on_the_count_that_serves_best_when_acceptance_falls_with_the_count() -> None:
+    """64 decode rows whose share accepting each draft falls as the step's count rises (a lower count makes more of
+    its steps where drafts are easy; the shares a fixed server measured at counts 3 and 5 on a scene load), at the
+    decode-only times measured there. Count 3 gives the most tokens per device-ms: at its own acceptance it beats 5 by
+    4%, at 5's by less than the hysteresis. The bucket settles on 3, within 1% of a fixed 3. Before, it stayed at 5,
+    where it started (1% above a fixed 5; with acceptance that varies, it left 5 for 3 and came back every few
+    hundred steps)."""
+    by_count = {1: [0.93], 2: [0.915, 0.785], 3: [0.902, 0.767, 0.704], 5: [0.869, 0.729, 0.657, 0.572, 0.509]}
+    decode = {1: 48.6, 2: 56.7, 3: 61.75, 5: 82.7}
+
+    def run(fixed: int = 0) -> tuple[float, list[int]]:
+        p = DraftCounts((1, 2, 3), K)
+        held, toks, ms, ran = K, 0.0, 0.0, []
+        for i in range(3000):
+            c = fixed or p.choose(64)
+            v, d = (c, c) if c <= held else (held, K)
+            if c > held and not fixed:
+                p.raised()
+            acc = np.zeros(64, np.int64)
+            for j in range(1, v + 1):
+                acc[: round(by_count[v][j - 1] * 64)] = j
+            t = decode[v] + 2.5 * (d - v)
+            p.observe_accept(v, acc)
+            p.observe_cost(64, v, d, int(t * 1e6))
+            held = d
+            ran.append(v)
+            if i >= 1000:
+                toks, ms = toks + 64 + float(acc.sum()), ms + t
+        return toks / ms, ran
+
+    rate, ran = run()
+    three, five = run(3)[0], run(5)[0]
+    assert three > 1.03 * five and rate > 0.99 * three, (rate, three, five)
+    assert ran[1000:].count(3) > 0.98 * 2000, {c: ran[1000:].count(c) for c in set(ran[1000:])}
 
 
 def test_the_choice_is_a_function_of_its_inputs() -> None:

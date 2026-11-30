@@ -8,10 +8,14 @@ step's memory floor C grows with the step's tokens, so the count that delivers t
 the rows grow and as acceptance falls. When the step's token budget cannot hold every row at a count, that count runs
 the rows it holds (R_c), and its rate is theirs. `DraftCounts` keeps:
 - the survival: per position, the verify rows that held it and those that accepted it, both decayed at every verify
-  step, over an optimistic prior (`PRIOR_ROWS` rows accepting every draft) and never rising with depth. A step at c
-  says nothing of the drafts past c, so their evidence ages while the count runs lower and their estimate drifts back
-  to the prior, until a step verifies them again: a run of rejections cannot leave a position's estimate low for good
-  (at one decode row a step's share is 0 or 1, and acceptance comes in runs);
+  step, over a prior of `PRIOR_ROWS` rows, and never rising with depth. A step at c says nothing of the drafts past c,
+  so their evidence ages while the count runs lower and their estimate drifts back to what the positions it verifies
+  imply: s_c continued at its ratio to s_(c-1) (s_1 itself at c = 1; a flat continuation where that ratio is 1),
+  until a step verifies them again. A run of rejections cannot leave a position's estimate low for good (at one decode
+  row a step's share is 0 or 1, and acceptance comes in runs): it rises with the positions before it. And a count the
+  bucket stopped running stays near what it ran as far as the survival falls about geometrically past c, where a
+  prior of every draft accepted rated it above what it ran within a few hundred steps: the bucket then left its count
+  for the deeper one, measured it, and came back;
 - the time: per decode row bucket (`row_bucket`), and per (v, d) a step ran at, an EMA of the device time of the steps
   whose rows were all decode rows (`observe_cost`). A step with prefill rows is not timed: it runs the graphs of the
   token bucket of its total query tokens, so its time is not the decode rows' at their count;
@@ -21,19 +25,24 @@ plans that time a count (`choose`). A count without two measured steps in its ro
 `EXPLORE_EVERY` of the bucket's steps (the nearest, never the bucket's own count, which its other steps time), and the
 probe waits for the bucket's next plan expected to be decode-only; a bucket with no decode-only step keeps its count.
 Every `REFRESH_EVERY` steps the bucket runs k once, whatever the plan (the positions its count does not verify), and one
-neighbour of its count (their times), which waits like a probe. Otherwise it switches to the count with the most tokens
-per device-ms only when that beats its own by `HYSTERESIS`. A count above what the rows hold makes a raise (the
-scheduler verifies what they hold and drafts k, `raised`), so the bucket's next plan expected to be decode-only runs
-that count again, now held, and measures it (a row that sat out the raise still holds less, and makes the follow a raise
-too: then the next such plan, `MAX_FOLLOWS`). While a follow waits, the bucket's plans draft k (`holds`), so that a plan
-with prefill rows that drafts its count (`Capabilities.mixed_draft_counts`) does not leave its rows short of the
-follow's count; a follow waits for at most `FOLLOW_WAIT` of the bucket's plans. k's refresh, for the positions past the
-count (any verify step measures them), is followed on the bucket's next plan, whatever it holds. So a probe above the
-count runs two steps, the raise and the count; a probe below it runs two too, the count and the raise back (its rows
-then hold the probe's count). A plan the scheduler expects to carry prefill rows may carry none
-(`Scheduler._expect_decode_only`): once `MAX_MISSED` of the bucket's decode-only steps came on plans expected otherwise
-while a probe or a follow waited, it runs on the bucket's next plan. Times are measured, so the schedule is not
-reproducible from run to run; no output token depends on it (architecture.md, "Speculative decoding").
+neighbour of its count (their times), which waits like a probe. Otherwise, in the buckets below `TIE_BUCKET`, it leaves
+its count only for one whose tokens per device-ms beat its own by `HYSTERESIS`; from that bucket on it runs the lowest
+count whose rate, raised by the hysteresis, reaches the best's, so it leaves its count for a deeper one only when the
+best beats it by more than the hysteresis, and for a lower one within it. The tie goes to the lower count because the
+survival measured at one count underrates a lower one: a step's share accepting each draft falls as its count rises (a
+lower count makes more of its steps where drafts are easy), by a few percent between neighbouring counts; and a lower
+count adds fewer tokens to a plan with prefill rows, whose token bucket it can only keep or lower. A count above what
+the rows hold makes a raise (the scheduler verifies what they hold and drafts k, `raised`), so the bucket's next plan
+expected to be decode-only runs that count again, now held, and measures it (a row that sat out the raise still holds
+less, and makes the follow a raise too: then the next such plan, `MAX_FOLLOWS`). While a follow waits, the bucket's
+plans draft k (`holds`), so that a plan with prefill rows that drafts its count (`Capabilities.mixed_draft_counts`) does
+not leave its rows short of the follow's count; a follow waits for at most `FOLLOW_WAIT` of the bucket's plans. k's
+refresh, for the positions past the count (any verify step measures them), is followed on the bucket's next plan,
+whatever it holds. So a probe above the count runs two steps, the raise and the count; a probe below it runs two too,
+the count and the raise back (its rows then hold the probe's count). A plan the scheduler expects to carry prefill rows
+may carry none (`Scheduler._expect_decode_only`): once `MAX_MISSED` of the bucket's decode-only steps came on plans
+expected otherwise while a probe or a follow waited, it runs on the bucket's next plan. Times are measured, so the
+schedule is not reproducible from run to run; no output token depends on it (architecture.md, "Speculative decoding").
 
 A cap (`cap`: rows and a count; `dev.speculative.adaptive_cap`) keeps the buckets above its rows to the counts up to
 its count: such a bucket runs the deepest of them at first and at its refreshes, and probes and switches among them
@@ -50,9 +59,13 @@ from __future__ import annotations
 import numpy as np
 
 SURVIVAL_ALPHA = 0.02  # the survival counts' decay at each verify step
-PRIOR_ROWS = 2.0  # the survival's prior: as many rows accepting every draft (optimistic, as k runs first)
+PRIOR_ROWS = 2.0  # the survival's prior, in rows (what the verified positions imply; `observe_accept`)
 COST_ALPHA = 0.1  # the time EMA's weight of one step
-HYSTERESIS = 0.03  # a switch must gain this share of tokens per device-ms
+HYSTERESIS = 0.03  # a switch must gain this share of tokens per device-ms (from TIE_BUCKET: a lower count need not)
+# The row bucket (`row_bucket`: 16 holds 9 to 16 decode rows) from which a lower count within the hysteresis of the best
+# is taken: below it a step's acceptance is a few rows' (at one row it comes in runs), noisier than the few percent the
+# tie corrects
+TIE_BUCKET = 16
 # A bucket's unmeasured count is due a probe in every this many of the bucket's steps; the probe waits for a plan
 # expected to be decode-only and verifies the count on two steps, one of them timed (below the bucket's count: the
 # probe, then the raise back; above it: the raise, then the probe), so a count needs two probes (MIN_STEPS)
@@ -160,9 +173,13 @@ class DraftCounts:
         if c is None:
             rates = {x: self.rate(at[x], x) for x in counts if at[x] and self.measured(row_bucket(at[x]), x)}
             if rates:
-                best = max(rates, key=lambda x: (rates[x], x))
-                if cur not in rates or rates[best] > rates[cur] * (1.0 + HYSTERESIS):
-                    cur = best
+                top = max(rates[x] for x in rates) / (1.0 + HYSTERESIS)
+                if b < TIE_BUCKET:  # the best, when it beats the bucket's count by the hysteresis
+                    if cur not in rates or rates[cur] < top:
+                        cur = max(rates, key=lambda x: (rates[x], x))
+                else:  # the lowest count within the hysteresis of the best; a deeper one only when cur falls outside
+                    stays = cur in rates and rates[cur] >= top
+                    cur = min(x for x in rates if rates[x] >= top and (x <= cur or not stays))
             self.current[b] = c = cur
         if waited or not (b in self.due or b in self.follow or b in self.neighbours):
             self.missed.pop(b, None)  # nothing waits for a plan that times it
@@ -230,7 +247,8 @@ class DraftCounts:
     def observe_accept(self, v: int, accepted: np.ndarray, step: int | None = None) -> None:
         """A verify step of v drafts a row: each row's accepted drafts (`accepted`, ints). Every position's counts
         decay, once a step (`step`: the step's id, for the calls that deliver a step's rows in parts; None: every
-        call); the first v gain this step's rows (module docstring)."""
+        call); the first v gain this step's rows, and the positions past v have for prior what the first v imply
+        (module docstring)."""
         if v <= 0 or not len(accepted):
             return
         a = np.asarray(accepted, np.int64)
@@ -240,7 +258,11 @@ class DraftCounts:
             self.accepted_rows *= 1.0 - SURVIVAL_ALPHA
         self.held_rows[:v] += len(a)
         self.accepted_rows[:v] += (a[:, None] >= np.arange(1, v + 1)[None, :]).sum(axis=0)
-        self.surv = np.minimum.accumulate((self.accepted_rows + PRIOR_ROWS) / (self.held_rows + PRIOR_ROWS))
+        s = np.minimum.accumulate((self.accepted_rows[:v] + PRIOR_ROWS) / (self.held_rows[:v] + PRIOR_ROWS))
+        ratio = s[-1] / s[-2] if v >= 2 else s[0]
+        prior = s[-1] * ratio ** np.arange(1, self.k - v + 1)
+        deep = (self.accepted_rows[v:] + PRIOR_ROWS * prior) / (self.held_rows[v:] + PRIOR_ROWS)
+        self.surv = np.minimum.accumulate(np.concatenate([s, deep]))
 
     def observe_cost(self, rows: int, v: int, d: int, busy_ns: int, expected: bool = True,
                      bucket: int | None = None) -> None:
