@@ -26,23 +26,25 @@ plans that time a count (`choose`). A count without two measured steps in its ro
 probe waits for the bucket's next plan expected to be decode-only; a bucket with no decode-only step keeps its count.
 Every `REFRESH_EVERY` steps the bucket runs k once, whatever the plan (the positions its count does not verify), and one
 neighbour of its count (their times), which waits like a probe. Otherwise, in the buckets below `TIE_BUCKET`, it leaves
-its count only for one whose tokens per device-ms beat its own by `HYSTERESIS`; from that bucket on it runs the lowest
-count whose rate, raised by the hysteresis, reaches the best's, so it leaves its count for a deeper one only when the
-best beats it by more than the hysteresis, and for a lower one within it. The tie goes to the lower count because the
-survival measured at one count underrates a lower one: a step's share accepting each draft falls as its count rises (a
-lower count makes more of its steps where drafts are easy), by a few percent between neighbouring counts; and a lower
-count adds fewer tokens to a plan with prefill rows, whose token bucket it can only keep or lower. A count above what
-the rows hold makes a raise (the scheduler verifies what they hold and drafts k, `raised`), so the bucket's next plan
-expected to be decode-only runs that count again, now held, and measures it (a row that sat out the raise still holds
-less, and makes the follow a raise too: then the next such plan, `MAX_FOLLOWS`). While a follow waits, the bucket's
-plans draft k (`holds`), so that a plan with prefill rows that drafts its count (`Capabilities.mixed_draft_counts`) does
-not leave its rows short of the follow's count; a follow waits for at most `FOLLOW_WAIT` of the bucket's plans. k's
-refresh, for the positions past the count (any verify step measures them), is followed on the bucket's next plan,
-whatever it holds. So a probe above the count runs two steps, the raise and the count; a probe below it runs two too,
-the count and the raise back (its rows then hold the probe's count). A plan the scheduler expects to carry prefill rows
-may carry none (`Scheduler._expect_decode_only`): once `MAX_MISSED` of the bucket's decode-only steps came on plans
-expected otherwise while a probe or a follow waited, it runs on the bucket's next plan. Times are measured, so the
-schedule is not reproducible from run to run; no output token depends on it (architecture.md, "Speculative decoding").
+its count only for one whose tokens per device-ms beat its own by `HYSTERESIS`. From that bucket on it runs the lowest
+count whose rate, raised by the hysteresis, reaches the best's: it leaves its count for a lower one within the
+hysteresis of the best, and for a deeper one only when the best beats its own by `RAISE_MARGIN` times the hysteresis.
+Both lean towards the lower count because a step's share accepting each draft falls as its count rises (a lower count
+makes more of its steps where drafts are easy), by a few percent between neighbouring counts: the survival measured at
+one count underrates a lower one, and the positions past the count, last measured on a refresh step at it, overrate a
+deeper one. A lower count also adds fewer tokens to a plan with prefill rows, whose token bucket it can only keep or
+lower. A count above what the rows hold makes a raise (the scheduler verifies what they hold and drafts k, `raised`), so
+the bucket's next plan expected to be decode-only runs that count again, now held, and measures it (a row that sat out
+the raise still holds less, and makes the follow a raise too: then the next such plan, `MAX_FOLLOWS`). While a follow
+waits, the bucket's plans draft k (`holds`), so that a plan with prefill rows that drafts its count
+(`Capabilities.mixed_draft_counts`) does not leave its rows short of the follow's count; a follow waits for at most
+`FOLLOW_WAIT` of the bucket's plans. k's refresh, for the positions past the count (any verify step measures them), is
+followed on the bucket's next plan, whatever it holds. So a probe above the count runs two steps, the raise and the
+count; a probe below it runs two too, the count and the raise back (its rows then hold the probe's count). A plan the
+scheduler expects to carry prefill rows may carry none (`Scheduler._expect_decode_only`): once `MAX_MISSED` of the
+bucket's decode-only steps came on plans expected otherwise while a probe or a follow waited, it runs on the bucket's
+next plan. Times are measured, so the schedule is not reproducible from run to run; no output token depends on it
+(architecture.md, "Speculative decoding").
 
 A cap (`cap`: rows and a count; `dev.speculative.adaptive_cap`) keeps the buckets above its rows to the counts up to
 its count: such a bucket runs the deepest of them at first and at its refreshes, and probes and switches among them
@@ -61,11 +63,15 @@ import numpy as np
 SURVIVAL_ALPHA = 0.02  # the survival counts' decay at each verify step
 PRIOR_ROWS = 2.0  # the survival's prior, in rows (what the verified positions imply; `observe_accept`)
 COST_ALPHA = 0.1  # the time EMA's weight of one step
-HYSTERESIS = 0.03  # a switch must gain this share of tokens per device-ms (from TIE_BUCKET: a lower count need not)
+HYSTERESIS = 0.03  # a switch must gain this share of tokens per device-ms (from TIE_BUCKET: module docstring)
 # The row bucket (`row_bucket`: 16 holds 9 to 16 decode rows) from which a lower count within the hysteresis of the best
 # is taken: below it a step's acceptance is a few rows' (at one row it comes in runs), noisier than the few percent the
 # tie corrects
 TIE_BUCKET = 16
+# From TIE_BUCKET a deeper count takes the bucket only when it beats the bucket's count by this many hysteresis: the
+# positions past the count, last measured on a refresh step at the bucket's count, overrate a deeper count as the
+# survival measured at a deeper count underrates a lower one (module docstring)
+RAISE_MARGIN = 2.0
 # A bucket's unmeasured count is due a probe in every this many of the bucket's steps; the probe waits for a plan
 # expected to be decode-only and verifies the count on two steps, one of them timed (below the bucket's count: the
 # probe, then the raise back; above it: the raise, then the probe), so a count needs two probes (MIN_STEPS)
@@ -177,9 +183,11 @@ class DraftCounts:
                 if b < TIE_BUCKET:  # the best, when it beats the bucket's count by the hysteresis
                     if cur not in rates or rates[cur] < top:
                         cur = max(rates, key=lambda x: (rates[x], x))
-                else:  # the lowest count within the hysteresis of the best; a deeper one only when cur falls outside
-                    stays = cur in rates and rates[cur] >= top
-                    cur = min(x for x in rates if rates[x] >= top and (x <= cur or not stays))
+                else:  # the lowest count within the hysteresis of the best; a deeper one only past RAISE_MARGIN of it
+                    best = max(rates[x] for x in rates)
+                    stays = cur in rates and rates[cur] * (1.0 + RAISE_MARGIN * HYSTERESIS) >= best
+                    lower = [x for x in rates if rates[x] >= top and (x <= cur or not stays)]
+                    cur = min(lower) if lower else cur
             self.current[b] = c = cur
         if waited or not (b in self.due or b in self.follow or b in self.neighbours):
             self.missed.pop(b, None)  # nothing waits for a plan that times it
