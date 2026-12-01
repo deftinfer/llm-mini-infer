@@ -28,10 +28,10 @@ def tiny(tmp_path_factory):
     return make_tiny_gemma_mm(tmp_path_factory.mktemp("g4img"), window=W, depth=2)
 
 
-def test_one_image_prompt_matches_transformers_at_every_position(tiny, tmp_path) -> None:
+def test_one_image_prompt_matches_transformers_at_every_position(tiny) -> None:
     """One prompt (text, an image of 63 soft tokens, text) prefilled in one step: the logits of every prompt position
     equal HF's bidirectional forward; with the spans causal (HF without `mm_token_type_ids`) they would not."""
-    eng = Engine(tiny, tmp_path, budget=128, caching=False)
+    eng = Engine(tiny, budget=128, caching=False)
     ids, refs, pils = eng.prompt([text(9, 1), png(48, 36, 1), text(7, 2)])
     assert len(refs) == 1 and refs[0].tokens > W
     eng.add(0, ids, refs, 3)
@@ -44,11 +44,11 @@ def test_one_image_prompt_matches_transformers_at_every_position(tiny, tmp_path)
 
 
 @pytest.mark.parametrize("budget,row_tokens", [(72, 0), (96, 40)])
-def test_chunked_prefill_around_spans_matches_transformers(tiny, tmp_path, budget, row_tokens) -> None:
+def test_chunked_prefill_around_spans_matches_transformers(tiny, budget, row_tokens) -> None:
     """Two images in one prompt and budgets that would cut through them (72 tokens; 96 with a mixed-step bound of 40
     next to a request decoding): the chunks stop before each span and take it whole; every position's logits equal
     HF's, and the greedy continuation is HF's."""
-    eng = Engine(tiny, tmp_path, budget=budget, caching=False, row_tokens=row_tokens)
+    eng = Engine(tiny, budget=budget, caching=False, row_tokens=row_tokens)
     ids, refs, pils = eng.prompt([text(30, 3), png(36, 48, 2), text(5, 4), png(60, 30, 3), text(11, 5)])
     assert len(refs) == 2
     if row_tokens:  # a request decoding meanwhile: steps with decode rows bound the prefill
@@ -61,12 +61,12 @@ def test_chunked_prefill_around_spans_matches_transformers(tiny, tmp_path, budge
     assert eng.outs[0] == greedy_mm(hf_mm_model(tiny), ids, pils, 6)
 
 
-def test_prefix_hits_before_at_and_past_spans_match_transformers(tiny, tmp_path) -> None:
+def test_prefix_hits_before_at_and_past_spans_match_transformers(tiny) -> None:
     """Requests one after another over one instruction: the same image with another item, another image, that image
     again with a hint at its start, an earlier prompt again, and the image followed by a single token. Hits land where
     the cache's rules put them (before an image whose keys differ, past an image shared whole; never inside a span),
     and every greedy output is HF's."""
-    eng = Engine(tiny, tmp_path, budget=128, caching=True)
+    eng = Engine(tiny, budget=128, caching=True)
     inst = text(40, 7)
     a_img, b_img = png(48, 36, 10), png(30, 45, 11)
     reqs = [([inst, a_img, text(6, 8)], []), ([inst, a_img, text(9, 9)], []), ([inst, b_img, text(6, 8)], []),
@@ -89,13 +89,13 @@ def test_prefix_hits_before_at_and_past_spans_match_transformers(tiny, tmp_path)
     assert eng.cached[5] <= spans[5][1]
 
 
-def test_a_small_arena_evicts_and_recomputes_exactly(tiny, tmp_path) -> None:
+def test_a_small_arena_evicts_and_recomputes_exactly(tiny) -> None:
     """An arena that holds about two requests: windows and cached pages are evicted, requests wait for pages; outputs
     stay HF's."""
     from llm_mini_infer.cache.pools import pages_for_one_request, window_pages_for_one_request
 
     one = window_pages_for_one_request(W, 128, 4, 2) + pages_for_one_request(512, 16, 2, True)
-    eng = Engine(tiny, tmp_path, budget=128, caching=True, num_pages=2 * one + 1, max_num_seqs=3)
+    eng = Engine(tiny, budget=128, caching=True, num_pages=2 * one + 1, max_num_seqs=3)
     hf = hf_mm_model(tiny)
     prompts = []
     for rid in range(5):
@@ -107,14 +107,14 @@ def test_a_small_arena_evicts_and_recomputes_exactly(tiny, tmp_path) -> None:
         assert eng.outs[rid] == greedy_mm(hf, ids, pils, 5), rid
 
 
-def test_a_hit_inside_a_span_backs_off_and_stays_exact(tiny, tmp_path, monkeypatch) -> None:
+def test_a_hit_inside_a_span_backs_off_and_stays_exact(tiny, monkeypatch) -> None:
     """A checkpoint inside an image span (planted: checkpoints are kept out of spans, so the placement rule is switched
     off here, as for a cache that held one): the next identical prompt's match backs off below the span and
     recomputes it whole; its output is HF's. With the back-off off too, the scheduler's own check refuses the split."""
     from llm_mini_infer.sched import scheduler as sm
 
     monkeypatch.setattr(sm.Scheduler, "_ckpt_pos", lambda self, req, c, start, end, d: c)
-    eng = Engine(tiny, tmp_path, budget=128, caching=True)
+    eng = Engine(tiny, budget=128, caching=True)
     # an image near the end: the end-of-prefill checkpoint on the grid (4) falls inside the span
     ids, refs, pils = eng.prompt([text(10, 1), png(48, 36, 3), [7]])
     s, e = refs[0].offset, refs[0].offset + refs[0].tokens
@@ -145,7 +145,7 @@ def test_images_with_mtp_match_transformers(tiny, tmp_path) -> None:
     hf = hf_mm_model(tiny)
     outs, refs, full = [], {}, {}
     for k, oracle in ((0, False), (3, False), (3, True)):
-        eng = Engine(tiny, tmp_path, budget=96, mtp_k=k, assistant=asst if k else None)
+        eng = Engine(tiny, budget=96, mtp_k=k, assistant=asst if k else None)
         p0 = eng.prompt([text(30, 3), png(48, 36, 4), text(5, 5)])
         p1 = eng.prompt([text(30, 3), png(40, 40, 6), text(4, 7), png(32, 48, 8), text(3, 9)])
 

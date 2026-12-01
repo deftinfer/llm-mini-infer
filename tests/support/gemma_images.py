@@ -90,7 +90,7 @@ class Engine:
     through the family's pool path into a pixel arena; the logits hook keyed by (rid, position) (`hook`: a runner with a
     logits hook runs every step eagerly, so graph tests go without)."""
 
-    def __init__(self, path, tmp, *, budget: int = 128, caching: bool = True, row_tokens: int = 0,
+    def __init__(self, path, *, budget: int = 128, caching: bool = True, row_tokens: int = 0,
                  num_pages: int = 256, max_num_seqs: int = 2, enc_rows: int = 256, enc_budget: int = 160,
                  device: str = "cpu", graphs: bool = True, wps: int = 4, mtp_k: int = 0, hook: bool = True,
                  **runner_kw):

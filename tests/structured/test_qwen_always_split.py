@@ -164,15 +164,14 @@ def test_always_split_with_decode_checkpoints_and_accepted_drafts(model) -> None
 
 
 @pytest.mark.parametrize("k", [0, 2])
-def test_always_split_with_images(vl, tmp_path, k) -> None:
+def test_always_split_with_images(vl, k) -> None:
     """An image between text, prefilled in 8-token chunks that split its span, then greedy decoding (eager: the logits
     hook): split, every prompt position's logits and the tokens are the fused run's, bit for bit."""
     path, _ = vl
     ids, spans = prompt_of([text(9), Img(4, 6, 1), text(7, 1)])
     runs = {}
     for split in (False, True):
-        (tmp_path / str(split)).mkdir()
-        e = Engine(path, tmp_path / str(split), budget=8, k=k, always_split=split)
+        e = Engine(path, budget=8, k=k, always_split=split)
         e.splits = []
         launch = e.runner.launch_forward
 

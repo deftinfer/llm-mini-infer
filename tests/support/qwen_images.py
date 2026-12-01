@@ -62,7 +62,7 @@ class Engine:
     """A CPU runner with images (`runner_kw`: more of its options), the scheduler and the engine loop; the logits hook
     keyed by (rid, position)."""
 
-    def __init__(self, path, tmp, *, budget: int = 128, k: int = 0, caching: bool = False, enc_rows: int = 256,
+    def __init__(self, path, *, budget: int = 128, k: int = 0, caching: bool = False, enc_rows: int = 256,
                  enc_budget: int = 64, max_num_seqs: int = 2, device: str = "cpu", **runner_kw):
         self.handle = px_arena.create(1 << 22)
         self.arena = px_arena.map_writable(self.handle)

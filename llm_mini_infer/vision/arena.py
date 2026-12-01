@@ -101,11 +101,12 @@ def _anonymous() -> int:
 
 def check_memory(size: int) -> None:
     """Refuse an arena of `size` bytes that the host's or the container's memory does not hold with HEADROOM beside
-    it (`kernels.build.available_memory`: the least of MemAvailable and the cgroup's limit less its working set): a
-    ValueError that names the setting. Where neither is readable (macOS) nothing is checked."""
+    it (`kernels.build.available_memory`: the least of MemAvailable and the cgroup's limit less what it cannot
+    reclaim; its file pages, a loaded checkpoint's among them, count as available): a ValueError that names the
+    setting. Where neither is readable (macOS) nothing is checked."""
     from ..kernels.build import available_memory
 
-    avail, why = available_memory()
+    avail, why = available_memory(active_file=True)
     if avail is not None and size + HEADROOM > avail:
         raise ValueError(f"dev.images.arena_mb: the pixel arena takes {size >> 20} MiB of memory, and the rest of the "
                          f"server needs {HEADROOM >> 20} MiB or more beside it, but {avail >> 20} MiB are available "

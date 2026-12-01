@@ -68,15 +68,15 @@ def test_the_memory_profile_encodes_images_within_the_position_table(tiny, per_i
         res.stdout[-1000:] + res.stderr[-3000:]
 
 
-def test_bf16_image_prompt_is_within_the_reference_paths_noise(tiny, tmp_path) -> None:
+def test_bf16_image_prompt_is_within_the_reference_paths_noise(tiny) -> None:
     """Our kernels in BF16 (chunks cut around both spans: a budget of 96) against transformers in fp32: as close as
     the torch reference path in BF16 (the same runner, torch attention and ops), and much closer to the bidirectional
     reference than to the causal one at the image positions (the span pass took)."""
-    ours_eng = Engine(tiny, tmp_path, budget=96, caching=False, device="cuda", graphs=False, wps=16, num_pages=64)
+    ours_eng = Engine(tiny, budget=96, caching=False, device="cuda", graphs=False, wps=16, num_pages=64)
     ids, refs, pils = prompt_of(ours_eng)
     ours_eng.add(0, ids, refs, 4)
     ours_eng.run()
-    ref_eng = Engine(tiny, tmp_path, budget=96, caching=False, device="cuda", graphs=False, wps=16, num_pages=64,
+    ref_eng = Engine(tiny, budget=96, caching=False, device="cuda", graphs=False, wps=16, num_pages=64,
                      attention="torch", fused_ops=False)
     ids2, refs2, _ = prompt_of(ref_eng)
     ref_eng.add(0, ids2, refs2, 4)
@@ -105,13 +105,13 @@ def spy_modes(eng: Engine) -> list[str]:
     return modes
 
 
-def test_graphs_give_the_eager_tokens_with_images(tiny, tmp_path) -> None:
+def test_graphs_give_the_eager_tokens_with_images(tiny) -> None:
     """The breakable graphs (the span pass inside the attention breaks), the decode graphs and the vision tower's
     graphs give the eager path's greedy tokens; a second request hits the first one's prefix past both images. No
     logits hook: with one, the runner runs every step eagerly."""
     outs = []
     for graphs in (False, True):
-        eng = Engine(tiny, tmp_path, budget=96, caching=True, device="cuda", graphs=graphs, wps=16, num_pages=64,
+        eng = Engine(tiny, budget=96, caching=True, device="cuda", graphs=graphs, wps=16, num_pages=64,
                      hook=False)
         modes = spy_modes(eng)
         ids, refs, _ = prompt_of(eng)
@@ -138,7 +138,7 @@ def test_images_with_mtp_give_mtp_offs_tokens(tiny, tmp_path) -> None:
     to_bf16(asst, ("q_norm.weight",))
     outs = []
     for k in (0, 3):
-        eng = Engine(tiny, tmp_path, budget=96, caching=True, device="cuda", graphs=True, wps=16, num_pages=64,
+        eng = Engine(tiny, budget=96, caching=True, device="cuda", graphs=True, wps=16, num_pages=64,
                      mtp_k=k, assistant=asst if k else None, hook=False)
         modes = spy_modes(eng)
         ids, refs, pils = prompt_of(eng)
@@ -164,10 +164,10 @@ def test_images_with_mtp_give_mtp_offs_tokens(tiny, tmp_path) -> None:
     assert same > 0.6 * 48, same
 
 
-def test_greedy_matches_transformers_where_the_top_two_are_apart(tiny, tmp_path) -> None:
+def test_greedy_matches_transformers_where_the_top_two_are_apart(tiny) -> None:
     """Greedy decoding after an image prompt in BF16: the first tokens equal transformers' fp32 greedy (a random tiny
     model's logits are far apart at its first positions)."""
-    eng = Engine(tiny, tmp_path, budget=128, caching=False, device="cuda", graphs=True, wps=16, num_pages=64)
+    eng = Engine(tiny, budget=128, caching=False, device="cuda", graphs=True, wps=16, num_pages=64)
     ids, refs, pils = prompt_of(eng)
     eng.add(0, ids, refs, 4)
     eng.run()
@@ -266,7 +266,7 @@ def test_the_tower_s_fused_glue_changes_no_bit(tiny, monkeypatch) -> None:
     assert torch.equal(out[("graphs", True)], out[("graphs", False)])
 
 
-def test_concurrent_image_prompts_in_one_step_are_within_the_reference_noise(tiny, tmp_path) -> None:
+def test_concurrent_image_prompts_in_one_step_are_within_the_reference_noise(tiny) -> None:
     """Three image prompts prefilled in the same steps (several rows with spans in one FlashInfer plan, each span
     gathered and scattered at its row's offset): each request's logits as close to transformers' fp32 as the torch
     reference path's in BF16, and its spans far from the causal reference."""
@@ -276,7 +276,7 @@ def test_concurrent_image_prompts_in_one_step_are_within_the_reference_noise(tin
     logits = {}
     for kind in ("ours", "torch"):
         kw = {} if kind == "ours" else {"attention": "torch", "fused_ops": False}
-        eng = Engine(tiny, tmp_path, budget=512, caching=False, device="cuda", graphs=False, wps=16, num_pages=96,
+        eng = Engine(tiny, budget=512, caching=False, device="cuda", graphs=False, wps=16, num_pages=96,
                      max_num_seqs=4, enc_rows=512, enc_budget=400, **kw)
         prompts = [eng.prompt(p) for p in parts]
         for rid, (ids, refs, _) in enumerate(prompts):

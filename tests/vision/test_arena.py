@@ -11,6 +11,7 @@ import os
 import pickle
 import sys
 
+import numpy as np
 import pytest
 
 from llm_mini_infer import launcher
@@ -109,8 +110,11 @@ def test_the_arena_is_a_memfd_with_every_page_allocated_and_the_readers_map_popu
     assert link.startswith(f"/memfd:{arena.NAME}") and st.st_nlink == 0 and st.st_blocks * 512 >= handle.size
     view = arena.map_readonly(handle)
     try:
-        with open("/proc/self/smaps") as f:
-            fields = f.read().split(f"/memfd:{arena.NAME}")[-1].split()
+        address = np.frombuffer(view.buf, np.uint8).__array_interface__["data"][0]
+        with open("/proc/self/smaps") as f:  # this map's entry, by its address: other arenas may be mapped here
+            header, _, rest = f.read().partition(f"\n{address:x}-")[2].partition("\n")
+        fields = rest.split()
+        assert f"/memfd:{arena.NAME}" in header and header.split()[1] == "r--s"
         assert int(fields[fields.index("Rss:") + 1]) * 1024 == handle.size
     finally:
         view.close()
@@ -152,7 +156,7 @@ def test_a_failed_allocation_names_the_arena_and_leaves_no_descriptor(monkeypatc
 
     monkeypatch.setattr(arena, "_anonymous", record)
     monkeypatch.setattr(os, "posix_fallocate", full, raising=False)
-    with pytest.raises(OSError, match="cannot allocate the 2 MiB pixel arena: .*No space left"):
+    with pytest.raises(OSError, match=r"cannot allocate the 2 MiB pixel arena: .*No space left"):
         arena.create(2 << 20)
     with pytest.raises(OSError):
         os.fstat(made[0])
@@ -172,36 +176,44 @@ def meminfo(host, avail: int) -> None:
     (host / "meminfo").write_text(f"MemTotal:       65000000 kB\nMemAvailable:   {avail // 1024} kB\n")
 
 
-def cgroup_v2(host, limit: int, current: int, inactive: int = 0) -> None:
+def cgroup_v2(host, limit: int, current: int, inactive: int, active: int) -> None:
     cg = host / "cgroup"
     (cg / "memory.max").write_text(f"{limit}\n")
     (cg / "memory.current").write_text(f"{current}\n")
-    (cg / "memory.stat").write_text(f"anon 1\ninactive_file {inactive}\n")
+    (cg / "memory.stat").write_text(f"anon 1\ninactive_file {inactive}\nactive_file {active}\n")
 
 
-def cgroup_v1(host, limit: int, usage: int, inactive: int = 0) -> None:
+def cgroup_v1(host, limit: int, usage: int, inactive: int, active: int) -> None:
     cg = host / "cgroup" / "memory"
     (cg / "memory.limit_in_bytes").write_text(f"{limit}\n")
     (cg / "memory.usage_in_bytes").write_text(f"{usage}\n")
-    (cg / "memory.stat").write_text(f"cache 1\ntotal_inactive_file {inactive}\n")
+    (cg / "memory.stat").write_text(f"cache 1\ntotal_inactive_file {inactive}\ntotal_active_file {active}\n")
+
+
+def in_cgroup(write, name: str):
+    """A case's fake files: a host with 64 GiB and a cgroup limit of 8 GiB with `avail` of it available, 3 GiB of
+    that as file pages, 2 GiB of them active."""
+    return (lambda host, avail: (meminfo(host, 64 * GiB), write(host, 8 * GiB, 11 * GiB - avail, GiB, 2 * GiB)),
+            f"cgroup {name} 8.0 GiB")
 
 
 CASES = {  # how the host's memory is found -> the fake files, and the reason the message gives
     "MemAvailable": (lambda host, avail: meminfo(host, avail), "MemAvailable"),
-    "cgroup v2": (lambda host, avail: (meminfo(host, 64 * GiB), cgroup_v2(host, 8 * GiB, 9 * GiB - avail, GiB)),
-                  "cgroup v2 memory.max 8.0 GiB"),
-    "cgroup v1": (lambda host, avail: (meminfo(host, 64 * GiB), cgroup_v1(host, 8 * GiB, 9 * GiB - avail, GiB)),
-                  "cgroup v1 memory.limit_in_bytes 8.0 GiB"),
+    "cgroup v2": in_cgroup(cgroup_v2, "v2 memory.max"),
+    "cgroup v1": in_cgroup(cgroup_v1, "v1 memory.limit_in_bytes"),
 }
 
 
 @pytest.mark.parametrize("case", CASES)
 def test_the_memory_check_refuses_by_name_what_the_host_does_not_hold(host, case) -> None:
     """The arena with HEADROOM beside it against the memory available, read from /proc/meminfo or from the cgroup's
-    limit less its working set (v2 and v1; inactive file pages count as available): at the edge it passes, one MiB
-    past it the refusal names the setting, both sizes and where the figure came from."""
+    limit less what it cannot reclaim (v2 and v1; its file pages count as available, the active ones too, which a
+    kernel build's estimate counts as used): at the edge it passes, one MiB past it the refusal names the setting,
+    both sizes and where the figure came from."""
     write, why = CASES[case]
     write(host, 4 * GiB)
+    assert build.available_memory(active_file=True)[0] == 4 * GiB
+    assert build.available_memory()[0] == (4 * GiB if case == "MemAvailable" else 2 * GiB)
     arena.check_memory(4 * GiB - arena.HEADROOM)
     with pytest.raises(ValueError) as exc:
         arena.check_memory(4 * GiB - arena.HEADROOM + (1 << 20))

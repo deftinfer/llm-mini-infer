@@ -173,10 +173,12 @@ def _stat(path: Path, key: str) -> int:
     return 0
 
 
-def available_memory() -> tuple[int | None, str]:
+def available_memory(active_file: bool = False) -> tuple[int | None, str]:
     """Bytes a build may still take: the least of `/proc/meminfo`'s MemAvailable and the cgroup's limit less its
     working set (v2 `memory.max` − `memory.current` + inactive file pages; v1 `memory.limit_in_bytes` −
-    `memory.usage_in_bytes` + `total_inactive_file`), or None where neither is readable (macOS)."""
+    `memory.usage_in_bytes` + `total_inactive_file`), or None where neither is readable (macOS). With `active_file`
+    the cgroup's active file pages count as available too, as MemAvailable counts them: the kernel reclaims them
+    before it kills a process (a check that refuses a start must not count a loaded checkpoint's cache as used)."""
     found: list[tuple[int, str]] = []
     try:
         for line in MEMINFO.read_text().splitlines():
@@ -188,6 +190,7 @@ def available_memory() -> tuple[int | None, str]:
         limit = (CGROUP / "memory.max").read_text().strip()
         if limit != "max":
             used = int((CGROUP / "memory.current").read_text()) - _stat(CGROUP / "memory.stat", "inactive_file")
+            used -= _stat(CGROUP / "memory.stat", "active_file") if active_file else 0
             found.append((int(limit) - used, f"cgroup v2 memory.max {int(limit) / GiB:.1f} GiB"))
     except (OSError, ValueError):
         pass
@@ -196,6 +199,7 @@ def available_memory() -> tuple[int | None, str]:
         limit = int((v1 / "memory.limit_in_bytes").read_text())
         if limit < 1 << 60:  # unlimited reads as about 2^63
             used = int((v1 / "memory.usage_in_bytes").read_text()) - _stat(v1 / "memory.stat", "total_inactive_file")
+            used -= _stat(v1 / "memory.stat", "total_active_file") if active_file else 0
             found.append((limit - used, f"cgroup v1 memory.limit_in_bytes {limit / GiB:.1f} GiB"))
     except (OSError, ValueError):
         pass
