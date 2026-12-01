@@ -53,7 +53,9 @@ import numpy as np
 import torch
 
 from . import build
-from .ops import _check, _p, _stream
+from .launch import check as _check
+from .launch import p as _p
+from .launch import stream as _stream
 
 ROWS = 16  # query rows per tile
 KT = 16  # keys per KV tile

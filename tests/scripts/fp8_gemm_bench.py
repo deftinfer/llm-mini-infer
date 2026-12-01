@@ -66,7 +66,6 @@ each replay, after `--warm-s` of replays; a cell is their median.
 from __future__ import annotations
 
 import argparse
-import ctypes
 import importlib.util
 import json
 import math
@@ -405,7 +404,8 @@ def swizzle_policy(fp8, policy: str) -> Iterator[None]:
         return
     import torch
 
-    from llm_mini_infer.kernels import build, ops
+    from llm_mini_infer.kernels import build, launch
+    from llm_mini_infer.kernels.launch import p
 
     def gemm_cutlass(a, w, ws, config, out=None):
         m, k = a.q.shape
@@ -416,10 +416,9 @@ def swizzle_policy(fp8, policy: str) -> Iterator[None]:
         sm, l2 = fp8._device_info(a.q.device)
         out = torch.empty((m, n), dtype=torch.bfloat16, device=a.q.device) if out is None else out
         wsp = fp8.cutlass_workspace(a.q.device)
-        rc = lib.lmk_fp8_gemm_sm120(fp8._p(a.q), fp8._p(w), fp8._p(a.s), fp8._p(ws), fp8._p(out), m, n, k, config,
-                                    swizzle_for(n, k, l2, policy), sm, a.q.device.index or 0, fp8._p(wsp),
-                                    wsp.numel(), int(ops._pdl),
-                                    ctypes.c_void_p(torch.cuda.current_stream(a.q.device).cuda_stream))
+        rc = lib.lmk_fp8_gemm_sm120(p(a.q), p(w), p(a.s), p(ws), p(out), m, n, k, config, swizzle_for(n, k, l2, policy),
+                                    sm, a.q.device.index or 0, p(wsp), wsp.numel(), int(launch.pdl()),
+                                    launch.stream(a.q))
         if rc != 0:
             raise RuntimeError(f"fp8 GEMM (CUTLASS config {config}, m {m} n {n} k {k}) failed: {rc}")
         return out

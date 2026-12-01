@@ -4,72 +4,29 @@ sampler is CUDA only: its reference is `runner.cuda.sampler`).
 Each reference is the model's unfused torch computation, with its rounding points (models/qwen3_5/model.py): fp32
 intermediates, one rounding to the model dtype. The kernels round at the same points and only reduction orders differ,
 but for the GDN decode, verify and fold kernels, which keep the vendored decode kernel's arithmetic with fast exp
-(tests/kernels/test_kernels.py bounds each difference on a GPU). `enabled(False)` forces the references, also on CUDA,
-the sampler excepted (for A/B runs; the references sync where they need host values, so CUDA graphs require the
+(tests/kernels/test_kernels.py bounds each difference on a GPU). `launch.enabled(False)` forces the references, also on
+CUDA, the sampler excepted (for A/B runs; the references sync where they need host values, so CUDA graphs require the
 kernels).
 """
 
 from __future__ import annotations
 
-import ctypes
 from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
 
 from . import build
+from .launch import check as _check
+from .launch import enabled, pdl, set_pdl, use_kernels  # noqa: F401 (the switches, below)
+from .launch import p as _p
+from .launch import stream as _stream
+
+# The switches are `kernels.launch`'s, importable here too for one release: the CUDA runners and the tests call
+# `ops.enabled`, `ops.set_pdl` and `ops.pdl`
 
 if TYPE_CHECKING:
     from .fp8 import QuantAct
-
-_enabled = True
-_pdl = False  # the kernel library's PDL flag, mirrored for the launchers outside it (`set_pdl`: the CUTLASS GEMMs)
-
-
-def enabled(flag: bool | None = None) -> bool:
-    """Read or set whether CUDA tensors go to the kernels."""
-    global _enabled
-    if flag is not None:
-        _enabled = flag
-    return _enabled
-
-
-def use_kernels(t: torch.Tensor) -> bool:
-    return t.is_cuda and _enabled and build.load() is not None
-
-
-def _p(t: torch.Tensor | None) -> ctypes.c_void_p:
-    return ctypes.c_void_p(t.data_ptr() if t is not None else None)
-
-
-def _stream(t: torch.Tensor) -> ctypes.c_void_p:
-    return ctypes.c_void_p(torch.cuda.current_stream(t.device).cuda_stream)
-
-
-def _check(rc: int, name: str) -> None:
-    if rc != 0:
-        raise RuntimeError(f"{name} failed: {'unsupported shape' if rc == -1 else f'CUDA error {rc}'}")
-
-
-# -- launches ------------------------------------------------------------------------------------------------------
-
-
-def set_pdl(on: bool) -> bool:
-    """Programmatic dependent launch for the kernels that support it (csrc/common.cuh; docs/architecture.md, "CUDA
-    graphs"): one flag for the library, always off without the library. CUDA graphs keep the launches they captured,
-    so a runner sets it before capturing. Returns whether it is now on."""
-    global _pdl
-    lib = build.load()
-    if lib is None:
-        _pdl = False
-        return False
-    lib.lmk_set_pdl(1 if on else 0)
-    _pdl = bool(lib.lmk_get_pdl())
-    return _pdl
-
-
-def pdl() -> bool:
-    return _pdl
 
 
 # -- norms and activations -----------------------------------------------------------------------------------------

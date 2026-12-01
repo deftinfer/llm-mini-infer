@@ -56,7 +56,9 @@ from .attn512 import (
     tile_positions,
     tiles,
 )
-from .ops import _check, _p, _stream
+from .launch import check as _check
+from .launch import p as _p
+from .launch import stream as _stream
 
 D = 256  # the kernels' head dim
 KT = 16  # keys a KV tile

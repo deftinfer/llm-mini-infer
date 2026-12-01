@@ -39,7 +39,6 @@ prefix").
 
 from __future__ import annotations
 
-import ctypes
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -48,7 +47,9 @@ from typing import Any
 
 import torch
 
-from . import build
+from . import build, launch
+from .launch import p as _p
+from .launch import stream as _stream
 
 log = logging.getLogger(__name__)
 
@@ -268,17 +269,11 @@ def cutlass_available() -> bool:
         return False
 
 
-def _p(t: torch.Tensor | None) -> ctypes.c_void_p:
-    return ctypes.c_void_p(t.data_ptr() if t is not None else None)
-
-
 def gemm_cutlass(a: QuantAct, w: torch.Tensor, ws: torch.Tensor, config: int,
                  out: torch.Tensor | None = None) -> torch.Tensor:
     """Our CUTLASS library. a.s must be packed (ld == m, contiguous): the kernel derives its scale layout from m, so a
     column slice of a wider buffer, whose shape is right, would be read wrong. It launches with programmatic dependent
-    launch while our kernels do (`ops.set_pdl`)."""
-    from . import ops
-
+    launch while our kernels do (`launch.set_pdl`): `launch.pdl()`, read on every call."""
     m, k = a.q.shape
     n = w.shape[0]
     if a.s.shape[1] != m or not a.s.is_contiguous():
@@ -289,8 +284,7 @@ def gemm_cutlass(a: QuantAct, w: torch.Tensor, ws: torch.Tensor, config: int,
     out = torch.empty((m, n), dtype=torch.bfloat16, device=a.q.device) if out is None else out
     wsp = cutlass_workspace(a.q.device)
     rc = lib.lmk_fp8_gemm_sm120(_p(a.q), _p(w), _p(a.s), _p(ws), _p(out), m, n, k, config, swizzle, sm,
-                                a.q.device.index or 0, _p(wsp), wsp.numel(), int(ops._pdl),
-                                ctypes.c_void_p(torch.cuda.current_stream(a.q.device).cuda_stream))
+                                a.q.device.index or 0, _p(wsp), wsp.numel(), int(launch.pdl()), _stream(a.q))
     if rc != 0:
         raise RuntimeError(f"fp8 GEMM (CUTLASS config {config}, m {m} n {n} k {k}) failed: {rc}")
     return out
@@ -321,12 +315,10 @@ def gemm_torch(a: QuantAct, w: torch.Tensor, ws: torch.Tensor) -> torch.Tensor:
 def gemm(a: QuantAct, w: torch.Tensor, ws: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16,
          out: torch.Tensor | None = None) -> torch.Tensor:
     """[m, N] = the activations times the block-FP8 weight (w [N, K] e4m3, ws [N / 128, K / 128] fp32). The kernels
-    write bf16; the reference (CPU, or `ops.enabled(False)`) any `out_dtype`. `out`: an [m, N] contiguous tensor to
+    write bf16; the reference (CPU, or `launch.enabled(False)`) any `out_dtype`. `out`: an [m, N] contiguous tensor to
     write into (the rows of a step's FP8 tokens, next to its PRECISE ones: `bf16_rows`). Past a wave edge the CUTLASS
     GEMM runs as two launches (`split_edge`)."""
-    from . import ops
-
-    if not (a.q.is_cuda and ops.enabled()):
+    if not (a.q.is_cuda and launch.enabled()):
         y = gemm_ref(a, w, ws, out_dtype)
     else:
         if out_dtype != torch.bfloat16:
@@ -444,11 +436,11 @@ def reserve_bf16_weight(numel: int, dev: torch.device) -> torch.Tensor:
 def linear_bf16(x: torch.Tensor, w: torch.Tensor, ws: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16,
                 out: torch.Tensor | None = None) -> torch.Tensor:
     """x [m, K] in BF16 times the block-FP8 weight dequantized to BF16 (w [N, K] e4m3, ws [N / 128, K / 128]): a BF16
-    GEMM with fp32 accumulation. The reference (CPU, or `ops.enabled(False)`) multiplies in fp32. `out`: an [m, N]
+    GEMM with fp32 accumulation. The reference (CPU, or `launch.enabled(False)`) multiplies in fp32. `out`: an [m, N]
     contiguous tensor to write into."""
     from . import ops
 
-    if not (x.is_cuda and ops.enabled()):
+    if not (x.is_cuda and launch.enabled()):
         y = (x.float() @ dequant_weight(w, ws).T).to(out_dtype)
         if out is None:
             return y

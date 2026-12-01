@@ -50,12 +50,12 @@ def fresh_kernel_lookup(monkeypatch) -> None:
 def simulated_cuda(monkeypatch) -> None:
     """torch reports one CUDA device on any host: a CUDA runner's constructor runs on the CPU up to its first device
     call past the checks (with memory_gb set, which skips the free-memory check). The switch the constructor sets
-    (`ops.enabled`, from fused_ops) is restored after the test."""
+    (`launch.enabled`, from fused_ops) is restored after the test."""
     import torch
 
-    from llm_mini_infer.kernels import ops
+    from llm_mini_infer.kernels import launch
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
-    monkeypatch.setattr(ops, "_enabled", ops.enabled())
+    monkeypatch.setattr(launch, "_enabled", launch.enabled())

@@ -273,28 +273,28 @@ def refresh_golden(request) -> bool:
 
 @pytest.fixture(autouse=True)
 def _fused_ops_switch():
-    """The fused-ops switch (`kernels.ops.enabled`), which a CUDA runner's constructor sets from `fused_ops`: as each
+    """The fused-ops switch (`kernels.launch.enabled`), which a CUDA runner's constructor sets from `fused_ops`: as each
     test found it when it ends (on, the module's default, if the test imported it), so a runner built with fused_ops
     off leaves the next tests their kernels. A test that never imports the module does not import torch for it."""
-    ops = sys.modules.get("llm_mini_infer.kernels.ops")
-    before = ops.enabled() if ops is not None else True
+    launch = sys.modules.get("llm_mini_infer.kernels.launch")
+    before = launch.enabled() if launch is not None else True
     yield
-    ops = sys.modules.get("llm_mini_infer.kernels.ops")
-    if ops is not None and ops.enabled() != before:
-        ops.enabled(before)
+    launch = sys.modules.get("llm_mini_infer.kernels.launch")
+    if launch is not None and launch.enabled() != before:
+        launch.enabled(before)
 
 
 @pytest.fixture(autouse=True)
 def _pdl_switch():
-    """The kernel library's programmatic-dependent-launch flag (`kernels.ops.set_pdl`), which a CUDA runner's
+    """The kernel library's programmatic-dependent-launch flag (`kernels.launch.set_pdl`), which a CUDA runner's
     constructor sets from `pdl`: as each test found it when it ends (off, the library's default), so a runner built with
     PDL on leaves the next tests serialized launches. A test that never imports the module does not import torch for
     it."""
-    ops = sys.modules.get("llm_mini_infer.kernels.ops")
-    before = ops.pdl() if ops is not None else False
+    launch = sys.modules.get("llm_mini_infer.kernels.launch")
+    before = launch.pdl() if launch is not None else False
     yield
-    ops = sys.modules.get("llm_mini_infer.kernels.ops")
-    if ops is not None and ops.pdl() != before:
-        ops.set_pdl(before)
+    launch = sys.modules.get("llm_mini_infer.kernels.launch")
+    if launch is not None and launch.pdl() != before:
+        launch.set_pdl(before)
 
 
