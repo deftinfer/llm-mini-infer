@@ -25,7 +25,7 @@ setting, as `llm-mini-infer serve --set` does. The defaults are the server's for
 forced answers are grammars; the tiny models have no tokenizer.json); and every run keeps the forced prefix and the
 EOS-free finish on (the server turns the finish off where a grammar ends on several EOS ids). So, as the server's:
 steps of 2,048 tokens, 64 sequences, pages of 16 positions (Gemma 4: window pages of 16, full pages of as many bytes),
-the sparse head, always-split graphs, PDL, the precise prefix (`runner.cuda.fp8_cold_prefill` reuse; it acts on cache
+the sparse head, split graphs, PDL, the precise prefix (`runner.cuda.fp8_cold_prefill` reuse; it acts on cache
 hits only), the mixed-step bound derived from the profile's step costs (off with `dev.runner.cuda.memory_gb` set),
 images on where the checkpoint has a tower. An arm sets `dev.runner.cuda.batch_invariant` (`--arm on`, `off`; Gemma 4's
 five runner switches together, as `make_cuda_runner` sets them). Its name, and its folder under `--out`:

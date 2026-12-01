@@ -313,10 +313,10 @@ def mtp_verify(s: _Static, tb: Any, r_slot: torch.Tensor, rp: int, cr: int, st: 
     return a, ver, sampled
 
 
-def split_step(n_masks: int, n_rows: int, always_split: bool) -> bool:
+def split_step(n_masks: int, n_rows: int, grammar: bool) -> bool:
     """Whether a step runs as its forward (`launch_forward`) and its sampling (`launch_sample`): it has MASKED rows
-    (their masks come in between), or, always split, any rows at all."""
-    return n_masks > 0 or (always_split and n_rows > 0)
+    (their masks come in between), or, on a runner with grammar masks (structured output), any rows at all."""
+    return n_masks > 0 or (grammar and n_rows > 0)
 
 
 def forward_running(h: Any) -> bool:

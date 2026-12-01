@@ -77,7 +77,7 @@ def text(n: int, seed: int) -> list[int]:
 PROMPTS = {0: [text(20, 21), png(48, 36, 1), text(12, 22)], 1: [text(9, 23), png(40, 40, 2), text(5, 24)],
            2: [text(60, 25)], 3: [text(14, 26), png(30, 60, 3), text(8, 27)]}
 ANSWERS = {r: text(30 + 7 * r, 30 + r) for r in PROMPTS}
-SWITCHES = dict(sparse_head=True, draft_universe=True, always_split=True, head_fixed_m=True, encode_per_image=True)
+SWITCHES = dict(sparse_head=True, draft_universe=True, head_fixed_m=True, encode_per_image=True)
 
 
 def forced_bits(pair, beside: bool) -> tuple[Bits, list[int]]:
@@ -151,7 +151,7 @@ def test_a_qwen_forced_runs_captures_map_rows_and_columns(tmp_path) -> None:
     for beside in (False, True):
         f = QwenForcedRun(model, PROMPTS, ANSWERS, device="cpu", arena=True,
                           max_num_seqs=8, budget=256, num_pages=2048, sparse_head=True, draft_universe=True,
-                          always_split=True, batch_invariant=True)
+                          batch_invariant=True)
         if beside:
             f.add(2)
             f.steps(3)

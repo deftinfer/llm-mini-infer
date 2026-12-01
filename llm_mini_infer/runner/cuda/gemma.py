@@ -336,7 +336,7 @@ class GemmaRunner(Runner):
                  fp8_gemm: str = "auto", fp8_cold_prefill: str = "reuse", mtp_k: int = 0,
                  assistant: str | Path | None = None, draft_vocab: int = 0,
                  sparse_head: bool = False, sparse_head_rows: int = 1024, draft_universe: bool = False,
-                 draft_query_next: bool = False, pdl: bool = False, always_split: bool = False,
+                 draft_query_next: bool = False, pdl: bool = False,
                  attn512_split_keys: int = 0, attn512_prefill: tuple[int, int] | None = None,
                  head_fixed_m: bool = False, encode_per_image: bool = False, window_split_keys: int = 0,
                  batch_invariant: bool = False, sync_check: str | None = None, memory_history: str | None = None,
@@ -346,8 +346,8 @@ class GemmaRunner(Runner):
         `draft_vocab`: its head, `runner.cuda.draft_head`). `sparse_head`, `sparse_head_rows`,
         `draft_universe`: the grammar-aware heads (`runner.cuda.heads`; with `grammar` only, the universe with MTP).
         `draft_query_next`: the assistant's queries at RoPE position p + 1 instead of p (the module docstring). `pdl`:
-        programmatic dependent launch. `always_split` (with `grammar`): every step runs as a forward and a
-        sampling, masked or not, and only those graphs are captured. `attn512_split_keys`: the full layers' fixed
+        programmatic dependent launch. `grammar`: MASKED rows (structured output); every step then runs as a forward and
+        a sampling, masked or not, and only those graphs are captured. `attn512_split_keys`: the full layers' fixed
         split's base for decode rows (`kernels.attn512`; 0: the wave split), `attn512_prefill` its prefill rows' (whole
         up to that many keys, base; None: `attn512.PREFILL_FROM`, `PREFILL_KEYS`). `head_fixed_m`: the sparse head's
         GEMM at one M for every step (its `max_num_seqs` × (1 + k) rows). `encode_per_image`: one tower call per image
@@ -362,8 +362,6 @@ class GemmaRunner(Runner):
         may verify and draft (`Capabilities.draft_counts`; decode graphs and attention backends for each).
         `kv_cache_dtype`: auto, the runner's dtype for every layer's KV; fp8, the full layers' in FP8 E4M3 at scale
         1.0 (`_Arena`; a BF16 runner and an `attention_k_eq_v` checkpoint)."""
-        if always_split and not grammar:
-            raise ValueError("always-split graphs need the grammar masks' split (structured output)")
         self.device = torch.device(device)
         self.cuda = self.device.type == "cuda"
         if self.cuda:
@@ -401,7 +399,6 @@ class GemmaRunner(Runner):
         self.counts = tuple(sorted({int(c) for c in draft_counts}))  # below k; k is always one
         self.draft_next = draft_query_next and mtp_k > 0
         self.grammar = grammar
-        self.always_split = always_split
         self.attn512_split_keys = attn512_split_keys
         from ...kernels.attn512 import PREFILL_FROM, PREFILL_KEYS
 
@@ -435,14 +432,14 @@ class GemmaRunner(Runner):
         # before any capture (the graphs keep the launches they captured); a CPU runner leaves the library alone
         self.pdl = ops.set_pdl(pdl and kernels) if self.cuda else False
         self.stats: dict[str, Any] = {"kernels": kbuild.stats.get("state", "unused") if self.cuda else "cpu",
-                                      "pdl": self.pdl, "always_split": always_split}
+                                      "pdl": self.pdl}
         if self.cuda and attention == "flashinfer" and not kernels:
             raise RuntimeError("Gemma 4's full attention on CUDA is our attn512 kernel: it needs "
                                "dev.runner.cuda.fused_ops (or dev.runner.cuda.attention torch)")
         self.use_graphs = graphs and kernels and self.attn_kind == "flashinfer"
         # A plan with explicit rows drafts a count below k too (`Capabilities.mixed_draft_counts`): eagerly, or on the
-        # token buckets' sampling graphs, captured at each count when every step is split (the fused ones draft k)
-        self.mixed_counts = bool(self.counts) and (not self.use_graphs or (grammar and always_split))
+        # token buckets' sampling graphs, captured at each count with grammar masks (every step split; fused: k)
+        self.mixed_counts = bool(self.counts) and (not self.use_graphs or grammar)
         self._sync = sync_checks.make(sync_check, cuda=self.cuda, check=check, reference=(
             "the torch references (dev.runner.cuda.fused_ops off)" if not kernels else
             "torch attention" if self.attn_kind != "flashinfer" else "the torch FP8 GEMM" if fp8_gemm == "torch" else
@@ -1116,7 +1113,7 @@ class GemmaRunner(Runner):
         pc = self.pc
         b = self._builder()
         torch.cuda.synchronize()
-        naming = dict(grammar=self.grammar, always_split=self.always_split, variants=self.gs.variants)
+        naming = dict(grammar=self.grammar, variants=self.gs.variants)
         warm_libraries(self.device)  # cuBLAS's handle before the first capture
         with no_gc(), torch.cuda.stream(stream):
             for t in sorted(self.token_buckets, reverse=True):
@@ -1212,7 +1209,7 @@ class GemmaRunner(Runner):
         fx = self._stage_effects(plan, st)
         enc = self.img.stage(plan, st, _internal) if len(plan.enc_key) else None
         lay = self._layout(plan, st)
-        split = split_step(lay.n_masks, lay.n, self.always_split) and _capture is None
+        split = split_step(lay.n_masks, lay.n, self.grammar) and _capture is None
         if _capture is not None:
             kind, size = parse_graph_name(_capture[0])[0], _capture[1]
         else:

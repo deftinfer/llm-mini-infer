@@ -3,8 +3,8 @@ with, from its grammar masks, and the draft universe (`GrammarHeads`); and `Gram
 masks and heads from the staging buffers to the sparse head's logits, one implementation for both CUDA runners (its
 head's GEMM and finishing are parameters: Gemma 4's runner passes its own, the defaults are Qwen's).
 
-**The sparse head.** A split step (its sampling runs in `launch_sample`, after the engine filled the masks: a step with
-MASKED rows, and every step under `always_split`) whose every sample token has a mask is *eligible*: the union of its
+**The sparse head.** A split step (its sampling runs in `launch_sample`, after the engine filled the masks: every step
+with rows when the runner has grammar masks) whose every sample token has a mask is *eligible*: the union of its
 mask rows holds every token any of its rows may sample, so the target's head need score only those rows, the sampler
 testing each row's mask through the token ids (`kernels.ops.sample`, `padded`). Within `rows` tokens the step is
 sparse, and the union's ascending ids go to the device with the masks, padded with −1 to `rows` (a static shape for
@@ -205,8 +205,8 @@ class GrammarSampling:
         """A split step's heads, from the `n_masks` masks the engine just filled into `parity`'s buffer (`constrained`:
         every real sample token has one), the union's ids staged with them for the sparse head. An internal step
         (profile, warm-up, capture) takes `internal_heads` (None: NO_HEADS), the sparse head's ids those of the first
-        tokens, and moves no counter. A step without masks (always split) samples on the dense head, as its fused graph
-        would, and moves no counter either."""
+        tokens, and moves no counter. A step without masks samples on the dense head, as a fused graph would, and
+        moves no counter either."""
         heads, ids = NO_HEADS, None
         if internal:
             heads = internal_heads or NO_HEADS
@@ -221,8 +221,8 @@ class GrammarSampling:
 
     def upload(self, parity: int, n_masks: int, heads: Heads, copy_stream: Any) -> None:
         """The step's masks and the sparse head's ids to the device buffers on `copy_stream` (the forward may still
-        run), which the current stream waits for; nothing to upload without masks or ids (always split). On CPU the
-        sampling reads `parity`'s host buffers."""
+        run), which the current stream waits for; nothing to upload without masks or ids. On CPU the sampling reads
+        `parity`'s host buffers."""
         if self.cuda:
             if n_masks or heads[0]:
                 with torch.cuda.stream(copy_stream):

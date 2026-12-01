@@ -165,15 +165,15 @@ def test_the_warmup_resume_plans_keep_their_pages(fps, ps) -> None:
 
 
 def test_split_steps_with_masks_allowing_everything(tiny) -> None:
-    """The grammar split path (forward, then sampling under masks) gives the unsplit tokens when the masks allow
-    everything."""
+    """The grammar split path (forward, then sampling under masks) gives the unsplit tokens (a runner without grammar
+    masks) when the masks allow everything."""
     from llm_mini_infer.sched.plan import MASKED
 
     seq = ids(20, 5)
     outs = []
     for masked in (False, True):
         pc = gemma_pools(budget=64)
-        r = gemma_cpu_runner(tiny, pc)
+        r = gemma_cpu_runner(tiny, pc, grammar=masked)
         drv = GDriver(r, pc, window=W)
         toks = []
         prev = None
@@ -206,7 +206,7 @@ def test_rows_that_do_not_sample_report_nan(tiny, hook, masked) -> None:
     computes it, both report it; slot 2's prompt of 6 tokens samples as without the NaN, and slot 3's next token (a row
     the step orders first) reports nothing. With the table restored, the next step's rows report nothing (no flag
     lingers), and a runner that never saw the NaN reports nothing at all. `hook`: the logits hook's path; `masked`:
-    the SAMPLE rows take masks that allow everything (the split path)."""
+    the SAMPLE rows take masks that allow everything (the split path; else a runner without grammar masks, fused)."""
     a, b, c, d, e = ids(30, 11), ids(6, 12), ids(20, 13), ids(12, 14), ids(14, 15)
     steps = [dict(rows=[(1, a[:16], 0, False), (3, c[:7], 0, False), (5, e[:1], 0, False)],
                   admit=[(1, GREEDY), (3, GREEDY), (5, GREEDY)]),
@@ -216,7 +216,7 @@ def test_rows_that_do_not_sample_report_nan(tiny, hook, masked) -> None:
 
     def run(poison: bool) -> tuple[list, GDriver]:
         pc = gemma_pools(max_num_seqs=6, budget=64, page_size=4, num_pages=64)
-        drv = GDriver(gemma_cpu_runner(tiny, pc), pc, window=W)
+        drv = GDriver(gemma_cpu_runner(tiny, pc, grammar=masked), pc, window=W)
         if not hook:
             drv.r.logits_hook = None
         with poisoned_rope(drv.r, POISON) if poison else nullcontext():

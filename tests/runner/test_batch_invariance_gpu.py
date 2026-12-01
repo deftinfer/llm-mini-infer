@@ -43,8 +43,8 @@ pytestmark = [pytest.mark.gpu,
               pytest.mark.cutlass(reason="needs a CUDA GPU, the kernel library and the CUTLASS library")]
 
 VOCAB = 512  # the tiny models' (tests/support/tiny_gemma.py)
-INVARIANT = dict(sparse_head=True, draft_universe=True, pdl=True, always_split=True, attn512_split_keys=32,
-                 window_split_keys=16, head_fixed_m=True, encode_per_image=True, batch_invariant=True)
+INVARIANT = dict(sparse_head=True, draft_universe=True, pdl=True, attn512_split_keys=32, window_split_keys=16,
+                 head_fixed_m=True, encode_per_image=True, batch_invariant=True)
 LONG = dict(max_model_len=1280, attn512_split_keys=16, attn512_prefill=(64, 16))  # sizes 16, 32, 64; prefill splits
 GOLDEN = golden.GOLDEN_DIR / "batch_invariance.json"
 

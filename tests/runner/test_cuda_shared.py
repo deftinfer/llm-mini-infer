@@ -3,7 +3,7 @@ parsing (`runner.cuda.graphs`), `stats["graphs"]`, a split step's heads, staging
 (`runner.cuda.heads.GrammarSampling`: the union's columns of the dense logits, for Gemma 4's softcapped head and a
 plain one), the sampler's call (`runner.cuda.sampler.draw`, `host_plan`), the split decision and a step's timing
 arithmetic (`runner.cuda.step`). The runners' own tests (tests/models/test_gemma4_heads.py,
-tests/structured/test_always_split.py) run them end to end."""
+tests/structured/test_split_steps.py) run them end to end."""
 
 from __future__ import annotations
 
@@ -41,13 +41,12 @@ def masks_of(rows: list[list[int]], words: int = (V + 31) // 32) -> np.ndarray:
 
 @pytest.mark.parametrize("variants", [["s"], ["s", "q"], ["s", "q", "p"], ["s", "u"]])
 def test_the_graphs_names_in_capture_order_and_back(variants) -> None:
-    """Per bucket kind the fused graph, then the forward and a sampling graph per variant (with grammar masks); always
-    split, the fused one is not captured. Every name parses into the (kind, part, heads) that names it again."""
+    """Per bucket kind the fused graph without grammar masks; with them the forward and a sampling graph per variant,
+    and no fused graph. Every name parses into the (kind, part, heads) that names it again."""
     for kind in ("decode", "break"):
         split = (f"{kind}_f", *(f"{kind}_{v}" for v in variants))
-        assert graph_names(kind, grammar=False, always_split=False, variants=variants) == (kind,)
-        assert graph_names(kind, grammar=True, always_split=False, variants=variants) == (kind, *split)
-        assert graph_names(kind, grammar=True, always_split=True, variants=variants) == split
+        assert graph_names(kind, grammar=False, variants=variants) == (kind,)
+        assert graph_names(kind, grammar=True, variants=variants) == split
         for name in (kind, *split):
             k, part, heads = parse_graph_name(name)
             assert k == kind and graph_name(k, part, heads) == name
@@ -61,18 +60,15 @@ def test_the_graphs_names_in_capture_order_and_back(variants) -> None:
 
 def test_the_graphs_summary() -> None:
     """`stats["graphs"]` (both runners' keys, in this order): the buckets with graphs, fused or split, the forward
-    graphs, the fused ones, every graph, the sampling variants and the tower's buckets."""
+    graphs, the fused ones, every graph, the sampling variants and the tower's buckets: with grammar masks the split
+    graphs alone, without them the fused ones."""
     variants = ["s", "q", "p"]
-    for always in (False, True):
-        keys = {(name, b): None for b in (64, 32) for name in graph_names("break", grammar=True, always_split=always,
-                                                                          variants=variants)}
-        keys.update({(name, b): None for b in (4, 2, 1) for name in graph_names("decode", grammar=True,
-                                                                                 always_split=always,
-                                                                                 variants=variants)})
-        s = graph_summary(keys, variants=variants, vision=[256])
-        assert list(s) == ["decode", "break", "split", "fused", "captured", "sampling_variants", "vision"]
-        assert s == {"decode": [1, 2, 4], "break": [32, 64], "split": 5, "fused": 0 if always else 5,
-                     "captured": 5 * (4 if always else 5), "sampling_variants": variants, "vision": [256]}
+    keys = {(name, b): None for b in (64, 32) for name in graph_names("break", grammar=True, variants=variants)}
+    keys.update({(name, b): None for b in (4, 2, 1) for name in graph_names("decode", grammar=True, variants=variants)})
+    s = graph_summary(keys, variants=variants, vision=[256])
+    assert list(s) == ["decode", "break", "split", "fused", "captured", "sampling_variants", "vision"]
+    assert s == {"decode": [1, 2, 4], "break": [32, 64], "split": 5, "fused": 0, "captured": 20,
+                 "sampling_variants": variants, "vision": [256]}
     keys = {(k, b): None for k, b in (("break", 16), ("decode", 1), ("decode", 2))}
     assert graph_summary(keys, variants=[], vision=[]) == {"decode": [1, 2], "break": [16], "split": 0, "fused": 3,
                                                             "captured": 3, "sampling_variants": [], "vision": []}
@@ -214,8 +210,8 @@ def test_the_sparse_head_scores_the_dense_heads_columns(gemma, fixed_m) -> None:
 
 
 def test_the_heads_each_split_step_takes() -> None:
-    """The dense head for an unconstrained step, a union over the rows or a step without masks (always split: no
-    counter moves); internal steps take their caller's heads, the first tokens' ids, and move no counter."""
+    """The dense head for an unconstrained step, a union over the rows or a step without masks (no counter moves);
+    internal steps take their caller's heads, the first tokens' ids, and move no counter."""
     gs = grammar_sampling(torch.zeros((V, H)), rows=4)
     assert gs.choose(0, 0, True) == NO_HEADS  # no masks
     gs.mask_np[0][:2] = masks_of([[1, 2], [3]])
@@ -291,9 +287,10 @@ class _Ev:
 
 
 def test_the_split_decision_and_a_steps_timing() -> None:
-    """A step splits with masks, or always split with rows; its forward runs until its forward-end event; its timing
-    (ms events, ns fields): busy less the gap between its parts, idle before since the previous step's end, a late
-    launch's planning moved from busy to idle before, a split step's sampling; on CPU nothing idles."""
+    """A step splits with masks, or with rows on a runner with grammar masks; its forward runs until its forward-end
+    event; its timing (ms events, ns fields): busy less the gap between its parts, idle before since the previous
+    step's end, a late launch's planning moved from busy to idle before, a split step's sampling; on CPU nothing
+    idles."""
     assert split_step(2, 3, False) and split_step(0, 3, True)
     assert not split_step(0, 3, False) and not split_step(0, 0, True)
     h = SimpleNamespace(fwd_end=None)

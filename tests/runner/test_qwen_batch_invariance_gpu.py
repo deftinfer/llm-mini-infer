@@ -41,7 +41,7 @@ pytestmark = [pytest.mark.gpu,
               pytest.mark.cutlass(reason="needs a CUDA GPU, the kernel library and the CUTLASS library")]
 
 VOCAB = 512  # the tiny models' (tests/support/tiny_qwen.py); image tokens 496-499
-INVARIANT = dict(sparse_head=True, draft_universe=True, pdl=True, always_split=True, batch_invariant=True,
+INVARIANT = dict(sparse_head=True, draft_universe=True, pdl=True, batch_invariant=True,
                  attn_split_keys=64)  # splits of 64 keys: the tiny contexts span several
 LONG = dict(max_model_len=1280, attn_split_keys=16, attn_prefill=(64, 16))  # sizes 16, 32, 64; prefill splits past 64
 GOLDEN = golden.GOLDEN_DIR / "batch_invariance.json"

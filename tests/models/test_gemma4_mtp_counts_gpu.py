@@ -74,14 +74,14 @@ def test_a_tight_budget_runs_a_lower_counts_extra_rows_in_graphs(pair, fixed, sc
 
 
 def test_split_token_bucket_graphs_draft_the_count_on_plans_with_prefill_rows(pair, fixed) -> None:
-    """With every step split (`always_split`, grammar masks on), the token buckets' sampling graphs are captured at each
-    count: a plan with prefill rows drafts the count (`Capabilities.mixed_draft_counts`) and replays them, and its
-    drafts are the count's, −1 past it; without the split (the fused graphs) the runner does not offer it. The tokens
-    are the eager ones and a fixed k's, up to a near tie."""
+    """With every step split (grammar masks on), the token buckets' sampling graphs are captured at each count: a plan
+    with prefill rows drafts the count (`Capabilities.mixed_draft_counts`) and replays them, and its drafts are the
+    count's, −1 past it; without grammar masks (the fused graphs) the runner does not offer it. The tokens are the eager
+    ones and a fixed k's, up to a near tie."""
     out, ref, n = fixed
-    kw = dict(draft_counts=COUNTS, count_schedule=(1, 2), grammar=True, always_split=True)
+    kw = dict(draft_counts=COUNTS, count_schedule=(1, 2), grammar=True)
     graphs = run_prompts(gpu_run(pair, K, **kw).check_drafts())
-    fused = gpu_run(pair, K, draft_counts=COUNTS)
+    fused = gpu_run(pair, K, draft_counts=COUNTS, grammar=False)
     assert graphs.r.capabilities().mixed_draft_counts and not fused.r.capabilities().mixed_draft_counts
     fused.r.shutdown()
     mixed = [m for m, n_dev, rows, dn in graphs.steps if n_dev < rows and dn < K]
@@ -109,8 +109,7 @@ def test_k7_with_count_5_in_graphs_gives_a_fixed_k7s_tokens(pair) -> None:
     ref, n = reference(pair[0], want.out), sum(len(o) for o in want.out.values())
     forced = run_prompts(gpu_run(pair, K7, draft_counts=COUNTS7, count_schedule=(5, 7, 3)).check_drafts())
     assert forced.modes.count("decode") > 20 and forced.drafts_checked.get(5), forced.drafts_checked
-    split = run_prompts(gpu_run(pair, K7, draft_counts=COUNTS7, count_schedule=(5, 2), grammar=True,
-                                always_split=True).check_drafts())
+    split = run_prompts(gpu_run(pair, K7, draft_counts=COUNTS7, count_schedule=(5, 2), grammar=True).check_drafts())
     assert split.mixed_drafts.get(5), split.mixed_drafts
     policy = run_prompts(gpu_run(pair, K7, draft_counts=COUNTS7, adaptive=True).check_drafts(), n=60)
     assert sum(1 for c in policy.sched.count_policy.chosen.values() if c) >= 2  # k first, then its probes

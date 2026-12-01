@@ -1,17 +1,19 @@
-"""Always-split graphs in the Qwen runner on CUDA (`CudaRunner`, `dev.runner.cuda.always_split`; architecture.md, "CUDA
-graphs"): BF16 with our kernels and CUDA graphs on `qwen_gpu`'s tiny Qwen with its MTP layer, and the block-FP8 one
-with a block-FP8 MTP layer (the real FP8 checkpoints' shape), through the scheduler with its grammar switches (the
-forced prefix, the EOS-free finish) and the engine loop, the grammar-aware heads on.
+"""Split graphs in the Qwen runner on CUDA (`CudaRunner`; architecture.md, "CUDA graphs"): BF16 with our kernels and
+CUDA graphs on `qwen_gpu`'s tiny Qwen with its MTP layer, and the block-FP8 one with a block-FP8 MTP layer (the real
+FP8 checkpoints' shape), through the scheduler and the engine loop: with grammar masks, the scheduler's grammar
+switches (the forced prefix, the EOS-free finish) and the grammar-aware heads on; without them, none.
 
-- **Bit for bit:** with always-split graphs every step with rows runs a forward graph and a sampling graph, a prompt's
-  chunk without sample rows included, and no fused graph is captured; every step's tokens, counts and drafts (accepted
-  or not), the finishes and the drafts accepted are the fused graphs' exactly (the same kernels at the same shapes: the
-  sampling graph reads the forward's hidden states from a copy), greedy and seeded, with and without grammar masks,
-  MTP on and off.
+- **Bit for bit:** a runner with grammar masks runs every step with rows as a forward graph and a sampling graph, a
+  prompt's chunk without sample rows included, and captures no fused graph; one without them runs every step as a
+  fused graph and captures no split graph. On requests without a grammar every step's tokens, counts and drafts
+  (accepted or not), the finishes and the drafts accepted are the same exactly (the same kernels at the same shapes:
+  the sampling graph reads the forward's hidden states from a copy), greedy and seeded, MTP on and off: a request gets
+  the same tokens from a server with structured output on and one with it off. (Masked steps among unmasked ones on
+  one runner: `test_qwen_split_steps.py`, on CPU.)
 - **No forward end:** a split step's sampling part is timed (`StepResult.gpu_sample_ns`; a fused step has none), but
   the Qwen runner reports no forward's end (`Capabilities.forward_end`: `engine.plan_at_boundary` stays Gemma 4's).
 
-Gemma 4's twin is test_always_split_gpu.py. CUDA only."""
+Gemma 4's twin is test_split_steps_gpu.py. CUDA only."""
 
 from __future__ import annotations
 
@@ -38,11 +40,12 @@ def fp8(tmp_path_factory):
     return make_tiny_fp8_model(tmp_path_factory.mktemp("qwenfp8gpu"), seed=5, mtp=True, gpu=True)[0]
 
 
-def run(model, k: int, reqs: list[dict], *, split: bool, temperature: float = 0.0) -> Run:
-    """The requests through the engine loop; `steps`: per launched step, (split, rows, sample rows); `results`: per
-    waited step, its `StepResult`."""
-    r = gpu_run(model, k, budget=BUDGET, grammars=Grammars(FakeGrammar(VOCAB, (EOS,))), forced_prefix=True,
-                eos_free_finish=True, sparse_head=True, draft_universe=k > 0, always_split=split)
+def run(model, k: int, reqs: list[dict], *, grammar: bool, temperature: float = 0.0) -> Run:
+    """The requests through the engine loop on a runner with grammar masks or one without them; `steps`: per launched
+    step, (split, rows, sample rows); `results`: per waited step, its `StepResult`."""
+    r = gpu_run(model, k, budget=BUDGET, grammars=Grammars(FakeGrammar(VOCAB, (EOS,))) if grammar else None,
+                forced_prefix=True, eos_free_finish=True, sparse_head=grammar, draft_universe=grammar and k > 0,
+                grammar=grammar)
     r.steps, r.results = [], []
     launch, wait = r.r.launch_forward, r.r.wait
 
@@ -61,12 +64,13 @@ def run(model, k: int, reqs: list[dict], *, split: bool, temperature: float = 0.
         r.add(q["rid"], q["prompt"], max_tokens=q["max_tokens"], temperature=temperature, ignore_eos=False,
               grammar=q.get("grammar", ""))
     r.run()
-    assert r.sched.grammars.errors == 0
+    assert not grammar or r.sched.grammars.errors == 0
     return r
 
 
-def same(fused: Run, split: Run, constrained: bool) -> None:
-    """The split run is the fused run's, bit for bit (module docstring); both runners shut down after."""
+def same(fused: Run, split: Run) -> None:
+    """The split run (grammar masks) is the fused run's (none), bit for bit (module docstring); both runners shut down
+    after."""
     assert split.out == fused.out and split.finish == fused.finish
     assert (split.sched.spec_drafts, split.sched.spec_accepted) == (fused.sched.spec_drafts, fused.sched.spec_accepted)
     assert [s[1:] for s in split.steps] == [s[1:] for s in fused.steps]  # the same plans
@@ -75,47 +79,43 @@ def same(fused: Run, split: Run, constrained: bool) -> None:
         assert np.array_equal(a.tokens, b.tokens) and np.array_equal(a.n_out, b.n_out)
         assert (a.drafts is None) == (b.drafts is None) and (a.drafts is None or np.array_equal(a.drafts, b.drafts))
     assert all(s for s, n, _ in split.steps if n) and any(n and not ns for _, n, ns in split.steps)
-    assert any(s for s, _, _ in fused.steps) == constrained  # fused, only the steps with masks split
+    assert not any(s for s, _, _ in fused.steps)
     assert split.sizes == fused.sizes  # the same graphs' kinds and buckets
     assert {"decode", "break"} <= set(split.modes) and "eager" not in split.modes, split.modes
-    assert split.r.head_counters() == fused.r.head_counters()
+    c = split.r.head_counters()  # a step without masks moves no head's counter
+    assert (c.sparse, c.dense_off, c.dense_unconstrained, c.universe_steps, sum(c.union_counts)) == (0,) * 5, c
     assert not [key for key in split.r._graphs if key[0] in ("decode", "break")], "a fused graph was captured"
+    assert not [key for key in fused.r._graphs if key[0] not in ("decode", "break")], "a split graph was captured"
     gs, gf = split.r.stats["graphs"], fused.r.stats["graphs"]
-    assert gs["fused"] == 0 and gf["fused"] > 0 and gs["decode"] == gf["decode"] and gs["break"] == gf["break"]
-    assert gs["captured"] == gf["captured"] - gf["fused"]
-    assert gs["sampling_variants"] == gf["sampling_variants"] == split.r.gs.variants
+    assert gs["fused"] == gf["split"] == 0 and gs["split"] == gf["fused"] > 0  # a forward for each fused graph
+    assert (gs["decode"], gs["break"]) == (gf["decode"], gf["break"])
+    assert gs["sampling_variants"] == split.r.gs.variants
     assert all(res.gpu_sample_ns > 0 for res in split.results if res.n_out.any())
-    if not constrained:  # no masks: the fused run's steps are fused graphs, with no sampling part
-        assert all(res.gpu_sample_ns == 0 for res in fused.results)
+    assert all(res.gpu_sample_ns == 0 for res in fused.results)  # fused graphs: no sampling part
     split.r.shutdown()
     fused.r.shutdown()
 
 
 @pytest.mark.parametrize("k", [0, 3])
-@pytest.mark.parametrize("constrained", [False, True])
-def test_always_split_graphs_give_the_fused_graphs_tokens(tiny, k, constrained) -> None:
+def test_split_graphs_give_the_fused_graphs_tokens(tiny, k) -> None:
     for temperature in (0.0, 0.8):
-        reqs = requests(constrained)
-        fused = run(tiny, k, reqs, split=False, temperature=temperature)
-        split = run(tiny, k, reqs, split=True, temperature=temperature)
-        same(fused, split, constrained)
+        reqs = requests(False)
+        fused = run(tiny, k, reqs, grammar=False, temperature=temperature)
+        split = run(tiny, k, reqs, grammar=True, temperature=temperature)
+        same(fused, split)
         assert split.r.gs.variants == (["s", "q", "p"] if k else ["s", "q"])
-        if constrained:  # forced prefixes, and split steps on the sparse heads (`_q`, under MTP `_p`)
-            c = split.r.head_counters()
-            assert split.sched.forced_requests > 0 and c.sparse > 0 and (c.universe_steps > 0) == (k > 0), c
 
 
 @pytest.mark.gpu
 @pytest.mark.cutlass(reason="needs the CUTLASS library (block-FP8 GEMMs)")
-@pytest.mark.parametrize("constrained", [False, True])
-def test_always_split_graphs_on_fp8_give_the_fused_graphs_tokens(fp8, constrained) -> None:
+def test_split_graphs_on_fp8_give_the_fused_graphs_tokens(fp8) -> None:
     """The real FP8 checkpoints' shape: the FP8 GEMMs and the quantizing producers in both parts' graphs, k = 3."""
     for temperature in (0.0, 0.8):
-        reqs = requests(constrained)
-        fused = run(fp8, 3, reqs, split=False, temperature=temperature)
-        split = run(fp8, 3, reqs, split=True, temperature=temperature)
-        same(fused, split, constrained)
+        reqs = requests(False)
+        fused = run(fp8, 3, reqs, grammar=False, temperature=temperature)
+        split = run(fp8, 3, reqs, grammar=True, temperature=temperature)
         assert split.r.stats["fp8_projections"] > 0
+        same(fused, split)
 
 
 def test_a_split_step_reports_no_forward_end(tiny) -> None:
@@ -123,7 +123,7 @@ def test_a_split_step_reports_no_forward_end(tiny) -> None:
     reports nothing to wait for (`forward_pending`; `engine.plan_at_boundary` stays Gemma 4's: a breakable graph's
     eager GDN and attention breaks take host time the step in flight's outputs would wait for) and no split's costs
     (`Capabilities.sample_step_ms`, `launch_step_ms`); its sampling part is timed all the same."""
-    r = gpu_run(tiny, 3, grammars=Grammars(FakeGrammar(VOCAB, (EOS,))), always_split=True, check=False)
+    r = gpu_run(tiny, 3, grammars=Grammars(FakeGrammar(VOCAB, (EOS,))), check=False)
     caps = r.r.capabilities()
     assert not caps.forward_end and caps.sample_step_ms == 0 and caps.launch_step_ms == 0
     r.add(0, seq(20, 1), max_tokens=40)

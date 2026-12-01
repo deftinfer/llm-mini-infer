@@ -82,7 +82,7 @@ def invariant(kind: str) -> dict:
 @pytest.mark.parametrize("kind", ["qwen", "gemma"])
 @pytest.mark.parametrize("heads", ["dense", "sparse", "universe", "invariant"])
 def test_tokens_unchanged_and_values_from_the_sampled_logits(qwen, gemma, kind, heads) -> None:
-    kw = dict(always_split=True, sparse_head=heads != "dense", **(invariant(kind) if heads == "invariant" else {}))
+    kw = dict(sparse_head=heads != "dense", **(invariant(kind) if heads == "invariant" else {}))
     model = qwen if kind == "qwen" else gemma
     seen: dict = {}
     base, logits = run(kind, model, 0, REQS, True, seen, **kw)

@@ -294,7 +294,7 @@ class NullPage:
 
 @pytest.mark.parametrize("constrained", [False, True])
 def test_the_drafter_chain_never_reaches_the_null_page(model, constrained) -> None:
-    """The always-split GPU test's workload (`qwen_mtp.requests`: six requests, the first's prompt in
+    """The split graphs' GPU test's workload (`qwen_mtp.requests`: six requests, the first's prompt in
     three chunks, k = 3, pages of 4; free, or every other one under a grammar whose forced prefix joins its final
     chunk): final chunks ending at 35 or 48, among others, where the drafter's chain (the MTP layer's KV at the k − 1
     positions past the row, which its attention reads) crosses into a page past the row's. The chunk's pages cover it:

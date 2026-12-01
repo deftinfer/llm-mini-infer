@@ -10,7 +10,7 @@ row without a mask, a row whose grammar ended under ignore_eos, a union over the
 acceptance where the whole head, or FR-Spec's ranked head without the grammar's tokens, drafts outside the grammar,
 and the counters say which head each step took. Then the Qwen runner's own: prefix-cache hits, decode checkpoints and
 preemption with the heads on; a tied head; a top_k over the heads' widths; an empty mask; the warm-up's internal steps,
-which sample on every variant and move nothing; always split; the factory's switches."""
+which sample on every variant and move nothing; masked steps among unmasked ones; the factory's switches."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ from llm_mini_infer.sched.plan import MASKED, SAMPLE, STATE_ZERO, PlanBuilder
 
 from ..support.fake_grammar import FakeGrammar, spec
 from ..support.gemma_heads import json_like
-from ..support.mtp_common import EOS, seq
+from ..support.mtp_common import EOS, fused_unmasked, seq
 from ..support.qwen_mtp import Run
 from ..support.qwen_mtp import model as model  # the fixture: a tiny Qwen with its MTP layer
 from ..support.tiny_qwen import cpu_runner, make_tiny_model, pools
@@ -84,13 +84,25 @@ def tight(i: int) -> str:
 
 
 def go(model, k: int, reqs: list[dict], *, sparse: bool, universe: bool = False, rows: int = 1024,
-       temperature: float = 0.0, top_p: float = 1.0, top_k: int = 0, warm: list[dict] = (), **kw) -> Run:
+       temperature: float = 0.0, top_p: float = 1.0, top_k: int = 0, warm: list[dict] = (), fused: bool = False,
+       **kw) -> Run:
     """`warm`, then `reqs` through the engine loop (`accepted0`: the drafts accepted before `reqs`), every constrained
-    token of `reqs` one its grammar allowed; a request's own `top_k` over `top_k`; `kw`: `Run`'s, the runner's options
+    token of `reqs` one its grammar allowed; a request's own `top_k` over `top_k`; `fused`: the runner's steps without
+    masks fused (`mtp_common.fused_unmasked`; `splits`: whether each step split); `kw`: `Run`'s, the runner's options
     among them."""
     grammar = FakeGrammar(VOCAB, (EOS,))
     r = Run(model, k, grammars=Grammars(grammar), sparse_head=sparse, sparse_head_rows=rows, draft_universe=universe,
             **kw)
+    if fused:
+        fused_unmasked(r.r)
+    r.splits, launch = [], r.r.launch_forward
+
+    def spy(plan, *a, **kw):
+        h = launch(plan, *a, **kw)
+        r.splits.append(h.split is not None)
+        return h
+
+    r.r.launch_forward = spy
     for batch in (warm, reqs):
         if not batch:
             continue
@@ -383,15 +395,19 @@ def test_the_warm_up_samples_on_every_variant_and_moves_nothing(model, k, caplog
 
 
 @pytest.mark.parametrize("k", [0, 3])
-def test_always_split_with_the_heads(model, k) -> None:
-    """Always split (every step a forward and a sampling, masked or not) with the heads on: the fused path's outputs and
-    head counters (a split step without masks counts in none of them), and the dense heads' outputs."""
-    base = go(model, k, REQS, sparse=False)
-    runs = {split: go(model, k, REQS, sparse=True, universe=k > 0, always_split=split) for split in (False, True)}
-    for r in runs.values():
+def test_every_step_split_with_the_heads(model, k) -> None:
+    """Every step a forward and a sampling, masked or not (grammar masks on), with the heads on and unconstrained
+    requests' steps before and after the masked ones: the outputs and head counters (a split step without masks counts
+    in none of them) of the same runner with its steps without masks fused (`mtp_common.fused_unmasked`), and the dense
+    heads' outputs."""
+    warm, reqs = [dict(rid=8, prompt=seq(15, 8), max_tokens=10)], [*REQS, dict(rid=9, prompt=seq(12, 9), max_tokens=30)]
+    base = go(model, k, reqs, sparse=False, warm=warm)
+    split = go(model, k, reqs, sparse=True, universe=k > 0, warm=warm)
+    fused = go(model, k, reqs, sparse=True, universe=k > 0, warm=warm, fused=True)
+    for r in (split, fused):
         assert (r.out, r.finish) == (base.out, base.finish)
-    assert runs[True].r.head_counters() == runs[False].r.head_counters()
-    assert runs[True].r.head_counters().sparse > 0
+    assert split.r.head_counters() == fused.r.head_counters() and split.r.head_counters().sparse > 0
+    assert all(split.splits) and any(fused.splits) and not all(fused.splits)
 
 
 def test_the_factory_passes_the_switches(model, monkeypatch) -> None:
@@ -412,14 +428,14 @@ def test_the_factory_passes_the_switches(model, monkeypatch) -> None:
     cfg = config.derive(config.load(None, {"model.path": str(model), "runner.kind": "cuda",
                                            "dev.runner.cuda.device": "cpu", "structured_output.enabled": True}))
     o = cfg.dev.runner.cuda
-    assert o.pdl and o.always_split and o.sparse_head and cfg.dev.speculative.draft_universe
+    assert o.pdl and o.sparse_head and cfg.dev.speculative.draft_universe
     r = make_cuda_runner(cfg)
     assert type(r) is CudaRunner and r.k == 3
-    switches = ("pdl", "always_split", "sparse_head", "sparse_head_rows", "draft_universe")
-    assert {s: seen.get(s) for s in switches} == dict(pdl=True, always_split=True, sparse_head=True,
-                                                       sparse_head_rows=1024, draft_universe=True)
+    switches = ("pdl", "grammar", "sparse_head", "sparse_head_rows", "draft_universe")
+    assert {s: seen.get(s) for s in switches} == dict(pdl=True, grammar=True, sparse_head=True, sparse_head_rows=1024,
+                                                       draft_universe=True)
     assert (r.stats["sparse_head"], r.stats["draft_universe"], r.stats["sparse_head_rows"]) == (True, True, ROWS)
-    assert r.always_split is True and r.stats["always_split"] is True and r.stats["pdl"] is False
+    assert r.grammar is True and r.stats["pdl"] is False
     assert seen.get("batch_invariant") is False  # a BF16 checkpoint: off (config.py)
     cfg = config.derive(config.load(None, {"model.path": str(model), "runner.kind": "cuda",
                                            "dev.runner.cuda.device": "cpu", "structured_output.enabled": True,

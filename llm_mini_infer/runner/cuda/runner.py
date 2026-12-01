@@ -22,7 +22,7 @@ samples the sample tokens (`kernels.ops.sample`) and advances `seq_len` and the 
 "CUDA graphs"). After it, end-of-chunk and end-of-step checkpoints copy live state slots, and the outputs go to a
 per-parity device buffer and from there to the host on the copy stream; `wait` synchronises on that copy's event.
 
-**A split step** (a step with MASKED rows; every step with rows under `always_split`) runs its forward in
+**A split step** (every step with rows when the runner has grammar masks, `grammar`) runs its forward in
 `launch_forward` and its sampling in `launch_sample` (`part`), each with graphs of its own (`graphs.graph_names`). This
 runner reports no forward end (`Capabilities.forward_end`: architecture.md, "Planning at the forward/sampling
 boundary"). Its heads are `runner.cuda.heads.GrammarSampling`, shared with Gemma 4's runner.
@@ -332,7 +332,7 @@ class CudaRunner(Runner):
                  token_buckets: list[int] | None = None, fp8_gemm: str = "auto", fp8_cold_prefill: str = "reuse",
                  mtp_k: int = 0, draft_vocab: int = 0, vision: VisionOptions | None = None,
                  vision_buckets: list[int] | None = None, grammar: bool = True, pdl: bool = False,
-                 always_split: bool = False, sparse_head: bool = False, sparse_head_rows: int = 1024,
+                 sparse_head: bool = False, sparse_head_rows: int = 1024,
                  draft_universe: bool = False, batch_invariant: bool = False, attn_split_keys: int = 0,
                  attn_prefill: tuple[int, int] | None = None, sync_check: str | None = None, logprobs: bool = False,
                  penalties: bool = False):
@@ -342,8 +342,6 @@ class CudaRunner(Runner):
         `attn_window.FULL_PREFILL_KEYS`; `kernels.attn_window.FullAttention`). `logprobs`: takes LOGPROBS rows, its
         head's logits kept for them (`runner.cuda.logprobs`). `penalties`: takes admissions with penalties and a logit
         bias (`runner.cuda.penalties`)."""
-        if always_split and not grammar:
-            raise ValueError("always-split graphs need the grammar masks' split (structured output)")
         self.device = torch.device(device)
         self.cuda = self.device.type == "cuda"
         if self.cuda:
@@ -366,8 +364,7 @@ class CudaRunner(Runner):
         self.logprobs = logprobs
         self.lp: LogprobsPass | None = None
         self.penalties = penalties
-        self.grammar = grammar  # MASKED rows (structured output): mask buffers and the split steps' graphs
-        self.always_split = always_split  # every step with rows split, masked or not; only the split graphs
+        self.grammar = grammar  # MASKED rows (structured output): mask buffers, every step split, only split graphs
         self.inv = batch_invariant
         self.max_model_len = min(max_model_len or cfg.max_position_embeddings, cfg.max_position_embeddings)
         from ...kernels.attn512 import PREFILL_FROM, SPLIT_KEYS
@@ -392,8 +389,7 @@ class CudaRunner(Runner):
         # leaves the library alone
         self.pdl = ops.set_pdl(pdl and kernels) if self.cuda else False
         self.stats: dict[str, Any] = {"kernels": kbuild.stats.get("state", "unused") if self.cuda else "cpu",
-                                      "pdl": self.pdl, "always_split": always_split,
-                                      "batch_invariant": batch_invariant}
+                                      "pdl": self.pdl, "batch_invariant": batch_invariant}
         if kbuild.stats.get("load_s") is not None:
             self.stats["kernel_load_s"] = kbuild.stats["load_s"]
         # CUDA graphs need the kernels (the torch references read host values) and FlashInfer attention.
@@ -998,7 +994,7 @@ class CudaRunner(Runner):
         pc = self.pc
         b = self._builder()
         torch.cuda.synchronize()
-        naming = dict(grammar=self.grammar, always_split=self.always_split, variants=self.gs.variants)
+        naming = dict(grammar=self.grammar, variants=self.gs.variants)
         warm_libraries(self.device)  # cuBLAS's handle before the first capture
         with no_gc(), torch.cuda.stream(stream):
             for t in sorted(self.token_buckets, reverse=True):
@@ -1081,7 +1077,7 @@ class CudaRunner(Runner):
         lay = self._layout(plan, st)
         if lay.zero_states is not None:
             fx.n_zero, fx.o_zero = len(lay.zero_states), st.put(lay.zero_states)
-        split = split_step(lay.n_masks, lay.n, self.always_split) and _capture is None
+        split = split_step(lay.n_masks, lay.n, self.grammar) and _capture is None
         if _capture is not None:
             kind, size = parse_graph_name(_capture[0])[0], _capture[1]
         else:
@@ -1196,9 +1192,9 @@ class CudaRunner(Runner):
     def _launch_sample(self, h: _Handle, n_masks: int = 0, _heads: Heads | None = None) -> None:
         """A fused step sampled inside its body (`launch_forward`). A split one samples now: its heads chosen from its
         masks on the host (`runner.cuda.heads`; internal steps take `_heads`), its masks and the sparse head's ids
-        copied to the device on the copy stream (while the forward may still run; a step without masks, always split,
-        copies none and samples every row unmasked on the dense head), then its sampling part (graph or eager), its
-        checkpoints (`_after_body`) and the outputs' copy."""
+        copied to the device on the copy stream (while the forward may still run; a step without masks copies none and
+        samples every row unmasked on the dense head), then its sampling part (graph or eager), its checkpoints
+        (`_after_body`) and the outputs' copy."""
         sp = h.split
         if sp is None:
             check_no_masks(h.step_id, n_masks)
@@ -1261,7 +1257,7 @@ class CudaRunner(Runner):
 
     def _mode(self, lay: _Layout, split: bool = False) -> tuple[str, int]:
         """Which body runs this step: a decode graph (every row a device-input row), a breakable graph (by token
-        count), or the eager body; a split step (grammar masks, or always split) needs both of its graphs."""
+        count), or the eager body; a split step (grammar masks) needs both of its graphs."""
         if not self.use_graphs or self.logits_hook is not None or not self._graphs or \
                 self.fp8.precise_step(lay.n_precise):
             return "eager", lay.T

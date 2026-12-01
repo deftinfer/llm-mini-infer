@@ -325,7 +325,7 @@ class Metrics:
                                 "Runner (device) idle time while work was queued: CPU-induced idle.", base)
         self.gpu_sample = Counter("llm_mini_infer:gpu_sample_seconds_total",
                                   "Runner (device) time of the sampling part of steps split into a forward and a "
-                                  "sampling (grammar masks; every step with always-split graphs): part of busy.",
+                                  "sampling (every step, with structured output): part of busy.",
                                   base)
         self.boundary_wait = Counter("llm_mini_infer:boundary_wait_seconds_total",
                                      "Engine time polling for the end of the step in flight's forward before planning "

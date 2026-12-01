@@ -1,5 +1,5 @@
-"""The tiny Qwen with its MTP layer, its engine driver, and the always-split runs' requests
-(tests/runner/test_cuda_mtp.py, tests/structured/test_qwen_always_split_gpu.py)."""
+"""The tiny Qwen with its MTP layer, its engine driver, and the split graphs' runs' requests
+(tests/runner/test_cuda_mtp.py, tests/structured/test_qwen_split_steps_gpu.py)."""
 
 from __future__ import annotations
 

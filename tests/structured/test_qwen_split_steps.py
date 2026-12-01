@@ -1,9 +1,11 @@
-"""Always-split graphs in the Qwen runner on CPU (`CudaRunner`, `dev.runner.cuda.always_split`; architecture.md, "CUDA
-graphs"): with grammar masks on, every step with rows runs as a forward and a sampling part, masked or not, a prompt's
-chunk without sample rows included, and the outputs are the fused path's: tokens, finishes and accepted drafts, greedy
-and seeded, with prefix-cache hits and checkpoints, and with images; on CPU no step reports a forward still running.
-The torch reference kernels in fp32 (`test_cuda_mtp`'s tiny model and harness, the real scheduler and the engine
-loop); Gemma 4's twin is `test_always_split.py`."""
+"""Split steps in the Qwen runner on CPU (`CudaRunner`; architecture.md, "CUDA graphs"): with grammar masks on, every
+step with rows runs as a forward and a sampling part, masked or not, a prompt's chunk without sample rows included.
+Against the same runner with its steps without masks fused (`mtp_common.fused_unmasked`, a test's rule), the outputs
+are the same: tokens, finishes, every step's drafts and state slots, and drafts accepted, greedy and seeded, constrained
+requests' masked steps among unmasked ones, with prefix-cache hits and checkpoints, and with images: splitting a step
+without masks changes no state carried between steps. A runner without grammar masks fuses every step, with the same
+tokens; on CPU no step reports a forward still running. The torch reference kernels in fp32 (`test_cuda_mtp`'s tiny
+model and harness, the real scheduler and the engine loop); Gemma 4's twin is `test_split_steps.py`."""
 
 from __future__ import annotations
 
@@ -14,7 +16,7 @@ import torch
 from llm_mini_infer.grammar.engine import Grammars
 
 from ..support.fake_grammar import FakeGrammar, spec
-from ..support.mtp_common import EOS, seq
+from ..support.mtp_common import EOS, fused_unmasked, seq
 from ..support.qwen_images import Engine, Img, prompt_of, text
 from ..support.qwen_images import vl as vl  # the fixture: a tiny multimodal Qwen with its MTP layer
 from ..support.qwen_mtp import Run
@@ -38,12 +40,16 @@ def requests(constrained: bool) -> list[dict]:
 
 def go(model, k: int, reqs: list[dict], *, split: bool, temperature: float = 0.0,
        oracle: dict[int, list[int]] | None = None, rng: np.random.Generator | None = None, budget: int = BUDGET,
-       **kw) -> Run:
-    """The requests through the engine loop (`Run.run`'s `oracle`); `steps`: per launched step, (split, rows, sample
-    rows); `states`: per step once it sampled (a fused one: in its forward), every state slot, live and checkpoint
-    (the GDN states, conv windows and under MTP the drafter's hidden vectors); `results`: per waited step, its tokens,
-    counts and drafts."""
-    r = Run(model, k, budget=budget, grammars=Grammars(FakeGrammar(VOCAB, (EOS,))), always_split=split, **kw)
+       grammar: bool = True, **kw) -> Run:
+    """The requests through the engine loop (`Run.run`'s `oracle`) on a runner with grammar masks (`split`: as it runs
+    them, every step split; else its steps without masks fused) or, without `grammar`, one without them; `steps`: per
+    launched step, (split, rows, sample rows); `states`: per step once it sampled (a fused one: in its forward), every
+    state slot, live and checkpoint (the GDN states, conv windows and under MTP the drafter's hidden vectors);
+    `results`: per waited step, its tokens, counts and drafts."""
+    r = Run(model, k, budget=budget, grammars=Grammars(FakeGrammar(VOCAB, (EOS,))) if grammar else None,
+            grammar=grammar, **kw)
+    if not split:
+        fused_unmasked(r.r)
     r.steps, r.states, r.results = [], [], []
     launch, sample, wait = r.r.launch_forward, r.r.launch_sample, r.r.wait
 
@@ -67,14 +73,14 @@ def go(model, k: int, reqs: list[dict], *, split: bool, temperature: float = 0.0
         r.add(q["rid"], q["prompt"], max_tokens=q["max_tokens"], temperature=temperature, ignore_eos=False,
               grammar=q.get("grammar", ""))
     r.run(oracle, rng)
-    assert r.sched.grammars.errors == 0
+    assert not grammar or r.sched.grammars.errors == 0
     return r
 
 
 def same(fused: Run, split: Run) -> None:
     """The same plans, outputs, every step's drafts (the drafter's, accepted or not), drafts accepted and every step's
     state slots once it sampled (a checkpoint taken too early can hold a state no output shows); every split run's step
-    with rows split."""
+    with rows split, and some of the fused run's not."""
     assert split.out == fused.out and split.finish == fused.finish
     assert (split.sched.spec_drafts, split.sched.spec_accepted) == (fused.sched.spec_drafts, fused.sched.spec_accepted)
     assert [s[1:] for s in split.steps] == [s[1:] for s in fused.steps]
@@ -85,12 +91,12 @@ def same(fused: Run, split: Run) -> None:
     for i, (a, b) in enumerate(zip(split.states, fused.states)):
         for name, x, y in zip(("rec", "conv", "hid"), a, b):
             assert (x is None and y is None) or torch.equal(x, y), (i, name)
-    assert all(s for s, n, _ in split.steps if n)
+    assert all(s for s, n, _ in split.steps if n) and not all(s for s, n, _ in fused.steps if n)
 
 
 @pytest.mark.parametrize("k", [0, 1, 3])
 @pytest.mark.parametrize("constrained", [False, True])
-def test_always_split_gives_the_fused_paths_tokens(model, k, constrained) -> None:
+def test_split_steps_give_the_fused_paths_tokens(model, k, constrained) -> None:
     reqs = requests(constrained)
     for temperature in (0.0, 0.8):
         fused = go(model, k, reqs, split=False, temperature=temperature)
@@ -109,7 +115,7 @@ def test_always_split_gives_the_fused_paths_tokens(model, k, constrained) -> Non
 
 
 @pytest.mark.parametrize("budget", [32, 40, 96])
-def test_always_split_with_cache_hits_and_checkpoints(model, budget) -> None:
+def test_split_steps_with_cache_hits_and_checkpoints(model, budget) -> None:
     """Prefix-cache hits under MTP (FOLD on donations, the drafter's KV recomputed at a hit) with prompts in chunks,
     constrained and not, from end-of-chunk checkpoints (budgets 32 and 40: a split step's sampling part copies them;
     without those copies outputs and drafts change, and the state slots show copies made before it) and mid-chunk ones
@@ -137,7 +143,7 @@ def test_always_split_with_cache_hits_and_checkpoints(model, budget) -> None:
     assert split.sched.ckpts_taken["prefill"] and split.sched.ckpts_taken["finish"]
 
 
-def test_always_split_with_decode_checkpoints_and_accepted_drafts(model) -> None:
+def test_split_steps_with_decode_checkpoints_and_accepted_drafts(model) -> None:
     """Decode rows' checkpoints (every 16 tokens) under MTP with drafts accepted (the oracle's, a random number right
     at each step): a split step's sampling part commits each row's accepted drafts (`fold_n`), and only then are its
     rows' live states copied and folded into checkpoints (`launch_sample`: `_after_body`). Folded before it, a
@@ -164,14 +170,16 @@ def test_always_split_with_decode_checkpoints_and_accepted_drafts(model) -> None
 
 
 @pytest.mark.parametrize("k", [0, 2])
-def test_always_split_with_images(vl, k) -> None:
+def test_split_steps_with_images(vl, k) -> None:
     """An image between text, prefilled in 8-token chunks that split its span, then greedy decoding (eager: the logits
     hook): split, every prompt position's logits and the tokens are the fused run's, bit for bit."""
     path, _ = vl
     ids, spans = prompt_of([text(9), Img(4, 6, 1), text(7, 1)])
     runs = {}
     for split in (False, True):
-        e = Engine(path, budget=8, k=k, always_split=split)
+        e = Engine(path, budget=8, k=k)
+        if not split:
+            fused_unmasked(e.runner)
         e.splits = []
         launch = e.runner.launch_forward
 
@@ -196,13 +204,16 @@ def test_a_cpu_step_never_reports_its_forward_running(model) -> None:
     """The Qwen runner reports no forward's end (`engine.plan_at_boundary` stays Gemma 4's, config.py), and on CPU no
     step times a sampling part."""
     r = go(model, 3, requests(False), split=True)
-    assert r.r.stats["always_split"] is True
     assert not r.r.capabilities().forward_end
     h = r.r._staging[0].handle
     assert r.r.forward_pending(h) is False and h.result.gpu_sample_ns == 0
     assert r.core.gpu_sample_ns == 0
 
 
-def test_always_split_needs_the_grammar_masks(model) -> None:
-    with pytest.raises(ValueError, match="need the grammar masks"):
-        Run(model, 0, always_split=True, grammar=False)
+@pytest.mark.parametrize("k", [0, 3])
+def test_a_runner_without_grammar_masks_fuses_every_step(model, k) -> None:
+    for temperature in (0.0, 0.8):
+        split = go(model, k, requests(False), split=True, temperature=temperature)
+        fused = go(model, k, requests(False), split=False, temperature=temperature, grammar=False)
+        same(fused, split)
+        assert not any(s for s, _, _ in fused.steps)

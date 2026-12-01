@@ -32,16 +32,17 @@ TOKENS = np.arange(5, dtype=np.int32)
 
 
 class Family:
-    """One family's runner, configured once (4 slots, a budget of 64 tokens), and its plans' helpers."""
+    """One family's runner, configured once (4 slots, a budget of 64 tokens), and its plans' helpers; without
+    `grammar` its steps are fused."""
 
-    def __init__(self, name: str, path) -> None:
+    def __init__(self, name: str, path, grammar: bool = True) -> None:
         self.name = name
         if name == "qwen":
             self.pc = tiny_qwen.pools(max_num_seqs=4, budget=64)
-            self.r = tiny_qwen.cpu_runner(tiny_qwen.make_tiny_model(path, seed=1), self.pc)
+            self.r = tiny_qwen.cpu_runner(tiny_qwen.make_tiny_model(path, seed=1), self.pc, grammar=grammar)
         else:
             self.pc = tiny_gemma.gemma_pools(budget=64, page_size=4)
-            self.r = tiny_gemma.gemma_cpu_runner(tiny_gemma.make_tiny_gemma(path, window=W), self.pc)
+            self.r = tiny_gemma.gemma_cpu_runner(tiny_gemma.make_tiny_gemma(path, window=W), self.pc, grammar=grammar)
 
     def reset(self):
         self.r.logits_hook = None
@@ -84,11 +85,12 @@ def built() -> dict[str, Family]:
 
 @pytest.fixture
 def family(request, built, tmp_path_factory) -> Family:
-    """The row's family (`request.param`), its runner built once for the module."""
-    name = request.param
-    if name not in built:
-        built[name] = Family(name, tmp_path_factory.mktemp(name))
-    return built[name]
+    """The row's family (`request.param`; "qwen:fused", its runner without grammar masks), its runner built once for
+    the module."""
+    name, _, mode = request.param.partition(":")
+    if request.param not in built:
+        built[request.param] = Family(name, tmp_path_factory.mktemp(name), grammar=mode != "fused")
+    return built[request.param]
 
 
 def row(b: PlanBuilder, slot: int, flags: int = STATE_ZERO | SAMPLE, pos0: int = 0, tokens=TOKENS) -> None:
@@ -123,9 +125,11 @@ def launch(f: Family, builds: list[Callable], masks: int = 0) -> None:
         r.wait(prev)
 
 
-def both(case: str, builds: Callable, match: str, **kw) -> list:
-    """A shared row: `builds(f)`, the plans for family `f`, raise `match` on either runner."""
-    return [pytest.param(name, builds, match, kw, id=f"{name}-{case}") for name in ("qwen", "gemma")]
+def both(case: str, builds: Callable, match: str, fused: bool = False, **kw) -> list:
+    """A shared row: `builds(f)`, the plans for family `f`, raise `match` on either runner (`fused`: built without
+    grammar masks)."""
+    return [pytest.param(f"{name}:fused" if fused else name, builds, match, kw, id=f"{name}-{case}")
+            for name in ("qwen", "gemma")]
 
 
 def only(name: str, case: str, builds: Callable, match: str, **kw):
@@ -196,12 +200,15 @@ RAISE = [
          "window PAGES out of range or for a slot that is not admitted"),
     only("gemma", "window-pages-slot-past-max", lambda f: [lambda b: (f.admit(b, 1, 1), b.add_wpages(5, 0, [7]))],
          "window PAGES out of range or for a slot that is not admitted"),
-    # The launches: drafts to verify, and the grammar masks a step takes
+    # The launches: drafts to verify, and the grammar masks a step takes: none for a fused step (a runner without
+    # them); one per sample token of its MASKED rows for a split one (every step with rows on a runner with them)
     *both("drafts-without-mtp",
           lambda f: [lambda b: (f.admit(b, 1, 1), row(b, 1), then(sched_n_draft=np.array([1], np.int32)))[-1]],
           "MTP is off"),
     *both("masks-without-masked-rows", lambda f: [lambda b: (f.admit(b, 1, 1), row(b, 1))],
-          r"^step \d+: 1 masks for a step without MASKED rows$", masks=1),
+          r"^step \d+: 1 masks for a step without MASKED rows$", fused=True, masks=1),
+    *both("masks-for-a-split-step-without-masked-rows", lambda f: [lambda b: (f.admit(b, 1, 1), row(b, 1))],
+          r"^step \d+: 1 masks for MASKED rows that draw 0$", masks=1),
     *both("masks-for-masked-rows", lambda f: [lambda b: (f.admit(b, 1, 1), row(b, 1, STATE_ZERO | SAMPLE | MASKED))],
           r"^step \d+: 2 masks for MASKED rows that draw 1$", masks=2),
 ]
