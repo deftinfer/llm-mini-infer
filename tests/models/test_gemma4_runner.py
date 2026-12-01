@@ -5,6 +5,9 @@ cache, preemption) against transformers' greedy generation."""
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import types
 from contextlib import nullcontext
 
@@ -19,6 +22,7 @@ from llm_mini_infer.runner.base import NONFINITE, PlanError
 from llm_mini_infer.sched.plan import SAMPLE, STATE_ZERO, PlanBuilder
 from llm_mini_infer.sched.scheduler import Scheduler
 
+from ..support.paths import ROOT
 from ..support.tiny_gemma import (
     GREEDY,
     GDriver,
@@ -496,3 +500,26 @@ def test_step_rows_fit_a_request() -> None:
     assert rows == [2731, 2731, 2730] and sum(rows) == 8192 and max(rows) <= 4096 - 64
     assert step_rows(8192, 4096, 2) == [4032, 4032]  # no two requests fill it: the step two can fill
     assert all(sum(step_rows(t, 300, 64)) == t and max(step_rows(t, 300, 64)) <= 300 for t in range(1, 5000, 37))
+
+
+# In a fresh interpreter (this one has imported the Qwen runner for other tests): what `make_cuda_runner` loads
+FACTORY = """
+import sys
+from llm_mini_infer import config
+from llm_mini_infer.runner.cuda import make_cuda_runner
+over = {"model.path": sys.argv[1], "runner.kind": "cuda", "dev.runner.cuda.device": "cpu"}
+r = make_cuda_runner(config.derive(config.load(None, over)))
+qwen = ("llm_mini_infer.models.qwen3_5", "llm_mini_infer.runner.cuda.runner")
+print(type(r).__name__, *sorted(m for m in sys.modules if m.startswith(qwen)))
+"""
+
+
+def test_the_factory_builds_gemmas_runner_without_the_qwen_modules(tiny) -> None:
+    """A Gemma 4 server's runner, built by `make_cuda_runner`, loads no Qwen model module and not the Qwen runner: the
+    helpers both runners use are `runner.cuda.step`'s, and the factory imports the Qwen runner after its Gemma
+    branch."""
+    env = {k: v for k, v in os.environ.items() if k not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
+    p = subprocess.run([sys.executable, "-c", FACTORY, str(tiny)], cwd=ROOT, env=env, capture_output=True, text=True,
+                       timeout=300)
+    assert p.returncode == 0, p.stderr[-2000:]
+    assert p.stdout.split() == ["GemmaRunner"], p.stdout

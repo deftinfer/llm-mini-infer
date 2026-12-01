@@ -16,7 +16,6 @@ def make_cuda_runner(cfg: Config) -> Runner:
 
     from ...models.gemma4.model import is_gemma4
     from .images import VisionOptions
-    from .runner import CudaRunner
 
     o, c, dsp = cfg.dev.runner.cuda, cfg.runner.cuda, cfg.dev.speculative
     dtype = None if o.dtype == "auto" else getattr(torch, o.dtype)
@@ -50,6 +49,8 @@ def make_cuda_runner(cfg: Config) -> Runner:
                            draft_counts=tuple(cfg.draft_counts), kv_cache_dtype=cfg.cache.kv_cache_dtype)
     if cfg.cache.kv_cache_dtype != "auto":  # config.derive refuses it first
         raise ValueError(f"cache.kv_cache_dtype {cfg.cache.kv_cache_dtype}: Gemma 4's full layers only")
+    from .runner import CudaRunner  # after the Gemma branch: a Gemma server loads no Qwen model module
+
     return CudaRunner(cfg.model.path, device=o.device, dtype=dtype, attention=o.attention, gdn=o.gdn,
                       max_num_seqs=cfg.scheduler.max_num_seqs,
                       max_num_batched_tokens=cfg.scheduler.max_num_batched_tokens,
