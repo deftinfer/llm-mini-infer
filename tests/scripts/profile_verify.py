@@ -13,14 +13,12 @@ the harness's defaults (`DEFAULTS`): the arena in 16 GB (`dev.runner.cuda.memory
 and leaves the rest of the GPU's memory to Nsight Compute), `model.max_model_len` 4,096, and no vision tower
 (`images.enabled` false: the requests are text). `--set GROUP.KEY=VALUE` (repeatable) sets their settings, as
 `llm-mini-infer serve --set` does: k (`speculative.num_speculative_tokens`; 0 without `--assistant`), the heads below,
-`dev.runner.cuda.pdl`, `dev.runner.cuda.always_split`, `dev.runner.cuda.batch_invariant` (its five runner switches
-together, as `make_cuda_runner` sets them), `scheduler.max_num_seqs`, `scheduler.max_num_batched_tokens`,
-`cache.enable_prefix_caching`. The scheduler is the harness's own (`Harness`): it takes the pools and prefix caching
-from the settings, and the scheduler's other settings do not reach it. The output's
-`config.engine` is the derived configuration with its reasons; `config` also keeps the runner's main settings at its
-top (`k`, `memory_gb`, `max_num_seqs`, `budget`, `max_model_len`, `fp8_gemm`, the heads, `pdl`, `always_split`,
-`batch_invariant`).
-
+`dev.runner.cuda.pdl`, `dev.runner.cuda.batch_invariant` (its five runner switches together, as `make_cuda_runner` sets
+them), `scheduler.max_num_seqs`, `scheduler.max_num_batched_tokens`, `cache.enable_prefix_caching`. The scheduler is the
+harness's own (`Harness`): it takes the pools and prefix caching from the settings, and the scheduler's other settings
+do not reach it. The output's `config.engine` is the derived configuration with its reasons; `config` also keeps the
+runner's main settings at its top (`k`, `memory_gb`, `max_num_seqs`, `budget`, `max_model_len`, `fp8_gemm`, the heads,
+`pdl`, `batch_invariant`).
 **The grammar-aware heads** (`runner.cuda.heads`; architecture.md, "Grammar-aware heads"): `dev.runner.cuda.sparse_head`
 and `dev.speculative.draft_universe` (both on, as the config derives them for Gemma 4 under structured output) pass to
 the runner. All-ones masks make every step's union the whole vocabulary, so under `AllowAll` both heads stand aside (the
@@ -51,8 +49,7 @@ measurement). Then:
   (NVML: mean, p10, p90; the power limit); also each step's split (`StepResult.gpu_sample_ns`: its forward and its
   sampling part) and the engine's host time a turn by phase (`engine.core.PHASES`: the scheduler, the launch...; not
   the poll and the send, which only the process loop runs), the numbers planning at the boundary rests on
-  (`--boundary` runs each turn that way; `--set dev.runner.cuda.always_split=false` captures the fused graphs too).
-  Then K more steps under
+  (`--boundary` runs each turn that way). Then K more steps under
   torch.profiler (CUPTI, which sees the kernels inside graph replays), between `torch.cuda.synchronize()` calls: per
   step the kernel time and count, the time and share of each category (`VERIFY_CATEGORIES`), the top 30 kernels, and
   every kernel's name, time and calls, so that the categories can be redone from the JSON (`other` lists the names no
@@ -1296,8 +1293,8 @@ def main() -> None:
     runner, pc = build(cfg)
     log(f"runner ready in {time.perf_counter() - t0:.0f} s: {pc.num_pages} arena pages, graphs "
         f"{runner.stats.get('graphs')}; the sparse head {runner.stats.get('sparse_head', '-')}, the draft universe "
-        f"{runner.stats.get('draft_universe', '-')}; PDL {runner.stats.get('pdl', '-')}; always split "
-        f"{runner.stats.get('always_split', '-')}; planning at the boundary {args.boundary}; grammar {args.grammar}; "
+        f"{runner.stats.get('draft_universe', '-')}; PDL {runner.stats.get('pdl', '-')}; "
+        f"planning at the boundary {args.boundary}; grammar {args.grammar}; "
         f"batch invariance {cfg.dev.runner.cuda.batch_invariant} (dev.runner.cuda.batch_invariant); k = {k}")
     if args.mode == "torch":
         init_cupti()
@@ -1307,8 +1304,7 @@ def main() -> None:
     o, sc = cfg.dev.runner.cuda, cfg.scheduler
     config.update(k=k, memory_gb=o.memory_gb, max_num_seqs=sc.max_num_seqs, budget=sc.max_num_batched_tokens,
                   max_model_len=cfg.model.max_model_len, fp8_gemm=o.fp8_gemm, sparse_head=o.sparse_head,
-                  draft_universe=cfg.dev.speculative.draft_universe, pdl=o.pdl, always_split=o.always_split,
-                  batch_invariant=o.batch_invariant)
+                  draft_universe=cfg.dev.speculative.draft_universe, pdl=o.pdl, batch_invariant=o.batch_invariant)
     config.update(rows=rows, versions=versions(), gpu=gpu_info(sampler or PowerSampler(torch.cuda.current_device())),
                   pools={"page_size": pc.page_size, "window_page_size": pc.window_page_size, "num_pages": pc.num_pages},
                   runner=json.loads(json.dumps(runner.stats, default=str)), engine=engine)

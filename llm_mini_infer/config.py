@@ -398,9 +398,6 @@ class DevCudaConfig(_Group):
     # Programmatic dependent launch (architecture.md, "CUDA graphs"): our kernels and the FP8 GEMMs may start while the
     # kernel before them ends; outputs stay bit for bit the serialized launches'. Default: on (needs fused_ops)
     pdl: bool | None = None
-    # Always-split graphs (architecture.md, "CUDA graphs"): with structured output every step runs as a forward graph
-    # and a sampling graph, masked or not, and the fused graphs are not captured. Default: on with structured output
-    always_split: bool | None = None
     # The CUDA sync check (`runner.cuda.sync_check`): launch_forward and launch_sample run under torch's sync debug mode
     # and its blind spots' checks, a sync warning (warn) or raising (error, which ends the engine loop: the GPU suite's)
     sync_check: Literal["off", "warn", "error"] = "off"
@@ -520,6 +517,8 @@ RETIRED: dict[tuple[str, str | None], str] = {
     ("dev.runner.cuda.prefill_split_from", None): "the full layers' prefill split starts at the kernels' threshold, "
                                                   "kernels.attn512.PREFILL_FROM",
     ("dev.runner.cuda.fp8_gemm", "flashinfer"): "the FP8 GEMMs take auto, cutlass, sglang or torch",
+    ("dev.runner.cuda.always_split", None): "the split follows structured output: on, every step runs as a forward "
+                                            "graph and a sampling graph; off, every step is fused",
 }
 
 
@@ -1073,9 +1072,9 @@ FP32_KERNELS = "dev.runner.cuda.dtype float32 on CUDA needs dev.runner.cuda.fuse
 
 def _derive_kernels(cfg: Config, hf: dict[str, Any], reasons: dict[str, str]) -> None:
     """The kernel and graph defaults (architecture.md, "CUDA graphs", "Batch invariance"): programmatic dependent
-    launch, for both runners; always-split graphs, with structured output; the batch-invariant kernels
-    (`_derive_batch_invariance`). On CUDA a set `engine.plan_at_boundary` is refused on the Qwen runner or without
-    structured output, and fp32 with our kernels (`FP32_KERNELS`)."""
+    launch, for both runners, and the batch-invariant kernels (`_derive_batch_invariance`). On CUDA a set
+    `engine.plan_at_boundary` is refused on the Qwen runner or without structured output, and fp32 with our kernels
+    (`FP32_KERNELS`)."""
     o = cfg.dev.runner.cuda
     if cfg.runner.kind == "cuda" and o.device.split(":")[0] == "cuda" and o.dtype == "float32" and o.fused_ops:
         raise ValueError(FP32_KERNELS)
@@ -1084,14 +1083,6 @@ def _derive_kernels(cfg: Config, hf: dict[str, Any], reasons: dict[str, str]) ->
         o.pdl = True
         reasons["dev.runner.cuda.pdl"] = "on: each kernel of ours and each FP8 GEMM may start as the one before it ends"
     so = cfg.structured_output
-    if o.always_split is None:
-        o.always_split = bool(so.enabled)
-        reasons["dev.runner.cuda.always_split"] = (
-            "on: structured output; every step runs as a forward graph and a sampling graph, and the fused graphs are "
-            "not captured" if o.always_split else "off: structured output is off")
-    elif o.always_split and not so.enabled:
-        raise ValueError("dev.runner.cuda.always_split: needs structured output (its graphs are the grammar masks' "
-                         "split)")
     _derive_batch_invariance(cfg, hf, gemma, reasons)
     if cfg.engine.plan_at_boundary and cfg.runner.kind == "cuda" and not gemma:
         raise ValueError("engine.plan_at_boundary: Gemma 4 only on CUDA (the Qwen runner's prefill and mixed steps "

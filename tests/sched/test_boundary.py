@@ -180,8 +180,8 @@ def test_derive_plan_at_boundary() -> None:
 
 
 def test_the_switches_settings(tmp_path) -> None:
-    """Always-split graphs default on with structured output, Gemma 4 and Qwen alike, off without it, which refuses
-    them; boundary planning is resolved at startup, off unless set (unset here), and refused on Qwen (its breakable
+    """The removed always-split key is refused, true or false, naming what holds now (the split follows structured
+    output); boundary planning is resolved at startup, off unless set (unset here), and refused on Qwen (its breakable
     launches' host time) and without structured output."""
     from ..support.config_cases import _gemma, _model
 
@@ -193,16 +193,13 @@ def test_the_switches_settings(tmp_path) -> None:
         return config.derive(config.load(None, {"model.path": path, **kw}))
 
     for path in (g, q):
-        cfg = derive(path, **no_so)
-        assert cfg.dev.runner.cuda.always_split is False and cfg.reasons[split] == "off: structured output is off"
-        assert cfg.engine.plan_at_boundary is None  # resolved at startup: off unless set
-        with pytest.raises(ValueError, match="needs structured output"):
-            derive(path, **no_so, **{split: True})
-        cfg = derive(path, **so)
-        assert cfg.dev.runner.cuda.always_split is True and cfg.reasons[split].startswith("on: structured output;")
-        assert "forward graph and a sampling graph" in cfg.reasons[split]
-        assert derive(path, **so, **{split: False}).dev.runner.cuda.always_split is False
-        assert derive(path, **so, **{split: True}).dev.runner.cuda.always_split is True
+        for kw in (so, no_so):
+            cfg = derive(path, **kw)
+            assert cfg.engine.plan_at_boundary is None and split not in cfg.reasons  # resolved at startup: off
+            for value in (True, False):
+                with pytest.raises(ValueError, match=rf"{split}: removed after 0\.8\.0 \(the split follows "
+                                                     r"structured output: on, every step runs as a forward graph"):
+                    derive(path, **kw, **{split: value})
     for kw in (so, {}):
         with pytest.raises(ValueError, match=r"Gemma 4 only on CUDA \(.*breakable graphs"):
             derive(q, **kw, **{"engine.plan_at_boundary": True})

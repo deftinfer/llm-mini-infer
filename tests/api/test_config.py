@@ -473,6 +473,7 @@ REMOVED = [  # (dotted name, a value it took, the value refused or None for any)
     ("dev.speculative.draft_head_dtype", "fp8", None),
     ("dev.runner.cuda.prefill_split_from", 8192, None),
     ("dev.runner.cuda.fp8_gemm", "flashinfer", "flashinfer"),  # the value alone
+    ("dev.runner.cuda.always_split", False, None),  # true too (tests/sched/test_boundary.py)
 ]
 
 
@@ -899,7 +900,7 @@ def test_the_settings_split(tmp_path, monkeypatch, capsys, caplog) -> None:
     from llm_mini_infer import cli, entrypoint
 
     dev = [k.removeprefix("dev.") for k in config.leaves(config.Config) if k.startswith("dev.")]
-    assert len(config.SETTINGS) == 61 < 62 and len(dev) == 64 and not set(dev) & set(config.SETTINGS)
+    assert len(config.SETTINGS) == 61 < 62 and len(dev) == 63 and not set(dev) & set(config.SETTINGS)
     for name, value in (("runner.cuda.fused_ops", False), ("cache.num_pages", 10), ("runner.fake.step_ms", 1.0),
                         ("scheduler.mixed_step_row_tokens", 100)):
         got = config.load(None, {f"dev.{name}": value}).dev
