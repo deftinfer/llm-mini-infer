@@ -165,7 +165,7 @@ def test_the_mirror_check_sees_device_tables_that_disagree(tiny) -> None:
     """`check_mirror` (dev.runner.cuda.check, which this runner shares with Qwen's) after a step that samples slot 1
     and admits slot 2 mid-prompt: a pending token for the slot that has not sampled, none for the one that has, or a
     seq_len outside the host mirror's range each raise."""
-    from llm_mini_infer.runner.cuda.runner import check_mirror
+    from llm_mini_infer.runner.cuda.step import check_mirror
 
     pc = gemma_pools(budget=64, page_size=4)
     r = gemma_cpu_runner(tiny, pc)
@@ -488,7 +488,7 @@ def test_step_rows_fit_a_request() -> None:
     """The profile's and the graph capture's full-budget steps (both CUDA runners): one row while a request can be that
     long, else rows a request can hold, at most max_num_seqs: a step budget past max_model_len as one row would not
     fit a slot's page table, and the runner would fail to start."""
-    from llm_mini_infer.runner.cuda.runner import step_rows
+    from llm_mini_infer.runner.cuda.step import step_rows
 
     assert step_rows(2048, 4096, 64) == [2048]
     assert step_rows(4096, 4096, 64) == [4096]  # still one row: a request can be max_model_len long

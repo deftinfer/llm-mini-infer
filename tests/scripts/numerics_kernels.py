@@ -947,7 +947,7 @@ class _AttnPart:
     check: Any = None  # FlashInfer's self-check, as the runner makes it
 
     def __init__(self, args: argparse.Namespace, dev: Any, h: int, d: int, scale: float):
-        from llm_mini_infer.runner.cuda.runner import default_decode_buckets
+        from llm_mini_infer.runner.cuda.step import default_decode_buckets
 
         self.args, self.dev, self.L = args, dev, 1 + args.k
         self.max_kv = args.max_model_len + self.L
@@ -2004,7 +2004,7 @@ def cmd_attn_timing(args: argparse.Namespace) -> int:
     layers, and their setup draws them in fp32 first (about 4 times that at its peak); the sliding layers' are 4
     times as large, past a 96 GB card at that step."""
     torch = _cuda(library=True)
-    from llm_mini_infer.runner.cuda.runner import default_decode_buckets
+    from llm_mini_infer.runner.cuda.step import default_decode_buckets
 
     if args.kv_dtype == "fp8" and set(names(args.parts)) - {"gemma-full"}:
         raise SystemExit("--kv-dtype fp8: --parts gemma-full only (the FP8 KV is built for Gemma 4's full layers)")

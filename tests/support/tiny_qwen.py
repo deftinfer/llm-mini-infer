@@ -12,7 +12,8 @@ import numpy as np
 import torch
 
 from llm_mini_infer.runner.base import PoolConfig, StepResult
-from llm_mini_infer.runner.cuda.runner import CudaRunner, LogitsChunk
+from llm_mini_infer.runner.cuda.runner import CudaRunner
+from llm_mini_infer.runner.cuda.step import LogitsChunk
 from llm_mini_infer.sched.plan import PRECISE, SAMPLE, STATE_ZERO, PlanBuilder, StepPlan
 
 LAYERS = ("linear_attention", "full_attention", "linear_attention", "full_attention")

@@ -29,7 +29,7 @@ from ..support.qwen_mtp import BUDGET, Run, requests
 from ..support.tiny_qwen import make_tiny_fp8_model
 
 pytestmark = pytest.mark.gpu(reason="needs a CUDA GPU and the kernel library")
-LEAD = 200_000_000  # a device sleep of about 70-100 ms ahead of a step (runner.cuda.runner._LEAD_CYCLES)
+LEAD = 200_000_000  # a device sleep of about 70-100 ms ahead of a step (runner.cuda.step._LEAD_CYCLES)
 
 
 @pytest.fixture(scope="module")

@@ -2,7 +2,7 @@
 parsing (`runner.cuda.graphs`), `stats["graphs"]`, a split step's heads, staging and sparse head
 (`runner.cuda.heads.GrammarSampling`: the union's columns of the dense logits, for Gemma 4's softcapped head and a
 plain one), the sampler's call (`runner.cuda.sampler.draw`, `host_plan`), the split decision and a step's timing
-arithmetic (`runner.cuda.runner`). The runners' own tests (tests/models/test_gemma4_heads.py,
+arithmetic (`runner.cuda.step`). The runners' own tests (tests/models/test_gemma4_heads.py,
 tests/structured/test_always_split.py) run them end to end."""
 
 from __future__ import annotations
@@ -25,8 +25,8 @@ from llm_mini_infer.runner.cuda.graphs import (
     parse_graph_name,
 )
 from llm_mini_infer.runner.cuda.heads import NO_HEADS, VARIANT, VARIANT_HEADS, GrammarSampling
-from llm_mini_infer.runner.cuda.runner import forward_running, plan_bracket, split_step, step_timing
 from llm_mini_infer.runner.cuda.sampler import draw, host_plan, row_keys, sample
+from llm_mini_infer.runner.cuda.step import forward_running, plan_bracket, split_step, step_timing
 
 V, H = 300, 16  # a vocabulary of 300 tokens: 10 mask words per row
 

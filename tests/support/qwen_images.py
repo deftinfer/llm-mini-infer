@@ -11,7 +11,8 @@ import torch
 from llm_mini_infer.engine.core import EngineCore
 from llm_mini_infer.engine.messages import AddRequest, ImageRef
 from llm_mini_infer.runner.base import PoolConfig
-from llm_mini_infer.runner.cuda.runner import CudaRunner, VisionOptions
+from llm_mini_infer.runner.cuda.images import VisionOptions
+from llm_mini_infer.runner.cuda.runner import CudaRunner
 from llm_mini_infer.sched.scheduler import Scheduler
 from llm_mini_infer.vision import arena as px_arena
 from llm_mini_infer.vision.family import KEY_BASE

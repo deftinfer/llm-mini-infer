@@ -427,7 +427,7 @@ def test_the_tail_split_takes_the_last_row_of_tiles_past_a_round() -> None:
     rows spill (a round of swap-AB 128x32 tiles), between buckets, and at Gemma 4's decode graph of 48 sequences
     (288 rows: the full layers' qkv); never at a step of one sequence. Off with `tail_split(0)` and with every backend
     but auto's."""
-    from llm_mini_infer.runner.cuda.runner import default_decode_buckets
+    from llm_mini_infer.runner.cuda.step import default_decode_buckets
 
     widths = {"gemma": (5376, 16384, 18432, 43008), "qwen": (5120, 14336, 16384, 34816)}
     every = sorted({n for ns in widths.values() for n in ns})

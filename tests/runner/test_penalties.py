@@ -26,8 +26,8 @@ from llm_mini_infer.runner.cuda.penalties import (
     commit_mtp,
     stage_explicit,
 )
-from llm_mini_infer.runner.cuda.runner import _Staging, stage_terms
 from llm_mini_infer.runner.cuda.sampler import F_MAX, NONFINITE, apply_terms, plan_sampling, row_keys, sample
+from llm_mini_infer.runner.cuda.step import _Staging, stage_terms
 from llm_mini_infer.runner.fake_checks import FakeChecks
 from llm_mini_infer.sched.plan import ADMIT_PENALTIES, MAX_LOGIT_BIAS, SAMPLE, STATE_ZERO, PlanBuilder
 

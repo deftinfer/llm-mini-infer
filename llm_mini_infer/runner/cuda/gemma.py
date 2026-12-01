@@ -3,9 +3,8 @@
 "Sliding-window models", "The step plan").
 
 The step path is the Qwen runner's without what only hybrid models need (state slots, checkpoints, GDN) and with Gemma
-4's KV cache. From `runner.cuda.runner` it imports the staging, the static block, `mtp_verify` and the timing and step
-helpers; the sampler, the graph capture, the FP8 path, the image path and the grammar-aware heads are the shared
-`runner.cuda` modules.
+4's KV cache. The step helpers (`runner.cuda.step`), the sampler, the graph capture, the FP8 path, the image path and
+the grammar-aware heads are the shared `runner.cuda` modules.
 
 - **One KV arena** (`_Arena`) holds both kinds of page (the full layers' in FP8 with `kv_cache_dtype`). The slot
   tables (`_Tables`) hold a page table per kind (`page_table` for the full layers, per sub-page of the arena;
@@ -35,7 +34,7 @@ helpers; the sampler, the graph capture, the FP8 path, the image path and the gr
   projection (`kernels.fp8`), so neither this check nor the sampler's sees it.
 
 **MTP with the assistant model** (`mtp_k` k > 0, `assistant`: `models.gemma4.assistant`; architecture.md,
-"Speculative decoding"). Verification is `runner.cuda.runner.mtp_verify`. Rollback is a truncation: the window's KV at
+"Speculative decoding"). Verification is `runner.cuda.step.mtp_verify`. Rollback is a truncation: the window's KV at
 rejected positions stays in the pages past `seq_len`, which no query reads and the next window overwrites. The drafter
 runs after the verification, inside the same body (`_draft`): k assistant steps from each sample row's last committed
 position p, all at RoPE position p (p + 1 with `draft_query_next`), over the target's KV of [0, p], with attention plans
@@ -102,7 +101,8 @@ from .images import ImageEncoder, VisionOptions, profile_images
 from .logprobs import CHUNK as LP_CHUNK
 from .logprobs import LogprobsPass
 from .penalties import PenaltyTables, apply_admit, apply_explicit, stage_explicit
-from .runner import (
+from .sampler import draw, host_plan
+from .step import (
     _HOOK_CHUNK,
     _LEAD_CYCLES,
     _NO_SAMPLE,
@@ -129,7 +129,6 @@ from .runner import (
     step_timing,
     warm_terms,
 )
-from .sampler import draw, host_plan
 
 log = logging.getLogger(__name__)
 

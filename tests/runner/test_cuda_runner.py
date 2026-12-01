@@ -347,7 +347,7 @@ def test_the_mirror_check_sees_device_tables_that_disagree(runner) -> None:
     """`check_mirror` (dev.runner.cuda.check) after a step that samples slot 1 and admits slot 2 mid-prompt: a pending
     token for the slot that has not sampled, none for the one that has, or a seq_len outside the host mirror's range
     each raise."""
-    from llm_mini_infer.runner.cuda.runner import check_mirror
+    from llm_mini_infer.runner.cuda.step import check_mirror
 
     pc = configure(runner, budget=64)
     Driver(runner, pc).run([Step(rows=[Row(1, seq(20), 0), Row(2, seq(30, 1)[:10], 0, sample=False)],

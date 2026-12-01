@@ -184,7 +184,7 @@ def apply_explicit(pt: PenaltyTables, e: tuple[int, int, int, int], st: object) 
 
 def commit_mtp(pt: PenaltyTables, r_slot: torch.Tensor, yw: torch.Tensor, n_out: torch.Tensor, nw: torch.Tensor,
                ar: torch.Tensor) -> None:
-    """Under MTP, after the verification (`runner.mtp_verify`; graph-safe): each row's committed samples, the first
+    """Under MTP, after the verification (`step.mtp_verify`; graph-safe): each row's committed samples, the first
     `n_out` of its window's (the accepted drafts' samples and the bonus; an explicit SAMPLE row's one sample) whose
     status `nw` is 0, as without MTP, count for its slot when it is penalised. Other entries add 0."""
     on = (pt.terms.index_select(0, r_slot) & TERM_PEN) != 0

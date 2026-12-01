@@ -26,7 +26,7 @@ from ..support.mtp_common import EOS, seq
 
 pytestmark = pytest.mark.gpu(reason="needs a CUDA GPU and the kernel library")
 VOCAB = 512
-LEAD = 200_000_000  # a device sleep of about 70-100 ms ahead of a step (runner.cuda.runner._LEAD_CYCLES)
+LEAD = 200_000_000  # a device sleep of about 70-100 ms ahead of a step (runner.cuda.step._LEAD_CYCLES)
 
 
 def requests(constrained: bool, n: int = 6) -> list[dict]:
