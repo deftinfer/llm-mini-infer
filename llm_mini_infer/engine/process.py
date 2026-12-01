@@ -62,7 +62,9 @@ LAG_RESUME = 16
 COMPILE_THREADS = 2
 
 
-def build_runner(cfg: Config) -> Runner:
+def build_runner(cfg: Config, arena: Any = None) -> Runner:
+    """The configuration's runner. `arena`: the pixel arena's handle for the CUDA runner's image encoder
+    (`vision.arena.Handle`; the fake runner reads no pixels)."""
     if cfg.runner.kind == "fake":
         from ..runner.fake import make_fake_runner
 
@@ -74,7 +76,7 @@ def build_runner(cfg: Config) -> Runner:
                                 kv_cache_dtype=cfg.cache.kv_cache_dtype)
     from ..runner.cuda import make_cuda_runner
 
-    return make_cuda_runner(cfg)
+    return make_cuda_runner(cfg, arena)
 
 
 class EngineLoop:
@@ -502,14 +504,15 @@ def _grammars(cfg: Config, caps: Any) -> Any:
     return Grammars(backend, threads=CompileThreads(COMPILE_THREADS, "grammar-compile"))
 
 
-def engine_main(cfg: Config, ready: Connection, ipc_path: str, heartbeat: Any = None) -> None:
-    """Process entry point (spawned by the launcher)."""
+def engine_main(cfg: Config, ready: Connection, ipc_path: str, heartbeat: Any = None, arena: Any = None) -> None:
+    """Process entry point (spawned by the launcher). `arena`: the pixel arena's handle with images on, this process's
+    own descriptor of it after the spawn (`vision.arena.Handle`); it stays out of `cfg` and of the ready message."""
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl-C goes to the launcher, which drains and then stops us
     setup_logging(cfg.observability.log_level, "engine")
     faulthandler.enable()
     try:
         t0 = time.perf_counter()
-        runner = build_runner(cfg)
+        runner = build_runner(cfg, arena)
         caps = runner.capabilities()
         core = build_core(cfg, runner, caps, grammars=lambda: _grammars(cfg, caps),
                           images=lambda grid: _image_positions(cfg, caps, grid))

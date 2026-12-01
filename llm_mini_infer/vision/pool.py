@@ -186,12 +186,13 @@ def endpoint(ipc_dir: str, index: int) -> str:
 
 
 def worker_main(model_dir: str, min_pixels: int | None, max_pixels: int | None, index: int, ipc_dir: str,
-                arena_path: str, ready: Connection | None, log_level: str = "info",
+                arena: Any, ready: Connection | None, log_level: str = "info",
                 max_soft_tokens: int | None = None, max_source_pixels: int = MAX_SOURCE_PIXELS, epoch: int = 0,
                 state: PoolState | None = None) -> None:
     """Process entry point (spawned by the launcher, which passes the parameters after `log_level` by keyword). The
     family is loaded with the derived `images` sizing, as everywhere: a worker that sized images otherwise would fail
-    Gemma 4's pixel-bound check before it reports ready. `epoch`: how many workers this index had before this one; a
+    Gemma 4's pixel-bound check before it reports ready. `arena`: the pixel arena's handle (`vision.arena.Handle`),
+    this process's own descriptor of it after the spawn. `epoch`: how many workers this index had before this one; a
     job sent under another epoch is refused undecoded. `state`: the launcher's `PoolState`, where the worker records
     the job it is running (None: tests' workers, which no launcher watches)."""
     for var in _THREAD_VARS:
@@ -216,8 +217,8 @@ def worker_main(model_dir: str, min_pixels: int | None, max_pixels: int | None, 
     family = fam.load(model_dir, min_pixels=min_pixels, max_pixels=max_pixels, max_soft_tokens=max_soft_tokens)
     if family is None:
         raise SystemExit(f"{model_dir} has no image family")
-    arena = map_writable(arena_path)
-    out_view = np.frombuffer(arena.buf, np.uint8)
+    pixels = map_writable(arena)
+    out_view = np.frombuffer(pixels.buf, np.uint8)
     ctx = zmq.Context(io_threads=1)
     sock = ctx.socket(zmq.ROUTER)
     sock.setsockopt(zmq.SNDHWM, 0)
@@ -264,7 +265,7 @@ def worker_main(model_dir: str, min_pixels: int | None, max_pixels: int | None, 
             t1 = time.perf_counter_ns()
             out = oriented(family, header, size, tuple(px.shape[1:]))
             n = 3 * out.height * out.width
-            if job.offset < 0 or job.offset + n > arena.size:
+            if job.offset < 0 or job.offset + n > pixels.size:
                 raise ValueError(f"arena range [{job.offset}, {job.offset + n}) out of bounds")
             out_view[job.offset:job.offset + n] = px.numpy().reshape(-1)
             reply.transposed = out is not size
@@ -277,7 +278,7 @@ def worker_main(model_dir: str, min_pixels: int | None, max_pixels: int | None, 
     sock.close(0)
     ctx.term()
     del out_view
-    arena.close()
+    pixels.close()
 
 
 class Asymmetric(ValueError):

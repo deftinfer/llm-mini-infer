@@ -4,14 +4,16 @@ the torch reference kernels, which is how the tests drive them on a laptop."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from ...config import Config
     from ..base import Runner
 
 
-def make_cuda_runner(cfg: Config) -> Runner:
+def make_cuda_runner(cfg: Config, arena: Any = None) -> Runner:
+    """`arena`: the pixel arena's handle (`vision.arena.Handle`), which the image encoder maps; None: a runner that
+    takes no image from the pool (images off, or a script that feeds the encoder its own pixels)."""
     import torch
 
     from ...models.gemma4.model import is_gemma4
@@ -21,7 +23,7 @@ def make_cuda_runner(cfg: Config) -> Runner:
     dtype = None if o.dtype == "auto" else getattr(torch, o.dtype)
     im, dim = cfg.images, cfg.dev.images
     vision = VisionOptions(encoder_rows=dim.encoder_cache_tokens or 0, encoder_budget=dim.encoder_budget or 0,
-                           arena=cfg.pixel_arena, max_soft_tokens=im.max_soft_tokens) if im.enabled else None
+                           arena=arena, max_soft_tokens=im.max_soft_tokens) if im.enabled else None
     if is_gemma4(cfg.model.path):
         from ...kernels.attn512 import SPLIT_KEYS as FULL_SPLIT_KEYS
         from ...kernels.attn_window import SPLIT_KEYS

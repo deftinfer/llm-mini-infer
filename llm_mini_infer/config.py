@@ -474,7 +474,6 @@ class Config(msgspec.Struct, forbid_unknown_fields=True, kw_only=True):
     vocab_size: int = 0
     cpu_budget: float = 0.0
     image_tokens_max: int = 0  # the most placeholder tokens one image takes (0: no images)
-    pixel_arena: str = ""  # the launcher's shared pixel file (vision.arena)
     pool_dir: str = ""  # where the image pool's sockets are
     runner_info: dict[str, Any] = {}  # the engine's: the runner's capabilities and startup report (/server_info)
     reasons: dict[str, str] = {}

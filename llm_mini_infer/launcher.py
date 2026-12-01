@@ -36,7 +36,7 @@ group must not abort requests the frontends are still draining); the launcher st
 |---------|-------------------------------------------------------------------------------------------|
 | 0       | the frontends drained after a stop signal, none failing, the engine alive                 |
 | 1       | a process died or hung, a crash loop, a failed drain, start or download, a second signal  |
-| 2       | a setting the model or the host refuses (`config.derive`)                                 |
+| 2       | a setting the model or the host refuses (`config.derive`, `vision.arena.check_memory`)    |
 | 128 + n | stop signal n while the server starts (`StopWhileStarting`) or downloads (`exit_on_stop`) |
 """
 
@@ -59,7 +59,7 @@ from typing import Any
 
 import zmq
 
-from . import hub, leftovers
+from . import hub
 from .config import Config, derive, effective_lines
 from .engine import ipc
 from .engine.messages import EngineFailed, Shutdown
@@ -159,17 +159,6 @@ def _watch_parent(cfg: Config, parent: int, signals: list[int]) -> threading.Thr
     return t
 
 
-def _warn_test_root() -> None:
-    """The tests' root (`leftovers.TEST_ROOT_ENV`, a test hook) set to a path with no folder named as the test
-    harness's root (TEST_ROOT_PREFIX and the uid: tests/conftest.py, whose servers stay quiet): a warning, as the
-    server's files go there and its sweep ran there."""
-    root = os.environ.get(leftovers.TEST_ROOT_ENV)
-    if root and f"{leftovers.TEST_ROOT_PREFIX}{os.getuid()}" not in os.path.normpath(root).split(os.sep):
-        log.warning("%s is set (%s), a test hook: this server's socket directory and pixel arena go there, and a "
-                    "killed server's files were looked for there, not in /tmp and /dev/shm; unset it outside the tests",
-                    leftovers.TEST_ROOT_ENV, root)
-
-
 def serve(cfg: Config) -> int:
     parent = os.getppid()  # first: a parent that exits while the server starts is still the one watched
     setup_logging(cfg.observability.log_level, "launcher")
@@ -187,14 +176,14 @@ def serve(cfg: Config) -> int:
         return 1
     try:
         derive(cfg)
+        if cfg.images.enabled:  # before anything is allocated: past the limit the kernel kills, it returns no error
+            from .vision import arena
+
+            arena.check_memory(cfg.dev.images.arena_mb << 20)
     except ValueError as exc:  # a setting the model or the host refuses: exit 2, as the image's checks do
         log.error("configuration: %s", exc)
         return 2
-    cfg.pixel_arena = cfg.pool_dir = ""  # the launcher's own (load() refuses both): it removes only an arena it made
-    leftovers.sweep()  # a killed server's socket directory and arena, before this one makes its own
-    _warn_test_root()
-    ipc_path, lock = ipc.locked_dir()
-    locks = [] if lock is None else [lock]  # this server's flocks (`leftovers`), held until its files are removed
+    ipc_path = ipc.ipc_dir()
     ctx = mp.get_context("spawn")
 
     def on_signal(signum: int, _frame: Any) -> None:
@@ -216,10 +205,12 @@ def serve(cfg: Config) -> int:
     heartbeat = ctx.RawValue("q", 0)  # the engine loop's last turn, time.monotonic_ns (engine.watchdog_s)
     code = 1
     try:
-        pool = _start_images(cfg, ctx, ipc_path, locks)
+        pool = _start_images(cfg, ctx, ipc_path)
         pool_ready = pool.start() if pool is not None else []
         recv, send = ctx.Pipe(duplex=False)
-        engine = ctx.Process(target=engine_main, args=(cfg, send, ipc_path, heartbeat), name="llm-mini-infer-engine")
+        # the arena by keyword: its handle reaches the engine as a descriptor of its own (`vision.arena.Handle`)
+        engine = ctx.Process(target=engine_main, args=(cfg, send, ipc_path, heartbeat),
+                             kwargs={"arena": pool.arena if pool is not None else None}, name="llm-mini-infer-engine")
         engine.start()
         send.close()
         procs.append(engine)
@@ -238,9 +229,8 @@ def serve(cfg: Config) -> int:
             r.close()
             pool.mark_ready(i)
         if pool is not None:
-            log.info("image pool: %d workers ready (pids %s; arena %s, %d MiB; job deadline %.0f s)", len(pool.procs),
-                     ", ".join(str(p.pid) for p in pool.procs), cfg.pixel_arena, cfg.dev.images.arena_mb,
-                     pool.deadline_s)
+            log.info("image pool: %d workers ready (pids %s; arena %d MiB; job deadline %.0f s)", len(pool.procs),
+                     ", ".join(str(p.pid) for p in pool.procs), cfg.dev.images.arena_mb, pool.deadline_s)
         n = cfg.server.num_frontends or 1
         os.environ["LLM_MINI_INFER_ENGINE_PID"] = str(engine.pid)  # for /debug/engine (benchmarks' CPU accounting)
         readies = []
@@ -278,13 +268,8 @@ def serve(cfg: Config) -> int:
         _shutdown(cfg, frontends, engine, ipc_path, pool)
         if pool is not None:
             pool.stop()
-        if cfg.pixel_arena:
-            from .vision import arena
-
-            arena.remove(cfg.pixel_arena)
+            pool.arena.close()  # last: until here a respawn could still take the arena from it
         shutil.rmtree(ipc_path, ignore_errors=True)
-        for fd in locks:
-            os.close(fd)
         signal.set_wakeup_fd(-1)
         wake_r.close()
         wake_w.close()
@@ -416,22 +401,17 @@ def _kill_engine(engine: Any) -> None:
         engine.join(5)
 
 
-def _start_images(cfg: Config, ctx: Any, ipc_path: str, locks: list[int]) -> ImagePool | None:
-    """With images on: create the pixel arena, its lock added to `locks` (none where its filesystem refuses flock: then
-    under another name, `vision.arena.create_locked`), and the image pool that will spawn into it (architecture.md,
-    "The image pool")."""
-    im = cfg.images
-    if not im.enabled:
+def _start_images(cfg: Config, ctx: Any, ipc_path: str) -> ImagePool | None:
+    """With images on: create the pixel arena (`vision.arena`: anonymous memory, the launcher's open descriptor) and
+    the image pool that will spawn into it (architecture.md, "The image pool"). The pool keeps the handle
+    (`ImagePool.arena`): the engine gets it from there, and the launcher closes it once everything stopped."""
+    if not cfg.images.enabled:
         return None
     from .vision import arena
 
-    path = arena.arena_path(arena.default_dir(ipc_path), f"{os.getpid()}-{os.path.basename(ipc_path)}")
-    path, lock = arena.create_locked(path, cfg.dev.images.arena_mb << 20)
-    if lock is not None:
-        locks.append(lock)
-    cfg.pixel_arena = path  # the name it was made under: the engine's, the pool's and the removal's at exit
+    pool = ImagePool(cfg, ctx, ipc_path, arena.create(cfg.dev.images.arena_mb << 20))
     cfg.pool_dir = ipc_path
-    return ImagePool(cfg, ctx, ipc_path, path)
+    return pool
 
 
 class Phase(IntEnum):
@@ -477,7 +457,7 @@ class ImagePool:
     engine, and each respawned under a new epoch when it dies or is killed at the job deadline (`vision.pool`), unless
     they keep dying."""
 
-    def __init__(self, cfg: Config, ctx: Any, ipc_path: str, arena: str):
+    def __init__(self, cfg: Config, ctx: Any, ipc_path: str, arena: Any):
         from .vision.pool import PoolState, job_deadline_s, worker_main
 
         im = cfg.images
@@ -649,8 +629,8 @@ class ImagePool:
                           _decoding(blamed))
 
     def stop(self) -> None:
-        """The workers hold no state but their share of the arena, which the launcher removes: SIGKILL (they ignore
-        SIGTERM while the launcher lives)."""
+        """The workers hold no state but their map of the arena, which goes with them: SIGKILL (they ignore SIGTERM
+        while the launcher lives)."""
         for p in self.procs:
             if p.is_alive():
                 p.kill()
