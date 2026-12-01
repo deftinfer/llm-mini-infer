@@ -207,8 +207,8 @@ CASES = {  # how the host's memory is found -> the fake files, and the reason th
 @pytest.mark.parametrize("case", CASES)
 def test_the_memory_check_refuses_by_name_what_the_host_does_not_hold(host, case) -> None:
     """The arena with HEADROOM beside it against the memory available, read from /proc/meminfo or from the cgroup's
-    limit less what it cannot reclaim (v2 and v1; its file pages count as available, the active ones too, which a
-    kernel build's estimate counts as used): at the edge it passes, one MiB past it the refusal names the setting,
+    limit less what it cannot reclaim (v2 and v1; its file pages count as available, the active ones too, which the
+    kernel library's build counts as used): at the edge it passes, one MiB past it the refusal names the setting,
     both sizes and where the figure came from."""
     write, why = CASES[case]
     write(host, 4 * GiB)
