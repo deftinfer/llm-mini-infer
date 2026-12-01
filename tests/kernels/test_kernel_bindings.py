@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from llm_mini_infer.kernels.build import CSRC, CUTLASS_SIGNATURES, CUTLASS_SRC, SIGNATURES
+from llm_mini_infer.kernels.build import CSRC, CUTLASS, CUTLASS_SIGNATURES, CUTLASS_SRC, KERNELS, SIGNATURES
 
 # A launcher's C types as ctypes passes them (the stream is a pointer); any other type fails the parse
 CTYPES = {"const void*": ctypes.c_void_p, "void*": ctypes.c_void_p, "cudaStream_t": ctypes.c_void_p,
@@ -82,13 +82,15 @@ def mismatches(protos: dict[str, tuple[list[str], str, str]], table: Table) -> l
 
 
 def tables() -> list[tuple[Path, Table]]:
-    """Each library's sources and table: `load` binds every fused op to return an int."""
-    return [(CSRC, {n: (args, ctypes.c_int) for n, args in SIGNATURES.items()}),
-            (CUTLASS_SRC, dict(CUTLASS_SIGNATURES))]
+    """Each library's sources and the table its record binds (`Library.signatures`)."""
+    return [(CSRC, KERNELS.signatures), (CUTLASS_SRC, CUTLASS.signatures)]
 
 
 def test_the_tables_match_the_prototypes() -> None:
-    """Both tables against their library's prototypes: every launcher compared, argument by argument."""
+    """Both tables against their library's prototypes: every launcher compared, argument by argument. The records bind
+    the module's tables, every fused op returning an int."""
+    assert KERNELS.signatures == {n: (args, ctypes.c_int) for n, args in SIGNATURES.items()}
+    assert CUTLASS.signatures == CUTLASS_SIGNATURES
     for src, table in tables():
         protos = prototypes(src)
         assert table and mismatches(protos, table) == [], src.name

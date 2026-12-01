@@ -2,7 +2,7 @@
 
 The kernels are plain CUDA with `extern "C"` launchers: nvcc alone compiles them into a shared library (no torch
 headers, so a build takes seconds), loaded with ctypes and called with raw device pointers and the caller's stream
-(`kernels.ops`; docs/architecture.md, "Kernels").
+(`kernels.launch`, `kernels.ops`; docs/architecture.md, "Kernels").
 
 **Two libraries.** `libllm_mini_infer_kernels.so` (`csrc/`) holds the fused ops; `libllm_mini_infer_cutlass.so`
 (`cutlass/`) holds the block-FP8 GEMM (the vendored CUTLASS SM120 blockwise kernel, `kernels.fp8`). CUTLASS templates
@@ -43,7 +43,9 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -446,141 +448,133 @@ def _missing(cutlass: bool = False) -> str:
     return "not found"
 
 
-_lib: ctypes.CDLL | None = None
-_tried = False
-stats: dict[str, float | str | bool] = {}
+def _kernels_unavailable(what: str, state: str) -> str:
+    fix = ""  # no CUDA GPU, or a failed build or load: the state names the error
+    if state.startswith("disabled"):
+        fix = " Unset LLM_MINI_INFER_KERNELS (a debug switch)."
+    elif state.startswith("nvcc not found"):
+        fix = (" The image has the libraries prebuilt with nvcc's version recorded beside them (`python -m "
+               "llm_mini_infer.kernels.build`); elsewhere install nvcc (CUDA_HOME).")
+    elif state.startswith("failed to build") and "nvcc not found" in state:  # no library for this GPU, no nvcc
+        fix = (f" No library is prebuilt for this GPU (sm_{local_arch()}): the image's are for sm_120 alone "
+               "(docs/operations.md, \"The image's model limit\"); elsewhere install nvcc (CUDA_HOME).")
+    return f"{what} needs llm-mini-infer's CUDA kernel library, which is unavailable: {state}.{fix}"
+
+
+@dataclass(eq=False)
+class Library:
+    """One of the two libraries as the runtime finds it (`load`) and names it missing (`require`), with the lookup's
+    memo and `stats`: one dict for the process, updated in place (the runners read it as `stats` and
+    `stats_cutlass`)."""
+
+    label: str  # how the log names it
+    signatures: dict[str, tuple[list, Any]]  # launcher: (argtypes, restype)
+    # Its lookup (`load`), its cache path for the local GPU (`library_path`) and its build into the cache (`build`):
+    # the module's functions, looked up when called, so a test's replacement of one is the one used
+    lookup: Callable[[], ctypes.CDLL | None]
+    locate: Callable[[], Path | None]
+    make: Callable[[], Path | None]
+    cutlass: bool  # needs the CUTLASS headers and an SM 12.x GPU (`_missing`)
+    fatal_load: bool  # a library that fails to load raises; else that is logged and recorded, and the lookup is None
+    unavailable: Callable[[str, str], str]  # `require`'s error, from its argument and the lookup's state
+    lib: ctypes.CDLL | None = None
+    tried: bool = False
+    stats: dict[str, float | str | bool] = field(default_factory=dict)
+
+    def load(self) -> ctypes.CDLL | None:
+        """The library for the local GPU (cached or prebuilt, else built into the cache), or None; `stats["state"]`
+        says why (`_missing`, or a failed load that is not fatal). The first lookup alone does the work: any other
+        failure in it (to locate, build, load or bind the library) is recorded there before its error is raised, so a
+        later lookup returns None and `require` names it."""
+        if self.tried:
+            return self.lib
+        self.tried = True
+        if os.environ.get("LLM_MINI_INFER_KERNELS", "1") == "0":
+            self.stats.update(state="disabled (LLM_MINI_INFER_KERNELS=0)")
+            return None
+        t0 = time.perf_counter()
+        step = "locate"
+        try:
+            path = self.locate()
+            if path is None:
+                self.stats.update(state=_missing(self.cutlass))
+                return None
+            path = prebuilt(path)
+            built = not path.exists()
+            if built:
+                step = "build"
+                log.warning("%s not in the cache (%s): building it now", self.label, path.parent)
+                self.make()
+            step = "load"
+            try:
+                lib = ctypes.CDLL(str(path))
+            except OSError as exc:
+                if self.fatal_load:
+                    raise
+                self.stats.update(state=f"failed to load: {exc}")
+                log.error("the %s failed to load: %s", self.label, exc)
+                return None
+            step = "bind"
+            for name, (args, ret) in self.signatures.items():
+                fn = getattr(lib, name)
+                fn.argtypes = args
+                fn.restype = ret
+        except Exception as exc:
+            self.stats.update(state=f"failed to {step}: {exc}")
+            raise
+        self.lib = lib
+        self.stats.update(state="loaded", path=str(path), built_at_startup=built,
+                          load_s=round(time.perf_counter() - t0, 2))
+        log.info("%s %s in %.2f s (%s)", self.label, "built and loaded" if built else "loaded", self.stats["load_s"],
+                 path)
+        return lib
+
+    def require(self, arg: str) -> ctypes.CDLL:
+        """The library (`lookup`), or a RuntimeError naming why the lookup found none (`unavailable`), on the first
+        lookup as on later ones (where a failed build's own error is the cause)."""
+        err: Exception | None = None
+        try:
+            lib = self.lookup()
+        except Exception as exc:  # a failed build or load, recorded in stats["state"]: named below
+            lib, err = None, exc
+        if lib is None:
+            raise RuntimeError(self.unavailable(arg, str(self.stats.get("state")))) from err
+        return lib
+
+
+KERNELS = Library("kernel library", {name: (args, ctypes.c_int) for name, args in SIGNATURES.items()},
+                  lambda: load(), lambda: library_path(), lambda: build(), cutlass=False, fatal_load=True,
+                  unavailable=_kernels_unavailable)
+CUTLASS = Library("CUTLASS GEMM library", CUTLASS_SIGNATURES, lambda: load_cutlass(), lambda: cutlass_library_path(),
+                  lambda: build_cutlass(), cutlass=True, fatal_load=False,
+                  unavailable=lambda fix, state: (f"the FP8 GEMM library is unavailable: {state} (SM 12.x, nvcc and "
+                                                  f"CUTLASS 4 headers; or {fix})"))
+stats = KERNELS.stats
+stats_cutlass = CUTLASS.stats
 
 
 def load() -> ctypes.CDLL | None:
-    """The kernel library for the local GPU (cached or prebuilt, else built into the cache), or None; `stats["state"]`
-    says why (`_missing`). The first lookup alone does the work: a failure in it (to locate, build, load or bind the
-    library) is recorded there before its error is raised, so a later lookup returns None and `require` names it."""
-    global _lib, _tried
-    if _tried:
-        return _lib
-    _tried = True
-    if os.environ.get("LLM_MINI_INFER_KERNELS", "1") == "0":
-        stats.update(state="disabled (LLM_MINI_INFER_KERNELS=0)")
-        return None
-    t0 = time.perf_counter()
-    step = "locate"
-    try:
-        path = library_path()
-        if path is None:
-            stats.update(state=_missing())
-            return None
-        path = prebuilt(path)
-        built = not path.exists()
-        if built:
-            step = "build"
-            log.warning("kernel library not in the cache (%s): building it now", path.parent)
-            build()
-        step = "load"
-        lib = ctypes.CDLL(str(path))
-        step = "bind"
-        for name, args in SIGNATURES.items():
-            fn = getattr(lib, name)
-            fn.argtypes = args
-            fn.restype = ctypes.c_int
-    except Exception as exc:
-        stats.update(state=f"failed to {step}: {exc}")
-        raise
-    _lib = lib
-    stats.update(state="loaded", path=str(path), built_at_startup=built, load_s=round(time.perf_counter() - t0, 2))
-    log.info("kernel library %s in %.2f s (%s)", "built and loaded" if built else "loaded", stats["load_s"], path)
-    return _lib
+    """The kernel library for the local GPU, or None (`Library.load`)."""
+    return KERNELS.load()
 
 
 def require(what: str) -> ctypes.CDLL:
     """The kernel library, or a RuntimeError naming why the lookup found none. A CUDA runner calls it before its weights
     load (`what` names it): on CUDA its sampler has no torch fallback (`ops.sample`), so without the library it would
     fail at its first sampled step, inside the memory profile."""
-    err: Exception | None = None
-    try:
-        lib = load()
-    except Exception as exc:  # a failed build or load, recorded in stats["state"]: named below with its fix
-        lib, err = None, exc
-    if lib is None:
-        state = str(stats.get("state"))
-        fix = ""  # no CUDA GPU, or a failed build or load: the state names the error
-        if state.startswith("disabled"):
-            fix = " Unset LLM_MINI_INFER_KERNELS (a debug switch)."
-        elif state.startswith("nvcc not found"):
-            fix = (" The image has the libraries prebuilt with nvcc's version recorded beside them (`python -m "
-                   "llm_mini_infer.kernels.build`); elsewhere install nvcc (CUDA_HOME).")
-        elif state.startswith("failed to build") and "nvcc not found" in state:  # no library for this GPU, no nvcc
-            fix = (f" No library is prebuilt for this GPU (sm_{local_arch()}): the image's are for sm_120 alone "
-                   "(docs/operations.md, \"The image's model limit\"); elsewhere install nvcc (CUDA_HOME).")
-        raise RuntimeError(f"{what} needs llm-mini-infer's CUDA kernel library, which is unavailable: "
-                           f"{state}.{fix}") from err
-    return lib
-
-
-_cutlass: ctypes.CDLL | None = None
-_cutlass_tried = False
-stats_cutlass: dict[str, float | str | bool] = {}
+    return KERNELS.require(what)
 
 
 def load_cutlass() -> ctypes.CDLL | None:
-    """The CUTLASS GEMM library for the local GPU (cached or prebuilt, else built into the cache), or None;
-    `stats_cutlass["state"]` says why (`_missing`, or a failed load). The first lookup alone does the work: a library
-    that fails to load is logged and recorded, and any other failure in it (to locate, build or bind the library) is
-    recorded before its error is raised."""
-    global _cutlass, _cutlass_tried
-    if _cutlass_tried:
-        return _cutlass
-    _cutlass_tried = True
-    if os.environ.get("LLM_MINI_INFER_KERNELS", "1") == "0":
-        stats_cutlass.update(state="disabled (LLM_MINI_INFER_KERNELS=0)")
-        return None
-    t0 = time.perf_counter()
-    step = "locate"
-    try:
-        path = cutlass_library_path()
-        if path is None:
-            stats_cutlass.update(state=_missing(cutlass=True))
-            return None
-        path = prebuilt(path)
-        built = not path.exists()
-        if built:
-            step = "build"
-            log.warning("CUTLASS GEMM library not in the cache (%s): building it now", path.parent)
-            build_cutlass()
-        step = "load"
-        try:
-            lib = ctypes.CDLL(str(path))
-        except OSError as exc:
-            stats_cutlass.update(state=f"failed to load: {exc}")
-            log.error("the CUTLASS GEMM library failed to load: %s", exc)
-            return None
-        step = "bind"
-        for name, (args, ret) in CUTLASS_SIGNATURES.items():
-            fn = getattr(lib, name)
-            fn.argtypes = args
-            fn.restype = ret
-    except Exception as exc:
-        stats_cutlass.update(state=f"failed to {step}: {exc}")
-        raise
-    _cutlass = lib
-    stats_cutlass.update(state="loaded", path=str(path), built_at_startup=built,
-                         load_s=round(time.perf_counter() - t0, 2))
-    log.info("CUTLASS GEMM library %s in %.2f s (%s)", "built and loaded" if built else "loaded",
-             stats_cutlass["load_s"], path)
-    return _cutlass
+    """The CUTLASS GEMM library for the local GPU, or None (`Library.load`): a library that fails to load is logged
+    and recorded."""
+    return CUTLASS.load()
 
 
 def require_cutlass(fix: str) -> ctypes.CDLL:
-    """The CUTLASS GEMM library, or a RuntimeError naming why the lookup found none, on the first lookup as on later
-    ones (there `load_cutlass` raises a failed build's own error); `fix` names the setting that does without it."""
-    err: Exception | None = None
-    try:
-        lib = load_cutlass()
-    except Exception as exc:  # a failed build, recorded in stats_cutlass["state"]: named below
-        lib, err = None, exc
-    if lib is None:
-        raise RuntimeError(f"the FP8 GEMM library is unavailable: {stats_cutlass.get('state')} (SM 12.x, nvcc and "
-                           f"CUTLASS 4 headers; or {fix})") from err
-    return lib
+    """The CUTLASS GEMM library, or a RuntimeError naming why the lookup found none; `fix` names the setting that does
+    without it."""
+    return CUTLASS.require(fix)
 
 
 def main() -> None:
