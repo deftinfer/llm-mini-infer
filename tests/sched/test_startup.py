@@ -11,7 +11,7 @@ import pytest
 
 from llm_mini_infer import config
 from llm_mini_infer.engine.process import build_runner
-from llm_mini_infer.engine.startup import build_core, scheduler_args, size
+from llm_mini_infer.engine.startup import build_core, scheduler_args, size, size_from
 from llm_mini_infer.runner.base import Capabilities
 
 from ..support.config_cases import _model
@@ -73,6 +73,26 @@ def test_a_hybrid_model_sizes_state_slots_then_pages() -> None:
     assert (s.pool.num_pages, s.pool.num_state_slots, s.checkpoint_slots) == (4000, 70, 5)
     with pytest.raises(ValueError, match="page_size 48 must divide the checkpoint grid 64"):
         size(HYBRID, **{**SETTINGS, "page_size": 48})
+
+
+def test_the_settings_take_the_pools_and_their_reasons(tmp_path) -> None:
+    """`size_from` writes what it sized into the settings, as /server_info shows them: max_model_len capped by the
+    runner's positions, the pools' numbers, and their reasons after the derived ones; a set engine.plan_at_boundary is
+    refused by a runner that reports no forward's end."""
+    (tmp_path / "m").mkdir()
+    cfg = config.derive(config.load(None, {"model.path": str(_model(tmp_path / "m", 4096, 1)), "runner.kind": "fake",
+                                           "engine.plan_at_boundary": True}))
+    derived = list(cfg.reasons)
+    caps = msgspec.structs.replace(HYBRID, memory_free_bytes=12 * GIB, max_positions=2048)
+    s = size_from(cfg, caps)
+    cc = cfg.dev.cache
+    assert (cfg.model.max_model_len, cc.num_pages, cc.num_state_slots, cc.checkpoint_slots) == (
+        2048, s.pool.num_pages, 69, 4) and cfg.cache.enable_prefix_caching
+    assert cfg.reasons["model.max_model_len"] == "capped by the runner's max_positions 2048"
+    assert list(cfg.reasons)[:len(derived)] == derived  # model.max_model_len was derived: its place is kept
+    assert list(cfg.reasons)[len(derived):] == ["dev.cache.num_state_slots", "dev.cache.num_pages"]
+    with pytest.raises(ValueError, match="the cuda runner reports no forward's end"):
+        scheduler_args(cfg, caps, s, grammars=lambda: None)
 
 
 def test_draft_counts_the_runner_did_not_capture_are_refused(tmp_path) -> None:

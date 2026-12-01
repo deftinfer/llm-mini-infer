@@ -8,13 +8,18 @@ every token (`AllowAll`: all-ones masks, never stops). Every decode row is MASKE
 forward graph (`decode_f`) and its sampling graph (`decode_s`), as every step under structured output does. The masks
 cost nothing here; under a real grammar llguidance fills 1 + k of them per row between the two graphs.
 
-**The engine** is the server's for the checkpoint, batch invariance included, but for the harness's defaults
-(`DEFAULTS`): the KV arena in 16 GB (`dev.runner.cuda.memory_gb`, which skips the memory profile and leaves the rest of
-the GPU's memory to Nsight Compute), `model.max_model_len` 4,096, and no vision tower (`images.enabled` false: the
-requests are text). `--set GROUP.KEY=VALUE` (repeatable) sets any setting, as `llm-mini-infer serve --set` does: k
-(`speculative.num_speculative_tokens`; 0 without `--assistant`), the heads below, `dev.runner.cuda.pdl`,
-`dev.runner.cuda.always_split`, `dev.runner.cuda.batch_invariant` (its five runner switches together, as
-`make_cuda_runner` sets them). The output's `config.engine` is the derived configuration with its reasons.
+**The engine**: the runner and its KV arena are the server's for the checkpoint, batch invariance included, but for
+the harness's defaults (`DEFAULTS`): the arena in 16 GB (`dev.runner.cuda.memory_gb`, which skips the memory profile
+and leaves the rest of the GPU's memory to Nsight Compute), `model.max_model_len` 4,096, and no vision tower
+(`images.enabled` false: the requests are text). `--set GROUP.KEY=VALUE` (repeatable) sets their settings, as
+`llm-mini-infer serve --set` does: k (`speculative.num_speculative_tokens`; 0 without `--assistant`), the heads below,
+`dev.runner.cuda.pdl`, `dev.runner.cuda.always_split`, `dev.runner.cuda.batch_invariant` (its five runner switches
+together, as `make_cuda_runner` sets them), `scheduler.max_num_seqs`, `scheduler.max_num_batched_tokens`,
+`cache.enable_prefix_caching`. The scheduler is the harness's own (`Harness`): it takes the pools and prefix caching
+from the settings, and the scheduler's other settings do not reach it. The output's
+`config.engine` is the derived configuration with its reasons; `config` also keeps the runner's main settings at its
+top (`k`, `memory_gb`, `max_num_seqs`, `budget`, `max_model_len`, `fp8_gemm`, the heads, `pdl`, `always_split`,
+`batch_invariant`).
 
 **The grammar-aware heads** (`runner.cuda.heads`; architecture.md, "Grammar-aware heads"): `dev.runner.cuda.sparse_head`
 and `dev.speculative.draft_universe` (both on, as the config derives them for Gemma 4 under structured output) pass to
@@ -819,12 +824,13 @@ def eos_ids(model: Path) -> tuple[int, ...]:
 
 
 class Harness:
-    """The scheduler (window mode, prefix caching, MTP, the permissive grammar or `grammar`'s: `grammar_backend`) and
-    the engine loop over a runner, as `engine.process` builds them for a sliding-window model, in-process: requests by
-    rid, the tokens delivered to each, and each one's prompt tokens served from the cache."""
+    """The engine loop over a runner with the harness's own scheduler (window mode, prefix caching, MTP, the permissive
+    grammar or `grammar`'s: `grammar_backend`; not the server's `engine.startup.scheduler_args`: no precise prefix,
+    mixed-step bound or forced prefix, which decode steps on a shared prefix do not take), in-process: requests by rid,
+    the tokens delivered to each, and each one's prompt tokens served from the cache."""
 
     def __init__(self, runner: Any, pc: Any, eos: tuple[int, ...] = (), grammar: str = "allow-all",
-                 boundary: bool = False):
+                 boundary: bool = False, prefix_caching: bool = True):
         self.runner, self.pc = runner, pc
         self.boundary = boundary  # each turn first polls until the step in flight's forward ends
         self.caps = caps = runner.capabilities()
@@ -836,7 +842,8 @@ class Harness:
             max_model_len=pc.max_model_len, page_size=pc.page_size, num_pages=pc.num_pages,
             num_state_slots=pc.num_state_slots, eos_token_ids=eos, steps_in_flight=caps.max_steps_in_flight,
             mtp_k=caps.mtp_depth, num_live_slots=pc.max_num_seqs if caps.window else None,
-            hybrid=caps.state_slot_bytes > 0, prefix_caching=True, checkpoint_grid=grid, grammars=self.grammars,
+            hybrid=caps.state_slot_bytes > 0, prefix_caching=prefix_caching, checkpoint_grid=grid,
+            grammars=self.grammars,
             window=caps.window, window_page_size=pc.window_page_size, draft_kv=caps.draft_kv)
         self.core = EngineCore(self.sched, runner)
         self.got: dict[int, int] = {}
@@ -1248,8 +1255,9 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--trace", type=Path, default=None, help="also each window's Chrome trace, in this directory")
     ap.add_argument("--set", action="append", default=[], metavar="GROUP.KEY=VALUE",
-                    help="a setting, as `llm-mini-infer serve --set` takes it (repeatable), over the harness's "
-                         "defaults: " + ", ".join(f"{k}={v}" for k, v in DEFAULTS.items()))
+                    help="a setting of the runner or its pools, as `llm-mini-infer serve --set` takes it (repeatable), "
+                         "over the harness's defaults: " + ", ".join(f"{k}={v}" for k, v in DEFAULTS.items()) +
+                         " (the scheduler is the harness's own: module docstring)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--grammar", type=grammar_spec, default="allow-all",
                     help="the requests' grammar: allow-all (all-ones masks) or subset:<U> (every mask the same U "
@@ -1296,10 +1304,16 @@ def main() -> None:
     sampler = PowerSampler(torch.cuda.current_device()).start() if args.mode != "ncu" else None
     config = {key: (str(v) if isinstance(v, Path) else v) for key, v in vars(args).items()}
     engine = {**msgspec.to_builtins(cfg), "reasons": dict(cfg.reasons)}
+    o, sc = cfg.dev.runner.cuda, cfg.scheduler
+    config.update(k=k, memory_gb=o.memory_gb, max_num_seqs=sc.max_num_seqs, budget=sc.max_num_batched_tokens,
+                  max_model_len=cfg.model.max_model_len, fp8_gemm=o.fp8_gemm, sparse_head=o.sparse_head,
+                  draft_universe=cfg.dev.speculative.draft_universe, pdl=o.pdl, always_split=o.always_split,
+                  batch_invariant=o.batch_invariant)
     config.update(rows=rows, versions=versions(), gpu=gpu_info(sampler or PowerSampler(torch.cuda.current_device())),
                   pools={"page_size": pc.page_size, "window_page_size": pc.window_page_size, "num_pages": pc.num_pages},
                   runner=json.loads(json.dumps(runner.stats, default=str)), engine=engine)
-    h = Harness(runner, pc, eos=eos_ids(Path(args.model)), grammar=args.grammar, boundary=args.boundary)
+    h = Harness(runner, pc, eos=eos_ids(Path(args.model)), grammar=args.grammar, boundary=args.boundary,
+                prefix_caching=cfg.cache.enable_prefix_caching)
     spy = StepSpy(runner)
     prompts = Prompts(args.prefix, args.tail, h.caps.vocab_size, seed=args.seed)
     res: dict[str, Any] = {}

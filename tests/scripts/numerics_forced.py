@@ -276,11 +276,15 @@ def grammar_eos(model_dir: Path) -> tuple[str | None, int]:
     return None, stop_ids(model_dir)[0]
 
 
-def image_family(model_dir: Path, soft_tokens: int | None) -> Any:
-    """The checkpoint's image family (None without a tower), Gemma 4's at `soft_tokens`."""
+def image_family(model_dir: Path, soft_tokens: int | None, min_pixels: int | None = None,
+                 max_pixels: int | None = None) -> Any:
+    """The checkpoint's image family (None without a tower), Gemma 4's at `soft_tokens`, a family sized by pixels
+    (Qwen) at `min_pixels` to `max_pixels` (None: the checkpoint's), as the server loads it."""
     from llm_mini_infer.vision import family as vf
 
-    return vf.load(model_dir, max_soft_tokens=soft_tokens if model_kind(model_dir) == "gemma" else None)
+    if model_kind(model_dir) == "gemma":
+        return vf.load(model_dir, max_soft_tokens=soft_tokens)
+    return vf.load(model_dir, min_pixels=min_pixels, max_pixels=max_pixels)
 
 
 # The script's settings where they differ from the server's (module docstring, The engine; `--set` overrides them)
@@ -298,6 +302,9 @@ def engine_config(model_dir: Path, assistant: Path | None, switch: str, sets: di
 
     if switch not in ARMS:
         raise ValueError(f"arm {switch!r}: one of {', '.join(ARMS)}")
+    if (model_kind(model_dir) == "gemma") != (assistant is not None):
+        raise ValueError("Gemma 4 drafts with its assistant (--assistant google/gemma-4-31B-it-assistant), Qwen3.8 "
+                         "with its MTP layer: an assistant for Gemma 4 only")
     own = {"model.path": str(model_dir), "dev.runner.cuda.batch_invariant": switch == "on", **(fixed or {})}
     if assistant is not None:
         own["speculative.model"] = str(assistant)
@@ -306,6 +313,13 @@ def engine_config(model_dir: Path, assistant: Path | None, switch: str, sets: di
         raise ValueError(f"--set {', '.join(clash)}: set by the command (--model, --assistant, --arm, a forced run's "
                          "free drafts or its references' image budget)")
     return config.derive(config.load(None, {**DEFAULTS, **(defaults or {}), **(sets or {}), **own}))
+
+
+def pixels(cfg: Any) -> dict[str, Any]:
+    """A family sized by pixels (Qwen): its bounds, which references record and a forced run takes; else none."""
+    im = cfg.images
+    return {"min_pixels": im.min_pixels, "max_pixels": im.max_pixels} if im.enabled and im.max_soft_tokens is None \
+        else {}
 
 
 # -- prompts -----------------------------------------------------------------------------------------------------------
@@ -331,12 +345,13 @@ def _bench_load() -> Any:
 
 
 def build_requests(model_dir: Path, workloads: Sequence[str], indices: Sequence[int], *,
-                   soft_tokens: int | None = SOFT_TOKENS, input_tokens: int = CHAT_TOKENS,
-                   seed: int = 0) -> tuple[list[dict[str, Any]], dict[str, str]]:
+                   soft_tokens: int | None = SOFT_TOKENS, input_tokens: int = CHAT_TOKENS, seed: int = 0,
+                   min_pixels: int | None = None, max_pixels: int | None = None
+                   ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Each workload's requests at `indices` as the server builds their prompts (module docstring), rids from 0 in that
     order: (requests: rid, workload, index, parts (token lists and {"image": index}: the template's one placeholder
     token taken out, the frontend's expansion puts the span there), grammar (its name, or ""), forced (its forced
-    prefix's tokens); the grammar texts by name)."""
+    prefix's tokens); the grammar texts by name). The image family's budget as `image_family` takes it."""
     from tokenizers import Tokenizer
 
     from llm_mini_infer import synthetic
@@ -346,7 +361,7 @@ def build_requests(model_dir: Path, workloads: Sequence[str], indices: Sequence[
 
     tok = Tokenizer.from_file(str(model_dir / "tokenizer.json"))  # bench/load/run.py's `load_tokenizer`
     r = Renderer(model_dir)
-    fam = image_family(model_dir, soft_tokens)
+    fam = image_family(model_dir, soft_tokens, min_pixels, max_pixels)
     kw = r.filter_template_kwargs(dict(KW))  # thinking off, as the bench's requests ask
     reqs: list[dict[str, Any]] = []
     grammars: dict[str, str] = {}
@@ -491,11 +506,10 @@ class Engine:
         self.model_dir = Path(cfg.model.path)
         self.assistant = Path(cfg.speculative.model) if cfg.speculative.model else None
         self.kind = model_kind(self.model_dir)
-        if (self.kind == "gemma") != (self.assistant is not None):
-            raise ValueError("Gemma 4 drafts with its assistant (google/gemma-4-31B-it-assistant), Qwen3.8 with its "
-                             "MTP layer: an assistant for Gemma 4 only")
         self.eos = tuple(cfg.eos_token_ids)
-        self.fam = image_family(self.model_dir, cfg.images.max_soft_tokens) if cfg.images.enabled else None
+        im = cfg.images
+        self.fam = (image_family(self.model_dir, im.max_soft_tokens, im.min_pixels, im.max_pixels) if im.enabled
+                    else None)
         self.pixels = Pixels(self.fam, requests) if self.fam is not None else None
         try:
             self._build(grammars, sets)
@@ -1267,7 +1281,8 @@ def make_refs(model: str | Path, requests: Sequence[dict[str, Any]], *, assistan
                         "finish": OPENAI_FINISH.get(eng.finish.get(rid, 0), "none")})
         return {"model": eng.kind, "model_name": str(model), "model_dir": str(model_dir),
                 "assistant_name": str(assistant) if assistant else None, "assistant_dir": str(asst) if asst else None,
-                "options": {**(options or {}), "soft_tokens": cfg.images.max_soft_tokens, "max_tokens": max_tokens},
+                "options": {**(options or {}), "soft_tokens": cfg.images.max_soft_tokens, **pixels(cfg),
+                            "max_tokens": max_tokens},
                 "settings": eng.settings, "counters": eng.counters(), "grammars": texts, "requests": out,
                 "timings": {"load_s": round(eng.load_s, 2), "run_s": round(time.perf_counter() - t0, 2)}}
     finally:
@@ -1306,12 +1321,17 @@ def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, sets: dict[str, A
     asst = resolve(assistant) if assistant else Path(refs["assistant_dir"]) if refs.get("assistant_dir") else None
     if kv_dtype == "fp8-all" and model_kind(model_dir) != "gemma":
         raise ValueError("--kv-dtype fp8-all adds Gemma 4's sliding layers: fp8 rounds every layer of this model")
-    soft = refs.get("options", {}).get("soft_tokens")  # the references' image budget: their prompts' spans
+    opt = refs.get("options", {})  # the references' image budget: their prompts' spans
+    budget: dict[str, Any] = {}
+    if opt.get("soft_tokens") is not None:
+        budget["images.max_soft_tokens"] = opt["soft_tokens"]
+    for k in ("min_pixels", "max_pixels"):
+        if opt.get(k) is not None:
+            budget[f"images.{k}"] = opt[k]
     cfg = engine_config(model_dir, asst, switch, sets,
                         defaults={"model.max_model_len": refs.get("settings", {}).get("max_model_len", MAX_LEN),
                                   "dev.speculative.draft_vocab": 0},
-                        fixed={"dev.speculative.draft_universe": False,
-                               **({"images.max_soft_tokens": soft} if soft is not None else {})})
+                        fixed={"dev.speculative.draft_universe": False, **budget})
     graphs = bool(cfg.dev.runner.cuda.graphs)
     if taps and graphs:
         raise ValueError("taps and core layers need eager steps: --set dev.runner.cuda.graphs=false")
@@ -1494,12 +1514,13 @@ def run_tables(res: dict[str, Any]) -> str:
 # -- the command line --------------------------------------------------------------------------------------------------
 
 
-def _engine_args(p: argparse.ArgumentParser) -> None:
+def _engine_args(p: argparse.ArgumentParser, run: bool = False) -> None:
     g = p.add_argument_group("the engine (the module docstring's)")
     g.add_argument("--assistant", default=None, help="Gemma 4's assistant: a folder or a repo id")
+    own = {**DEFAULTS, "model.max_model_len": "the references'", "dev.speculative.draft_vocab": 0} if run else DEFAULTS
     g.add_argument("--set", action="append", default=[], metavar="GROUP.KEY=VALUE",
                    help="a setting, as `llm-mini-infer serve --set` takes it (repeatable), over the script's defaults: "
-                        + ", ".join(f"{k}={v}" for k, v in DEFAULTS.items()) + "; e.g. dev.runner.cuda.device=cpu, "
+                        + ", ".join(f"{k}={v}" for k, v in own.items()) + "; e.g. dev.runner.cuda.device=cpu, "
                         "cache.enable_prefix_caching=true, runner.cuda.fp8_cold_prefill=fp8, "
                         "dev.runner.cuda.graphs=false, cache.kv_cache_dtype=fp8")
     g.add_argument("--concurrency", type=int, default=1, help="requests in flight (a closed loop)")
@@ -1520,9 +1541,10 @@ def cmd_refs(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     indices = parse_ids(args.indices)
     model_dir = resolve(args.model)
     asst = resolve(args.assistant) if args.assistant else None
-    soft = engine_config(model_dir, asst, args.arm, sets).images.max_soft_tokens  # Gemma 4's image budget
-    reqs, grammars = build_requests(model_dir, workloads, indices, soft_tokens=soft, input_tokens=args.input_tokens,
-                                    seed=args.seed)
+    im = engine_config(model_dir, asst, args.arm, sets).images  # the image budget the engine takes
+    reqs, grammars = build_requests(model_dir, workloads, indices, soft_tokens=im.max_soft_tokens,
+                                    input_tokens=args.input_tokens, seed=args.seed, min_pixels=im.min_pixels,
+                                    max_pixels=im.max_pixels)
     refs = make_refs(args.model, reqs, assistant=args.assistant, grammars=grammars, sets=sets,
                      max_tokens=args.max_tokens, switch=args.arm, concurrency=args.concurrency,
                      options={"workloads": workloads, "indices": indices, "input_tokens": args.input_tokens,
@@ -1629,7 +1651,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                    help="per-layer power-of-two KV scales (`load_kv_scales`: a JSON object, or a run.json whose "
                         "largest values set them; default: 1.0)")
     p.add_argument("--out", type=Path, default=None, help="the run's folder, <out>/<arm>/ (default: refs.json's)")
-    _engine_args(p)
+    _engine_args(p, run=True)
     p.set_defaults(fn=functools.partial(cmd_run, p))
     p = sub.add_parser("same", help="two arms' runs bit for bit (tokens, hidden states, acceptance)",
                        formatter_class=HelpFormatter)

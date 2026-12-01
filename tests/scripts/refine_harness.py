@@ -22,8 +22,8 @@ def refine_settings(caps, *, budget: int, max_num_seqs: int, chunk_tokens: int |
     """How a refine is stepped: the scheduler's settings, and what the info records of them. A refine is cut in fixed
     pieces as on the server, the piece derived from max_num_seqs and the drafter's largest k as the server derives it
     (`make_scheduler`'s `mtp_k_max`) unless `chunk_tokens` sets it. With `chunk_tokens` or `load` given (None: not
-    given), the server's plans: the mixed-step bound derived as `engine/process.py` derives it
-    (`derive_mixed_step_row_tokens` from the runner's measured step costs; 0 when it measured none, as on the CPU).
+    given), the server's plans: the mixed-step bound derived as the server derives it (`engine.startup.scheduler_args`:
+    `derive_mixed_step_row_tokens` from the runner's measured step costs; 0 when it measured none, as on the CPU).
     With neither, no bound. A PRECISE token weighs the runner's measured ratio of a PRECISE step to an FP8 one in the
     bound, as on the server."""
     from llm_mini_infer.sched.scheduler import derive_mixed_step_row_tokens

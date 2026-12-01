@@ -1166,7 +1166,7 @@ def _derive_batch_invariance(cfg: Config, hf: dict[str, Any], gemma: bool, reaso
 
 def capped_invariance_note(cfg: Config, len_derived: bool) -> str:
     """A warning, or "", for a Qwen3.8 whose derived model.max_model_len was capped (the runner's positions, the KV
-    pool: `engine.process.engine_main`) to QWEN_INVARIANT_MAX_LEN or less: batch invariance's default was decided on the
+    pool: `engine.startup.size_from`) to QWEN_INVARIANT_MAX_LEN or less: batch invariance's default was decided on the
     length before the cap."""
     why = cfg.reasons.get("dev.runner.cuda.batch_invariant", "")
     if (not len_derived or cfg.dev.runner.cuda.batch_invariant or not why.startswith(LONG_REASON)
