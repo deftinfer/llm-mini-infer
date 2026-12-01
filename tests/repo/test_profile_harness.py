@@ -345,52 +345,65 @@ def test_a_window_whose_steps_took_two_heads_fails_the_measurement(pair) -> None
     assert plans["steps"] == 3 and plans["heads"] is None and spy2.heads == []
 
 
-def test_cli_passes_the_heads_to_the_runner(monkeypatch, tmp_path) -> None:
-    """--sparse-head and --draft-universe, both on by default (the config derives them on for Gemma 4 under structured
-    output), go to make_runner; a malformed --grammar stops before any model loads."""
-    seen: list[dict] = []
+def cli(monkeypatch, tmp_path) -> tuple[list[str], list]:
+    """The command line's start, Gemma 4's configuration and tokenizer (the fixture) with a stand-in assistant, and the
+    configurations `main` builds with: `pv.build` records each and raises before any model loads."""
+    import json
 
-    class Loaded(Exception):
-        pass
+    if not (GEMMA / "tokenizer.json").exists():
+        pytest.skip("tests/.fixtures/models/gemma-4-31b-it is absent: uv run tests/scripts/fetch_fixtures.py")
+    (tmp_path / "assistant").mkdir()
+    (tmp_path / "assistant" / "config.json").write_text(json.dumps({"model_type": "gemma4_assistant",
+                                                                    "text_config": {"model_type": "gemma4_text"}}))
+    seen: list = []
 
-    def make_runner(model: str, **kw) -> None:
-        seen.append(kw)
+    def build(cfg) -> None:
+        seen.append(cfg)
         raise Loaded
 
-    monkeypatch.setattr(pv, "make_runner", make_runner)
-    base = ["profile_verify.py", "--model", "m", "--assistant", "a", "--out", str(tmp_path / "v.json"), "--k", "5"]
-    for extra, want in (([], (True, True)), (["--no-sparse-head", "--grammar", "subset:512"], (False, True)),
-                        (["--no-draft-universe", "--grammar", "allow-all"], (True, False))):
+    monkeypatch.setattr(pv, "build", build)
+    return ["profile_verify.py", "--model", str(GEMMA), "--assistant", str(tmp_path / "assistant"), "--out",
+            str(tmp_path / "v.json")], seen
+
+
+class Loaded(Exception):
+    pass
+
+
+def test_cli_builds_the_servers_engine(monkeypatch, tmp_path) -> None:
+    """The engine is the one the server derives for Gemma 4 with its assistant (k = 5, the grammar-aware heads and batch
+    invariance on) under the harness's defaults (a 16 GB arena, 4,096 positions, no vision tower), and `--set` changes
+    any setting; a malformed --grammar or --set stops before any model loads."""
+    base, seen = cli(monkeypatch, tmp_path)
+    heads_off = ["--set", "dev.runner.cuda.sparse_head=false", "--grammar", "subset:512"]
+    plain = ["--set", "dev.speculative.draft_universe=false", "--set", "dev.runner.cuda.batch_invariant=false"]
+    for extra, want in (([], (True, True, True)), (heads_off, (False, True, True)), (plain, (True, False, False))):
         monkeypatch.setattr(sys, "argv", base + extra)
         with pytest.raises(Loaded):
             pv.main()
-        assert (seen[-1]["sparse_head"], seen[-1]["draft_universe"], seen[-1]["mtp_k"]) == (*want, 5)
-    monkeypatch.setattr(sys, "argv", [*base, "--grammar", "subset:0"])
-    with pytest.raises(SystemExit):
-        pv.main()
+        cfg = seen[-1]
+        o = cfg.dev.runner.cuda
+        assert (o.sparse_head, cfg.dev.speculative.draft_universe, o.batch_invariant) == want
+        assert (cfg.speculative.num_speculative_tokens, o.memory_gb, cfg.model.max_model_len) == (5, 16.0, 4096)
+        assert not cfg.images.enabled and cfg.structured_output.enabled
+    for bad in (["--grammar", "subset:0"], ["--set", "dev.runner.cuda.pdl"], ["--set", "model.path=x"]):
+        monkeypatch.setattr(sys, "argv", base + bad)
+        with pytest.raises(SystemExit):
+            pv.main()
     assert len(seen) == 3
 
 
 def test_cli_takes_row_counts(monkeypatch, tmp_path) -> None:
     """--rows takes any comma list of row counts (each once, measured descending: 8,7,6,5,4,3,2,1); a row count out of
-    1..--max-num-seqs stops before any model loads."""
-    seen: list[dict] = []
-
-    class Loaded(Exception):
-        pass
-
-    def make_runner(model: str, **kw) -> None:
-        seen.append(kw)
-        raise Loaded
-
-    monkeypatch.setattr(pv, "make_runner", make_runner)
-    base = ["profile_verify.py", "--model", "m", "--assistant", "a", "--out", str(tmp_path / "v.json"), "--k", "5"]
+    1..scheduler.max_num_seqs stops before any model loads."""
+    base, seen = cli(monkeypatch, tmp_path)
     for extra in ([], ["--rows", "8,7,6,5,4,3,2,1"], ["--rows", "1,8,4"]):
         monkeypatch.setattr(sys, "argv", base + extra)
         with pytest.raises(Loaded):
             pv.main()
-        assert (seen[-1]["mtp_k"], seen[-1]["sparse_head"]) == (5, True)
-    for bad in (["--rows", "0,4"], ["--rows", "65"], ["--rows", "8,x"]):
+        assert (seen[-1].speculative.num_speculative_tokens, seen[-1].dev.runner.cuda.sparse_head) == (5, True)
+    for bad in (["--rows", "0,4"], ["--rows", "65"], ["--rows", "8,x"],
+                ["--rows", "9", "--set", "scheduler.max_num_seqs=8"]):
         monkeypatch.setattr(sys, "argv", base + bad)
         with pytest.raises(SystemExit):
             pv.main()
