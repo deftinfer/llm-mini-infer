@@ -67,17 +67,15 @@ cache:
   emptyDir:
     sizeLimit: 100Gi
   existingClaim: ""
-# /dev/shm: the image pool's pixel arena (dev.images.arena_mb: at least 256 MiB, four images of max_pixels)
-shm:
-  sizeLimit: 2Gi
 
 # CPU and memory: the derived defaults read the container's CPU quota (one core for the engine, one per frontend, the
 # image pool on the rest, at most 8), so set limits: 10 CPUs is the most they use (the engine, one frontend, eight image
 # workers). 32Gi holds the container's working set (memory the kernel cannot reclaim), sized for Gemma 4 31B FP8 with
 # its assistant, the largest model it serves. It leaves room for the image path's worst case (eight workers each
 # decoding an image of images.max_source_pixels, about 0.5 GiB, and the frontend's request bodies) and for the page
-# cache while the weights load. A limit reclaims the rest of the checkpoint's page cache. Equal requests and limits
-# make the pod Guaranteed.
+# cache while the weights load. The image pool's pixel arena is shared memory inside this limit (dev.images.arena_mb:
+# at least 256 MiB, four images of max_pixels), and a start that it does not fit in is refused. A limit reclaims the
+# rest of the checkpoint's page cache. Equal requests and limits make the pod Guaranteed.
 resources:
   requests:
     cpu: "10"

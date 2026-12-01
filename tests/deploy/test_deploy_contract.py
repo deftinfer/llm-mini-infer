@@ -1,7 +1,7 @@
 """The deploy contract: an example values file (tests/data/chart-values.yaml), rendered by the chart, give a
 configuration the container's preflight passes and that derives what the values ask for: the served name, the drafter
 at llm-mini-infer's own k, the image budget, the images a request, the context and with it batch invariance, the rows,
-the seed, the memory share, the keep-alive and the grammar, with the pixel arena inside the chart's /dev/shm. The
+the seed, the memory share, the keep-alive and the grammar. The
 image's own configuration (deploy/config.yaml) plus the host check Job's --set, and the chart's defaults with the same
 model, both derive the image's: the model's own context (which leaves batch invariance off) and image budget, the
 engine's defaults, the image's seed and grammar.
@@ -89,13 +89,12 @@ IMAGE = {**EXAMPLE, "image tokens": 280, "images per request": 16, "context": 26
                      IMAGE_CONFIG["structured_output"]["disable_any_whitespace"])}
 
 
-def violations(path: Path, extra: list[str] | None = None, shm_mib: int | None = None,
-               want: dict | None = None) -> list[str]:
+def violations(path: Path, extra: list[str] | None = None, want: dict | None = None) -> list[str]:
     """The preflight's problems (the container exits 2 on any), else every setting that differs from `want` (default:
     what the example values ask for), and k: set at all, or effectively other than llm-mini-infer's default with an
-    assistant. The host's own /dev/shm is not the deploy's: `shm_mib` is the chart's."""
+    assistant."""
     extra = extra or []
-    problems = [p for p in entrypoint.preflight(str(path), extra) if not p.startswith("/dev/shm")]
+    problems = entrypoint.preflight(str(path), extra)
     if problems:
         return problems
     cfg = entrypoint.load(str(path), extra)
@@ -117,8 +116,6 @@ def violations(path: Path, extra: list[str] | None = None, shm_mib: int | None =
         "grammar": (so.backend, so.disable_any_whitespace),
     }
     checks = {name: (got[name], w) for name, w in (want or EXAMPLE).items()}
-    if shm_mib is not None:
-        checks["pixel arena in /dev/shm"] = (cfg.dev.images.arena_mb <= shm_mib, True)
     problems = [f"{name}: {got!r}, wanted {want!r}" for name, (got, want) in checks.items() if got != want]
     k = cfg.speculative.num_speculative_tokens
     if k_set is not None:
@@ -128,36 +125,24 @@ def violations(path: Path, extra: list[str] | None = None, shm_mib: int | None =
     return problems
 
 
-def mib(size: str) -> int:
-    for unit, scale in (("Gi", 1024), ("Mi", 1)):
-        if size.endswith(unit):
-            return int(size.removesuffix(unit)) * scale
-    raise ValueError(f"a /dev/shm size in Gi or Mi, got {size!r}")
-
-
-def chart(values: Path, tmp: Path) -> tuple[Path, int]:
-    """The configuration file llm-mini-infer's chart renders from `values`, and the MiB of its /dev/shm."""
-    docs = render("llm-mini-infer", values)
+def chart(values: Path, tmp: Path) -> Path:
+    """The configuration file llm-mini-infer's chart renders from `values`."""
     path = tmp / "config.yaml"
-    path.write_text(kind(docs, "ConfigMap")[0]["data"]["config.yaml"])
-    vols = {v["name"]: v for v in kind(docs, "Deployment")[0]["spec"]["template"]["spec"]["volumes"]}
-    return path, mib(vols["shm"]["emptyDir"]["sizeLimit"])
+    path.write_text(kind(render("llm-mini-infer", values), "ConfigMap")[0]["data"]["config.yaml"])
+    return path
 
 
 @helm
 def test_the_values_serve_what_they_ask_for(checkpoints, tmp_path) -> None:
-    path, shm = chart(VALUES, tmp_path)
-    assert violations(path, shm_mib=shm) == []
+    assert violations(chart(VALUES, tmp_path)) == []
 
 
 def test_the_host_check_job_runs_the_images_configuration(checkpoints) -> None:
     """The image's configuration (deploy/config.yaml) plus the Job's --set (the model and its assistant)."""
     pod = yaml.safe_load((HELM / "examples" / "hostcheck-job.yaml").read_text())["spec"]["template"]["spec"]
     args = pod["containers"][0]["args"]
-    vols = {v["name"]: v for v in pod["volumes"]}
     assert args[0] == "hostcheck"
-    shm = mib(vols["shm"]["emptyDir"]["sizeLimit"])
-    assert violations(ROOT / "deploy" / "config.yaml", args[1:], shm, want=IMAGE) == []
+    assert violations(ROOT / "deploy" / "config.yaml", args[1:], want=IMAGE) == []
 
 
 @helm
@@ -167,8 +152,7 @@ def test_the_charts_defaults_serve_as_the_image(checkpoints, tmp_path) -> None:
     docs = render("llm-mini-infer", None, f"model.id={MODEL}", f"config.speculative.model={ASSISTANT}")
     path = tmp_path / "config.yaml"
     path.write_text(kind(docs, "ConfigMap")[0]["data"]["config.yaml"])
-    vols = {v["name"]: v for v in kind(docs, "Deployment")[0]["spec"]["template"]["spec"]["volumes"]}
-    assert violations(path, shm_mib=mib(vols["shm"]["emptyDir"]["sizeLimit"]), want=IMAGE) == []
+    assert violations(path, want=IMAGE) == []
 
 
 @helm
@@ -180,8 +164,7 @@ def test_a_k_in_the_values_fails_the_contract(checkpoints, tmp_path) -> None:
     values["config"]["speculative"]["num_speculative_tokens"] = 3
     k3 = tmp_path / "values-k3.yaml"
     k3.write_text(yaml.safe_dump(values))
-    path, shm = chart(k3, tmp_path)
-    assert violations(path, shm_mib=shm) == ["k: 3 set, where llm-mini-infer's own default belongs"]
+    assert violations(chart(k3, tmp_path)) == ["k: 3 set, where llm-mini-infer's own default belongs"]
 
 
 @helm
@@ -196,12 +179,11 @@ def test_values_for_another_model_fail_the_contract(checkpoints, tmp_path) -> No
     values["config"]["images"] = {"min_pixels": 65536, "max_pixels": 327680, "max_per_request": 1}
     other = tmp_path / "values-other.yaml"
     other.write_text(yaml.safe_dump(values))
-    path, shm = chart(other, tmp_path)
-    (problem,) = violations(path, shm_mib=shm, want={**EXAMPLE, "grammar": IMAGE["grammar"]})
+    (problem,) = violations(chart(other, tmp_path), want={**EXAMPLE, "grammar": IMAGE["grammar"]})
     assert "images.min_pixels" in problem, problem
     for key in ("min_pixels", "max_pixels"):
         del values["config"]["images"][key]
     other.write_text(yaml.safe_dump(values))
-    path, shm = chart(other, tmp_path)
-    found = {v.split(":")[0] for v in violations(path, shm_mib=shm, want={**EXAMPLE, "grammar": IMAGE["grammar"]})}
+    found = {v.split(":")[0]
+             for v in violations(chart(other, tmp_path), want={**EXAMPLE, "grammar": IMAGE["grammar"]})}
     assert {"served name", "MTP drafts", "drafter", "image tokens"} <= found and "grammar" not in found, found

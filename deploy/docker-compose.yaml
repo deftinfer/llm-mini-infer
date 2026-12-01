@@ -42,7 +42,6 @@ services:
       - LLM_MINI_INFER_API_KEY
       - VLLM_API_KEY
       - HF_TOKEN
-    shm_size: 2gb                # the image pool's pixel arena (dev.images.arena_mb; docker's default is 64 MB)
     volumes:
       - ${LLM_MINI_INFER_MODEL_DIR:?set LLM_MINI_INFER_MODEL_DIR to the checkpoint's directory}:/models/checkpoint:ro
       - ./config.yaml:/etc/llm-mini-infer/config.yaml:ro

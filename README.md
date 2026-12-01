@@ -33,7 +33,7 @@ You need an SM120 GPU with enough memory, such as the RTX PRO 6000 Blackwell (96
 
 ```bash
 export LLM_MINI_INFER_API_KEY=$(openssl rand -hex 16)
-docker run -d --name llm-mini-infer --gpus all --init --shm-size 2g -p 8000:8000 \
+docker run -d --name llm-mini-infer --gpus all --init -p 8000:8000 \
     -v llm-mini-infer-cache:/cache -e LLM_MINI_INFER_API_KEY \
     ghcr.io/deftinfer/llm-mini-infer:0.8.0 serve \
     --set model.path=RedHatAI/gemma-4-31B-it-FP8-block \

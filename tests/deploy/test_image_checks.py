@@ -6,7 +6,7 @@ pushed (.github/workflows/image.yml); skipped without an image:
         uv run --locked --only-group image-checks pytest tests/deploy/test_image_checks.py
 
 `docker image inspect` gives the labels, the user, the entrypoint and the port; tests/scripts/image_probe.py, run in the
-image as its user (`--network none`, `--shm-size 2g`, tests/data mounted read-only), gives the rest:
+image as its user (`--network none`, tests/data mounted read-only), gives the rest:
 - **versions:** every installed distribution at uv.lock's version for the image (no dev group, the extras cuda, images
   and image, less what the Dockerfile leaves out: flashinfer-cubin and the jit-cache providers of other GPUs), nothing
   else, llm-mini-infer at pyproject's; every file a RECORD lists present but FlashInfer's cut;
@@ -21,7 +21,7 @@ image as its user (`--network none`, `--shm-size 2g`, tests/data mounted read-on
   Pillow's licence file has the sections it refers to, the apt source is the Dockerfile's Ubuntu snapshot;
 - **imports:** every module of llm_mini_infer, Qwen's included;
 - **configuration:** the entrypoint's preflight on the image's config.yaml with the host check Job's settings, over
-  Gemma 4's own configuration files: load, derive, /dev/shm and the caches, as the image's user;
+  Gemma 4's own configuration files: load, derive and the caches, as the image's user;
 - **user:** not root, /cache writable; `llm_mini_infer.version.version()` is the build id `<version>+<commit>`;
 - **licence:** the label, and llm-mini-infer's dist-info carrying the repository's README.md and LICENSE.
 """
@@ -60,7 +60,7 @@ def config() -> dict:
 
 @pytest.fixture(scope="module")
 def facts() -> dict:
-    out = docker("run", "--rm", "--network", "none", "--shm-size", "2g", "--entrypoint", "python3",
+    out = docker("run", "--rm", "--network", "none", "--entrypoint", "python3",
                  "-v", f"{ROOT / 'tests' / 'scripts' / 'image_probe.py'}:/checks/image_probe.py:ro",
                  "-v", f"{DATA}:/model-data:ro",
                  IMAGE, "-I", "-B", "/checks/image_probe.py", "--model-data", "/model-data")

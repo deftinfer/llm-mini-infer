@@ -12,9 +12,9 @@ The image is `ghcr.io/deftinfer/llm-mini-infer:0.8.0` ([tags](development.md#bui
 
 The image runs as the user `llm-mini-infer` (uid 10001), listens on port 8000, and keeps its caches and downloads in `/cache`. Its entrypoint runs `serve` (the default: `llm-mini-infer serve` with `$LLM_MINI_INFER_CONFIG` and the further arguments), `hostcheck` ([the host check](#the-host-check)), or any other command as given.
 
-Before the server starts, `serve` checks the configuration, the model (a mounted `config.json`, or a repo id that it downloads into a writable cache) and `/dev/shm`. A failed check exits 2 with a message that tells what to fix. A server that was killed (SIGKILL, the OOM killer) leaves its pixel arena in `/dev/shm`, which a pod keeps across a container's restart, and its socket directory in `/tmp`: the next start removes both before its checks. `/tmp` must be local to the host: two hosts sharing it over NFS with host-local locks (`nolock`, `local_lock=flock` or `all`) could each remove the other's live socket directory. Where `/tmp` or `/dev/shm` refuses `flock` (NFS without its lock daemon, say), the server starts with a warning, and a killed server's files stay until they are removed by hand.
+Before the server starts, `serve` checks the configuration, the model (a mounted `config.json`, or a repo id that it downloads into a writable cache) and, with images on, that the container's memory holds the pixel arena. A failed check exits 2 with a message that tells what to fix. The arena is anonymous shared memory (`dev.images.arena_mb`, at least 256 MiB): it counts against the container's memory limit, needs no `/dev/shm` beyond a runtime's default, and returns when the server's processes exit. A server that was killed (SIGKILL, the OOM killer) leaves only its socket directory in `/tmp`, a few socket files: a restarted container starts without it, and on a bare host it stays until `/tmp` is cleaned.
 
-**Requirements:** those of the [quickstart](../README.md#quickstart), and 2 GB of `/dev/shm` (Docker's default is 64 MB).
+**Requirements:** those of the [quickstart](../README.md#quickstart).
 
 ### The image's model limit
 
@@ -27,7 +27,7 @@ The [quickstart](../README.md#quickstart) gives the command. `--init` reaps chil
 `model.path` takes a repo id, downloaded into the cache volume (`HF_HOME=/cache/huggingface`) with `HF_TOKEN` if set. `HF_HUB_OFFLINE=1` uses only the cache. To serve a local checkpoint, mount it at `/models/checkpoint`, the image's default `model.path`:
 
 ```bash
-docker run -d --name llm-mini-infer --gpus all --init --shm-size 2g -p 8000:8000 \
+docker run -d --name llm-mini-infer --gpus all --init -p 8000:8000 \
     -v llm-mini-infer-cache:/cache -v /models/gemma-4-31B-it-FP8-block:/models/checkpoint:ro -e LLM_MINI_INFER_API_KEY \
     "$IMAGE" serve --set speculative.model=google/gemma-4-31B-it-assistant
 curl -s localhost:8000/health               # {"status":"ok","ready":true}
@@ -247,7 +247,7 @@ Request lines hold no contents. The engine loop, the frontends and the image wor
 `llm-mini-infer hostcheck` checks, in the container, that a machine runs llm-mini-infer as fast as it should. It needs the GPU for itself:
 
 ```bash
-docker run --rm --gpus all --init --shm-size 2g -v llm-mini-infer-cache:/cache -e HF_TOKEN \
+docker run --rm --gpus all --init -v llm-mini-infer-cache:/cache -e HF_TOKEN \
     "$IMAGE" hostcheck \
     --set model.path=RedHatAI/gemma-4-31B-it-FP8-block --set speculative.model=google/gemma-4-31B-it-assistant
 ```
@@ -269,7 +269,7 @@ The report and the server logs go to `/cache/hostcheck/`. The exit status is 0 w
 | clients get 401 | no `Authorization: Bearer` key, or the wrong one, on a path other than the probes' and `/metrics` |
 | `model <repo id> (revision ...): RepositoryNotFoundError ...` | the repo id, the revision or `HF_TOKEN`; offline, a missing snapshot |
 | `the Hugging Face cache ... is not writable` | the cache volume is missing, read-only, or another user's |
-| `/dev/shm has N MiB free, the pixel arena needs M MiB` | more shared memory (`--shm-size`, `shm_size`, `shm.sizeLimit`) |
+| `dev.images.arena_mb: the pixel arena takes N MiB of memory ... but M MiB are available` | a larger memory limit for the container, or a smaller `dev.images.arena_mb` |
 | `Free memory on device cuda:0 ... is less than ...` | another process holds GPU memory, or lower `runner.cuda.memory_utilization` |
 | `runner.kind cuda (the default) needs a CUDA GPU ...` | no GPU in the container |
 | `... needs llm-mini-infer's CUDA kernel library, which is unavailable: failed to build: nvcc not found ...` | in the image: a GPU other than SM120, which the message names. Outside it: install nvcc |

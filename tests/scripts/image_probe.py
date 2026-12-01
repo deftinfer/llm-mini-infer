@@ -148,8 +148,7 @@ def imports() -> dict:
 
 def preflight(model_data: Path) -> dict:
     """The entrypoint's preflight on the image's configuration with the host check Job's settings, over Gemma 4's own
-    configuration files (as tests/deploy/test_deploy_contract.py): load, derive, /dev/shm, the caches, as the image's
-    user."""
+    configuration files (as tests/deploy/test_deploy_contract.py): load, derive, the caches, as the image's user."""
     from llm_mini_infer import entrypoint
 
     with tempfile.TemporaryDirectory() as tmp:
