@@ -7,9 +7,8 @@ switches (the forced prefix, the EOS-free finish) and the grammar-aware heads on
   prompt's chunk without sample rows included, and captures no fused graph; one without them runs every step as a
   fused graph and captures no split graph. On requests without a grammar every step's tokens, counts and drafts
   (accepted or not), the finishes and the drafts accepted are the same exactly (the same kernels at the same shapes:
-  the sampling graph reads the forward's hidden states from a copy), greedy and seeded, MTP on and off: a request gets
-  the same tokens from a server with structured output on and one with it off. (Masked steps among unmasked ones on
-  one runner: `test_qwen_split_steps.py`, on CPU.)
+  the sampling graph reads the forward's hidden states from a copy), greedy and seeded, MTP on and off: the split
+  changes no token. (Masked steps among unmasked ones on one runner: `test_qwen_split_steps.py`, on CPU.)
 - **No forward end:** a split step's sampling part is timed (`StepResult.gpu_sample_ns`; a fused step has none), but
   the Qwen runner reports no forward's end (`Capabilities.forward_end`: `engine.plan_at_boundary` stays Gemma 4's).
 

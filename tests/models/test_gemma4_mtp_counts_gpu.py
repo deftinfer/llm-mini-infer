@@ -39,20 +39,24 @@ def fixed(pair):
 
 @pytest.mark.parametrize("schedule", [(1,), (2, 1), (1, 5), (5, 1, 3, 2)])
 def test_schedules_in_graphs_give_the_eager_and_a_fixed_ks_tokens(pair, fixed, schedule) -> None:
-    """Every count's decode graphs replay (the raise steps' at (v, k) too); the same tokens eagerly, in graphs and at a
-    fixed k, up to a near tie, with the assistant's drafts and an oracle's (a random number right); every step drafts
-    what its plan says, −1 past it (`Run.check_drafts`: a graph replayed at another d fails it)."""
+    """Every count's decode graphs replay (the raise steps' at (v, k) too), split (grammar masks) and fused (none); the
+    same tokens eagerly, in graphs and at a fixed k, up to a near tie, with the assistant's drafts and an oracle's (a
+    random number right); every step drafts what its plan says, −1 past it (`Run.check_drafts`: a graph replayed at
+    another d fails it)."""
     out, ref, n = fixed
     eager = run_prompts(gpu_run(pair, K, graphs=False, draft_counts=COUNTS, count_schedule=schedule).check_drafts())
     assert "decode" not in eager.modes
     graphs = run_prompts(gpu_run(pair, K, draft_counts=COUNTS, count_schedule=schedule).check_drafts())
-    assert graphs.modes.count("decode") > 20
-    assert agree(graphs.out, eager.out, reference(pair[0], eager.out)) > 0.8 * n
-    assert agree(graphs.out, out, ref) > 0.8 * n
+    fused = run_prompts(gpu_run(pair, K, draft_counts=COUNTS, count_schedule=schedule, grammar=False).check_drafts())
+    for r in (graphs, fused):
+        assert r.modes.count("decode") > 20
+        assert agree(r.out, eager.out, reference(pair[0], eager.out)) > 0.8 * n
+        assert agree(r.out, out, ref) > 0.8 * n
+    assert fused.r.stats["graphs"]["split"] == 0 < fused.r.stats["graphs"]["fused"]
     oracle = run_prompts(gpu_run(pair, K, draft_counts=COUNTS, count_schedule=schedule).check_drafts(), out,
                          np.random.default_rng(len(schedule)))
     assert agree(oracle.out, out, ref) > 0.8 * n and oracle.sched.spec_accepted > 0
-    for r in (eager, graphs, oracle):
+    for r in (eager, graphs, fused, oracle):
         counters(r.sched, K)
         assert r.drafts_checked.get(K) and any(r.drafts_checked.get(d) for d in COUNTS), r.drafts_checked
 

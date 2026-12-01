@@ -5,9 +5,8 @@ through the scheduler in window mode and the engine loop.
 - **Bit for bit:** a runner with grammar masks runs every step as a forward graph and a sampling graph and captures no
   fused graph; one without them runs every step as a fused graph and captures no split graph. On requests without a
   grammar the tokens, finishes and accepted drafts are the same exactly (the same kernels at the same shapes: the
-  sampling graph reads the forward's hidden states from a copy), greedy and seeded, MTP on and off: a request gets the
-  same tokens from a server with structured output on and one with it off. (Masked steps among unmasked ones on one
-  runner: `test_split_steps.py`, on CPU.)
+  sampling graph reads the forward's hidden states from a copy), greedy and seeded, MTP on and off: the split changes
+  no token. (Masked steps among unmasked ones on one runner: `test_split_steps.py`, on CPU.)
 - **The forward's end:** a split step reports its forward running until its forward-end event (`forward_pending`), and
   its sampling part's device time (`StepResult.gpu_sample_ns`); a fused step reports neither.
 - **The memory profile** times a lone masked decode step's split for the engine's derivation
