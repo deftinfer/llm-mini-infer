@@ -6,7 +6,6 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -17,8 +16,9 @@ from pathlib import Path
 import psutil
 import pytest
 
-from llm_mini_infer.vision import arena
+from llm_mini_infer.engine import ipc
 
+from .. import conftest
 from ..support import api_util
 from ..support.api_util import Server
 from ..support.paths import ROOT
@@ -38,21 +38,13 @@ signal.alarm(60)
 how, port = sys.argv[1].split("+"), int(sys.argv[2])
 child = subprocess.Popen([sys.executable, "-c", CHILD])  # in its group, as an engine is
 print("child", child.pid, flush=True)
-if "arena" in how:  # what a launcher with images makes, as it makes them (launcher.serve, launcher._start_images)
-    from llm_mini_infer.engine import ipc
-    from llm_mini_infer.vision import arena
-
-    ipc_path, lock = ipc.locked_dir()  # the locks held until it exits (llm_mini_infer.leftovers)
-    pixels = arena.arena_path(arena.default_dir(ipc_path), f"{os.getpid()}-{os.path.basename(ipc_path)}")
-    pixels, pixels_lock = arena.create_locked(pixels, 4096)
-    print("arena", ipc_path, pixels, flush=True)
 if "exit" in how:
     sys.exit(3)
 
 
 def stop(*_):
     print("SIGTERM to the launcher", flush=True)
-    os._exit(0)  # its child, its arena and IPC directory left
+    os._exit(0)  # its child left
 
 
 signal.signal(signal.SIGTERM, signal.SIG_IGN if "stubborn" in how else stop)
@@ -145,9 +137,8 @@ def assert_gone(srv: StandIn, child: int, servers: Path) -> None:
 
 
 @pytest.fixture(autouse=True)
-def servers(tmp_path, monkeypatch, private_tmp) -> Path:
-    """Each test's own registry and PID files' folder, and root for the servers' files (`private_tmp`): its sweeps see
-    no other test's server, nor another session's, and no other test's server removes what a killed stand-in left.
+def servers(tmp_path, monkeypatch) -> Path:
+    """Each test's own registry and PID files' folder: its sweeps see no other test's server, nor another session's.
     What a failing test left is swept after it."""
     folder = tmp_path / "servers"
     monkeypatch.setenv(api_util.SERVERS_ENV, str(folder))
@@ -182,35 +173,15 @@ def test_a_stop_signals_the_launcher_alone(tmp_path, servers) -> None:
     assert "SIGTERM to the launcher" in log and "SIGTERM to the child" not in log, log
 
 
-def test_a_stop_whose_wait_times_out_kills_the_group_and_removes_the_arena(tmp_path, servers) -> None:
+def test_a_stop_whose_wait_times_out_kills_the_group(tmp_path, servers) -> None:
     """A launcher that ignores SIGTERM: the stop's wait times out (TimeoutExpired, as before), and the group is killed
-    first, the launcher too, and the pixel arena and IPC directory it made, which a killed launcher leaves, are
-    removed (the product's helpers name them: /dev/shm on Linux, inside the IPC directory on macOS)."""
-    srv = StandIn(tmp_path, "stubborn+arena").start(10)
+    first, the launcher too."""
+    srv = StandIn(tmp_path, "stubborn").start(10)
     child = srv.child()
-    ipc_dir, pixels = srv.logged("arena")
-    assert os.path.isdir(ipc_dir) and os.path.isfile(pixels)
     with pytest.raises(subprocess.TimeoutExpired):
         srv.stop(timeout=1)
     assert_gone(srv, child, servers)
-    assert not os.path.exists(pixels) and not os.path.exists(ipc_dir)
     assert srv.stop() == -signal.SIGKILL
-
-
-def test_a_launcher_that_exits_by_itself_keeps_what_it_left(tmp_path, servers) -> None:
-    """A launcher that exits by itself removes its arena and IPC directory (llm_mini_infer/launcher.py): one that leaves
-    them has a bug, which the stop must not hide (CI reports the files left in /dev/shm). The stand-in exits 0 on
-    SIGTERM and leaves both: the stop leaves them too, and the test removes them."""
-    srv = StandIn(tmp_path, "serve+arena").start(10)
-    child = srv.child()
-    ipc_dir, pixels = srv.logged("arena")
-    try:
-        assert srv.stop() == 0
-        assert_gone(srv, child, servers)
-        assert os.path.isdir(ipc_dir) and os.path.isfile(pixels)
-    finally:
-        arena.remove(pixels)
-        shutil.rmtree(ipc_dir, ignore_errors=True)
 
 
 @pytest.mark.parametrize(("how", "timeout", "message", "code"), [("exit", 10, "server exited", 3),
@@ -348,3 +319,32 @@ def test_the_default_folder_is_this_users_own(tmp_path, monkeypatch) -> None:
         m.setattr(os, "getuid", lambda: uid + 1)  # as another user: the folder is not theirs
         with pytest.raises(RuntimeError, match=f"llm-mini-servers-{uid + 1} is not a folder of this user's"):
             api_util.servers_dir()
+
+
+def test_the_servers_socket_directories_go_to_the_sessions_root() -> None:
+    """A socket directory is made in the tests' root (tests/conftest.py sets the package's hook, under its own name
+    for it), private to this user."""
+    assert conftest.TEST_ROOT_ENV == ipc.TEST_ROOT_ENV
+    path = ipc.ipc_dir()
+    try:
+        assert os.path.dirname(path) == os.environ[ipc.TEST_ROOT_ENV] == ipc.tmp_root()
+        assert os.path.basename(path).startswith(ipc.PREFIX) and os.stat(path).st_mode & 0o777 == 0o700
+    finally:
+        os.rmdir(path)
+
+
+def test_a_killed_sessions_root_goes_at_the_next_start(tmp_path) -> None:
+    """A session's root whose pytest process was killed before its finish: nobody holds its lock, so the next
+    session's start removes it, with the socket directories its servers left there; a root whose session runs (its
+    lock held, here by this process) and one without the lock file yet stay."""
+    dead, live, new = (str(tmp_path / f"s-{name}") for name in ("dead", "live", "new"))
+    for path in (dead, live, new):
+        os.mkdir(path)
+    os.mkdir(os.path.join(dead, ipc.PREFIX + "left"))
+    os.close(conftest.hold(dead))
+    fd = conftest.hold(live)
+    try:
+        conftest.remove_stale_roots(str(tmp_path))
+        assert not os.path.lexists(dead) and os.path.isdir(live) and os.path.isdir(new)
+    finally:
+        os.close(fd)

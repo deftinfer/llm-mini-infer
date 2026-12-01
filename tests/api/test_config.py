@@ -845,8 +845,8 @@ def test_a_setting_derive_refuses_exits_2_from_the_cli() -> None:
 def test_state_fields_are_refused_at_load(tmp_path, monkeypatch, capsys, caplog) -> None:
     """The server's state (Config's fields that are not groups, which the hub, derive(), the launcher and the engine
     fill) is refused from a file and from an override, and the cli and the entrypoint's preflight exit 2 naming it.
-    Were it accepted, `--set pixel_arena=<path>` with images off would have the launcher unlink that path at exit, a set
-    model_source would name the served model, and a set grammar_eos_token_ids would show in /server_info."""
+    Were it accepted, a set model_source would name the served model, and a set grammar_eos_token_ids would show in
+    /server_info."""
     import msgspec
     import pytest
     import yaml
@@ -855,7 +855,7 @@ def test_state_fields_are_refused_at_load(tmp_path, monkeypatch, capsys, caplog)
 
     assert config.STATE_FIELDS == ("model_source", "speculative_source", "eos_token_ids", "grammar_eos_token_ids",
                                    "sampling_penalties", "mtp_k_max", "draft_counts", "vocab_size", "cpu_budget",
-                                   "image_tokens_max", "pixel_arena", "pool_dir", "runner_info", "reasons")
+                                   "image_tokens_max", "pool_dir", "runner_info", "reasons")
     groups = {f.name for f in msgspec.structs.fields(config.Config)} - set(config.STATE_FIELDS)
     assert groups == {"model", "sampling", "scheduler", "cache", "speculative", "images", "structured_output",
                       "tool_calls", "reasoning", "runner", "server", "engine", "observability", "dev"}
@@ -867,20 +867,20 @@ def test_state_fields_are_refused_at_load(tmp_path, monkeypatch, capsys, caplog)
         for path_, overrides in ((str(path), {}), (None, {name: str(keep)}), (None, {f"{name}.x": 1})):
             with pytest.raises(ValueError, match=rf"invalid configuration: {name}: the server's own state"):
                 config.load(path_, overrides)
-    with pytest.raises(ValueError, match="model_source, pixel_arena: the server's own state"):
-        config.load(None, {"pixel_arena": str(keep), "model_source": "org/name@abc"})
+    with pytest.raises(ValueError, match="model_source, pool_dir: the server's own state"):
+        config.load(None, {"pool_dir": str(keep), "model_source": "org/name@abc"})
     with pytest.raises(SystemExit) as exc:
-        cli.main(["serve", "--model", str(tmp_path), "--runner", "fake", "--set", f"pixel_arena={keep}"])
-    assert exc.value.code == 2 and "pixel_arena: the server's own state" in capsys.readouterr().err
-    path = tmp_path / "pixel_arena.yaml"
-    assert "pixel_arena: the server's own state" in entrypoint.preflight(str(path), [])[0]
+        cli.main(["serve", "--model", str(tmp_path), "--runner", "fake", "--set", f"pool_dir={keep}"])
+    assert exc.value.code == 2 and "pool_dir: the server's own state" in capsys.readouterr().err
+    path = tmp_path / "pool_dir.yaml"
+    assert "pool_dir: the server's own state" in entrypoint.preflight(str(path), [])[0]
     monkeypatch.setenv("LLM_MINI_INFER_CONFIG", str(tmp_path / "none.yaml"))
     (tmp_path / "none.yaml").write_text("runner:\n  kind: fake\n")
     with pytest.raises(SystemExit) as exc:
-        entrypoint.main(["serve", "--set", f"pixel_arena={keep}"])  # the container's --set route
+        entrypoint.main(["serve", "--set", f"pool_dir={keep}"])  # the container's --set route
     logged = [r.getMessage() for r in caplog.records
               if r.name == "llm_mini_infer.entrypoint" and r.levelname == "ERROR"]
-    assert exc.value.code == 2 and len(logged) == 1 and "pixel_arena: the server's own state" in logged[0]
+    assert exc.value.code == 2 and len(logged) == 1 and "pool_dir: the server's own state" in logged[0]
 
 
 def test_superseded_checkpoints_are_demoted_by_default() -> None:
@@ -933,32 +933,6 @@ def test_the_settings_split(tmp_path, monkeypatch, capsys, caplog) -> None:
     lines = config.effective_lines(config.Config())  # the startup log: the settings, then the dev group, then state
     assert [line.split(" = ")[0] for line in lines[:len(config.SETTINGS)]] == list(config.SETTINGS)
     assert lines[len(config.SETTINGS)].startswith("dev.") and lines[-1].startswith("runner_info = ")
-
-
-def test_the_launcher_removes_only_an_arena_it_made(tmp_path, monkeypatch) -> None:
-    """A Config built in code carrying a pixel arena, with images off: the launcher clears its own fields before it
-    starts anything, so its exit removes no file it did not create (load() refuses the field; this is the second
-    guard). The launcher stops here at its first step, as when the image pool fails to start."""
-    import signal
-
-    from llm_mini_infer import launcher
-
-    keep = tmp_path / "keep"
-    keep.write_text("not the server's")
-    cfg = config.Config()
-    cfg.images.enabled = False
-    cfg.pixel_arena = cfg.pool_dir = str(keep)
-    monkeypatch.setattr(launcher, "setup_logging", lambda *a: None)
-    monkeypatch.setattr(launcher.hub, "resolve", lambda c: None)
-    monkeypatch.setattr(launcher, "derive", lambda c: c)
-    monkeypatch.setattr(signal, "signal", lambda *a: None)  # the test process keeps its own handlers
-
-    def fail(*_a):
-        raise RuntimeError("the image pool did not start (test)")
-
-    monkeypatch.setattr(launcher, "_start_images", fail)
-    assert launcher.serve(cfg) == 1
-    assert keep.read_text() == "not the server's" and cfg.pixel_arena == cfg.pool_dir == ""
 
 
 def test_fp32_on_cuda_needs_the_torch_references(tmp_path) -> None:

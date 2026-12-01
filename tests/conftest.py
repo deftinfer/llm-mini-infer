@@ -17,7 +17,12 @@ pytest.register_assert_rewrite("tests.support")
 # The CUDA sync check of the runners the suite builds (`llm_mini_infer.runner.cuda.sync_check`): error; this variable
 # set to warn or off for another. A runner on the CPU or the torch references never arms it
 SYNC_CHECK_ENV = "LLM_MINI_INFER_TEST_SYNC_CHECK"
-HELD = "held"  # in a test's private root (`private_tmp`): the lock its test holds while it runs
+# The servers' socket directories go to the folder this variable names (`llm_mini_infer.engine.ipc.TEST_ROOT_ENV`, a
+# test hook; the same name, pinned by tests/repo/test_server_helper.py: the image checks' environment cannot import it)
+TEST_ROOT_ENV = "LLM_MINI_INFER_TEST_TMP"
+ROOT_PREFIX = "llm-mini-tests-"  # the folder of every session's root, in /tmp: this prefix and the uid
+HELD = "held"  # in a session's root: the lock its pytest process holds while it runs
+_held: list[tuple[str, int]] = []  # the root this process made, and its lock on it
 
 
 def pytest_configure(config) -> None:
@@ -28,27 +33,32 @@ def pytest_configure(config) -> None:
 
 
 def _servers_root() -> None:
-    """The servers' socket directories and pixel arenas go to a root of the tests' own (`llm_mini_infer.leftovers`,
-    TEST_ROOT_ENV), never to /tmp or /dev/shm, where a starting server removes a killed one's files: no test sweeps the
-    files of a server it did not start (another session's, a developer's). Set before the session's hooks and every
-    test, and inherited by xdist's workers and the servers. One per user, kept between sessions, so a killed session's
-    files are the next one's to sweep; its `shm` is a folder in /dev/shm where the host has one, so the arenas stay in
-    shared memory as a server's do. A value already set is used as given."""
-    from llm_mini_infer import leftovers
-
-    if os.environ.get(leftovers.TEST_ROOT_ENV):
+    """The servers' socket directories go to a root of this session's own, never to /tmp: a launcher that is killed
+    leaves its directory there (`llm_mini_infer.engine.ipc.ipc_dir`), and only in a folder of its own can a session
+    tell its servers' from any other's and remove them. The root is a new folder in this user's
+    /tmp/llm-mini-tests-<uid>, removed when the session finishes (`pytest_sessionfinish`). Its pytest process holds a
+    lock in it meanwhile (HELD), so that a later session removes the roots of sessions that were killed and never a
+    running one's (`remove_stale_roots`). Set before the session's hooks and every test, and inherited by xdist's
+    workers and the servers. A value already set is used as given, and its folder is not this session's to remove."""
+    if os.environ.get(TEST_ROOT_ENV):
         return
-    name = f"{leftovers.TEST_ROOT_PREFIX}{os.getuid()}"  # its servers log no warning for it (launcher._warn_test_root)
-    root = os.path.join(leftovers.tmp_root(), name)  # /tmp: a socket's path holds about 104 bytes
-    _own_folder(root)
-    if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
-        shm, link = os.path.join("/dev/shm", name), os.path.join(root, "shm")
-        _own_folder(shm)
-        with contextlib.suppress(FileExistsError):
-            os.symlink(shm, link)
-        if not os.path.islink(link) or os.readlink(link) != shm:
-            raise pytest.UsageError(f"{link} is not a link to {shm}: remove it, or set {leftovers.TEST_ROOT_ENV}")
-    os.environ[leftovers.TEST_ROOT_ENV] = root
+    tmp = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()  # /tmp: a socket's path holds about 104 bytes
+    base = os.path.join(tmp, f"{ROOT_PREFIX}{os.getuid()}")
+    _own_folder(base)
+    root = tempfile.mkdtemp(prefix="s-", dir=base)
+    _held.append((root, hold(root)))
+    os.environ[TEST_ROOT_ENV] = root
+
+
+def hold(root: str) -> int:
+    """The lock on the session root `root` (HELD), and its descriptor: held until that is closed. The file is made
+    under another name, locked, then renamed, so that a session starting meanwhile never finds it without its
+    holder."""
+    new = os.path.join(root, HELD + ".new")
+    fd = os.open(new, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    os.rename(new, os.path.join(root, HELD))
+    return fd
 
 
 def _own_folder(path: str) -> None:
@@ -59,55 +69,40 @@ def _own_folder(path: str) -> None:
     st = os.lstat(path)
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
         raise pytest.UsageError(f"{path} is not a folder of this user's (uid {st.st_uid}), and the test servers' files "
-                                "need one: remove it, or set LLM_MINI_INFER_TEST_TMP")
+                                f"need one: remove it, or set {TEST_ROOT_ENV}")
 
 
 @pytest.fixture
 def private_tmp(monkeypatch):
-    """A root of this test's own for the servers' socket directories and arenas (`_servers_root`), set for the test and
-    the servers it starts, so that no other test's server sweeps what a killed one left before the test looks; with
-    an `shm` folder (in /dev/shm) where the session's root has one. Removed at the end."""
-    from llm_mini_infer import leftovers
-
-    session = os.environ[leftovers.TEST_ROOT_ENV]
-    root = tempfile.mkdtemp(prefix="t-", dir=session)
-    held, made = None, [root]
-    try:  # a root left without its lock (HELD) would stay for good: removed with the rest if the lock fails
-        held = leftovers.locked_file(os.path.join(root, HELD))  # a killed session's go at its next start
-        if os.path.isdir(os.path.join(session, "shm")):
-            made.append(tempfile.mkdtemp(prefix="t-", dir=os.path.join(session, "shm")))
-            os.symlink(made[-1], os.path.join(root, "shm"))
-        monkeypatch.setenv(leftovers.TEST_ROOT_ENV, root)
+    """A root of this test's own for the servers' socket directories, inside the session's (`_servers_root`), set for
+    the test and the servers it starts: what a killed server leaves there is this test's to look at. Removed at the
+    end, or with the session's root."""
+    root = tempfile.mkdtemp(prefix="t-", dir=os.environ[TEST_ROOT_ENV])
+    monkeypatch.setenv(TEST_ROOT_ENV, root)
+    try:
         yield root
     finally:
-        for path in made:
-            shutil.rmtree(path, ignore_errors=True)
-        if held is not None:
-            os.close(held)
+        shutil.rmtree(root, ignore_errors=True)
 
 
-def remove_stale_roots(session: str) -> None:
-    """The private roots (`private_tmp`) in `session` of tests whose pytest process was killed before their teardown,
-    with what their servers left there, an arena in /dev/shm among them: the roots whose lock (HELD) nobody holds. A
-    root whose test runs (another session's), or one without the lock file yet, stays."""
+def remove_stale_roots(base: str) -> None:
+    """The session roots (`_servers_root`) in `base` whose pytest process is gone, killed before its finish, with the
+    socket directories its servers left there: the roots whose lock (HELD) nobody holds. A root whose session runs
+    (another terminal's), or one without the lock file yet, stays."""
     try:
-        names = sorted(name for name in os.listdir(session) if name.startswith("t-"))
+        names = sorted(name for name in os.listdir(base) if name.startswith("s-"))
     except OSError:
         return
     for name in names:
-        root = os.path.join(session, name)
+        root = os.path.join(base, name)
         try:
             fd = os.open(os.path.join(root, HELD), os.O_RDONLY | os.O_NOFOLLOW)
         except OSError:
             continue
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            shm = os.path.join(root, "shm")
-            twin = os.readlink(shm) if os.path.islink(shm) else ""
-            if os.path.dirname(twin) == os.path.join(session, "shm") and os.path.basename(twin).startswith("t-"):
-                shutil.rmtree(twin, ignore_errors=True)
             shutil.rmtree(root, ignore_errors=True)
-        except OSError:  # held: its test runs
+        except OSError:  # held: its session runs
             pass
         finally:
             os.close(fd)
@@ -183,20 +178,23 @@ def pytest_sessionfinish(session):
         _sweep("sweep", load=controller)
         if controller:
             _sweep("sweep_stale", load=True)
+        while _held:  # the root this process made, with what its killed servers left; then its lock
+            root, fd = _held.pop()
+            shutil.rmtree(root, ignore_errors=True)
+            os.close(fd)
 
 
 def pytest_sessionstart(session) -> None:
     """A session starts without the servers of one that was killed (CI's serial run, after its workers' run hit its
-    limit), then without its tests' private roots (`remove_stale_roots`): in xdist's controller, or a run without
-    xdist, as at the finish below."""
+    limit), then without the roots of sessions that were killed (`remove_stale_roots`): in xdist's controller, or a
+    run without xdist, as at the finish above."""
     if not hasattr(session.config, "workerinput"):
         _sweep("sweep_stale", load=True)
         try:
-            from llm_mini_infer import leftovers
-
-            remove_stale_roots(os.environ[leftovers.TEST_ROOT_ENV])
+            if _held:  # this session's own root: the folder it is in holds the other sessions'
+                remove_stale_roots(os.path.dirname(_held[0][0]))
         except Exception as e:  # as `_sweep`'s: a warning, never a stop
-            print(f"warning: the tests' private roots' sweep failed: {type(e).__name__}: {e}", file=sys.stderr,
+            print(f"warning: the killed sessions' roots' sweep failed: {type(e).__name__}: {e}", file=sys.stderr,
                   flush=True)
 
 
