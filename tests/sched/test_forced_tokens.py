@@ -437,14 +437,14 @@ def test_the_scheduler_appends_only_a_lone_grammar_eos_among_its_stop_ids() -> N
                          num_state_slots=3, eos_token_ids=stop_ids, grammars=Grammars(FakeGrammar(VOCAB, grammar_eos)),
                          forced_prefix=True, eos_free_finish=True, **kw)
 
-    assert sched((999,), (999, 991))._grammar_eos == 999
-    assert sched((999, 991), (999, 991))._grammar_eos == -1
-    assert sched((991,), (999,))._grammar_eos == -1
+    assert sched((999,), (999, 991)).grammar_eos == 999
+    assert sched((999, 991), (999, 991)).grammar_eos == -1
+    assert sched((991,), (999,)).grammar_eos == -1
     assert sched((999,), (999,), hybrid=False).forced_prefix and sched((999,), (999,), window=8).forced_prefix
     assert sched((999,), (999,)).forced_prefix  # GDN: its tokens follow the plan's CKPT records (`_commit_tails`)
     s = Scheduler(max_num_seqs=2, max_num_batched_tokens=64, max_model_len=128, page_size=4, num_pages=64,
                   num_state_slots=3, eos_token_ids=(999,), hybrid=False, forced_prefix=True, eos_free_finish=True)
-    assert not s.forced_prefix and not s.eos_free_finish and s._grammar_eos == -1  # no grammars
+    assert not s.forced_prefix and not s.eos_free_finish and s.grammar_eos == -1  # no grammars
 
 
 # -- through the scheduler: the switches change no output --------------------------------------------------------------

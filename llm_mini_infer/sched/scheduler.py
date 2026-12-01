@@ -929,7 +929,7 @@ class Scheduler:
         # The EOS a stopped grammar allows, when it is one id (guidance's: the tokenizer's eos_token) that ends a
         # request: the EOS-free finish appends it; −1: off (a grammar with several EOS ids leaves the pick to the model)
         geos = sorted(grammars.eos) if grammars is not None else []
-        self._grammar_eos = geos[0] if len(geos) == 1 and geos[0] in set(self.eos_ids.tolist()) else -1
+        self.grammar_eos = geos[0] if len(geos) == 1 and geos[0] in set(self.eos_ids.tolist()) else -1
         self.unrep = np.zeros(s, bool)  # its request has output tokens its frontend has not received (`Req.unrep`)
         self._n_unrep = 0
         self._last_inf: Inflight | None = None  # the last plan built (in flight while `process` reads the one before)
@@ -2746,7 +2746,7 @@ class Scheduler:
         strings), nor when the step in flight samples that EOS and would run for nothing else (the gate): when no row of
         it (a prefill chunk's included) belongs to a request that stays (the requests finishing in this call leave), the
         first such request waits for its row, and the others may go, since the step then runs for it."""
-        eos = self._grammar_eos
+        eos = self.grammar_eos
         cand = np.flatnonzero((finish == 0) & self.masked[s] & ~self.ignore_eos[s] & (self.n_out[s] < self.max_out[s]))
         if eos < 0 or not len(cand):
             return []
@@ -2807,10 +2807,10 @@ class Scheduler:
             if lp is not None:
                 lparts.append(tuple(a[off[i]:off[i + 1]] for a in lp))
             if i in tail:
-                parts.append(np.asarray([self._grammar_eos], np.int32))
+                parts.append(np.asarray([self.grammar_eos], np.int32))
                 new[i] += 1
                 if lp is not None:
-                    lparts.append(forced_logprobs([self._grammar_eos]))
+                    lparts.append(forced_logprobs([self.grammar_eos]))
         return np.concatenate(parts).astype(np.int32), new.astype(np.int32), _lp_cat(lparts) if lp is not None else None
 
     def _lp_rows(self, logprobs: Any, m: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
