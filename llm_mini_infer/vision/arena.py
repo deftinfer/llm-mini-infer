@@ -32,7 +32,7 @@ log = logging.getLogger("llm_mini_infer.arena")
 ALIGN = 4096  # ranges start on page boundaries: a worker's write never shares a page with another range
 NAME = "llm-mini-infer-pixel-arena"  # the memfd's label (/proc/<pid>/fd shows it as memfd:<NAME>); it names no file
 # What `check_memory` leaves beside the arena: the pool's workers, the frontends and the engine start after it, and
-# the smallest server (the fake runner's, one frontend, one worker) takes most of this
+# the smallest server (the fake runner's, one frontend, one worker) takes about this much
 HEADROOM = 1 << 30
 
 
