@@ -295,7 +295,7 @@ class _Handle:
 
 
 class _GStaging(_Staging):
-    """The Qwen runner's staging with room for the attention plans' int32 tables (rows, work items)."""
+    """The shared staging (`step._Staging`) with room for the attention plans' int32 tables (rows, work items)."""
 
     def __init__(self, *args: Any, n32: int, **kw: Any):
         super().__init__(*args, **kw)

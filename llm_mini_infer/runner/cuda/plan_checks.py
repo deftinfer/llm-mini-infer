@@ -1,8 +1,8 @@
 """The plan checks both CUDA runners make (`runner.CudaRunner`, `gemma.GemmaRunner`; the contract is `sched.plan`'s):
 each is one condition and one `PlanError` message, whichever runner raises it. A runner calls each where it checks
-(`_stage_effects`, `_layout`, the launches), between the checks only it makes, so a plan that breaks two rules reports
-the same one in either order of the code; every check is vectorised over the plan's arrays, once a step, and builds
-its message only when it raises. The fake runner keeps its own (`runner.fake_checks`)."""
+(`_stage_effects`, `_layout`, the launches), in its order among the checks only that runner makes, so a plan that
+breaks two rules reports the rule that comes first there; every check is vectorised over the plan's arrays, once a
+step, and builds its message only when it raises. The fake runner keeps its own (`runner.fake_checks`)."""
 
 from __future__ import annotations
 
