@@ -66,7 +66,6 @@ from ...models.gemma4.backend import (
 from ...models.gemma4.model import FULL, SLIDING, Gemma4Config, Rotary, build_model, linear, softcap
 from ...sched.plan import (
     ADMIT_LOGPROBS,
-    LOGPROBS,
     MASKED,
     PRECISE,
     SAMPLE,
@@ -101,6 +100,26 @@ from .images import ImageEncoder, VisionOptions, profile_images
 from .logprobs import CHUNK as LP_CHUNK
 from .logprobs import LogprobsPass
 from .penalties import PenaltyTables, apply_admit, apply_explicit, stage_explicit
+from .plan_checks import (
+    check_admit,
+    check_admit_logprobs,
+    check_admit_seq_len,
+    check_device_input,
+    check_drafts,
+    check_explicit_rows,
+    check_free,
+    check_grammar,
+    check_kv_copy,
+    check_mask_count,
+    check_masked,
+    check_no_logprobs,
+    check_no_masks,
+    check_once,
+    check_positions,
+    check_precise,
+    check_vocab,
+    sched_rows,
+)
 from .sampler import draw, host_plan
 from .step import (
     _HOOK_CHUNK,
@@ -1170,8 +1189,7 @@ class GemmaRunner(Runner):
                         _capture: tuple[str, int, int, int] | None = None) -> _Handle:
         if not (self._ready or _internal):
             raise RuntimeError("configure() first")
-        if not self.k and plan.sched_n_draft.any():
-            raise PlanError(f"step {plan.step_id}: drafts to verify, but MTP is off")
+        check_drafts(plan, self.k)
         if len(plan.fold_slot):
             raise PlanError(f"step {plan.step_id}: FOLD for an attention-only model (its MTP rollback is a truncation)")
         st = self._staging[self._flip]
@@ -1297,8 +1315,7 @@ class GemmaRunner(Runner):
         return name, size, self.k, self.k if part == "fwd" else lay.dn
 
     def mask_buffer(self, h: _Handle) -> np.ndarray:
-        if not self.grammar:
-            raise PlanError("this runner was built without grammar masks")
+        check_grammar(self.grammar)
         return self.gs.mask_buffer(h.parity)
 
     def launch_sample(self, h: _Handle, n_masks: int = 0, _heads: Heads | None = None) -> None:
@@ -1312,15 +1329,13 @@ class GemmaRunner(Runner):
     def _launch_sample(self, h: _Handle, n_masks: int = 0, _heads: Heads | None = None) -> None:
         sp = h.split
         if sp is None:
-            if n_masks:
-                raise PlanError(f"step {h.step_id}: {n_masks} masks for a step without MASKED rows")
+            check_no_masks(h.step_id, n_masks)
             if self.check:
                 check_mirror(self.tables, self.mirror, self.cuda)
             return
         kind, size, meta, lay, ctx = sp
         h.split = None
-        if n_masks != lay.n_masks:
-            raise PlanError(f"step {h.step_id}: {n_masks} masks for MASKED rows that draw {lay.n_masks}")
+        check_mask_count(h.step_id, n_masks, lay.n_masks)
         heads = self.gs.choose(h.parity, n_masks, lay.constrained, internal=h.internal, internal_heads=_heads)
         h.events[2].record()  # the sampling's device work starts here: the host's choice above is not device time
         self.gs.upload(h.parity, n_masks, heads, self.copy_stream)
@@ -1658,12 +1673,10 @@ class GemmaRunner(Runner):
             raise PlanError(f"step {plan.step_id}: image inputs, but this runner has no vision tower")
         free, adm = plan.free_slot.astype(np.int64), plan.admit_slot.astype(np.int64)
         fx.n_free, fx.n_admit, fx.n_pages, fx.n_wpages = len(free), len(adm), len(plan.page_id), len(plan.wpage_id)
-        for what, a in (("FREE", free), ("ADMIT", adm)):  # a slot at most once per list (`CudaRunner._stage_effects`)
-            if len(a) > 1 and len(set(a.tolist())) != len(a):
-                raise PlanError(f"step {plan.step_id}: a slot appears twice in {what}: {a.tolist()}")
+        for what, a in (("FREE", free), ("ADMIT", adm)):  # a slot at most once per list (a FREE and an ADMIT: reuse)
+            check_once(plan.step_id, what, a)
         if fx.n_free:
-            if (free < 1).any() or (free > s_max).any() or not m.admitted[free].all():
-                raise PlanError(f"step {plan.step_id}: FREE of a slot that is not admitted: {free.tolist()}")
+            check_free(plan.step_id, free, m.admitted, s_max)
             m.admitted[free] = m.sampled[free] = m.lp[free] = False
             m.held[free] = 0
             m.seq_len[free] = m.slack[free] = 0
@@ -1671,10 +1684,8 @@ class GemmaRunner(Runner):
             fx.o_free = st.put(free)
         if fx.n_admit:
             seq = plan.admit_seq_len.astype(np.int64)
-            if (adm < 1).any() or (adm > s_max).any() or m.admitted[adm].any():
-                raise PlanError(f"step {plan.step_id}: ADMIT into a slot in use: {adm.tolist()}")
-            if (seq < 0).any() or (seq >= self.pc.max_model_len).any():
-                raise PlanError(f"step {plan.step_id}: ADMIT with seq_len {seq.tolist()}")
+            check_admit(plan.step_id, adm, m.admitted, s_max)
+            check_admit_seq_len(plan.step_id, seq, self.pc.max_model_len)
             m.admitted[adm], m.sampled[adm], m.seq_len[adm] = True, False, seq
             m.held[adm] = 0
             m.slack[adm] = 0
@@ -1682,8 +1693,7 @@ class GemmaRunner(Runner):
             m.temperature[adm], m.top_p[adm] = plan.admit_temperature, plan.admit_top_p
             m.top_k[adm], m.min_p[adm] = plan.admit_top_k, plan.admit_min_p
             m.lp[adm] = (plan.admit_flags & ADMIT_LOGPROBS) != 0
-            if self.lp is None and m.lp[adm].any():
-                raise PlanError(f"step {plan.step_id}: ADMIT_LOGPROBS, but this runner was built without logprobs")
+            check_admit_logprobs(plan.step_id, self.lp is not None, m.lp, adm)
             fx.terms = stage_terms(plan, st, adm, seq, m, self.tables.pen, self.pc.max_model_len)
             fx.o_adm, fx.o_admseq = st.put(adm), st.put(seq)
             fx.o_topk = st.put(plan.admit_top_k)
@@ -1719,8 +1729,7 @@ class GemmaRunner(Runner):
         if fx.n_kvc:
             kv = np.concatenate([plan.kv_copy_src, plan.wkv_copy_src, plan.kv_copy_dst,
                                  plan.wkv_copy_dst]).astype(np.int64)
-            if (kv < 1).any() or (kv >= n_arena).any():
-                raise PlanError(f"step {plan.step_id}: KV_COPY page out of range")
+            check_kv_copy(plan.step_id, kv, n_arena)
             fx.o_kvc = st.put(kv)
         fx.explicit = stage_explicit(plan, m, st, self.cfg.vocab_size) if self.penalties else None
         return fx
@@ -1777,23 +1786,9 @@ class GemmaRunner(Runner):
         if n == 0:
             lay.T = lay.n_dec = lay.n_dev = 0
             return lay
-        nq = plan.sched_n_query.astype(np.int64)
-        tok_off = plan.sched_tok_off.astype(np.int64)
-        dev = tok_off < 0
-        flags = plan.sched_flags
-        sample_rows = (flags & SAMPLE) != 0
-        zero = (flags & STATE_ZERO) != 0
         pc, step = self.pc, plan.step_id
-        if n > pc.max_num_seqs or (slots < 1).any() or (slots > pc.max_num_seqs).any() or \
-                not m.admitted[slots].all():
-            raise PlanError(f"step {step}: SCHED rows for slots that are not admitted: {slots.tolist()}")
-        if n > 1 and len(set(slots.tolist())) != n:
-            raise PlanError(f"step {step}: a slot appears twice in SCHED")
-        t_total = int(nq.sum())
-        if (nq < 1).any() or t_total > pc.max_num_batched_tokens:
-            raise PlanError(f"step {step}: {t_total} query tokens (budget {pc.max_num_batched_tokens})")
-        seq = m.seq_len[slots]
-        slack = m.slack[slots]
+        rows = sched_rows(plan, slots, m, pc)
+        nq, tok_off, dev, flags, sample_rows, zero, t_total, seq, slack = rows
         # MTP: the drafts the device rows verify (v, one count for all) and those the SAMPLE rows make (d), each k or
         # one of `draft_counts` (`sched.plan`); a plan with explicit rows drafts k unless `mixed_counts`
         lay.v = lay.dn = k
@@ -1811,32 +1806,16 @@ class GemmaRunner(Runner):
                     (plan.sched_n_draft[dev] != v).any():
                 raise PlanError(f"step {step}: device-input rows need n_query {L}, n_draft {v}, pos0 -1 and no "
                                 "STATE_ZERO")
-            if not m.sampled[slots[dev]].all():
-                raise PlanError(f"step {step}: device input before a SAMPLE step of the admission")
+            check_device_input(step, slots, dev, m.sampled)
             if k and (m.held[slots[dev]] < v).any():
                 raise PlanError(f"step {step}: device-input rows verify {v} drafts; their slots hold "
                                 f"{m.held[slots[dev]].tolist()}")
-        ex = ~dev
-        if ex.any():
-            if (plan.sched_pos0[ex] != seq[ex]).any() or (slack[ex] != 0).any():
-                raise PlanError(f"step {step}: pos0 {plan.sched_pos0[ex].tolist()} != seq_len {seq[ex].tolist()} "
-                                "(or explicit tokens while a decode step of the slot is in flight)")
-            if (zero[ex] != (seq[ex] == 0)).any():
-                raise PlanError(f"step {step}: STATE_ZERO must be set exactly on the chunk at position 0")
-            if (tok_off[ex] + nq[ex] > len(plan.tokens)).any():
-                raise PlanError(f"step {step}: explicit tokens out of range")
-            if (plan.sched_n_draft[ex] != 0).any():
-                raise PlanError(f"step {step}: drafts on an explicit row")
+        check_explicit_rows(plan, rows)
         kv_len = seq + slack + nq  # the upper bound (exact without MTP)
-        if int(np.where(dev, seq + 1, seq + nq).max()) > pc.max_model_len:
-            raise PlanError(f"step {step}: positions beyond max_model_len {pc.max_model_len}")
+        check_positions(step, rows, pc.max_model_len)
         precise = (flags & PRECISE) != 0
         if precise.any():
-            if not self.fp8.precise:
-                raise PlanError(f"step {step}: PRECISE rows, but this runner computes none (no block-FP8 "
-                                "projections, or runner.cuda.fp8_cold_prefill fp8)")
-            if (precise & dev).any():
-                raise PlanError(f"step {step}: PRECISE on a device-input row")
+            check_precise(step, precise, dev, self.fp8.precise)
             lay.n_precise = int(nq[precise].sum())
         # Row order: device rows, then (without MTP) explicit 1-token rows, then the other rows, then PRECISE rows
         # (their tokens last: `kernels.fp8.precise_rows`)
@@ -1859,8 +1838,7 @@ class GemmaRunner(Runner):
             j = np.arange(t_total - n_dtok)
             ex_idx = np.repeat(tok_off[ex_rows] - ex_starts, ex_nq) + j
             ex_tok = plan.tokens[ex_idx]
-            if int(ex_tok.min()) < 0 or int(ex_tok.max()) >= self.cfg.vocab_size:
-                raise PlanError(f"step {step}: token out of vocabulary")
+            check_vocab(step, ex_tok, self.cfg.vocab_size)
             tok_in[n_dtok:] = ex_tok
         if self.mm:  # each token's encoder row (−1: its token's embedding)
             lay.emb = np.full(t_total, -1, np.int64)
@@ -1883,10 +1861,7 @@ class GemmaRunner(Runner):
         lay.r_s0, lay.r_kind = r_s0, r_kind
         masked = (flags & MASKED) != 0
         if masked.any():  # grammar masks: in plan order, 1 + k per verify row, 1 per other SAMPLE row (runner.base)
-            if not self.grammar:
-                raise PlanError(f"step {step}: MASKED rows, but this runner was built without grammar masks")
-            if (masked & ~sample_rows).any():
-                raise PlanError(f"step {step}: MASKED on a row without SAMPLE")
+            check_masked(step, masked, sample_rows, self.grammar)
             per = np.where(masked, np.where(dev & (k > 0), L, 1), 0)
             moff = np.cumsum(per) - per
             lay.n_masks = int(per.sum())
@@ -1899,8 +1874,8 @@ class GemmaRunner(Runner):
         if self.lp is not None:  # LOGPROBS rows: 1 + k samples each under MTP (`runner.cuda.logprobs`)
             lay.lp = self.lp.layout(plan, sample_rows | dev, m.lp[slots], order, c_row, r_s0, lay.n_stok, self.L,
                                     st)  # 1 + k columns a row (`runner.base`), a narrower row's last ones unused
-        elif (flags & LOGPROBS).any():
-            raise PlanError(f"step {step}: LOGPROBS rows, but this runner was built without logprobs")
+        else:
+            check_no_logprobs(step, flags)
         if not self.cuda:  # the reference's sampling plans, per logits width (the grammar heads': their rows)
             lay.splan = host_plan(m, lay.s_slot, self.cfg.vocab_size)
             if self.gs.sparse and lay.constrained:
