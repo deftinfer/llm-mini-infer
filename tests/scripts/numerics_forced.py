@@ -7,28 +7,32 @@ residual stream, mixer and MLP outputs and a few kernels' own inputs and outputs
 the model and process-wide flags).
 
     python3 -m tests.scripts.numerics_forced refs --model Qwen/Qwen3.8-27B-FP8 --workload scene,chat --indices 0-7
-    python3 -m tests.scripts.numerics_forced run --refs <dir>/refs.json --arm off [--cache] [--concurrency 8] \\
-        [--rids 0,3]
-    python3 -m tests.scripts.numerics_forced run --refs <dir>/refs.json --arm on --no-graphs --taps --core-layers 3,31
+    python3 -m tests.scripts.numerics_forced run --refs <dir>/refs.json --arm off [--concurrency 8] [--rids 0,3] \\
+        [--set cache.enable_prefix_caching=true]
+    python3 -m tests.scripts.numerics_forced run --refs <dir>/refs.json --arm on --taps --core-layers 3,31 \\
+        --set dev.runner.cuda.graphs=false
     python3 -m tests.scripts.numerics_forced run --refs <dir>/refs.json --arm on --kv-dtype fp8 [--concurrency 8]
-    python3 -m tests.scripts.numerics_forced run --refs <dir>/refs.json --arm on --kv-cache-dtype fp8
+    python3 -m tests.scripts.numerics_forced run --refs <dir>/refs.json --arm on --set cache.kv_cache_dtype=fp8
     python3 -m tests.scripts.numerics_forced same <dir>/on-kvfp8 <dir>/on-kv8
     (Gemma 4: --model RedHatAI/gemma-4-31B-it-FP8-block --assistant google/gemma-4-31B-it-assistant)
 
-**The engine** (`Engine`) is the server's, in-process: the runner, its pools sized as `engine.process` sizes them from
-the memory the runner reports (its memory profile; `--memory-gb` skips it), the scheduler with the server's settings and
-the engine loop. The defaults are the server's for these checkpoints with structured output on, but one: k = 3 drafts on
-both models (`--k`; the server drafts 5 with an assistant). The server's: `model.max_model_len` at the engine
-benchmark's context (8,184), steps of 2,048 tokens, 64 sequences, pages of 16 positions (Gemma
-4: window pages of 16, full pages of as many bytes), the sparse head, always-split graphs, PDL, the forced prefix and
-the EOS-free finish, the precise prefix (`runner.cuda.fp8_cold_prefill` reuse; it acts on cache hits only), the
-mixed-step bound derived from the profile's step costs (off with `--memory-gb`), images on where the checkpoint has a
-tower. An arm sets `dev.runner.cuda.batch_invariant` (`on`, `off`; Gemma 4's five runner switches together, as
-`make_cuda_runner` sets them), the prefix cache (`--cache`; Qwen's checkpoint slots as the server sizes them) and CUDA
-graphs (`--no-graphs`: every step eager), and with `--kv-dtype` the KV an FP8 pool would hold (below), or with
-`--kv-cache-dtype fp8` the real FP8 pool (`cache.kv_cache_dtype`: Gemma 4's full layers). Its name, and its folder
-under `--out`: `<switch>[-kv8|-kv8all|-kvfp8][-cache][-eager]` (`arm_name`), e.g. `on`, `off-cache`, `on-kv8-eager`,
-`on-kvfp8`.
+**The engine** (`Engine`) is the server's, in-process: the configuration derived as the server derives it
+(`engine_config`: `config.derive`), its runner (`engine.process.build_runner`), the pools and the scheduler built as the
+server builds them (`engine.startup.build_core`), and the engine loop. `--set GROUP.KEY=VALUE` (repeatable) sets any
+setting, as `llm-mini-infer serve --set` does. The defaults are the server's for these checkpoints but these
+(`DEFAULTS`, which `--set` overrides): k = 3 drafts on both models (the server drafts 5 with an assistant),
+`model.max_model_len` at the engine benchmark's context (8,184), the prefix cache off, and structured output on (the
+forced answers are grammars; the tiny models have no tokenizer.json); and every run keeps the forced prefix and the
+EOS-free finish on (the server turns the finish off where a grammar ends on several EOS ids). So, as the server's:
+steps of 2,048 tokens, 64 sequences, pages of 16 positions (Gemma 4: window pages of 16, full pages of as many bytes),
+the sparse head, always-split graphs, PDL, the precise prefix (`runner.cuda.fp8_cold_prefill` reuse; it acts on cache
+hits only), the mixed-step bound derived from the profile's step costs (off with `dev.runner.cuda.memory_gb` set),
+images on where the checkpoint has a tower. An arm sets `dev.runner.cuda.batch_invariant` (`--arm on`, `off`; Gemma 4's
+five runner switches together, as `make_cuda_runner` sets them). Its name, and its folder under `--out`:
+`<switch>[-kv8|-kv8all|-kvfp8][-cache][-eager]` (`arm_name`): `-kv8` with `--kv-dtype`, the KV an FP8 pool would hold
+(below), `-kvfp8` with `cache.kv_cache_dtype` fp8, the real FP8 pool (Gemma 4's full layers), `-cache` with
+`cache.enable_prefix_caching` on (Qwen's checkpoint slots as the server sizes them), `-eager` with
+`dev.runner.cuda.graphs` off (every step eager); e.g. `on`, `off-cache`, `on-kv8-eager`, `on-kvfp8`.
 
 **References** (`refs`; `build_requests`, `make_refs`): each request's prompt as the server builds it (the chat template
 with thinking off, `Renderer.encode`, the frontend's image expansion), answered greedily by the engine under the
@@ -41,8 +45,8 @@ by default, one request at a time, the prefix cache off:
 - `chat`: bench/load/run.py's `chat_workload` prompts (`--input-tokens`, 2,048 by default), text only, no grammar;
 - `recall`: chat's prompts asking for the words in order from the first, so the answer reads the prompt's start (at a
   long context, past Gemma 4's sliding window); text only, no grammar.
-A long context: `--input-tokens 32768 --max-model-len 65536` (a forced run takes the references' max_model_len); a
-prompt whose answer could pass max_model_len is refused.
+A long context: `--input-tokens 32768 --set model.max_model_len=65536` (a forced run takes the references'
+max_model_len); a prompt whose answer could pass max_model_len is refused.
 `<out>/refs.json` keeps, per request, what rebuilds its prompt (workload, index, its token parts with each image by its
 index, the grammar's name and its forced prefix's length), the expanded prompt to check the rebuild against, the answer
 (EOS stripped) and the finish.
@@ -50,8 +54,9 @@ index, the grammar's name and its forced prefix's length), the expanded prompt t
 **Forced runs** (`run`; `run_arm`) force every answer (`ForcedEach`: tests/support/forced.py's grammar, the reference's
 next token alone at every position, then its EOS, each request's forced prefix its own grammar's), greedy, each
 request's `max_tokens` its answer's length + 2. The drafts stay free: no draft universe (it would hold the reference's
-own tokens) and the drafter's whole head (`--draft-vocab` 0), so the in-engine acceptance is the drafter's on the
-reference. `--concurrency 1` runs each request alone; N keeps N in flight (a closed loop). Each request's capture goes
+own tokens) and the drafter's whole head (`dev.speculative.draft_vocab` 0 unless set), so the in-engine acceptance is
+the drafter's on the reference. `--concurrency 1` runs each request alone; N keeps N in flight (a closed loop). Each
+request's capture goes
 to `<out>/<arm>/r<rid>.pt` (`torch.save`; tensors on the CPU), and `<out>/<arm>/run.json` holds the settings, the whole
 run's counters, each request's acceptance and the timings; a markdown table is printed. A request whose output is not
 its reference (a grammar error) fails the run after run.json is written.
@@ -65,7 +70,7 @@ pool: the arm's tokens, hidden states and acceptance are that design's, the draf
 The scale is 1.0 unless `--kv-scales` sets per-layer powers of two (exact too); Gemma 4's full layers store k / rms(k)
 per head, at most sqrt(512) = 22.6, never saturated. run.json's `kv_fake_quant`: the settings and, per layer and plane,
 the values written, those saturated and the largest magnitude (and the power-of-two scales that would keep them in
-range). The real pool (`--kv-cache-dtype fp8`, arm `-kvfp8`) stores the same rounding of the same BF16 values
+range). The real pool (`cache.kv_cache_dtype` fp8, arm `-kvfp8`) stores the same rounding of the same BF16 values
 (`gemma_ops.kv_fp8`) and its kernel reads them as this arm's attention does, so on the same references `on-kvfp8`
 should equal `on-kv8` bit for bit (`same`: hidden states and acceptance per request), except where the full page of
 twice the positions changes what a prefix-cache hit reuses (`-cache` arms). The fake-quant refuses an FP8 pool.
@@ -74,7 +79,7 @@ twice the positions changes what a prefix-cache hit reuses (`-cache` arms). The 
 state, the hidden states there and the acceptance at every verify step are the same; exit 1 when any request is not.
 
 **The capture** (one dict per request; the shape the fp32 analysis reads):
-- `model` ("qwen" | "gemma"), `model_dir`, `assistant_dir`, `arm`, `settings` (the engine's: the `Options`, the pools,
+- `model` ("qwen" | "gemma"), `model_dir`, `assistant_dir`, `arm`, `settings` (the engine's: the `--set`s, the pools,
   the scheduler's `forced_prefix` and `eos_free_finish`, Gemma 4's `draft_query_next`, the runner's stats);
 - `tokens` int64 [N]: the prompt and the reference answer; `prompt_len`; `forced`: the tokens the request's grammar
   forces at its start, which its final prefill chunk takes with `forced_prefix` (whole with batch invariance on, best
@@ -120,8 +125,9 @@ only the step's tokens computed from reference inputs, copied to the host after 
 1) × N × D values of host memory (about 7 GB at N = 3,400 on either model), each request in flight its own.
 
 **On the CPU** the same code runs the tiny models (tests/support/tiny_qwen.py, tests/support/tiny_gemma.py;
-`Options(device="cpu")`: fp32, the torch reference kernels, the runner's 1 GiB of pools unless `memory_gb` or
-`num_pages` say otherwise); their requests come as token parts (`make_refs`), images as {"image": i}
+`dev.runner.cuda.device` cpu: fp32, the torch reference kernels, the runner's 1 GiB of pools unless
+`dev.runner.cuda.memory_gb` or `dev.cache.num_pages` say otherwise); their requests come as token parts (`make_refs`),
+images as {"image": i}
 (`synthetic.image_jpeg(i)`).
 
 **Shared** with tests/scripts/numerics_kernels.py and tests/scripts/numerics_fp32.py (this module imports no torch at
@@ -143,7 +149,7 @@ import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -277,35 +283,29 @@ def image_family(model_dir: Path, soft_tokens: int | None) -> Any:
     return vf.load(model_dir, max_soft_tokens=soft_tokens if model_kind(model_dir) == "gemma" else None)
 
 
-@dataclass
-class Options:
-    """The engine's settings, the module docstring's defaults unless set (the server's but two: k, and Gemma 4's image
-    budget `soft_tokens`, None for the checkpoint's). `memory_gb`: pool memory to report instead of the runner's memory
-    profile (None: the profile on CUDA, 1 GiB on the CPU); `num_pages`, `ckpt_slots`: the pools' sizes instead of the
-    server's sizing; `row_tokens`: `dev.scheduler.mixed_step_row_tokens` (None: derived from the profile's step costs,
-    as the server derives it; 0: off); `draft_vocab` None: the server's (`config.DRAFT_VOCAB` on Qwen3.8, the whole head
-    with an assistant)."""
+# The script's settings where they differ from the server's (module docstring, The engine; `--set` overrides them)
+DEFAULTS: dict[str, Any] = {"speculative.num_speculative_tokens": 3, "model.max_model_len": MAX_LEN,
+                            "cache.enable_prefix_caching": False, "structured_output.enabled": True}
 
-    device: str = "cuda"
-    dtype: str = "auto"  # auto: BF16 on CUDA, fp32 on the CPU
-    k: int = 3
-    max_model_len: int = MAX_LEN
-    budget: int = 2048
-    max_num_seqs: int = 64
-    page_size: int = 16
-    memory_gb: float | None = None
-    num_pages: int | None = None
-    ckpt_slots: int | None = None
-    row_tokens: int | None = None
-    precise: str = "reuse"
-    soft_tokens: int | None = SOFT_TOKENS
-    draft_vocab: int | None = None
-    draft_universe: bool = True
-    sparse_head: bool = True
-    pdl: bool = True
-    always_split: bool = True
-    check: bool = False
-    kv_cache_dtype: str = "auto"  # cache.kv_cache_dtype: fp8, Gemma 4's full layers in a real FP8 pool
+
+def engine_config(model_dir: Path, assistant: Path | None, switch: str, sets: dict[str, Any] | None = None, *,
+                  defaults: dict[str, Any] | None = None, fixed: dict[str, Any] | None = None) -> Any:
+    """The engine's configuration, derived as the server derives it (`config.derive`): `DEFAULTS`, then a command's
+    `defaults` (a forced run's: the references' context), the `sets` (`--set`), then what the command fixes, which a
+    `--set` may not name: the checkpoints, the arm (`switch`: `dev.runner.cuda.batch_invariant` on or off) and `fixed`
+    (a forced run's free drafts)."""
+    from llm_mini_infer import config
+
+    if switch not in ARMS:
+        raise ValueError(f"arm {switch!r}: one of {', '.join(ARMS)}")
+    own = {"model.path": str(model_dir), "dev.runner.cuda.batch_invariant": switch == "on", **(fixed or {})}
+    if assistant is not None:
+        own["speculative.model"] = str(assistant)
+    clash = sorted(set(own) & set(sets or {}))
+    if clash:
+        raise ValueError(f"--set {', '.join(clash)}: set by the command (--model, --assistant, --arm, a forced run's "
+                         "free drafts or its references' image budget)")
+    return config.derive(config.load(None, {**DEFAULTS, **(defaults or {}), **(sets or {}), **own}))
 
 
 # -- prompts -----------------------------------------------------------------------------------------------------------
@@ -477,129 +477,49 @@ class Pixels:
 
 
 class Engine:
-    """The runner, the scheduler and the engine loop, built as `engine.process` builds them (module docstring), with
-    `grammars` (the server's, or the forced ones) and `requests`' images in a pixel arena. `add`, then `drive` the loop
-    until every request has finished; `out`, `finish` and `cached` (prompt tokens served from the cache) by rid; `modes`
-    counts each launched step's body (`_mode`: decode or breakable graphs, eager)."""
+    """The runner, the scheduler and the engine loop, built as the server builds them (module docstring) from the
+    configuration `cfg` (`engine_config`; `sets`: its `--set`s, recorded), with `grammars` (the server's, or the forced
+    ones) and `requests`' images in a pixel arena. `add`, then `drive` the loop until every request has finished;
+    `out`, `finish` and `cached` (prompt tokens served from the cache) by rid; `modes` counts each launched step's body
+    (`_mode`: decode or breakable graphs, eager)."""
 
-    def __init__(self, model_dir: Path, assistant: Path | None, opts: Options, *, switch: str, cache: bool,
-                 graphs: bool, grammars: Any, requests: Sequence[dict[str, Any]]):
-        if switch not in ARMS:
-            raise ValueError(f"arm {switch!r}: one of {', '.join(ARMS)}")
-        if opts.k < 1:
-            raise ValueError("k: at least 1 (these runs measure the drafter)")
+    def __init__(self, cfg: Any, *, grammars: Any, requests: Sequence[dict[str, Any]], sets: dict[str, Any]):
+        if cfg.speculative.num_speculative_tokens < 1:
+            raise ValueError("speculative.num_speculative_tokens: at least 1 (these runs measure the drafter)")
         t0 = time.perf_counter()
-        self.model_dir, self.assistant, self.kind = model_dir, assistant, model_kind(model_dir)
-        gemma = self.kind == "gemma"
-        if gemma != (assistant is not None):
+        self.cfg = cfg
+        self.model_dir = Path(cfg.model.path)
+        self.assistant = Path(cfg.speculative.model) if cfg.speculative.model else None
+        self.kind = model_kind(self.model_dir)
+        if (self.kind == "gemma") != (self.assistant is not None):
             raise ValueError("Gemma 4 drafts with its assistant (google/gemma-4-31B-it-assistant), Qwen3.8 with its "
                              "MTP layer: an assistant for Gemma 4 only")
-        inv = switch == "on"
-        self.eos = stop_ids(model_dir)
-        self.fam = image_family(model_dir, opts.soft_tokens)
+        self.eos = tuple(cfg.eos_token_ids)
+        self.fam = image_family(self.model_dir, cfg.images.max_soft_tokens) if cfg.images.enabled else None
         self.pixels = Pixels(self.fam, requests) if self.fam is not None else None
         try:
-            self._build(opts, switch, inv, cache, graphs, grammars)
+            self._build(grammars, sets)
         except BaseException:
             if self.pixels is not None:  # the arena file outlives the process otherwise
                 self.pixels.close()
             raise
         self.load_s = time.perf_counter() - t0
 
-    def _build(self, opts: Options, switch: str, inv: bool, cache: bool, graphs: bool, grammars: Any) -> None:
-        """The runner, its pools and the scheduler, in `engine.process`'s order."""
-        import torch
+    def _build(self, grammars: Any, sets: dict[str, Any]) -> None:
+        """The runner (`build_runner`), its pools and the scheduler (`build_core`), the forced prefix and the EOS-free
+        finish on."""
+        from llm_mini_infer.engine.process import build_runner
+        from llm_mini_infer.engine.startup import build_core
 
-        from llm_mini_infer.cache.pools import size_arena, size_pools
-        from llm_mini_infer.config import DRAFT_VOCAB
-        from llm_mini_infer.engine.core import EngineCore
-        from llm_mini_infer.runner.base import PoolConfig
-        from llm_mini_infer.runner.cuda.images import VisionOptions
-        from llm_mini_infer.runner.mtp import MAX_GEMMA_MTP_K
-        from llm_mini_infer.sched.plan import reserve_positions
-        from llm_mini_infer.sched.scheduler import Scheduler, derive_mixed_step_row_tokens, derive_refine_chunk_tokens
-
-        model_dir, assistant, gemma = self.model_dir, self.assistant, self.kind == "gemma"
-        vision = None
-        if self.fam is not None:  # the server's encoder budget and cache (`config._derive_images`)
-            enc = max(opts.budget, min(self.fam.max_tokens(), opts.max_model_len))
-            vision = VisionOptions(encoder_rows=2 * enc, encoder_budget=enc, arena=self.pixels.path,
-                                   max_soft_tokens=self.fam.max_soft_tokens)
-        vocab = vocab_size(model_dir)
-        dv = opts.draft_vocab if opts.draft_vocab is not None else \
-            DRAFT_VOCAB if not gemma and vocab >= 4 * DRAFT_VOCAB else 0
-        kw = dict(device=opts.device, dtype=None if opts.dtype == "auto" else getattr(torch, opts.dtype),
-                  max_num_seqs=opts.max_num_seqs, max_num_batched_tokens=opts.budget, max_model_len=opts.max_model_len,
-                  memory_gb=opts.memory_gb, check=opts.check, graphs=graphs, grammar=True, vision=vision,
-                  fp8_cold_prefill=opts.precise, mtp_k=opts.k, draft_vocab=dv, sparse_head=opts.sparse_head,
-                  draft_universe=opts.draft_universe, pdl=opts.pdl, always_split=opts.always_split,
-                  batch_invariant=inv)
-        if gemma:  # the switch's five runner settings together (`runner.cuda.make_cuda_runner`)
-            from llm_mini_infer.kernels.attn512 import SPLIT_KEYS as FULL_SPLIT_KEYS
-            from llm_mini_infer.kernels.attn_window import SPLIT_KEYS
-            from llm_mini_infer.runner.cuda.gemma import GemmaRunner
-
-            self.runner: Any = GemmaRunner(
-                model_dir, assistant=assistant, attn512_split_keys=FULL_SPLIT_KEYS if inv else 0,
-                window_split_keys=SPLIT_KEYS if inv else 0, head_fixed_m=inv, encode_per_image=inv,
-                kv_cache_dtype=opts.kv_cache_dtype, **kw)
-        else:
-            from llm_mini_infer.runner.cuda.runner import CudaRunner
-
-            if opts.kv_cache_dtype != "auto":
-                raise ValueError("--kv-cache-dtype fp8: Gemma 4's full layers only (Qwen3.8's is not built)")
-            self.runner = CudaRunner(model_dir, **kw)
+        cfg, fam = self.cfg, self.fam
+        if self.pixels is not None:
+            cfg.pixel_arena = str(self.pixels.path)
+        self.runner: Any = build_runner(cfg)
         r = self.runner
         caps = r.capabilities()
-        max_len = min(opts.max_model_len, caps.max_positions or opts.max_model_len)  # the server's cap
-        if opts.page_size % caps.page_size_multiple:
-            raise ValueError(f"page_size {opts.page_size} must be a multiple of {caps.page_size_multiple}")
-        reserve = reserve_positions(caps.max_steps_in_flight, caps.mtp_depth)
-        if caps.window:  # one arena of window and full pages (`size_arena`)
-            sizes: Any = size_arena(
-                memory_bytes=caps.memory_free_bytes, kv_bytes_per_token=caps.kv_bytes_per_token,
-                window_kv_bytes_per_token=caps.window_kv_bytes_per_token, window=caps.window,
-                window_page_size=opts.page_size, max_num_seqs=opts.max_num_seqs, max_model_len=max_len,
-                max_num_batched_tokens=opts.budget, reserve_tokens=reserve, num_pages=opts.num_pages,
-                prefix_caching=cache)
-            page_size, wps, grid = sizes.page_size, opts.page_size, opts.page_size
-            slots, live = opts.max_num_seqs + 1, opts.max_num_seqs
-        else:
-            sizes = size_pools(
-                memory_bytes=caps.memory_free_bytes, kv_bytes_per_token=caps.kv_bytes_per_token,
-                state_slot_bytes=caps.state_slot_bytes, page_size=opts.page_size, max_num_seqs=opts.max_num_seqs,
-                max_model_len=max_len, num_pages=opts.num_pages, checkpoint_slots=opts.ckpt_slots,
-                prefix_caching=cache, reserve_tokens=reserve)
-            if cache and caps.checkpoint_grid % opts.page_size:
-                raise ValueError(f"page_size {opts.page_size} must divide the checkpoint grid {caps.checkpoint_grid}")
-            page_size, wps, grid = opts.page_size, 0, caps.checkpoint_grid
-            slots, live = sizes.num_state_slots, sizes.num_live_slots
-        r.configure(PoolConfig(page_size=page_size, num_pages=sizes.num_pages, num_state_slots=slots,
-                               max_num_seqs=opts.max_num_seqs, max_num_batched_tokens=opts.budget,
-                               max_model_len=max_len, eos_token_ids=self.eos, mtp_k=caps.mtp_depth,
-                               window_page_size=wps))
-        row_tokens = opts.row_tokens if opts.row_tokens is not None else derive_mixed_step_row_tokens(
-            decode_ms=caps.decode_step_ms, decode_rows=caps.decode_step_rows, prefill_ms=caps.prefill_step_ms,
-            prefill_tokens=caps.prefill_step_tokens, max_num_batched_tokens=opts.budget,
-            max_num_seqs=opts.max_num_seqs)[0]
-        precise = opts.precise if caps.precise_rows else "fp8"
-        cost = caps.precise_step_ms / caps.prefill_step_ms if caps.precise_step_ms and caps.prefill_step_ms else 1.0
-        k_max = max(MAX_GEMMA_MTP_K, opts.k) if gemma else opts.k  # `config.mtp_k_max`
-        piece = derive_refine_chunk_tokens(max_num_batched_tokens=opts.budget, max_num_seqs=opts.max_num_seqs,
-                                           mtp_k_max=k_max, grid=grid,
-                                           drafter="the assistant" if gemma else None)[0] if precise == "reuse" else 0
-        images = self.fam is not None
-        self.sched = Scheduler(
-            max_num_seqs=opts.max_num_seqs, max_num_batched_tokens=opts.budget, max_model_len=max_len,
-            page_size=page_size, num_pages=sizes.num_pages, num_state_slots=slots, eos_token_ids=self.eos,
-            steps_in_flight=caps.max_steps_in_flight, mtp_k=caps.mtp_depth, num_live_slots=live,
-            hybrid=caps.state_slot_bytes > 0, prefix_caching=cache, checkpoint_grid=grid,
-            mixed_step_row_tokens=row_tokens, encoder_rows=caps.encoder_rows if images else 0,
-            encoder_budget=caps.encoder_budget, positions=self.fam.positions if images else None, grammars=grammars,
-            window=caps.window, window_page_size=wps, bidirectional_images=bool(caps.bidirectional_images and images),
-            draft_kv=caps.draft_kv, precise=precise, precise_cost=cost, refine_chunk_tokens=piece, mtp_k_max=k_max,
-            forced_prefix=True, eos_free_finish=True, batch_invariant=caps.batch_invariant)
-        self.core = EngineCore(self.sched, r)
+        self.core = build_core(cfg, r, caps, grammars=lambda: grammars, images=lambda grid: fam.positions,
+                               forced_prefix=True, eos_free_finish=True)
+        self.sched = s = self.core.sched
         self.modes: Counter[str] = Counter()
         mode = r._mode
 
@@ -612,15 +532,23 @@ class Engine:
         self.out: dict[int, list[int]] = {}
         self.finish: dict[int, int] = {}
         self.cached: dict[int, int] = {}
+        o, cc, images = cfg.dev.runner.cuda, cfg.dev.cache, fam is not None
         self.settings = {
-            **asdict(opts), "switch": switch, "batch_invariant": inv, "caching": cache, "graphs": bool(r.use_graphs),
-            "max_model_len": max_len, "assistant": str(assistant) if assistant else None, "draft_vocab": dv,
-            "page_size": page_size, "window_page_size": wps, "num_pages": sizes.num_pages,
-            "num_state_slots": slots, "num_live_slots": live, "row_tokens": row_tokens, "precise": precise,
-            "precise_cost": cost, "refine_chunk_tokens": piece, "eos_token_ids": list(self.eos),
-            "memory_free_bytes": caps.memory_free_bytes, "images": images,
-            "max_soft_tokens": self.fam.max_soft_tokens if images else None,
-            "forced_prefix": self.sched.forced_prefix, "eos_free_finish": self.sched.eos_free_finish,
+            "sets": sets, "switch": "on" if o.batch_invariant else "off", "k": cfg.speculative.num_speculative_tokens,
+            "device": o.device, "batch_invariant": bool(o.batch_invariant), "caching": cfg.cache.enable_prefix_caching,
+            "graphs": bool(r.use_graphs), "max_model_len": cfg.model.max_model_len,
+            "max_num_seqs": cfg.scheduler.max_num_seqs, "budget": cfg.scheduler.max_num_batched_tokens,
+            "assistant": str(self.assistant) if self.assistant else None,
+            "draft_vocab": cfg.dev.speculative.draft_vocab, "draft_universe": cfg.dev.speculative.draft_universe,
+            "kv_cache_dtype": cfg.cache.kv_cache_dtype, "page_size": s.ps,
+            "window_page_size": cc.page_size if s.window else 0, "num_pages": cc.num_pages,
+            "num_state_slots": cc.num_state_slots, "num_live_slots": s.states.n_live,
+            "row_tokens": cfg.dev.scheduler.mixed_step_row_tokens,
+            "precise": cfg.runner.cuda.fp8_cold_prefill if caps.precise_rows else "fp8",
+            "precise_cost": s.precise_cost, "refine_chunk_tokens": cc.refine_chunk_tokens or 0,
+            "eos_token_ids": list(self.eos), "memory_free_bytes": caps.memory_free_bytes, "images": images,
+            "max_soft_tokens": fam.max_soft_tokens if images else None,
+            "forced_prefix": s.forced_prefix, "eos_free_finish": s.eos_free_finish,
             "draft_query_next": bool(getattr(r, "draft_next", False)),
             "runner": json.loads(json.dumps(r.stats, default=str))}
 
@@ -1260,7 +1188,7 @@ class KvFakeQuant:
         real = (page != 0)[:, None, None]
         scales = self.scales.get((kind, index), (1.0, 1.0))
         if any(plane.dtype == torch.uint8 for plane in planes.values()):
-            raise ValueError("the KV fake-quant rounds a BF16 pool: this one is FP8 already (--kv-cache-dtype fp8)")
+            raise ValueError("the KV fake-quant rounds a BF16 pool: this one is FP8 already (cache.kv_cache_dtype fp8)")
         for j, plane in planes.items():
             x = plane[page, off]
             a = torch.where(real, x.abs().float(), 0.0)
@@ -1291,17 +1219,18 @@ class KvFakeQuant:
 
 
 def make_refs(model: str | Path, requests: Sequence[dict[str, Any]], *, assistant: str | Path | None = None,
-              grammars: dict[str, str] | None = None, opts: Options | None = None, max_tokens: int = MAX_TOKENS,
-              switch: str = "on", cache: bool = False, graphs: bool = True, concurrency: int = 1,
+              grammars: dict[str, str] | None = None, sets: dict[str, Any] | None = None,
+              max_tokens: int = MAX_TOKENS, switch: str = "on", concurrency: int = 1,
               options: dict[str, Any] | None = None) -> dict[str, Any]:
     """Greedy references (module docstring): `requests` as `build_requests` gives them (rid, workload, index, parts,
     grammar, forced), each request's grammar its text in `grammars` (by name; "" none), through the engine of arm
-    `switch`. Returns the references (refs.json's content); `options`: what built the requests, recorded."""
+    `switch` with the settings `sets` (`--set`). Returns the references (refs.json's content); `options`: what built the
+    requests, recorded."""
     from llm_mini_infer.engine.messages import OPENAI_FINISH
 
     model_dir = resolve(model)
     asst = resolve(assistant) if assistant else None
-    opts = opts or Options()
+    cfg = engine_config(model_dir, asst, switch, sets)
     texts = grammars or {}
     unknown = sorted({q["grammar"] for q in requests if q["grammar"] and q["grammar"] not in texts})
     if unknown:
@@ -1311,7 +1240,7 @@ def make_refs(model: str | Path, requests: Sequence[dict[str, Any]], *, assistan
         g = _grammars(model_dir)
     elif any(q["grammar"] for q in requests):
         raise ValueError(f"{model_dir} has no tokenizer.json: its requests can have no grammar")
-    eng = Engine(model_dir, asst, opts, switch=switch, cache=cache, graphs=graphs, grammars=g, requests=requests)
+    eng = Engine(cfg, grammars=g, requests=requests, sets=dict(sets or {}))
     try:
         by = {q["rid"]: q for q in requests}
         prompts = {rid: eng.expand(q["parts"]) for rid, q in by.items()}
@@ -1319,7 +1248,7 @@ def make_refs(model: str | Path, requests: Sequence[dict[str, Any]], *, assistan
         long = sorted(rid for rid, (ids, _) in prompts.items() if len(ids) + max_tokens + 2 > max_len)
         if long:
             raise ValueError(f"requests {long}: the prompt and {max_tokens} + 2 answer tokens pass max_model_len "
-                             f"{max_len} (raise --max-model-len: 65,536 for --input-tokens 32768)")
+                             f"{max_len} (raise model.max_model_len: 65,536 for --input-tokens 32768)")
         t0 = time.perf_counter()
 
         def add(rid: int) -> None:
@@ -1338,7 +1267,7 @@ def make_refs(model: str | Path, requests: Sequence[dict[str, Any]], *, assistan
                         "finish": OPENAI_FINISH.get(eng.finish.get(rid, 0), "none")})
         return {"model": eng.kind, "model_name": str(model), "model_dir": str(model_dir),
                 "assistant_name": str(assistant) if assistant else None, "assistant_dir": str(asst) if asst else None,
-                "options": {**(options or {}), "soft_tokens": opts.soft_tokens, "max_tokens": max_tokens},
+                "options": {**(options or {}), "soft_tokens": cfg.images.max_soft_tokens, "max_tokens": max_tokens},
                 "settings": eng.settings, "counters": eng.counters(), "grammars": texts, "requests": out,
                 "timings": {"load_s": round(eng.load_s, 2), "run_s": round(time.perf_counter() - t0, 2)}}
     finally:
@@ -1348,17 +1277,18 @@ def make_refs(model: str | Path, requests: Sequence[dict[str, Any]], *, assistan
 # -- forced runs -------------------------------------------------------------------------------------------------------
 
 
-def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, cache: bool = False, graphs: bool = True,
+def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, sets: dict[str, Any] | None = None,
             taps: bool = False, core_layers: Sequence[int] = (), concurrency: int = 1,
-            rids: Sequence[int] | None = None, out: str | Path | None = None, opts: Options | None = None,
+            rids: Sequence[int] | None = None, out: str | Path | None = None,
             model: str | Path | None = None, assistant: str | Path | None = None,
             hid_out: bool | None = None, kv_dtype: str | None = None,
             kv_scales: dict[tuple[str, int], tuple[float, float]] | None = None) -> dict[str, Any]:
     """One arm's forced run of the references (`refs`: refs.json's content or its path; module docstring): its captures
-    to `<out>/<arm>/r<rid>.pt` and `<out>/<arm>/run.json` (`out` default: the references' folder). `opts`: the engine's
-    settings (default: `Options()` at the references' max_model_len), always with free drafts (no draft universe;
-    `draft_vocab` None: the whole head) and the references' image budget. `taps` and `core_layers` (which needs `taps`)
-    run with graphs off. `model`, `assistant`: other folders of the same checkpoints. `hid_out`: where the final states
+    to `<out>/<arm>/r<rid>.pt` and `<out>/<arm>/run.json` (`out` default: the references' folder). `sets`: the engine's
+    settings (`--set`; `model.max_model_len` the references' unless set, `dev.speculative.draft_vocab` 0: the whole
+    head), always with free drafts (no draft universe) and the references' image budget. `taps` and `core_layers` (which
+    needs `taps`) run with graphs off (`dev.runner.cuda.graphs` false). `model`, `assistant`: other folders of the same
+    checkpoints. `hid_out`: where the final states
     come from (`Recorder`; None: `hid_out` with graphs, the forward's output eagerly). `kv_dtype`, `kv_scales`: the KV
     fake-quant (`KvFakeQuant`), its counters in run.json's `kv_fake_quant`. Returns run.json's content; raises after
     writing it when an output is not its reference."""
@@ -1370,26 +1300,31 @@ def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, cache: bool = Fal
     if not isinstance(refs, dict):
         src = Path(refs)
         refs = json.loads(src.read_text())
-    if (taps or core_layers) and graphs:
-        raise ValueError("taps and core layers need eager steps: graphs off")
     if core_layers and not taps:
         raise ValueError("core layers need taps (--taps): their captures live in the taps (taps.core)")
     model_dir = resolve(model) if model else Path(refs["model_dir"])
     asst = resolve(assistant) if assistant else Path(refs["assistant_dir"]) if refs.get("assistant_dir") else None
     if kv_dtype == "fp8-all" and model_kind(model_dir) != "gemma":
         raise ValueError("--kv-dtype fp8-all adds Gemma 4's sliding layers: fp8 rounds every layer of this model")
-    opts = opts or Options(max_model_len=refs.get("settings", {}).get("max_model_len", MAX_LEN))
-    if kv_dtype is not None and opts.kv_cache_dtype != "auto":
-        raise ValueError("--kv-dtype rounds a BF16 pool's KV as an FP8 pool would hold it; with --kv-cache-dtype fp8 "
-                         "the pool is FP8 already")
-    opts = replace(opts, draft_universe=False, draft_vocab=opts.draft_vocab or 0,
-                   soft_tokens=refs.get("options", {}).get("soft_tokens", opts.soft_tokens))
+    soft = refs.get("options", {}).get("soft_tokens")  # the references' image budget: their prompts' spans
+    cfg = engine_config(model_dir, asst, switch, sets,
+                        defaults={"model.max_model_len": refs.get("settings", {}).get("max_model_len", MAX_LEN),
+                                  "dev.speculative.draft_vocab": 0},
+                        fixed={"dev.speculative.draft_universe": False,
+                               **({"images.max_soft_tokens": soft} if soft is not None else {})})
+    graphs = bool(cfg.dev.runner.cuda.graphs)
+    if taps and graphs:
+        raise ValueError("taps and core layers need eager steps: --set dev.runner.cuda.graphs=false")
+    if kv_dtype is not None and cfg.cache.kv_cache_dtype != "auto":
+        raise ValueError("--kv-dtype rounds a BF16 pool's KV as an FP8 pool would hold it; with cache.kv_cache_dtype "
+                         "fp8 the pool is FP8 already")
     want = set(rids) if rids is not None else None
     reqs = [q for q in refs["requests"] if want is None or q["rid"] in want]
     if want is not None and want - {q["rid"] for q in reqs}:
         raise ValueError(f"no reference for rids {sorted(want - {q['rid'] for q in reqs})}")
-    kvq = KvFakeQuant(kv_dtype, opts.device, kv_scales) if kv_dtype is not None else None
-    arm = arm_name(switch, cache, graphs, kv_dtype, kvq is not None and kvq.scaled, opts.kv_cache_dtype)
+    kvq = KvFakeQuant(kv_dtype, cfg.dev.runner.cuda.device, kv_scales) if kv_dtype is not None else None
+    arm = arm_name(switch, cfg.cache.enable_prefix_caching, graphs, kv_dtype, kvq is not None and kvq.scaled,
+                   cfg.cache.kv_cache_dtype)
     folder = Path(out) if out else src.parent if src else results_dir("forced")
     (folder / arm).mkdir(parents=True, exist_ok=True)
     _, eos = grammar_eos(model_dir)
@@ -1398,12 +1333,13 @@ def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, cache: bool = Fal
     if kvq is not None:
         kvq.install()
     try:
-        eng = Engine(model_dir, asst, opts, switch=switch, cache=cache, graphs=graphs, grammars=forced, requests=reqs)
+        eng = Engine(cfg, grammars=forced, requests=reqs, sets=dict(sets or {}))
     except BaseException:
         if kvq is not None:
             kvq.uninstall()
         raise
     early = taps  # big captures go to disk as their requests finish
+    k = cfg.speculative.num_speculative_tokens
     summary: dict[str, Any] = {}
     try:
         if kvq is not None:
@@ -1428,7 +1364,7 @@ def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, cache: bool = Fal
                             "prompt_len": len(ids), "answer_len": len(answers[rid]), "cached": eng.cached.get(rid, 0),
                             "hvalid": int(q.hvalid.sum()) if q.hvalid is not None else 0,
                             "tvalid": int(q.tvalid.sum()) if q.tvalid is not None else None,
-                            **accept_summary(q.accept, opts.k)}
+                            **accept_summary(q.accept, k)}
 
         rec = Recorder(eng, {rid: ids + answers[rid] for rid, (ids, _) in prompts.items()}, taps=taps,
                        core_layers=core_layers, on_ready=save if early else None, hid_out=hid_out)
@@ -1440,7 +1376,7 @@ def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, cache: bool = Fal
         def finished(rid: int) -> None:
             rec.finished(rid)
             rec.drain()
-            n = accept_summary(rec.reqs[rid].accept, opts.k)
+            n = accept_summary(rec.reqs[rid].accept, k)
             log.info("%s: request %d finished, %d verify steps, %s tokens a step (%.0f s)", arm, rid,
                      n["verify_steps"], f"{n['tokens_per_verify']:.3f}" if n["tokens_per_verify"] else "-",
                      time.perf_counter() - t0)
@@ -1559,63 +1495,36 @@ def run_tables(res: dict[str, Any]) -> str:
 
 
 def _engine_args(p: argparse.ArgumentParser) -> None:
-    g = p.add_argument_group("the engine (the module docstring's defaults)")
+    g = p.add_argument_group("the engine (the module docstring's)")
     g.add_argument("--assistant", default=None, help="Gemma 4's assistant: a folder or a repo id")
-    g.add_argument("--device", default="cuda", help="cuda, or cpu (the tiny models: fp32, the torch references)")
-    g.add_argument("--dtype", default="auto", choices=("auto", "bfloat16", "float32"),
-                   help="the runner's dtype (auto: BF16 on CUDA, fp32 on the CPU)")
-    g.add_argument("--k", type=int, default=3,
-                   help="drafts a step (the server's: 3 from Qwen3.8's MTP layer, 5 from an assistant)")
-    g.add_argument("--max-model-len", type=int, default=None,
-                   help=f"model.max_model_len (refs: {MAX_LEN:,}, batch invariance's default range; run: the "
-                        "references')")
-    g.add_argument("--budget", type=int, default=2048, help="scheduler.max_num_batched_tokens")
-    g.add_argument("--max-num-seqs", type=int, default=64, help="scheduler.max_num_seqs")
-    g.add_argument("--page-size", type=int, default=16, help="dev.cache.page_size (Gemma 4: the window page)")
-    g.add_argument("--memory-gb", type=float, default=None,
-                   help="pool memory to report instead of the runner's memory profile (which the mixed-step bound's "
-                        "step costs come from)")
-    g.add_argument("--num-pages", type=int, default=None, help="the KV pool's (Gemma 4: the arena's) pages")
-    g.add_argument("--ckpt-slots", type=int, default=None, help="Qwen's checkpoint state slots (with --cache)")
-    g.add_argument("--row-tokens", type=int, default=None,
-                   help="dev.scheduler.mixed_step_row_tokens (default: derived from the profile's step costs; 0: off)")
-    g.add_argument("--precise", default="reuse", choices=("reuse", "bf16", "fp8"), help="runner.cuda.fp8_cold_prefill")
-    g.add_argument("--pdl", action=argparse.BooleanOptionalAction, default=True,
-                   help="programmatic dependent launch (dev.runner.cuda.pdl)")
-    g.add_argument("--sparse-head", action=argparse.BooleanOptionalAction, default=True,
-                   help="the head over the grammar masks' tokens (dev.runner.cuda.sparse_head)")
-    g.add_argument("--always-split", action=argparse.BooleanOptionalAction, default=True,
-                   help="forward and sampling graphs apart at every step (dev.runner.cuda.always_split)")
-    g.add_argument("--check", action="store_true", help="compare the device tables with the host's every step")
-    g.add_argument("--kv-cache-dtype", default="auto", choices=("auto", "fp8"),
-                   help="cache.kv_cache_dtype: fp8 stores Gemma 4's full layers' KV in a real FP8 pool (arm "
-                        "-kvfp8; --kv-dtype emulates one in a BF16 pool)")
-    g.add_argument("--cache", action="store_true", help="the prefix cache on (Qwen: with checkpoint slots)")
-    g.add_argument("--graphs", action=argparse.BooleanOptionalAction, default=True,
-                   help="CUDA graphs (--no-graphs: every step eager, which taps need)")
+    g.add_argument("--set", action="append", default=[], metavar="GROUP.KEY=VALUE",
+                   help="a setting, as `llm-mini-infer serve --set` takes it (repeatable), over the script's defaults: "
+                        + ", ".join(f"{k}={v}" for k, v in DEFAULTS.items()) + "; e.g. dev.runner.cuda.device=cpu, "
+                        "cache.enable_prefix_caching=true, runner.cuda.fp8_cold_prefill=fp8, "
+                        "dev.runner.cuda.graphs=false, cache.kv_cache_dtype=fp8")
     g.add_argument("--concurrency", type=int, default=1, help="requests in flight (a closed loop)")
 
 
-def _options(args: argparse.Namespace, **kw: Any) -> Options:
-    return Options(device=args.device, dtype=args.dtype, k=args.k, max_model_len=args.max_model_len,
-                   budget=args.budget, max_num_seqs=args.max_num_seqs, page_size=args.page_size,
-                   memory_gb=args.memory_gb, num_pages=args.num_pages, ckpt_slots=args.ckpt_slots,
-                   row_tokens=args.row_tokens, precise=args.precise, pdl=args.pdl, sparse_head=args.sparse_head,
-                   always_split=args.always_split, check=args.check, kv_cache_dtype=args.kv_cache_dtype, **kw)
+def _sets(p: argparse.ArgumentParser, args: argparse.Namespace) -> dict[str, Any]:
+    from llm_mini_infer.config import parse_override
+
+    try:
+        return dict(parse_override(o) for o in args.set)
+    except ValueError as exc:
+        p.error(str(exc))
 
 
-def cmd_refs(args: argparse.Namespace) -> None:
-    if args.max_model_len is None:
-        args.max_model_len = MAX_LEN
+def cmd_refs(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    sets = _sets(p, args)
     workloads = [w for w in args.workload.split(",") if w]
     indices = parse_ids(args.indices)
     model_dir = resolve(args.model)
-    soft = args.soft_tokens if model_kind(model_dir) == "gemma" else None
+    asst = resolve(args.assistant) if args.assistant else None
+    soft = engine_config(model_dir, asst, args.arm, sets).images.max_soft_tokens  # Gemma 4's image budget
     reqs, grammars = build_requests(model_dir, workloads, indices, soft_tokens=soft, input_tokens=args.input_tokens,
                                     seed=args.seed)
-    refs = make_refs(args.model, reqs, assistant=args.assistant, grammars=grammars,
-                     opts=_options(args, soft_tokens=soft), max_tokens=args.max_tokens, switch=args.arm,
-                     cache=args.cache, graphs=args.graphs, concurrency=args.concurrency,
+    refs = make_refs(args.model, reqs, assistant=args.assistant, grammars=grammars, sets=sets,
+                     max_tokens=args.max_tokens, switch=args.arm, concurrency=args.concurrency,
                      options={"workloads": workloads, "indices": indices, "input_tokens": args.input_tokens,
                               "seed": args.seed})
     out = args.out or results_dir("forced")
@@ -1625,15 +1534,12 @@ def cmd_refs(args: argparse.Namespace) -> None:
     log.info("wrote %s", out / "refs.json")
 
 
-def cmd_run(args: argparse.Namespace) -> None:
-    if args.max_model_len is None:  # the references'
-        args.max_model_len = json.loads(args.refs.read_text()).get("settings", {}).get("max_model_len", MAX_LEN)
+def cmd_run(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     if args.kv_scales is not None and args.kv_dtype is None:
         raise SystemExit("--kv-scales needs --kv-dtype")
-    res = run_arm(args.refs, switch=args.arm, cache=args.cache, graphs=args.graphs, taps=args.taps,
+    res = run_arm(args.refs, switch=args.arm, sets=_sets(p, args), taps=args.taps,
                   core_layers=parse_ids(args.core_layers), concurrency=args.concurrency,
-                  rids=parse_ids(args.rids) if args.rids else None, out=args.out,
-                  opts=_options(args, draft_universe=False, draft_vocab=args.draft_vocab), model=args.model,
+                  rids=parse_ids(args.rids) if args.rids else None, out=args.out, model=args.model,
                   assistant=args.assistant, kv_dtype=args.kv_dtype,
                   kv_scales=load_kv_scales(args.kv_scales) if args.kv_scales else None)
     print(run_tables(res), flush=True)
@@ -1699,25 +1605,23 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--workload", default="scene", help="scene, chat, recall, or several (comma-separated)")
     p.add_argument("--indices", default="0-3", help="the workloads' request indices, e.g. 0-7,14")
     p.add_argument("--max-tokens", type=int, default=MAX_TOKENS, help="a reference answer's tokens at most")
-    p.add_argument("--soft-tokens", type=int, default=SOFT_TOKENS,
-                   help="Gemma 4's images.max_soft_tokens (the checkpoint's own budget: 280 on gemma-4-31B-it)")
     p.add_argument("--input-tokens", type=int, default=CHAT_TOKENS, help="chat, recall: each prompt's tokens")
     p.add_argument("--seed", type=int, default=0, help="chat, recall: the prompts' seed")
     p.add_argument("--arm", default="on", choices=ARMS, help="dev.runner.cuda.batch_invariant on or off")
     p.add_argument("--out", type=Path, default=None,
                    help="the folder for refs.json (default: results/numerics/forced/<UTC time>)")
     _engine_args(p)
-    p.set_defaults(fn=cmd_refs)
+    p.set_defaults(fn=functools.partial(cmd_refs, p))
     p = sub.add_parser("run", help="a forced run of one arm (<out>/<arm>/r<rid>.pt, run.json)",
                        formatter_class=HelpFormatter)
     p.add_argument("--refs", type=Path, required=True, help="refs.json")
     p.add_argument("--arm", required=True, choices=ARMS, help="dev.runner.cuda.batch_invariant on or off")
     p.add_argument("--model", default=None, help="the references' checkpoint in another folder")
-    p.add_argument("--taps", action="store_true", help="each layer's stream, mixer and MLP outputs (--no-graphs)")
+    p.add_argument("--taps", action="store_true",
+                   help="each layer's stream, mixer and MLP outputs (with --set dev.runner.cuda.graphs=false)")
     p.add_argument("--core-layers", default="",
                    help="model layers whose kernels' inputs and outputs to keep (--taps), e.g. 3,31")
     p.add_argument("--rids", default="", help="the references to force (default: all), e.g. 0-3")
-    p.add_argument("--draft-vocab", type=int, default=0, help="the drafter's head (0: the whole vocabulary)")
     p.add_argument("--kv-dtype", default=None, choices=KV_DTYPES,
                    help="round the KV each step writes through float8_e4m3fn (the module docstring): fp8 the "
                         "full-attention layers', fp8-all Gemma 4's sliding layers' too (default: BF16 KV)")
@@ -1726,7 +1630,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                         "largest values set them; default: 1.0)")
     p.add_argument("--out", type=Path, default=None, help="the run's folder, <out>/<arm>/ (default: refs.json's)")
     _engine_args(p)
-    p.set_defaults(fn=cmd_run)
+    p.set_defaults(fn=functools.partial(cmd_run, p))
     p = sub.add_parser("same", help="two arms' runs bit for bit (tokens, hidden states, acceptance)",
                        formatter_class=HelpFormatter)
     p.add_argument("a", type=Path, help="an arm's folder (<out>/<arm>)")

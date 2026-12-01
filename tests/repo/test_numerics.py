@@ -13,7 +13,7 @@ import math
 import os
 import subprocess
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -198,6 +198,10 @@ def test_command_line() -> None:
 
 K = 3  # drafts a verify step
 ANSWER = 24  # a reference answer's tokens
+# the engine on the CPU, small (numerics_forced's --set); EAGER: every step eager, which taps need
+CPU = {"dev.runner.cuda.device": "cpu", "model.max_model_len": 1024, "scheduler.max_num_batched_tokens": 128,
+       "scheduler.max_num_seqs": 4, "dev.runner.cuda.memory_gb": 0.05}
+EAGER = {"dev.runner.cuda.graphs": False}
 TOL = 1e-5  # relative error (RMS, and max |x − ref| / max |ref|) of a recomputed layer or kernel against the engine
 CHAIN_TOL = 1e-4  # the same of the fp32 chain's streams and final hidden states against each arm's
 TEXT = (3, 490)  # the tiny models' text tokens: below their image tokens (Qwen 496-499, Gemma 500-503) and EOS 511
@@ -259,24 +263,24 @@ def forced_and_swept(tmp: Path, model: Path, assistant: Path | None, parts: list
                      core: list[int], soft: int | None) -> Tiny:
     """The references of `parts` (greedy), a forced run of arbitrary answers for the prompts' embeddings, drafty
     answers from them, then the two arms' forced runs (`on-eager` by the command line) and the fp32 sweep."""
-    opts = nfo.Options(device="cpu", max_model_len=1024, budget=128, max_num_seqs=4, memory_gb=0.05, soft_tokens=soft)
+    soft_tokens = {"images.max_soft_tokens": soft} if soft else {}
     reqs = [dict(rid=i, workload="tiny", index=i, parts=x, grammar="", forced=f)
             for i, (x, f) in enumerate(zip(parts, forced))]
-    refs = nfo.make_refs(model, reqs, assistant=assistant, opts=opts, max_tokens=ANSWER)
+    refs = nfo.make_refs(model, reqs, assistant=assistant, sets={**CPU, **soft_tokens}, max_tokens=ANSWER)
     for q in refs["requests"]:
         q["answer"] = text(ANSWER, 50 + q["rid"])
-    nfo.run_arm(refs, switch="on", graphs=False, taps=True, out=tmp / "prompts", opts=opts)
+    nfo.run_arm(refs, switch="on", sets={**CPU, **EAGER}, taps=True, out=tmp / "prompts")
     ref = nf.make_ref(model, assistant, device="cpu")
     rng = np.random.default_rng(0)
     for q, req in zip(refs["requests"], nf.load_requests([tmp / "prompts"])):
         q["answer"] = drafty(ref, req, rng)
     (tmp / "refs.json").write_text(json.dumps(refs, default=str))
     run = tmp / "run"
-    nfo.main(["run", "--refs", str(tmp / "refs.json"), "--arm", "on", "--no-graphs", "--taps", "--core-layers",
-              ",".join(map(str, core)), "--device", "cpu", "--memory-gb", "0.05", "--max-model-len", "1024",
-              "--budget", "128", "--max-num-seqs", "4", "--k", str(K), "--out", str(run)])
-    nfo.run_arm(tmp / "refs.json", switch="off", graphs=False, taps=True, core_layers=core, concurrency=3, out=run,
-                opts=opts, hid_out=True)
+    nfo.main(["run", "--refs", str(tmp / "refs.json"), "--arm", "on", "--taps", "--core-layers",
+              ",".join(map(str, core)), *(x for k, v in {**CPU, **EAGER}.items() for x in ("--set", f"{k}={v}")),
+              "--set", f"speculative.num_speculative_tokens={K}", "--out", str(run)])
+    nfo.run_arm(tmp / "refs.json", switch="off", sets={**CPU, **EAGER}, taps=True, core_layers=core, concurrency=3,
+                out=run, hid_out=True)
     caps = nf.load_requests([run])
     return Tiny(refs, run, core, caps, ref, nf.sweep(ref, caps, say=lambda _: None))
 
@@ -484,7 +488,7 @@ def test_fp32_layers_read_what_qwens_norms_read(tiny_qwen: Tiny, monkeypatch) ->
 def test_core_layers_need_taps() -> None:
     """The in-situ kernel captures live in the taps (`taps.core`): core layers without taps are refused."""
     with pytest.raises(ValueError, match="--taps"):
-        nfo.run_arm({"requests": []}, switch="on", graphs=False, core_layers=[1])
+        nfo.run_arm({"requests": []}, switch="on", core_layers=[1])
 
 
 def test_fp32_target_agrees_with_itself(tiny: Tiny) -> None:
@@ -670,9 +674,8 @@ def _spy_attention(monkeypatch, seen: dict[tuple[str, int], list[bool]]) -> None
 
 
 def _kv8_run(tiny: Tiny, out: Path, kv_dtype: str) -> dict[str, Any]:
-    opts = nfo.Options(device="cpu", max_model_len=1024, budget=128, max_num_seqs=4, memory_gb=0.05, k=K,
-                       soft_tokens=tiny.refs["options"]["soft_tokens"])
-    return nfo.run_arm(tiny.refs, switch="on", graphs=False, out=out, opts=opts, kv_dtype=kv_dtype)
+    sets = {**CPU, **EAGER, "speculative.num_speculative_tokens": K}
+    return nfo.run_arm(tiny.refs, switch="on", sets=sets, out=out, kv_dtype=kv_dtype)
 
 
 def test_kv_fake_quant_in_the_engine(tiny: Tiny, tmp_path, monkeypatch) -> None:
@@ -736,12 +739,12 @@ def test_the_real_fp8_pool_equals_the_fake_quant(tiny_gemma: Tiny, tmp_path) -> 
     a BF16 CPU runner (the torch references), eager: the two arms' tokens, hidden states and acceptance are the same
     bit for bit on every request (`same`), and both differ from the BF16 arm's. The fake-quant refuses an FP8 pool, and
     Qwen3.8 refuses the real one."""
-    opts = nfo.Options(device="cpu", dtype="bfloat16", max_model_len=1024, budget=128, max_num_seqs=4, memory_gb=0.05,
-                       k=K, soft_tokens=tiny_gemma.refs["options"]["soft_tokens"])
-    run = functools.partial(nfo.run_arm, tiny_gemma.refs, switch="on", graphs=False, out=tmp_path)
-    real = run(opts=replace(opts, kv_cache_dtype="fp8"))
-    fake = run(opts=opts, kv_dtype="fp8")
-    bf16 = run(opts=opts)
+    sets = {**CPU, **EAGER, "dev.runner.cuda.dtype": "bfloat16", "speculative.num_speculative_tokens": K}
+    fp8 = {**sets, "cache.kv_cache_dtype": "fp8"}
+    run = functools.partial(nfo.run_arm, tiny_gemma.refs, switch="on", out=tmp_path)
+    real = run(sets=fp8)
+    fake = run(sets=sets, kv_dtype="fp8")
+    bf16 = run(sets=sets)
     assert (real["arm"], fake["arm"], bf16["arm"]) == ("on-kvfp8-eager", "on-kv8-eager", "on-eager")
     assert not (real["wrong"] or fake["wrong"] or bf16["wrong"])
     assert real["settings"]["page_size"] == 2 * fake["settings"]["page_size"]  # a full page of twice the positions
@@ -760,14 +763,14 @@ def test_the_real_fp8_pool_equals_the_fake_quant(tiny_gemma: Tiny, tmp_path) -> 
     with pytest.raises(SystemExit):
         nfo.main(["same", str(tmp_path / "on-kvfp8-eager"), str(tmp_path / "on-kv8-eager")])
     with pytest.raises(ValueError, match="FP8 already"):
-        run(opts=replace(opts, kv_cache_dtype="fp8"), kv_dtype="fp8")
+        run(sets=fp8, kv_dtype="fp8")
 
 
 def test_the_real_fp8_pool_is_gemma_4s(tiny_qwen: Tiny, tmp_path) -> None:
-    opts = nfo.Options(device="cpu", dtype="bfloat16", max_model_len=1024, budget=128, max_num_seqs=4, memory_gb=0.05,
-                       k=K, kv_cache_dtype="fp8")
-    with pytest.raises(ValueError, match="Gemma 4's full layers only"):
-        nfo.run_arm(tiny_qwen.refs, switch="on", graphs=False, out=tmp_path, opts=opts)
+    sets = {**CPU, **EAGER, "dev.runner.cuda.dtype": "bfloat16", "speculative.num_speculative_tokens": K,
+            "cache.kv_cache_dtype": "fp8"}
+    with pytest.raises(ValueError, match="Gemma 4's full-attention layers only"):
+        nfo.run_arm(tiny_qwen.refs, switch="on", sets=sets, out=tmp_path)
 
 
 def _cap(tokens: list[int], prompt_len: int, forced: int, hidden: torch.Tensor, accept: list[int]) -> dict[str, Any]:
@@ -822,9 +825,8 @@ def test_long_prompts_are_refused_and_recall_turns_chat_around(tiny_qwen: Tiny) 
     import inspect
 
     req = [dict(rid=0, workload="tiny", index=0, parts=[text(40, 0)], grammar="", forced=0)]
-    opts = nfo.Options(device="cpu", max_model_len=65, budget=128, max_num_seqs=4, memory_gb=0.05)
     with pytest.raises(ValueError, match="max_model_len 65"):
-        nfo.make_refs(tiny_qwen.run.parent / "model", req, opts=opts, max_tokens=24)
+        nfo.make_refs(tiny_qwen.run.parent / "model", req, sets={**CPU, "model.max_model_len": 65}, max_tokens=24)
     assert nfo.REVERSE in inspect.getsource(nfo._bench_load().chat_workload)
 
 
