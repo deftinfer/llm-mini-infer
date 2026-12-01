@@ -80,8 +80,8 @@ ANSWERS = {r: text(30 + 7 * r, 30 + r) for r in PROMPTS}
 SWITCHES = dict(sparse_head=True, draft_universe=True, always_split=True, head_fixed_m=True, encode_per_image=True)
 
 
-def forced_bits(pair, beside: bool, arena: str) -> tuple[Bits, list[int]]:
-    f = ForcedRun(pair, PROMPTS, ANSWERS, device="cpu", arena=arena, max_num_seqs=8, budget=256, num_pages=2048,
+def forced_bits(pair, beside: bool) -> tuple[Bits, list[int]]:
+    f = ForcedRun(pair, PROMPTS, ANSWERS, device="cpu", arena=True, max_num_seqs=8, budget=256, num_pages=2048,
                   **SWITCHES)
     if beside:
         f.add(2)
@@ -94,7 +94,7 @@ def forced_bits(pair, beside: bool, arena: str) -> tuple[Bits, list[int]]:
     return f.bits(0), f.prompts[0][0] + ANSWERS[0] + [TINY_EOS]
 
 
-def test_a_forced_runs_captures_map_rows_and_columns(mm_pair, tmp_path) -> None:
+def test_a_forced_runs_captures_map_rows_and_columns(mm_pair) -> None:
     """The captures' plumbing (`Logits`, `Capture`, `ForcedRun`) on the CPU runner, which claims nothing about bits (the
     torch references in fp32), in tests/runner/test_batch_invariance_gpu.py's image arm: a tiny multimodal FP8 model
     with its assistant at k = 3, every step split, the sparse head at one M, the tower one image a call; request 0 (an
@@ -107,8 +107,8 @@ def test_a_forced_runs_captures_map_rows_and_columns(mm_pair, tmp_path) -> None:
 
     from llm_mini_infer.models.gemma4.model import Gemma4Config
 
-    alone, seq = forced_bits(mm_pair, False, str(tmp_path / "alone"))
-    beside, _ = forced_bits(mm_pair, True, str(tmp_path / "beside"))
+    alone, seq = forced_bits(mm_pair, False)
+    beside, _ = forced_bits(mm_pair, True)
     assert alone.encodes == [1] and 2 in beside.encodes and set(beside.calls) == {1}, (alone.encodes, beside.encodes)
     assert alone.heads.sparse > 0 and beside.heads.sparse > 0
     assert set(alone.hidden) == set(beside.hidden) == set(alone.logits) == set(beside.logits)
@@ -149,7 +149,7 @@ def test_a_qwen_forced_runs_captures_map_rows_and_columns(tmp_path) -> None:
     head = load_file(model / "model.safetensors")["lm_head.weight"].double().numpy()
     runs = []
     for beside in (False, True):
-        f = QwenForcedRun(model, PROMPTS, ANSWERS, device="cpu", arena=str(tmp_path / f"arena{beside}"),
+        f = QwenForcedRun(model, PROMPTS, ANSWERS, device="cpu", arena=True,
                           max_num_seqs=8, budget=256, num_pages=2048, sparse_head=True, draft_universe=True,
                           always_split=True, batch_invariant=True)
         if beside:

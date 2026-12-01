@@ -77,13 +77,13 @@ def vl_model(tmp_path_factory):
     return make_tiny_vl_fp8_model(tmp_path_factory.mktemp("qbinvmm"), seed=6, mtp=True)
 
 
-def run(model, case: str, arm: str, arena: str | None, forced: int = 0, cap: int = 0, caching: bool = True,
+def run(model, case: str, arm: str, forced: int = 0, cap: int = 0, caching: bool = True,
         **switches) -> Bits:
     """Request 0's forced answer (or, in the hit case, request 3's): `arm` alone or beside the others; `cap`: the
     scheduler's chunk cap (long_prefill_token_threshold); `forced`: the forced prefix's tokens; `caching`: the prefix
     cache (without it no checkpoint target rounds a cut to the grid: only batch invariance does)."""
     prompts, answers = CASES[case]
-    f = QwenForcedRun(model, prompts, answers, device="cuda", arena=arena if case == "image" else None, forced=forced,
+    f = QwenForcedRun(model, prompts, answers, device="cuda", arena=case == "image", forced=forced,
                       max_num_seqs=8, budget=256, num_pages=2048, page_size=16, caching=caching, ckpt_slots=8,
                       forced_prefix=forced > 0, **{**INVARIANT, **switches})
     if "attn_prefill" in switches:  # the settings reached the full layers' kernel (a run without them is invariant)
@@ -129,15 +129,14 @@ def run(model, case: str, arm: str, arena: str | None, forced: int = 0, cap: int
 
 
 @pytest.fixture(scope="module")
-def runs(text_model, vl_model, tmp_path_factory):
+def runs(text_model, vl_model):
     """`get(case, arm, **kw)`: that run's captures, run once for the module's tests."""
     done: dict[tuple, Bits] = {}
 
     def get(case: str, arm: str, **kw) -> Bits:
         k = (case, arm, tuple(sorted(kw.items())))
         if k not in done:
-            arena = str(tmp_path_factory.mktemp("arena") / "pixels")
-            done[k] = run(vl_model if case == "image" else text_model, case, arm, arena, **kw)
+            done[k] = run(vl_model if case == "image" else text_model, case, arm, **kw)
         return done[k]
 
     return get

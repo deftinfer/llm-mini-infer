@@ -42,16 +42,15 @@ def text(n: int, seed: int) -> list[int]:
 
 
 class Pixels:
-    """A pixel arena (`vision.arena`) at `path` for the model in `model_dir` (its image family: Gemma 4's or Qwen's),
-    and prompts whose images go into it."""
+    """A pixel arena (`vision.arena`, its `handle` for the runner) for the model in `model_dir` (its image family:
+    Gemma 4's or Qwen's), and prompts whose images go into it."""
 
-    def __init__(self, model_dir, path: str, size: int = 1 << 22):
+    def __init__(self, model_dir, size: int = 1 << 22):
         from llm_mini_infer.vision import family as vf
 
         self.fam = vf.load(model_dir)
-        px_arena.remove(path)
-        px_arena.create(path, size)
-        self.arena = px_arena.map_writable(path)
+        self.handle = px_arena.create(size)
+        self.arena = px_arena.map_writable(self.handle)
         self.next_px = 0
 
     def prompt(self, parts: list) -> tuple[list[int], list[ImageRef], list]:
@@ -98,15 +97,14 @@ class Engine:
         from llm_mini_infer.runner.cuda.gemma import GemmaRunner
         from llm_mini_infer.runner.cuda.images import VisionOptions
 
-        self.arena_path = str(tmp / f"arena-{budget}-{caching}-{row_tokens}-{num_pages}-{device}-{graphs}-{mtp_k}")
-        self.pixels = Pixels(path, self.arena_path)
+        self.pixels = Pixels(path)
         self.fam = self.pixels.fam
         cuda = device == "cuda"
         runner_kw.setdefault("dtype", torch.bfloat16 if cuda else torch.float32)
         self.runner = GemmaRunner(path, device=device, max_num_seqs=max_num_seqs, max_num_batched_tokens=budget,
                                   max_model_len=512, check=True, memory_gb=2.0 if cuda else None, graphs=graphs,
                                   vision=VisionOptions(encoder_rows=enc_rows, encoder_budget=enc_budget,
-                                                       arena=self.arena_path), mtp_k=mtp_k, **runner_kw)
+                                                       arena=self.pixels.handle), mtp_k=mtp_k, **runner_kw)
         full = self.runner.full_page_size(wps)
         self.runner.configure(PoolConfig(page_size=full, num_pages=num_pages, num_state_slots=max_num_seqs + 1,
                                          max_num_seqs=max_num_seqs, max_num_batched_tokens=budget, max_model_len=512,

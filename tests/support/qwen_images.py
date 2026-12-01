@@ -64,10 +64,8 @@ class Engine:
 
     def __init__(self, path, tmp, *, budget: int = 128, k: int = 0, caching: bool = False, enc_rows: int = 256,
                  enc_budget: int = 64, max_num_seqs: int = 2, device: str = "cpu", **runner_kw):
-        self.arena_path = str(tmp / f"arena-{budget}-{k}-{caching}-{device}")
-        px_arena.remove(self.arena_path)
-        px_arena.create(self.arena_path, 1 << 22)
-        self.arena = px_arena.map_writable(self.arena_path)
+        self.handle = px_arena.create(1 << 22)
+        self.arena = px_arena.map_writable(self.handle)
         self.next_px = 0
         cuda = device == "cuda"
         self.runner = CudaRunner(path, device=device, dtype=torch.bfloat16 if cuda else torch.float32,
@@ -75,7 +73,7 @@ class Engine:
                                  check=True, mtp_k=k, memory_gb=1.0 if cuda else None,
                                  token_buckets=[8, 16] if cuda else None,
                                  vision=VisionOptions(encoder_rows=enc_rows, encoder_budget=enc_budget,
-                                                      arena=self.arena_path), **runner_kw)
+                                                      arena=self.handle), **runner_kw)
         nss = max_num_seqs + 1 + 6
         self.runner.configure(PoolConfig(page_size=4, num_pages=300, num_state_slots=nss, max_num_seqs=max_num_seqs,
                                          max_num_batched_tokens=budget, max_model_len=512, eos_token_ids=(),

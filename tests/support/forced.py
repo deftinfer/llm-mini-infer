@@ -254,11 +254,11 @@ class ForcedRun:
     `device` (`gemma_mtp.Run`, whose other arguments `kw` takes, the runner's switches among them), each sample
     token's final hidden state and logits captured (`Logits`, `Capture`), and each image's encoder rows after its
     ENCODE. `prompts`: each request's parts, token lists and PNG images; a model with a vision tower takes the images
-    through a pixel arena at `arena`. `add` a request, run `steps` of the engine, then `bits` runs the rest and returns
-    one request's captures."""
+    through a pixel arena (`arena`: whether it has one). `add` a request, run `steps` of the engine, then `bits` runs
+    the rest and returns one request's captures."""
 
     def __init__(self, pair: tuple[Path, Path], prompts: dict[int, list], answers: dict[int, list[int]], *,
-                 device: str = "cuda", arena: str | None = None, k: int = 3, forced: int = 0, **kw: Any):
+                 device: str = "cuda", arena: bool = False, k: int = 3, forced: int = 0, **kw: Any):
         """`forced`: an answer's first tokens its grammar forces (the forced prefix's), 0: none."""
         from llm_mini_infer.grammar.engine import Grammars
         from llm_mini_infer.runner.cuda.images import VisionOptions
@@ -270,9 +270,9 @@ class ForcedRun:
         self.encodes: list[int] = []
         self.calls: list[int] = []
         self.images: dict[int, Any] = {}  # span key -> its encoder rows, as its first ENCODE wrote them
-        self.pixels = Pixels(pair[0], arena) if arena else None
+        self.pixels = Pixels(pair[0]) if arena else None
         if arena:
-            kw["vision"] = VisionOptions(encoder_rows=512, encoder_budget=160, arena=arena)
+            kw["vision"] = VisionOptions(encoder_rows=512, encoder_budget=160, arena=self.pixels.handle)
         self.head: Logits | None = None
         self.run = Run(self._model(pair), k, grammars=Grammars(Forced(vocab, eos, answers, forced)), make=self._make,
                        **kw)

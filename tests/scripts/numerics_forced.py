@@ -142,10 +142,8 @@ import importlib.util
 import json
 import logging
 import math
-import os
 import re
 import sys
-import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
@@ -428,11 +426,8 @@ class Pixels:
 
         self.fam = fam
         need = sum(self._bytes(p["image"]) for q in requests for p in q["parts"] if isinstance(p, dict))
-        self.path = px.arena_path(px.default_dir(tempfile.gettempdir()), f"numerics-{os.getpid()}")
-        px.remove(self.path)
-        # locked as a server's (llm_mini_infer.leftovers): a server starting meanwhile on this host leaves it alone
-        self.path, self.lock = px.create_locked(self.path, max(need, px.ALIGN))
-        self.arena = px.map_writable(self.path)
+        self.handle = px.create(max(need, px.ALIGN))
+        self.arena = px.map_writable(self.handle)
         self.next = 0
 
     def _bytes(self, i: int) -> int:
@@ -480,12 +475,8 @@ class Pixels:
         return ids, refs
 
     def close(self) -> None:
-        from llm_mini_infer.vision import arena as px
-
         self.arena.close()
-        px.remove(self.path)
-        if self.lock is not None:
-            os.close(self.lock)
+        self.handle.close()
 
 
 # -- the engine --------------------------------------------------------------------------------------------------------
@@ -514,7 +505,7 @@ class Engine:
         try:
             self._build(grammars, sets)
         except BaseException:
-            if self.pixels is not None:  # the arena file outlives the process otherwise
+            if self.pixels is not None:  # the arena's descriptor stays open otherwise
                 self.pixels.close()
             raise
         self.load_s = time.perf_counter() - t0
@@ -526,9 +517,7 @@ class Engine:
         from llm_mini_infer.engine.startup import build_core
 
         cfg, fam = self.cfg, self.fam
-        if self.pixels is not None:
-            cfg.pixel_arena = str(self.pixels.path)
-        self.runner: Any = build_runner(cfg)
+        self.runner: Any = build_runner(cfg, self.pixels.handle if self.pixels is not None else None)
         r = self.runner
         caps = r.capabilities()
         self.core = build_core(cfg, r, caps, grammars=lambda: grammars, images=lambda grid: fam.positions,

@@ -382,17 +382,16 @@ def test_arena_allocator_first_fit_and_coalescing() -> None:
     assert a.free_bytes == 10 * 4096 and a.alloc(10 * 4096) == 4096
 
 
-def test_arena_file_maps_shared(tmp_path) -> None:
-    path = str(tmp_path / "arena")
-    px_arena.create(path, 1 << 16)
-    w, r = px_arena.map_writable(path), px_arena.map_readonly(path)
+def test_arena_file_maps_shared() -> None:
+    handle = px_arena.create(1 << 16)
+    w, r = px_arena.map_writable(handle), px_arena.map_readonly(handle)
     w.buf[4096:4100] = b"abcd"
     assert bytes(r.buf[4096:4100]) == b"abcd"
     with pytest.raises(ValueError):  # as the engine reads it (runner.cuda.images)
         np.frombuffer(r.buf, np.uint8, 1, 1 << 16)
     w.close()
     r.close()
-    px_arena.remove(path)
+    handle.close()
 
 
 def test_data_uris() -> None:
@@ -700,7 +699,7 @@ def test_a_name_is_resolved_once_and_the_request_goes_to_the_checked_address() -
     asyncio.run(main())
 
 
-def test_pool_worker_round_trip(tmp_path) -> None:
+def test_pool_worker_round_trip() -> None:
     """A real worker process (spawned, one torch thread): it decodes, orients and resizes into the arena; a corrupt
     image comes back as an error."""
     model_dir = require_qwen()
@@ -710,11 +709,10 @@ def test_pool_worker_round_trip(tmp_path) -> None:
     from llm_mini_infer.vision.pool import Job, PoolClient, worker_main
 
     ipc = engine_ipc.ipc_dir()  # a short path: sun_path holds about 104 bytes
-    path = str(tmp_path / "arena")
-    px_arena.create(path, 1 << 22)
+    arena = px_arena.create(1 << 22)
     ctx = mp.get_context("spawn")
     r, s = ctx.Pipe(duplex=False)
-    proc = ctx.Process(target=worker_main, args=(str(model_dir), 65536, 327680, 0, ipc, path, s, "warning"))
+    proc = ctx.Process(target=worker_main, args=(str(model_dir), 65536, 327680, 0, ipc, arena, s, "warning"))
     proc.start()
     s.close()
     try:
@@ -739,7 +737,7 @@ def test_pool_worker_round_trip(tmp_path) -> None:
 
         ok, bad = asyncio.run(main())
         assert not ok.error and ok.decode_ns > 0 and bad.error
-        view = px_arena.map_readonly(path)
+        view = px_arena.map_readonly(arena)
         turned = transposed(size)  # EXIF 6 on a non-square image: the pool's pixels are the target turned
         assert ok.transposed
         got = np.frombuffer(view.buf, np.uint8, 3 * turned.height * turned.width, 8192).reshape(
@@ -749,7 +747,7 @@ def test_pool_worker_round_trip(tmp_path) -> None:
     finally:
         proc.kill()  # as the launcher stops the pool (a worker ignores SIGTERM while its parent lives)
         proc.join(10)
-        px_arena.remove(path)
+        arena.close()
         shutil.rmtree(ipc, ignore_errors=True)
 
 
@@ -1050,8 +1048,7 @@ def test_a_pool_worker_refuses_an_oversized_header_without_decoding(tmp_path) ->
     (gemma / "config.json").write_text(json.dumps({"model_type": "gemma4", "vision_config": {
         "patch_size": 16, "pooling_kernel_size": 3, "default_output_length": 70}}))
     ipc = engine_ipc.ipc_dir()
-    arena = str(tmp_path / "arena")
-    px_arena.create(arena, 1 << 22)
+    arena = px_arena.create(1 << 22)
     proc = None
     try:
         proc, ready = spawn_pool_worker(gemma, None, None, ipc, arena, max_source_pixels=100_000)
@@ -1068,7 +1065,7 @@ def test_a_pool_worker_refuses_an_oversized_header_without_decoding(tmp_path) ->
         if proc is not None:
             proc.kill()
             proc.join(10)
-        px_arena.remove(arena)
+        arena.close()
         shutil.rmtree(ipc, ignore_errors=True)
 
 
@@ -1477,8 +1474,7 @@ def test_a_truncated_or_corrupt_jpeg_is_a_400_with_pillows_words(tmp_path) -> No
         return "data:image/jpeg;base64," + base64.b64encode(data).decode()
 
     ipc = engine_ipc.ipc_dir()
-    arena = str(tmp_path / "arena")
-    px_arena.create(arena, 1 << 22)
+    arena = px_arena.create(1 << 22)
     proc = None
 
     async def main() -> None:
@@ -1507,7 +1503,7 @@ def test_a_truncated_or_corrupt_jpeg_is_a_400_with_pillows_words(tmp_path) -> No
         if proc is not None:
             proc.kill()
             proc.join(10)
-        px_arena.remove(arena)
+        arena.close()
         shutil.rmtree(ipc, ignore_errors=True)
 
 
@@ -1701,8 +1697,7 @@ def test_a_transparent_png_reaches_the_pool_composited(tmp_path) -> None:
     uris = ["data:image/png;base64," + base64.b64encode(encoded(im, "PNG")).decode()
             for im in (rgba, white, rgba.convert("RGB"))]
     ipc = engine_ipc.ipc_dir()
-    arena = str(tmp_path / "arena")
-    px_arena.create(arena, 1 << 22)
+    arena = px_arena.create(1 << 22)
     proc = None
 
     async def main() -> list[np.ndarray]:
@@ -1729,7 +1724,7 @@ def test_a_transparent_png_reaches_the_pool_composited(tmp_path) -> None:
         if proc is not None:
             proc.kill()
             proc.join(10)
-        px_arena.remove(arena)
+        arena.close()
         shutil.rmtree(ipc, ignore_errors=True)
 
 
@@ -1813,8 +1808,7 @@ def test_an_asymmetric_family_fails_the_turned_image_before_anything_is_written(
     from llm_mini_infer.engine import ipc as engine_ipc
 
     ipc = engine_ipc.ipc_dir()
-    arena = str(tmp_path / "arena")
-    px_arena.create(arena, 1 << 22)
+    arena = px_arena.create(1 << 22)
     bad = lopsided(GEMMA70)
     turned = encoded(pattern(400, 225, 3), "JPEG", exif=exif(6))
     plain = encoded(pattern(400, 225, 4), "JPEG")
@@ -1857,7 +1851,7 @@ def test_an_asymmetric_family_fails_the_turned_image_before_anything_is_written(
         if proc is not None:
             proc.kill()
             proc.join(10)
-        px_arena.remove(arena)
+        arena.close()
         shutil.rmtree(ipc, ignore_errors=True)
 
 
@@ -1875,8 +1869,7 @@ def test_the_frontend_hashes_the_image_as_oriented_once_the_pool_answers(tmp_pat
     from llm_mini_infer.engine import ipc as engine_ipc
 
     ipc = engine_ipc.ipc_dir()
-    arena = str(tmp_path / "arena")
-    px_arena.create(arena, 1 << 22)
+    arena = px_arena.create(1 << 22)
     plain = encoded(pattern(400, 225, 5), "JPEG")
     turned = encoded(pattern(400, 225, 6), "JPEG", exif=exif(6))
     proc = None
@@ -1929,7 +1922,7 @@ def test_the_frontend_hashes_the_image_as_oriented_once_the_pool_answers(tmp_pat
         if proc is not None:
             proc.kill()
             proc.join(10)
-        px_arena.remove(arena)
+        arena.close()
         shutil.rmtree(ipc, ignore_errors=True)
 
 

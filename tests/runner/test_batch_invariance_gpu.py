@@ -77,11 +77,11 @@ def mm_pair(tmp_path_factory):
     return target, assistant
 
 
-def run(pair, case: str, beside: bool, arena: str, forced: int = 0, **switches) -> Bits:
+def run(pair, case: str, beside: bool, forced: int = 0, **switches) -> Bits:
     """Request 0's forced answer, alone or beside requests 1-3; its captures where its inputs are the reference's.
     `forced`: the forced prefix's tokens."""
     prompts, answers = CASES[case]
-    f = ForcedRun(pair, prompts, answers, device="cuda", arena=arena if case == "image" else None, window=W, wps=16,
+    f = ForcedRun(pair, prompts, answers, device="cuda", arena=case == "image", window=W, wps=16,
                   max_num_seqs=8, budget=256, num_pages=2048, forced=forced, forced_prefix=forced > 0,
                   **{**INVARIANT, **switches})
     if "attn512_prefill" in switches:  # the settings reached the full layers' kernel (a run without them is invariant)
@@ -117,15 +117,14 @@ def run(pair, case: str, beside: bool, arena: str, forced: int = 0, **switches) 
 
 
 @pytest.fixture(scope="module")
-def runs(fp8_pair, mm_pair, tmp_path_factory):
+def runs(fp8_pair, mm_pair):
     """`get(case, beside, **switches)`: that run's captures, run once for the module's tests."""
     done: dict[tuple, Bits] = {}
 
     def get(case: str, beside: bool, **switches) -> Bits:
         k = (case, beside, tuple(sorted(switches.items())))
         if k not in done:
-            arena = str(tmp_path_factory.mktemp("arena") / "pixels")
-            done[k] = run(mm_pair if case == "image" else fp8_pair, case, beside, arena, **switches)
+            done[k] = run(mm_pair if case == "image" else fp8_pair, case, beside, **switches)
         return done[k]
 
     return get

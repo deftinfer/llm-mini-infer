@@ -90,8 +90,7 @@ def test_a_worker_refuses_another_epochs_job_undecoded(tmp_path) -> None:
     it answers). A job of its own epoch, at another offset, decodes as before, and the worker stays alive."""
     gemma = gemma_dir(tmp_path)
     ipc = engine_ipc.ipc_dir()
-    arena = str(tmp_path / "arena")
-    px_arena.create(arena, 1 << 22)
+    arena = px_arena.create(1 << 22)
     proc = None
     try:
         view = px_arena.map_writable(arena)
@@ -127,7 +126,7 @@ def test_a_worker_refuses_another_epochs_job_undecoded(tmp_path) -> None:
         if proc is not None:
             proc.kill()
             proc.join(10)
-        px_arena.remove(arena)
+        arena.close()
         shutil.rmtree(ipc, ignore_errors=True)
 
 
@@ -528,8 +527,7 @@ def test_a_worker_past_the_job_deadline_is_killed_and_only_its_image_fails(tmp_p
     record naming it, the queued one is re-sent to worker 1 and its pixels land in its range, worker 1's own job is
     untouched, and the respawned worker 0 serves the next image."""
     ipc = engine_ipc.ipc_dir()
-    arena = str(tmp_path / "arena")
-    px_arena.create(arena, 4 << 20)
+    arena = px_arena.create(4 << 20)
     cfg = config.Config()
     cfg.model.path = str(gemma_dir(tmp_path))
     cfg.images.workers = 2
@@ -587,7 +585,7 @@ def test_a_worker_past_the_job_deadline_is_killed_and_only_its_image_fails(tmp_p
         if thread.is_alive():
             thread.join(10)
         pool.stop()
-        px_arena.remove(arena)
+        arena.close()
         shutil.rmtree(ipc, ignore_errors=True)
 
 
@@ -648,7 +646,7 @@ def fake_pool(monkeypatch, workers: int) -> tuple[launcher.ImagePool, list[float
     cfg = config.Config()
     cfg.images.workers = workers
     pool = launcher.ImagePool(cfg, SimpleNamespace(Pipe=SPAWN.Pipe, Process=FakeProcess, RawArray=SPAWN.RawArray),
-                              "/nonexistent", "/nonexistent-arena")
+                              "/nonexistent", px_arena.Handle(-1, 0))
     for i, r in enumerate(pool.start()):
         r.close()
         pool.state.set(i, ready=True)

@@ -354,8 +354,7 @@ def test_pool_worker_takes_the_soft_token_budget(tmp_path, capfd) -> None:
     path = _checkpoint(tmp_path / "g")
     fam = FAMS[70]
     ipc = engine_ipc.ipc_dir()
-    arena = str(tmp_path / "arena")
-    px_arena.create(arena, 1 << 22)
+    arena = px_arena.create(1 << 22)
     procs = []
     try:
         proc, ready = spawn_pool_worker(path, fam.min_pixels, fam.max_pixels, ipc, arena, max_soft_tokens=70)
@@ -383,7 +382,7 @@ def test_pool_worker_takes_the_soft_token_budget(tmp_path, capfd) -> None:
         for p in procs:
             p.kill()  # as the launcher stops the pool (a worker ignores SIGTERM while its parent lives)
             p.join(10)
-        px_arena.remove(arena)
+        arena.close()
         shutil.rmtree(ipc, ignore_errors=True)
 
 
