@@ -1,5 +1,6 @@
 """Multi-turn traffic over the prefix cache's checkpoints, measured: the engine core turned by hand over the fake runner
-(`runner/fake.py`), its pools sized and its scheduler built as `engine/process.py` builds them, deterministic per seed.
+(`runner/fake.py`), its pools and scheduler built as the server builds them (`engine.startup.build_core` over the
+configuration `config.derive` gives), deterministic per seed.
 
     uv run python -m tests.scripts.multi_turn --model hybrid --slots 8 12 16 24 32 40
     uv run python -m tests.scripts.multi_turn --model window --pages 400 600 900 --sessions=8
@@ -27,6 +28,11 @@ The engine steps while a request is in it; when none is, time jumps to the next 
 4's (`tests/support/tiny_gemma.py`, its window set by `--window`), its window checkpoints in the KV arena, sized by its
 pages (`--pages`). The KV pool is otherwise large enough for every conversation (`--kv-pages` sets it), so only
 checkpoint pressure evicts.
+
+**The engine** (`Engine`, `settings`): the fake runner with no step time and 64 GiB of pools, no MTP, `--max-num-seqs`
+sequences and steps of `--budget` tokens, the stop id 0, which the fake never samples (the replies ignore EOS; a tiny
+model's own stop id would move its samples), and `scheduler.seed` 0. `--set GROUP.KEY=VALUE` (repeatable) sets any other
+setting, as `llm-mini-infer serve --set` does.
 
 **What it reads out**, per configuration: the hit rate (Σ cached / Σ prompt tokens, over every turn and over the later
 turns); the uncached tokens per turn (p50, p90, max) by turn index; the scheduler's lost tokens by cause; checkpoint
@@ -124,61 +130,57 @@ class Conversation:
 
 
 def model_dir(model: str, window: int, root: Path) -> Path:
-    """The tiny model's directory: its config.json gives the fake runner its geometry (`runner.fake.model_geometry`)."""
+    """The tiny model's directory: its config.json gives the fake runner its geometry (`runner.fake.model_geometry`),
+    with the position limit of Qwen3.8 (262,144), so that a long workload's max_model_len passes `config.derive`'s
+    check (the fake reads no position past it)."""
     if model == "hybrid":
         from ..support.tiny_qwen import make_tiny_model
 
-        return make_tiny_model(root / "hybrid")
-    from ..support.tiny_gemma import make_tiny_gemma
-
-    return make_tiny_gemma(root / f"window{window}", window=window)
-
-
-def build(eng: Engine, mdir: Path, max_model_len: int):
-    """The fake runner over the tiny model's geometry, its pools sized as `engine/process.py` sizes them (the
-    checkpoint slots or the arena's pages from `eng`), and the scheduler and engine core built as the engine builds
-    them. Returns (core, scheduler, runner, the pools' numbers)."""
-    from llm_mini_infer.cache.pools import size_arena, size_pools
-    from llm_mini_infer.config import FakeRunnerConfig
-    from llm_mini_infer.engine.core import EngineCore
-    from llm_mini_infer.runner.base import PoolConfig
-    from llm_mini_infer.runner.fake import make_fake_runner
-    from llm_mini_infer.sched.plan import reserve_positions
-    from llm_mini_infer.sched.scheduler import Scheduler
-
-    runner = make_fake_runner(mdir, FakeRunnerConfig(step_ms=0.0, memory_gb=64.0), 0)
-    caps = runner.capabilities()
-    reserve = reserve_positions(caps.max_steps_in_flight, caps.mtp_depth)
-    grid, wps = caps.checkpoint_grid, 0
-    if caps.window:
-        grid = wps = eng.page_size
-        sizes = size_arena(memory_bytes=caps.memory_free_bytes, kv_bytes_per_token=caps.kv_bytes_per_token,
-                           window_kv_bytes_per_token=caps.window_kv_bytes_per_token, window=caps.window,
-                           window_page_size=wps, max_num_seqs=eng.max_num_seqs, max_model_len=max_model_len,
-                           max_num_batched_tokens=eng.budget, reserve_tokens=reserve, num_pages=eng.pages)
-        num_pages, page_size, num_states, live, slots = sizes.num_pages, sizes.page_size, eng.max_num_seqs + 1, \
-            eng.max_num_seqs, 0
+        path = make_tiny_model(root / "hybrid")
     else:
-        sizes = size_pools(memory_bytes=caps.memory_free_bytes, kv_bytes_per_token=caps.kv_bytes_per_token,
-                           state_slot_bytes=caps.state_slot_bytes, page_size=eng.page_size,
-                           max_num_seqs=eng.max_num_seqs, max_model_len=max_model_len, num_pages=eng.pages,
-                           checkpoint_slots=eng.slots, reserve_tokens=reserve)
-        num_pages, page_size, num_states, live, slots = sizes.num_pages, eng.page_size, sizes.num_state_slots, \
-            sizes.num_live_slots, sizes.num_checkpoint_slots
-    runner.configure(PoolConfig(page_size=page_size, num_pages=num_pages, num_state_slots=num_states,
-                                max_num_seqs=eng.max_num_seqs, max_num_batched_tokens=eng.budget,
-                                max_model_len=max_model_len, eos_token_ids=EOS_FREE, mtp_k=caps.mtp_depth,
-                                window_page_size=wps))
-    sched = Scheduler(max_num_seqs=eng.max_num_seqs, max_num_batched_tokens=eng.budget, max_model_len=max_model_len,
-                      page_size=page_size, num_pages=num_pages, num_state_slots=num_states, eos_token_ids=EOS_FREE,
-                      steps_in_flight=caps.max_steps_in_flight, mtp_k=caps.mtp_depth, seed=0, num_live_slots=live,
-                      hybrid=caps.state_slot_bytes > 0, prefix_caching=True, checkpoint_grid=grid,
-                      decode_checkpoint_interval=eng.decode_interval, demote_superseded=eng.order != "lru",
-                      window=caps.window, window_page_size=wps,
-                      draft_kv=caps.draft_kv, logprobs=caps.logprobs)
-    pools = dict(num_pages=int(num_pages), page_size=int(page_size), checkpoint_slots=int(slots),
-                 window_page_size=int(wps), grid=int(grid), vocab=int(caps.vocab_size))
-    return EngineCore(sched, runner), sched, runner, pools
+        from ..support.tiny_gemma import make_tiny_gemma
+
+        path = make_tiny_gemma(root / f"window{window}", window=window)
+    conf = json.loads((path / "config.json").read_text())
+    for c in (conf, conf.get("text_config") or {}):
+        if "max_position_embeddings" in c:
+            c["max_position_embeddings"] = 262_144
+    (path / "config.json").write_text(json.dumps(conf, indent=1))
+    return path
+
+
+def settings(eng: Engine, mdir: Path, max_model_len: int) -> dict:
+    """`eng` as the configuration's settings (the module docstring's engine), as `config.load` takes them."""
+    return {"model.path": str(mdir), "model.max_model_len": max_model_len, "runner.kind": "fake",
+            "dev.runner.fake.step_ms": 0.0, "dev.runner.fake.memory_gb": 64.0, "speculative.num_speculative_tokens": 0,
+            "scheduler.max_num_seqs": eng.max_num_seqs, "scheduler.max_num_batched_tokens": eng.budget,
+            "scheduler.seed": 0, "dev.cache.page_size": eng.page_size, "dev.cache.checkpoint_slots": eng.slots,
+            "dev.cache.num_pages": eng.pages, "dev.cache.decode_checkpoint_interval": eng.decode_interval,
+            "dev.cache.demote_superseded": eng.order != "lru"}
+
+
+def build(eng: Engine, mdir: Path, max_model_len: int, sets: dict | None = None):
+    """The fake runner over the tiny model's geometry and the engine core, built as the server builds them from `eng`'s
+    settings (`settings`) and `sets` (`--set`; a setting `eng` gives is refused). Returns (core, scheduler, runner, the
+    pools' numbers)."""
+    from llm_mini_infer import config
+    from llm_mini_infer.engine.process import build_runner
+    from llm_mini_infer.engine.startup import build_core
+
+    own = settings(eng, mdir, max_model_len)
+    clash = sorted(set(own) & set(sets or {}))
+    if clash:
+        raise ValueError(f"--set {', '.join(clash)}: set by this script's own flags (module docstring)")
+    cfg = config.derive(config.load(None, {**own, **(sets or {})}))
+    cfg.eos_token_ids = list(EOS_FREE)
+    runner = build_runner(cfg)
+    caps = runner.capabilities()
+    core = build_core(cfg, runner, caps, grammars=lambda: None)
+    sched, cc = core.sched, cfg.dev.cache
+    pools = dict(num_pages=int(cc.num_pages), page_size=int(sched.ps), checkpoint_slots=int(cc.checkpoint_slots),
+                 window_page_size=int(cc.page_size if caps.window else 0), grid=int(sched.grid),
+                 vocab=int(caps.vocab_size))
+    return core, sched, runner, pools
 
 
 class LeafLast:
@@ -250,12 +252,12 @@ class LeafLast:
         return done
 
 
-def run(wl: Workload, eng: Engine, mdir: Path) -> dict:
-    """One configuration (module docstring)."""
+def run(wl: Workload, eng: Engine, mdir: Path, sets: dict | None = None) -> dict:
+    """One configuration (module docstring), `sets` as `build` takes them."""
     from llm_mini_infer.engine.messages import CHECKPOINT_SOURCES, AddRequest
 
     max_len = wl.prefix + wl.turns * (wl.tool + wl.reply) + wl.tool + 64
-    core, sched, _, pools = build(eng, mdir, max_len)
+    core, sched, _, pools = build(eng, mdir, max_len, sets)
     clock = [0]  # the workload's time in steps, `now` below
     if eng.order == "leaf-last":
         LeafLast(sched, eng.idle, lambda: clock[0])
@@ -334,7 +336,8 @@ def run(wl: Workload, eng: Engine, mdir: Path) -> dict:
     sched.check_accounting()
     if sched.cache is not None:
         sched.cache.check()
-    return readout(wl, eng, pools, sched, turns, now, time.perf_counter() - t0, CHECKPOINT_SOURCES)
+    out = readout(wl, eng, pools, sched, turns, now, time.perf_counter() - t0, CHECKPOINT_SOURCES)
+    return {**out, "sets": sets or {}}
 
 
 def pct(xs: list[int], q: float) -> int:
@@ -446,9 +449,17 @@ def main(argv: list[str] | None = None) -> int:
         ap.add_argument(f"--{f}", type=int, default=getattr(Workload, f))
     for f in ("think", "sigma", "edits", "retries"):
         ap.add_argument(f"--{f}", type=float, default=getattr(Workload, f))
+    ap.add_argument("--set", action="append", default=[], metavar="GROUP.KEY=VALUE",
+                    help="any other setting, applied over the engine's (module docstring; repeatable)")
     ap.add_argument("--label", default="run")
     ap.add_argument("--out", type=Path, default=RESULTS / "multi_turn")
     a = ap.parse_args(argv)
+    from llm_mini_infer.config import parse_override
+
+    try:
+        sets = dict(parse_override(o) for o in a.set)
+    except ValueError as exc:
+        ap.error(str(exc))
     wl = Workload(sessions=a.sessions, turns=a.turns, prefix=a.prefix, tool=a.tool, reply=a.reply, think=a.think,
                   sigma=a.sigma, edits=a.edits, retries=a.retries)
     if a.model == "hybrid":
@@ -464,7 +475,7 @@ def main(argv: list[str] | None = None) -> int:
         mdir = model_dir(a.model, a.window, Path(tmp))
         for eng in engines:
             for seed in a.seeds:
-                r = run(dataclasses.replace(wl, seed=seed), eng, mdir)
+                r = run(dataclasses.replace(wl, seed=seed), eng, mdir, sets)
                 rows.append(r)
                 print(f"{a.model} {eng.order} seed {seed}: {table([r]).splitlines()[-1]}  ({r['steps']} steps, "
                       f"{r['wall_s']} s)", flush=True)
