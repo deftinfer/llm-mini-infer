@@ -26,7 +26,7 @@ services:
     tmpfs:                       # /tmp holds the servers' sockets: a killed server's are gone at the next start
       - /tmp
     # SIGTERM drains (llm_mini_infer/launcher.py): drain_grace_s (0: behind a health-checking router, set it above the
-    # router's detection time) + drain_timeout_s (30) + about 20 s to stop the frontends, the engine and the image pool.
+    # router's detection time) + drain_timeout_s (30) + about 20 s to stop the frontend, the engine and the image pool.
     # Past it docker sends SIGKILL.
     stop_signal: SIGTERM
     stop_grace_period: 60s

@@ -2,7 +2,7 @@
 
 This document tells how to deploy, configure and monitor llm-mini-infer's image. [architecture.md](architecture.md) tells how the engine works, and the [README](../README.md#the-api) gives the API. [vllm-compatibility.md](vllm-compatibility.md) gives the vLLM names, rules and settings that the server follows, and where it differs.
 
-A server is one container on one GPU: the launcher (the main process, which supervises the others), the engine, the HTTP frontends (one by default) and the image pool, which decodes images ([architecture.md](architecture.md#processes)).
+A server is one container on one GPU: the launcher (the main process, which supervises the others), the engine, the HTTP frontend and the image pool, which decodes images ([architecture.md](architecture.md#processes)).
 
 ## Deploying
 
@@ -12,7 +12,7 @@ The image is `ghcr.io/deftinfer/llm-mini-infer:0.8.0` ([tags](development.md#bui
 
 The image runs as the user `llm-mini-infer` (uid 10001), listens on port 8000, and keeps its caches and downloads in `/cache`. Its entrypoint runs `serve` (the default: `llm-mini-infer serve` with `$LLM_MINI_INFER_CONFIG` and the further arguments), `hostcheck` ([the host check](#the-host-check)), or any other command as given.
 
-Before the server starts, `serve` checks the configuration, the model (a mounted `config.json`, or a repo id that it downloads into a writable cache) and, with images on, that the container's memory holds the pixel arena. A failed check exits 2 with a message that tells what to fix. The arena is anonymous shared memory (`dev.images.arena_mb`, at least 256 MiB): it counts against the container's memory limit and needs no `/dev/shm` beyond a runtime's default. A server that was killed (SIGKILL, the OOM killer) leaves only its socket directory in `/tmp`, a few socket files, until `/tmp` is cleaned: at a restart when `/tmp` is a tmpfs (`--tmpfs /tmp` below, the compose file) or the container is replaced (Kubernetes).
+Before the server starts, `serve` checks the configuration, the model (a mounted `config.json`, or a repo id that it downloads into the cache) and, with images on, that the container's memory holds the pixel arena. A failed check exits 2 with one line that tells what to fix, in the image and from `llm-mini-infer serve` alike. The arena is anonymous shared memory (`dev.images.arena_mb`, at least 256 MiB): it counts against the container's memory limit and needs no `/dev/shm` beyond a runtime's default. A server that was killed (SIGKILL, the OOM killer) leaves only its socket directory in `/tmp`, a few socket files, until `/tmp` is cleaned: at a restart when `/tmp` is a tmpfs (`--tmpfs /tmp` below, the compose file) or the container is replaced (Kubernetes).
 
 **Requirements:** those of the [quickstart](../README.md#quickstart).
 
@@ -76,7 +76,7 @@ The chart's ClusterIP Service listens on port 80.
 - `--set group.key=value`, repeatable, the value parsed as YAML. A few flags too (`--model`, `--max-model-len`, `--port`, ...: `llm-mini-infer serve --help`).
 - Environment variables for secrets and paths ([below](#environment-variables)).
 
-Every setting has a default: a constant, or a value derived from the model's files, the GPU's memory or the CPU quota. The startup log (`effective configuration:`) and `GET /server_info` give every value with its reason. Invalid YAML, an unknown key, a wrong type or a dev setting outside `dev.` stops the load, and the container exits 2.
+Every setting has a default: a constant, or a value derived from the model's files, the GPU's memory or the CPU quota. The startup log (`effective configuration:`) and `GET /server_info` give every value with its reason. Invalid YAML, an unknown key, a wrong type or a dev setting outside `dev.` stops the load, and the container exits 2. A setting retired after 0.8.0 still loads at its old default, with a warning, until the next minor release.
 
 ### The image's configuration file
 
@@ -124,7 +124,7 @@ A deployment sets the rest with `--set`, the chart's `config`, or a file mounted
 | `images.allow_urls` | `false` | fetch `http(s)` URLs; private, loopback, link-local, metadata and reserved addresses refused ([access](#access)) |
 | `images.allowed_networks` | none | CIDRs fetched from despite that, such as an in-cluster image store |
 | `images.allowed_domains` | none | only these hostnames, on the URL and on every redirect |
-| `images.workers` | the CPU quota less the engine's and the frontends' cores, 1 to 8 | the image pool's processes |
+| `images.workers` | the CPU quota less the engine's and the frontend's cores, 1 to 8 | the image pool's processes |
 | `structured_output.backend` | `auto` | `guidance`, or `auto` and `xgrammar` ([how they differ](architecture.md#structured-output)) |
 | `structured_output.disable_any_whitespace` | `false` | compact JSON, with `guidance` only |
 | `structured_output.max_schema_bytes` | 1 MiB | the largest schema, the tools' included; a call grammar takes at most 4 × (their bytes + 128 and the name's bytes a tool) + 64 KiB |
@@ -134,11 +134,9 @@ A deployment sets the rest with `--set`, the chart's `config`, or a file mounted
 | `runner.kind` | `cuda` | or `fake` (random tokens, for tests). `cuda` without a GPU fails |
 | `runner.cuda.memory_utilization` | 0.9 | the part of the GPU's memory that llm-mini-infer takes |
 | `runner.cuda.fp8_cold_prefill` | `reuse` | FP8 checkpoints: `reuse`, `bf16` or `fp8` ([the precise prefix](architecture.md#the-precise-prefix)) |
-| `server.host`, `port` | `0.0.0.0`, 8000 | where the frontends listen |
-| `server.num_frontends` | 1 | frontend processes on one port |
+| `server.host`, `port` | `0.0.0.0`, 8000 | where the frontend listens |
 | `server.drain_grace_s` | 0 | after SIGTERM, the time that new requests are still served |
 | `server.drain_timeout_s` | 30 | then, the time that requests in flight have to complete |
-| `server.request_id_header` | `true` | echo `X-Request-Id` |
 | `server.logprobs` | `false` | answer `logprobs` and `top_logprobs` (off: a 400); the CUDA runner then keeps a buffer of its head's logits for them |
 | `server.penalties` | `false` | answer `frequency_penalty`, `presence_penalty`, `repetition_penalty` and `logit_bias` (off: a 400), and take `generation_config.json`'s penalties as defaults; the CUDA runner then keeps an int32 per sequence slot and token, 69 MB at 64 sequences and Gemma 4's vocabulary (65 MB for Qwen3.8's) |
 | `server.keep_alive_s` | 5 | the idle time of an HTTP connection |
@@ -213,8 +211,6 @@ The supervisor's grace period (`docker stop -t`, `stop_grace_period`, `terminati
 
 `engine_aborts_total` uses `disconnect` when a client leaves and `stop` when a stop string ends a request. It uses `failed` for frontend failures and `shutdown` when the engine stops requests during shutdown.
 
-With several frontends, each one keeps its own request metrics and the per-step histograms of the steps that sent it outputs (`vllm:iteration_tokens_total`, `llm_mini_infer:engine_step_*`), so a scrape sees one frontend's share. The engine's other metrics are the same in all.
-
 ## Caches
 
 ### The prefix cache
@@ -238,7 +234,7 @@ Logs go to stderr as `LEVEL MM-DD HH:MM:SS.mmm [process] message`. The startup l
 
 The [precise prefix](architecture.md#the-precise-prefix) logs an INFO line, `request <id> refines a shared prefix`, with its PRECISE rows and pieces, when a request starts a refine. A WARNING, `evicting a refined checkpoint that served <n> resumes`, shows when a refined copy that served resumes is evicted. It shows when memory pressure evicts such a copy.
 
-Request lines hold no contents. The engine loop, the frontends and the image workers log an exception's type and frames, but not its message, which can quote a request. Startup errors keep their messages, which name what to fix. Secrets are never logged.
+Request lines hold no contents. The engine loop, the frontend and the image workers log an exception's type and frames, but not its message, which can quote a request. Startup errors keep their messages, which name what to fix. Secrets are never logged.
 
 **Request ids.** A client's `X-Request-Id` (1 to 256 printable ASCII characters, no spaces, quotes or backslashes) names the request in its `id`, its response header and the log. Without a valid one, the server makes a 24-digit hexadecimal id.
 
@@ -262,13 +258,13 @@ The report and the server logs go to `/cache/hostcheck/`. The exit status is 0 w
 
 | symptom | cause |
 |---|---|
-| `[entrypoint] model.path ... has no config.json` | no checkpoint at `model.path`: mount one there, or give a Hugging Face repo id |
-| `[entrypoint] configuration ...: invalid configuration: ...` | a wrong key or value in the file or a `--set`; the message names it |
+| `configuration: model.path ... has no config.json` | no checkpoint at `model.path`: mount one there, or give a Hugging Face repo id |
+| `configuration ...: invalid configuration: ...` | a wrong key or value in the file or a `--set`; the message names it |
 | `... Gemma 4 sizes images by images.max_soft_tokens ...` | pixel bounds on Gemma 4: set `images.max_soft_tokens` |
 | clients get 404 ``The model `X` does not exist. Valid aliases: ...`` | the client's name is not the served name (`model.served_model_name`) |
 | clients get 401 | no `Authorization: Bearer` key, or the wrong one, on a path other than the probes' and `/metrics` |
 | `model <repo id> (revision ...): RepositoryNotFoundError ...` | the repo id, the revision or `HF_TOKEN`; offline, a missing snapshot |
-| `the Hugging Face cache ... is not writable` | the cache volume is missing, read-only, or another user's |
+| `the Hugging Face cache ... is not writable` | a download into a cache volume that is missing, read-only, or another user's |
 | `dev.images.arena_mb: the pixel arena takes N MiB of memory ... but M MiB are available` | a larger memory limit for the container, or a smaller `dev.images.arena_mb` |
 | `Free memory on device cuda:0 ... is less than ...` | another process holds GPU memory, or lower `runner.cuda.memory_utilization` |
 | `runner.kind cuda (the default) needs a CUDA GPU ...` | no GPU in the container |
@@ -276,7 +272,7 @@ The report and the server logs go to `/cache/hostcheck/`. The exit status is 0 w
 | `the FP8 GEMM library is unavailable: no SM 12.x GPU ...` | an FP8 checkpoint on a GPU other than SM 12.x |
 | `SIGTERM while starting (waiting for ...)` | a stop before the server was ready, often a startup probe |
 | `the engine loop made no progress for N s (engine.watchdog_s)` | a hung GPU call; the stacks are in the log |
-| `frontend N is M outputs behind: pausing its admissions` | a starved frontend core |
+| `the frontend is M outputs behind: pausing admissions` | a starved frontend core |
 | `the KV arena holds about N requests ...`, `the KV pool holds N requests ...` | too little GPU memory for `max_num_seqs` or `max_model_len` |
 | `llm-mini-infer-pool-N exited unexpectedly ...`, `... past the job deadline ...` | an image pool worker died or hung on an image, which fails with a 400 |
 | `... image pool worker deaths in 60 s, a crash loop ...` | workers die again and again: read the stacks and the node's memory |
