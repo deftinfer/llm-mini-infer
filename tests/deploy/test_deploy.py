@@ -26,8 +26,7 @@ def prepare(path: str, extra: list[str]):
 
 
 def test_the_checks_name_the_missing_mount_and_accept_a_good_config(tmp_path, monkeypatch) -> None:
-    """The CUDA runner's checkpoint without config.json names the mount; the fake runner reads none, and a directory
-    that does not exist is the derivation's refusal."""
+    """A checkpoint without config.json, for either runner, or one that does not exist names the mount."""
     model = require_qwen()
     for var in launcher.CACHES:
         monkeypatch.setenv(var, str(tmp_path / "cache" / var))
@@ -36,10 +35,11 @@ def test_the_checks_name_the_missing_mount_and_accept_a_good_config(tmp_path, mo
         prepare(bad, [])
     good = write(tmp_path, model={"path": str(model)}, runner={"kind": "fake"})
     assert prepare(good, ["--set", "dev.images.arena_mb=1"]).model.path == str(model)
-    with pytest.raises(ValueError, match="model directory /absent does not exist"):
+    with pytest.raises(ValueError, match=r"model.path /absent has no config\.json"):
         prepare(good, ["--set=model.path=/absent"])
     (tmp_path / "no-config").mkdir()
-    assert prepare(good, ["--set", f"model.path={tmp_path / 'no-config'}"]).vocab_size == 0  # the fake's own
+    with pytest.raises(ValueError, match=r"has no config\.json: .*LLM_MINI_INFER_MODEL_DIR"):
+        prepare(good, ["--set", f"model.path={tmp_path / 'no-config'}"])  # the fake runner's too
     # The extra arguments count as `llm-mini-infer serve` counts them: --model, --config and the other named flags too,
     # every --set last
     assert prepare(bad, ["--model", str(model), "--set", "runner.kind=fake"]).runner.kind == "fake"

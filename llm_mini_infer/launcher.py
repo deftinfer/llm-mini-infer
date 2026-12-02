@@ -170,15 +170,15 @@ def _watch_parent(cfg: Config, parent: int, signals: list[int]) -> threading.Thr
 
 def prepare(cfg: Config) -> Config:
     """The start's checks, which start nothing: a model or drafter given as a repo id is fetched into the cache
-    (`hub.resolve`), the CUDA runner's checkpoint has its `config.json` (the fake runner reads none), the derived
-    settings are filled (`config.derive`) and, with images on, the memory holds the pixel arena
-    (`vision.arena.check_memory`: past the limit the kernel kills, it returns no error). A JIT cache that is set and
-    not writable is a warning (CACHES): its cache does not persist. Raises `hub.HubError`, ValueError, or OSError for
-    a model file it cannot read, each naming what to fix (`serve` exits 2). `serve` runs it first; the image's checks
-    and the tests call it alone."""
+    (`hub.resolve`), the checkpoint has its `config.json` (the fake runner's too: without it the fake would size a
+    vocabulary of its own, which the tokenizer may not fit), the derived settings are filled (`config.derive`) and,
+    with images on, the memory holds the pixel arena (`vision.arena.check_memory`: past the limit the kernel kills, it
+    returns no error). A JIT cache that is set and not writable is a warning (CACHES): its cache does not persist.
+    Raises `hub.HubError`, ValueError, or OSError for a model file it cannot read, each naming what to fix (`serve`
+    exits 2). `serve` runs it first; the image's checks and the tests call it alone."""
     hub.resolve(cfg)
     model = Path(cfg.model.path)
-    if cfg.runner.kind == "cuda" and not (model / "config.json").is_file():
+    if not (model / "config.json").is_file():
         raise ValueError(f"model.path {model} has no config.json: mount the checkpoint there (compose: "
                          "LLM_MINI_INFER_MODEL_DIR), or give a Hugging Face repo id")
     derive(cfg)

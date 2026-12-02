@@ -951,11 +951,12 @@ main(sys.argv[1:])
 
 
 def test_a_model_file_the_checks_cannot_read_exits_2_on_both_routes(tmp_path) -> None:
-    """A checkpoint file the checks cannot read (here a config.json that is a directory) is one line and exit 2 on both
-    routes, not a traceback and exit 1."""
+    """A checkpoint file the checks cannot read (here a generation_config.json that is a directory) is one line and exit
+    2 on both routes, not a traceback and exit 1."""
     import yaml
 
-    (tmp_path / "model" / "config.json").mkdir(parents=True)
+    (tmp_path / "model" / "generation_config.json").mkdir(parents=True)
+    (tmp_path / "model" / "config.json").write_text("{}")
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump({"model": {"path": str(tmp_path / "model")}, "runner": {"kind": "fake"}}))
     for route in ("cli", "entrypoint"):

@@ -236,7 +236,9 @@ def test_the_launcher_refuses_a_short_host_before_it_allocates(host, monkeypatch
     meminfo(host, 2 * GiB)
     cfg = Config()
     cfg.images.enabled, cfg.dev.images.arena_mb = True, 4096
-    cfg.runner.kind = "fake"  # no checkpoint to check for config.json (`launcher.prepare`)
+    (host / "model").mkdir()
+    (host / "model" / "config.json").write_text("{}")  # the checkpoint `launcher.prepare` looks for
+    cfg.model.path = str(host / "model")
     reached = []
     monkeypatch.setattr(launcher, "setup_logging", lambda *a: None)
     monkeypatch.setattr(launcher.hub, "resolve", lambda c: None)

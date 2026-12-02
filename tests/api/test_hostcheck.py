@@ -43,7 +43,7 @@ def test_a_server_that_fails_to_start_shows_its_log(tmp_path) -> None:
         srv.wait_ready(60)
     msg = str(err.value)
     assert msg.startswith("the server exited during startup (code 2); the last ") and "lines of its log" in msg
-    assert f"model directory {tmp_path / 'no-checkpoint'} does not exist" in msg
+    assert f"model.path {tmp_path / 'no-checkpoint'} has no config.json" in msg
 
 
 # -- the host ----------------------------------------------------------------------------------------------------------
