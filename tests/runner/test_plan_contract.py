@@ -254,6 +254,26 @@ def test_plans_that_reuse_a_slot_pass(family, builds, match, kw) -> None:
     launch(family, builds(family))
 
 
+@pytest.mark.parametrize(("family", "build", "match"), [
+    pytest.param("qwen", lambda b: b.add_encode(1, 4, (1, 2, 2), (8, 8), 0, np.arange(4)),
+                 r"^step \d+: ENCODE, but this runner has no vision tower$", id="qwen-encode-without-a-vision-tower"),
+    pytest.param("gemma", lambda b: b.add_fold(1, 1),
+                 r"^step \d+: FOLD for an attention-only model \(its MTP rollback is a truncation\)$", id="gemma-fold"),
+], indirect=["family"])
+def test_a_refused_plan_leaves_the_runner_as_it_was(family, build, match) -> None:
+    """A plan the family cannot run (Qwen: ENCODE without a vision tower; Gemma 4: FOLD) is refused before anything is
+    staged: its FREE leaves the slot admitted, and the staging buffer it would have taken stays the next step's."""
+    r, b = family.reset(), family.builder()
+    family.run_one_step()
+    flip, admitted = r._flip, r.mirror.admitted.copy()
+    b.begin()
+    b.add_free(1)
+    build(b)
+    with pytest.raises(PlanError, match=match):
+        r.launch_forward(b.finish(9))
+    assert r._flip == flip and np.array_equal(r.mirror.admitted, admitted) and admitted[1]
+
+
 @pytest.mark.parametrize("family", ["qwen", "gemma"], indirect=True)
 def test_the_mirror_check_sees_device_tables_that_disagree(family) -> None:
     """`check_mirror` (dev.runner.cuda.check) after a step that samples slot 1 and admits slot 2 mid-prompt: a pending

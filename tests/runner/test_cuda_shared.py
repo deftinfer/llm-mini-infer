@@ -1,8 +1,8 @@
 """The CUDA runners' shared grammar sampling and graph helpers, on CPU: the graphs' names in capture order and their
 parsing (`runner.cuda.graphs`), `stats["graphs"]`, a split step's heads, staging and sparse head
-(`runner.cuda.heads.GrammarSampling`: the union's columns of the dense logits, for Gemma 4's softcapped head and a
-plain one), the sampler's call (`runner.cuda.sampler.draw`, `host_plan`), the split decision and a step's timing
-arithmetic (`runner.cuda.step`). The runners' own tests (tests/models/test_gemma4_heads.py,
+(`runner.cuda.heads.GrammarSampling`: the union's columns of the dense logits, for Gemma 4's softcapped head and a plain
+one), the sampler's call (`runner.cuda.sampler.draw`, `host_plan`), the split decision and a step's timing arithmetic
+(`runner.cuda.step`), and each family's graph keys. The runners' own tests (tests/models/test_gemma4_heads.py,
 tests/structured/test_split_steps.py) run them end to end."""
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import torch
 import torch.nn.functional as F
 
 from llm_mini_infer.models.gemma4.model import linear, softcap
+from llm_mini_infer.runner.cuda.gemma import GemmaRunner
 from llm_mini_infer.runner.cuda.graphs import (
     BreakableCapture,
     Capture,
@@ -25,6 +26,7 @@ from llm_mini_infer.runner.cuda.graphs import (
     parse_graph_name,
 )
 from llm_mini_infer.runner.cuda.heads import NO_HEADS, VARIANT, VARIANT_HEADS, GrammarSampling
+from llm_mini_infer.runner.cuda.runner import CudaRunner
 from llm_mini_infer.runner.cuda.sampler import draw, host_plan, row_keys, sample
 from llm_mini_infer.runner.cuda.step import forward_running, plan_bracket, split_step, step_timing
 
@@ -314,3 +316,19 @@ def test_the_split_decision_and_a_steps_timing() -> None:
     with plan_bracket(h, False):  # untimed (CPU, a capture): the handle's events stay
         pass
     assert h.plan_events == "kept"
+
+
+def test_each_familys_graph_key() -> None:
+    """The keys the shared step protocol looks a graph up by (`runner.cuda.core`, `_key`) are those each family
+    captures: the Qwen runner's (name, bucket); Gemma 4's (name, bucket, v, d), a decode graph's v the drafts its rows
+    verify and a breakable graph's k, d the drafts it makes, and k for a forward graph."""
+    lay = SimpleNamespace(v=2, dn=1)
+    for name, part in (("decode", "all"), ("decode_f", "fwd"), ("break_q", "smp")):
+        assert CudaRunner._key(None, name, 8, lay, part) == (name, 8)
+    g = SimpleNamespace(k=3)
+    assert GemmaRunner._key(g, "decode", 8, lay) == ("decode", 8, 2, 1)
+    assert GemmaRunner._key(g, "decode_f", 8, lay, "fwd") == ("decode_f", 8, 2, 3)
+    assert GemmaRunner._key(g, "decode_s", 8, lay, "smp") == ("decode_s", 8, 2, 1)
+    assert GemmaRunner._key(g, "break", 64, lay) == ("break", 64, 3, 1)
+    assert GemmaRunner._key(g, "break_f", 64, lay, "fwd") == ("break_f", 64, 3, 3)
+    assert GemmaRunner._key(g, "break_p", 64, lay, "smp") == ("break_p", 64, 3, 1)
