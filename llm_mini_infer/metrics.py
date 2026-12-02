@@ -11,11 +11,10 @@ the counter vLLM's API server takes from prometheus-fastapi-instrumentator, labe
 prometheus_client exposes vLLM's: its name with `_total` (`vllm:request_success` is `vllm:request_success_total`,
 which those dashboards query), unless the name already ends so.
 
-Request-level metrics are kept by each frontend process, and so are the per-step histograms it observes itself
+Request-level metrics are kept by the frontend process, and so are the per-step histograms it observes itself
 (`vllm:iteration_tokens_total`, `llm_mini_infer:engine_step_*`, the `vit` image stage), for the steps that sent it
-outputs (a step that sends none is in no frontend's). With more than one frontend, each scrape sees one frontend's
-share of them; the engine's gauges, counters and accumulated histograms (`llm_mini_infer:step_decode_rows`, ...) are
-the same everywhere.
+outputs (a step that sends none is in none of them); the engine's gauges, counters and accumulated histograms
+(`llm_mini_infer:step_decode_rows`, ...) come from the engine's statistics.
 """
 
 from __future__ import annotations
@@ -145,7 +144,7 @@ class Histogram(_Metric):
 
 
 class Metrics:
-    """All metrics one frontend process exports."""
+    """All metrics the frontend process exports."""
 
 
     def __init__(self, model_name: str, max_model_len: int, engine: str = "0"):
@@ -338,37 +337,36 @@ class Metrics:
                                     "boundary (as llm_mini_infer:boundary_wait_seconds_total).", base,
                                     labels=("phase",))
         self.gc_seconds = Counter("llm_mini_infer:gc_seconds_total",
-                                  "Time in Python's garbage collector (gc.callbacks), by process (engine, or this "
+                                  "Time in Python's garbage collector (gc.callbacks), by process (engine, or the "
                                   "frontend) and generation.", base, labels=("process", "generation"))
         self.gc_collections = Counter("llm_mini_infer:gc_collections_total",
-                                      "Python garbage collections, by process (engine, or this frontend) and "
+                                      "Python garbage collections, by process (engine, or the frontend) and "
                                       "generation.", base, labels=("process", "generation"))
         self.engine_aborts = Counter("llm_mini_infer:engine_aborts_total",
                                      "Aborts that found a live request in the engine, by reason. Reasons are "
                                      "disconnect, stop, failed, and shutdown.", base, labels=("reason",))
         self.step_output_errors = Counter("llm_mini_infer:step_output_errors_total",
-                                          "Engine outputs whose statistics or pixel releases this frontend failed to "
+                                          "Engine outputs whose statistics or pixel releases the frontend failed to "
                                           "process, each logged, by part: stats, release. Their requests' tokens were "
                                           "delivered.", base, labels=("part",))
         # llm_mini_infer: images (architecture.md, "Images")
-        self.images = Counter("llm_mini_infer:images_total", "Images in the requests this frontend sent to the engine.",
+        self.images = Counter("llm_mini_infer:images_total", "Images in the requests the frontend sent to the engine.",
                               base)
         self.pool_restarts = Counter("llm_mini_infer:image_pool_restarts_total",
                                      "Image pool workers retired: died (a native decoder crash, an out-of-memory "
                                      "kill) or killed at the job deadline, respawned unless the pool was stopping "
-                                     "(one killed while it started at shutdown counts too): the same in every "
-                                     "frontend.", base)
+                                     "(one killed while it started at shutdown counts too).", base)
         self.pool_hangs = Counter("llm_mini_infer:image_pool_hangs_total",
                                   "Image pool workers the launcher killed for holding one image past the job deadline "
-                                  "(a decoder hang), each a restart too: the same in every frontend.",
+                                  "(a decoder hang), each a restart too.",
                                   base)
         self.pool_jobs_failed = Counter("llm_mini_infer:image_pool_jobs_failed_total",
                                         "Images whose pool worker stopped while decoding them (a crash, or past the "
-                                        "job deadline): each failed its request with a 400 (this frontend's).", base)
+                                        "job deadline): each failed its request with a 400.", base)
         self.pool_jobs_resent = Counter("llm_mini_infer:image_pool_jobs_resent_total",
                                         "Images re-sent because their pool worker stopped before it decoded them, "
                                         "to another worker or to its respawn, once: a second such "
-                                        "stop fails the image with a 503 (this frontend's).", base)
+                                        "stop fails the image with a 503.", base)
         self.image_stage = Histogram("llm_mini_infer:image_stage_seconds",
                                      "Image stages: fetch (all of a request's images), probe (header and sizing, "
                                      "per request), pool (decode and resize in the image pool, per image), "
@@ -420,12 +418,13 @@ class Metrics:
                                               "Requests whose stopped grammar's EOS was left to the step in flight: "
                                               "no other request stayed in it.", base)
         self.backpressure_pauses = Counter("llm_mini_infer:frontend_backpressure_pauses_total",
-                                           "Times a frontend lagging behind its outputs had its admissions paused.",
+                                           "Times the frontend lagging behind its outputs had admissions paused.",
                                            base)
-        self.paused_frontends = Gauge("llm_mini_infer:frontends_paused", "Frontends whose admissions are paused.", base)
+        self.paused_frontends = Gauge("llm_mini_infer:frontends_paused", "1 while admissions are paused for the "
+                                      "frontend lagging behind its outputs, else 0.", base)
         self.backpressure_waits = Counter("llm_mini_infer:frontend_backpressure_waits_total",
                                           "Engine loop turns that blocked on the poll because its only work was the "
-                                          "waiting requests of paused frontends.", base)
+                                          "waiting requests while admissions were paused.", base)
         self.unauthorized = Counter("llm_mini_infer:unauthorized_requests_total",
                                     "Requests refused with 401: a missing or wrong API key.", base)
         # HTTP responses (`api.app.HttpTally`): http_requests_total, as prometheus-fastapi-instrumentator's, carries no

@@ -1117,7 +1117,7 @@ def test_the_counters_reach_metrics() -> None:
                           t_sent_ns=0, stats=loop._stats(None))
         stats = ipc.Decoder().decode(ipc.Encoder().encode(msg)).stats
         metrics = Metrics("m", 4096)
-        client = EngineClient(path, 0, metrics)
+        client = EngineClient(path, metrics)
         try:
             client._on_stats(stats)
             page = metrics.render().decode()
@@ -1340,7 +1340,7 @@ def test_a_failed_request_reports_no_first_token(kind) -> None:
     firsts, collect = [], h.collect
 
     def _collect(report: Any) -> None:
-        for out in report.outputs.values():
+        if (out := report.outputs) is not None:
             firsts.extend(out.first_rids.tolist())
         collect(report)
 

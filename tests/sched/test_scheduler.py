@@ -244,7 +244,7 @@ def test_decode_step_is_vectorized() -> None:
     from llm_mini_infer.engine.messages import AddRequest
 
     for i in range(64):
-        s.add(AddRequest(rid=i, frontend=0, prompt=np.arange(20, dtype=np.int32), max_tokens=10_000,
+        s.add(AddRequest(rid=i, prompt=np.arange(20, dtype=np.int32), max_tokens=10_000,
                          temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=i, stop_token_ids=[]))
     plan, inf = s.schedule()
     assert plan.n_sched == 64
@@ -395,9 +395,9 @@ def test_penalties_and_bias_are_checked_at_add() -> None:
     from llm_mini_infer.engine.messages import AddRequest, ImageRef
 
     def add(s: Scheduler, rid: int, **kw) -> bool:
-        s.add(AddRequest(rid=rid, frontend=0, prompt=np.arange(20, dtype=np.int32), max_tokens=4, temperature=0.0,
+        s.add(AddRequest(rid=rid, prompt=np.arange(20, dtype=np.int32), max_tokens=4, temperature=0.0,
                          top_p=1.0, top_k=0, min_p=0.0, seed=rid, stop_token_ids=[], **kw))
-        return (0, rid) in s.reqs
+        return rid in s.reqs
 
     def sched(vocab: int) -> Scheduler:
         return Scheduler(max_num_seqs=4, max_num_batched_tokens=64, max_model_len=256, page_size=4, num_pages=200,

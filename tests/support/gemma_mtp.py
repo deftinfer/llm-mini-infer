@@ -61,7 +61,7 @@ class Run:
             grammar: str = "", images: list[ImageRef] = ()) -> None:
         self.prompts[rid] = list(prompt)
         self.out[rid] = []
-        self.core.handle(AddRequest(rid=rid, frontend=0, prompt=np.asarray(prompt, np.int32), max_tokens=max_tokens,
+        self.core.handle(AddRequest(rid=rid, prompt=np.asarray(prompt, np.int32), max_tokens=max_tokens,
                                     temperature=temperature, top_p=top_p, top_k=top_k, min_p=0.0,
                                     seed=seed or 100 + rid, stop_token_ids=list(stop), ignore_eos=ignore_eos,
                                     grammar=grammar, images=list(images)))
@@ -100,7 +100,7 @@ class Run:
                 self.after_step()
             if rep is None:
                 continue
-            for out in rep.outputs.values():
+            if (out := rep.outputs) is not None:
                 for rid, cached in zip(out.first_rids.tolist(), out.first_cached.tolist()):
                     self.cached[rid] = cached
                 off = 0

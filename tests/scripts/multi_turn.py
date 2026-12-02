@@ -295,7 +295,7 @@ def run(wl: Workload, eng: Engine, mdir: Path, sets: dict | None = None) -> dict
         c.rid = rid
         turns[rid] = Turn(c.index, c.turn, len(c.history), ideal=0 if retry else ideal, edit=edit, retry=retry,
                           arrive=now)
-        core.handle(AddRequest(rid=rid, frontend=0, prompt=np.asarray(c.history, np.int32), max_tokens=wl.reply,
+        core.handle(AddRequest(rid=rid, prompt=np.asarray(c.history, np.int32), max_tokens=wl.reply,
                                temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=rid, stop_token_ids=[],
                                ignore_eos=True))
 
@@ -311,7 +311,7 @@ def run(wl: Workload, eng: Engine, mdir: Path, sets: dict | None = None) -> dict
         rep = core.step()
         now += 1
         clock[0] = now
-        for fo in (rep.outputs.values() if rep is not None else ()):
+        if rep is not None and (fo := rep.outputs) is not None:
             for rid, cached in zip(fo.first_rids.tolist(), fo.first_cached.tolist()):
                 turns[rid].cached = int(cached)
                 turns[rid].first = now

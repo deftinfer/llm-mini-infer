@@ -344,7 +344,7 @@ def test_engine_with_window_cache_matches_transformers(tiny, budget) -> None:
     fin: dict[int, int] = {}
 
     def add(rid: int, prompt: list[int], n: int) -> None:
-        core.handle(AddRequest(rid=rid, frontend=0, prompt=np.asarray(prompt, np.int32), max_tokens=n,
+        core.handle(AddRequest(rid=rid, prompt=np.asarray(prompt, np.int32), max_tokens=n,
                                temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=rid, stop_token_ids=[]))
         outs[rid] = []
 
@@ -356,7 +356,7 @@ def test_engine_with_window_cache_matches_transformers(tiny, budget) -> None:
         turns += 1
         if rep is None:
             continue
-        for o in rep.outputs.values():
+        if (o := rep.outputs) is not None:
             off = 0
             for rid, k, f in zip(o.rids.tolist(), o.n_new.tolist(), o.finish.tolist()):
                 outs[rid].extend(o.tokens[off:off + k].tolist())

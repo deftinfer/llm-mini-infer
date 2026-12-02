@@ -104,16 +104,15 @@ class Server:
                 raise RuntimeError("server did not start")
             _, info = self.get("/debug/engine")
             self.engine = psutil.Process(info["engine_pid"])
-            # Every frontend (server.num_frontends): the launcher's spawned children but the engine and the image
-            # pool's workers (its resource tracker is no spawned child)
+            # The frontend: the launcher's spawned children but the engine and the image pool's workers (its resource
+            # tracker is no spawned child)
             status, images = self.get("/debug/images")
             pool = set(images.get("pool_pids") or []) if status == 200 and isinstance(images, dict) else set()
             self.frontends = [p for p in self.engine.parent().children()
                               if p.pid != self.engine.pid and p.pid not in pool
                               and "spawn_main" in " ".join(p.cmdline())]
-            want = int(cfg["server"].get("num_frontends") or 1)
-            if len(self.frontends) != want:
-                raise RuntimeError(f"found {len(self.frontends)} frontend processes, server.num_frontends is {want}")
+            if len(self.frontends) != 1:
+                raise RuntimeError(f"found {len(self.frontends)} frontend processes, not one")
             # The engine pins its (main) thread to one core on Linux (architecture.md, "The step loop"); this reads
             # that thread's mask.
             self.affinity = self.engine.cpu_affinity() if hasattr(self.engine, "cpu_affinity") else None

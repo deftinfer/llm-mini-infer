@@ -333,7 +333,7 @@ def test_a_refine_and_the_eviction_of_a_served_refined_window_are_logged(caplog)
     piece = min(s.precise_cap or s.piece, s.max_tokens)
     n = -(-296 // piece)
     assert lines(logging.INFO, "refines a shared prefix") == [
-        f"request 0:3 refines a shared prefix: PRECISE rows [0, 296) in {n} piece{'s' if n > 1 else ''} of up to "
+        f"request 3 refines a shared prefix: PRECISE rows [0, 296) in {n} piece{'s' if n > 1 else ''} of up to "
         f"{piece} tokens"]
     assert s.refines == 1 and not lines(logging.WARNING)
     s.cache.evict_checkpoints(1 << 62, s.step_id + 1)
@@ -609,8 +609,8 @@ def test_a_refiner_preempted_mid_refine_resumes_from_its_precise_state(caplog) -
     # the readmission resumed from the state it donated at 256, into the precise namespace
     assert any(p["seq_len"] == [256] and p["precise"] == [True] for p in h.plans)
     assert [r.getMessage() for r in caplog.records if "refines a shared prefix" in r.getMessage()] == [
-        "request 0:3 refines a shared prefix: PRECISE rows [0, 640) in 3 pieces of up to 256 tokens",
-        "request 0:3 refines a shared prefix: PRECISE rows [256, 640) in 2 pieces of up to 256 tokens"]
+        "request 3 refines a shared prefix: PRECISE rows [0, 640) in 3 pieces of up to 256 tokens",
+        "request 3 refines a shared prefix: PRECISE rows [256, 640) in 2 pieces of up to 256 tokens"]
 
 
 def test_window_mode_refines_with_its_window() -> None:

@@ -185,5 +185,5 @@ def test_image_token_ids_that_are_not_the_tokenizers_fail_the_start(tmp_path) ->
     finally:
         code = srv.stop()
     log = srv.log_path.read_text()
-    assert code == 1 and "frontend 0 exited during startup" in log, log[-3000:]
+    assert code == 1 and "the frontend exited during startup" in log, log[-3000:]
     assert "image_token_id is 258881 in config.json, but the tokenizer's <|image|> is 258880" in log, log[-3000:]

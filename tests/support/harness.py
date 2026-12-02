@@ -240,7 +240,7 @@ class Harness:
 
             def preempting() -> object:  # `Spec.preempt_at`: before the plan's rows, inside its construction
                 for sp in self.specs.values():
-                    req = self.sched.reqs.get((0, sp.rid))
+                    req = self.sched.reqs.get(sp.rid)
                     if sp.preempt_at == self.turn and req is not None and req.status == RUNNING:
                         need = sp.preempt_pages
                         if not any(need) or not self.sched._ensure_pages(*need):
@@ -303,7 +303,7 @@ class Harness:
                              logprobs=logprobs)
 
     def add(self, spec: Spec) -> None:
-        self.core.handle(AddRequest(rid=spec.rid, frontend=0, prompt=prompt_of(spec, self.vocab),
+        self.core.handle(AddRequest(rid=spec.rid, prompt=prompt_of(spec, self.vocab),
                                     max_tokens=spec.max_tokens, temperature=0.0, top_p=1.0, top_k=0, min_p=0.0,
                                     seed=spec.seed, stop_token_ids=spec.stop_ids, ignore_eos=spec.ignore_eos,
                                     priority=spec.priority, cache_salt=spec.salt, cache_hints=spec.hints,
@@ -313,7 +313,7 @@ class Harness:
                                     frequency_penalty=spec.penalties[2], bias_ids=sorted(spec.bias),
                                     bias_values=[spec.bias[t] for t in sorted(spec.bias)]))
         self.results[spec.rid] = Result()
-        if (0, spec.rid) not in self.sched.reqs:
+        if spec.rid not in self.sched.reqs:
             self.rejected.add(spec.rid)
 
     def run(self, max_turns: int = 10_000, check_every_turn: bool = False) -> None:
@@ -323,7 +323,7 @@ class Harness:
                 self.add(pending.pop(0))
             for s in self.specs.values():
                 if s.abort_at == self.turn and s.rid in self.results and not self.results[s.rid].finish:
-                    self.core.handle(Abort(frontend=0, rids=[s.rid]))
+                    self.core.handle(Abort(rids=[s.rid]))
                     self.results[s.rid].finish = FinishReason.ABORT
             report = self.core.step()
             if report is not None:
@@ -336,8 +336,8 @@ class Harness:
         raise AssertionError(f"not idle after {max_turns} turns")
 
     def collect(self, report) -> None:
-        for fe, out in report.outputs.items():
-            assert fe == 0
+        out = report.outputs
+        if out is not None:
             for rid in out.released:
                 assert rid not in self.released, f"request {rid}: pixels released twice"
                 self.released.add(rid)

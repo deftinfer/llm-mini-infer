@@ -55,7 +55,7 @@ def through_the_engine(monkeypatch, counters: HeadCounters | None) -> tuple[Engi
                           t_sent_ns=0, stats=loop._stats(None))
         stats = ipc.Decoder().decode(ipc.Encoder().encode(msg)).stats
         metrics = Metrics("m", 4096)
-        client = EngineClient(path, 0, metrics)
+        client = EngineClient(path, metrics)
         try:
             before = metrics.render().decode()
             client._on_stats(stats)
@@ -132,7 +132,7 @@ def test_a_runner_without_the_heads_exports_zeros(monkeypatch) -> None:
                        step_runner_ns=0, gpu_busy_ns=0, gpu_idle_ns=0)
     metrics = Metrics("m", 4096)
     path = ipc.ipc_dir()
-    client = EngineClient(path, 0, metrics)
+    client = EngineClient(path, metrics)
     try:
         client._on_stats(bare)
         page = metrics.render().decode()

@@ -215,10 +215,10 @@ def test_a_warm_up_ends_with_every_row_holding_the_measurements_tokens(pair) -> 
     h, _, prompts = harness(pair)
     pv.setup_rows(h, prompts, 2, max_tokens=40, decode_before=0)
     h.run_until(lambda: min(40 - h.got[r] for r in h.live) <= 23)
-    keep = min(h.sched.reqs[(0, r)].max_out - h.got[r] for r in h.live) - 3  # a row short after 4 steps; <= 40 / 2
+    keep = min(h.sched.reqs[r].max_out - h.got[r] for r in h.live) - 3  # a row short after 4 steps; <= 40 / 2
     w = pv.warm(h, prompts, 2, 0.0, min_steps=4, max_tokens=40, keep=keep)
     assert w["replaced"] >= 1 and h.decoding()
-    assert all(h.sched.reqs[(0, r)].max_out - h.got[r] >= keep for r in h.live)
+    assert all(h.sched.reqs[r].max_out - h.got[r] >= keep for r in h.live)
 
 
 def test_a_failed_row_count_keeps_the_ones_measured_before(pair, monkeypatch) -> None:

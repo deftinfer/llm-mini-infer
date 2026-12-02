@@ -44,7 +44,7 @@ REQS = [dict(rid=0, prompt=seq(24, 0), rep=1.6, max_tokens=16),
 
 def add_request(q: dict) -> AddRequest:
     bias = sorted((q.get("bias") or {}).items())
-    return AddRequest(rid=q["rid"], frontend=0, prompt=np.asarray(q["prompt"], np.int32),
+    return AddRequest(rid=q["rid"], prompt=np.asarray(q["prompt"], np.int32),
                       max_tokens=q.get("max_tokens", 14), temperature=q.get("temperature", 0.0),
                       top_p=q.get("top_p", 1.0), top_k=q.get("top_k", 0), min_p=q.get("min_p", 0.0),
                       seed=q.get("seed", 100 + q["rid"]), stop_token_ids=[], grammar=q.get("grammar", ""),
@@ -106,7 +106,7 @@ def run(kind: str, model: Any, reqs: list[dict], *, k: int = 0, penalties: bool 
             n += 1
             if rep is None:
                 continue
-            for o in rep.outputs.values():
+            if (o := rep.outputs) is not None:
                 off = 0
                 for rid, nn, f in zip(o.rids.tolist(), o.n_new.tolist(), o.finish.tolist()):
                     toks, fin = out[rid]

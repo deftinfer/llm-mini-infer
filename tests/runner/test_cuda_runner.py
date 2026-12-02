@@ -177,21 +177,20 @@ def run_engine(runner, reqs: list[dict], *, max_num_seqs: int, budget: int, num_
             while pending and pending[0].get("arrive", 0) <= turn:
                 r = pending.pop(0)
                 out[r["rid"]] = ([], 0)
-                core.handle(AddRequest(rid=r["rid"], frontend=0, prompt=np.asarray(r["prompt"], np.int32),
+                core.handle(AddRequest(rid=r["rid"], prompt=np.asarray(r["prompt"], np.int32),
                                        max_tokens=r["max_tokens"], temperature=r.get("temperature", SAMPLED[0]),
                                        top_p=r.get("top_p", SAMPLED[1]), top_k=r.get("top_k", SAMPLED[2]),
                                        min_p=r.get("min_p", SAMPLED[3]), seed=r["seed"],
                                        stop_token_ids=r.get("stop", []), priority=r.get("priority", 0)))
             report = core.step()
-            if report is not None:
-                for fo in report.outputs.values():
-                    off = 0
-                    for rid, n, fin in zip(fo.rids.tolist(), fo.n_new.tolist(), fo.finish.tolist()):
-                        toks, done = out[rid]
-                        if not done:
-                            toks.extend(fo.tokens[off:off + n].tolist())
-                            out[rid] = (toks, fin)
-                        off += n
+            if report is not None and (fo := report.outputs) is not None:
+                off = 0
+                for rid, n, fin in zip(fo.rids.tolist(), fo.n_new.tolist(), fo.finish.tolist()):
+                    toks, done = out[rid]
+                    if not done:
+                        toks.extend(fo.tokens[off:off + n].tolist())
+                        out[rid] = (toks, fin)
+                    off += n
             if not pending and not core.busy:
                 break
         else:

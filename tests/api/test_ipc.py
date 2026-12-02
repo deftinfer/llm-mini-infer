@@ -13,7 +13,7 @@ from llm_mini_infer.engine.messages import Abort, AddRequest, EngineStats, Finis
 
 
 def make_add(n: int) -> AddRequest:
-    return AddRequest(rid=7, frontend=1, prompt=np.arange(n, dtype=np.int32), max_tokens=64, temperature=0.7,
+    return AddRequest(rid=7, prompt=np.arange(n, dtype=np.int32), max_tokens=64, temperature=0.7,
                       top_p=0.95, top_k=20, min_p=0.0, seed=None, stop_token_ids=[5, 6], ignore_eos=True,
                       priority=-1, cache_salt="s", t_recv_ns=123)
 
@@ -59,7 +59,7 @@ def pair():
     shutil.rmtree(path, ignore_errors=True)
 
 
-@pytest.mark.parametrize("msg", [make_add(3), make_add(1400), make_add(0), Abort(frontend=0, rids=[1, 2]),
+@pytest.mark.parametrize("msg", [make_add(3), make_add(1400), make_add(0), Abort(rids=[1, 2]),
                                  Shutdown(reason="test"), make_outputs()])
 def test_round_trip_over_zmq(pair, msg) -> None:
     push, pull = pair

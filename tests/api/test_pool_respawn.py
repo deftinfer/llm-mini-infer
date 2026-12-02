@@ -178,11 +178,11 @@ class EchoWorkers:
 
 
 def test_a_dead_worker_fails_only_the_image_it_started() -> None:
-    """Worker 0 dies decoding one image with two more queued behind it, one of them another frontend's. The launcher
-    retires it (`PoolState.retire`: its record names the job it had started) and moves its epoch; each client takes the
-    replies the worker sent before it stopped, fails that one job (STOPPED), and re-sends the others to worker 1 under
-    new ids, where they succeed. The successor refuses the old copies, which the clients ignore, as a late answer; they
-    route around the worker until it is ready again, then send it jobs under its new epoch."""
+    """Worker 0 dies decoding one image with two more queued behind it. The launcher retires it (`PoolState.retire`:
+    its record names the job it had started) and moves its epoch; the client takes the replies the worker sent before
+    it stopped, fails that one job (STOPPED), and re-sends the others to worker 1 under new ids, where they succeed. The
+    successor refuses the old copies, which the client ignores, as a late answer; it routes around the worker until it
+    is ready again, then sends it jobs under its new epoch."""
     import zmq
 
     ipc = engine_ipc.ipc_dir()
@@ -191,10 +191,9 @@ def test_a_dead_worker_fails_only_the_image_it_started() -> None:
     state.set(0, ready=True)  # worker 1 not ready yet: every job below goes to worker 0
 
     async def main() -> None:
-        a, b = PoolClient(ipc, 2, state, index=0), PoolClient(ipc, 2, state, index=1)  # two frontends
+        a = PoolClient(ipc, 2, state)
         restarts = []
-        a.on_restart = lambda *x: restarts.append(("a", *x))
-        b.on_restart = lambda *x: restarts.append(("b", *x))
+        a.on_restart = lambda *x: restarts.append(x)
         try:
             # Not started: replies wait in the sockets, so the dead worker's last answer is unread when its epoch moves
             answered = a.submit(tiny(), b"x")
@@ -203,31 +202,28 @@ def test_a_dead_worker_fails_only_the_image_it_started() -> None:
             started = a.submit(tiny(), b"x")
             await until_async(lambda: len(workers.jobs[0]) == 2)
             state.start(0, workers.jobs[0][1].jid)  # as the worker records the job it starts
-            queued, other = a.submit(tiny(), b"x"), b.submit(tiny(), b"x")
+            queued, other = a.submit(tiny(), b"x"), a.submit(tiny(), b"x")
             await until_async(lambda: len(workers.jobs[0]) == 4)
-            assert len({j.jid for j in workers.jobs[0]}) == 4  # job ids differ across frontends too
+            assert len({j.jid for j in workers.jobs[0]}) == 4
             workers.held[1].set()
             state.set(1, ready=True)
             assert state.retire(0) == workers.jobs[0][1].jid and (state.epoch(0), state.ready(0)) == (1, False)
             a.check_epochs()
-            b.check_epochs()
             assert answered.result().error == "" and started.result().error == STOPPED
             assert not queued.done() and not other.done()
-            assert (a.failed, a.resent, b.failed, b.resent) == (1, 1, 0, 1)
-            assert sorted(restarts) == [("a", 0, 1, 1, 1), ("b", 0, 1, 0, 1)]
-            assert a._outstanding == [0, 1] and b._outstanding == [0, 1]
+            assert (a.failed, a.resent) == (1, 2) and restarts == [(0, 1, 1, 2)]
+            assert a._outstanding == [0, 2]
             await until_async(lambda: len(workers.jobs[1]) == 2)
             assert all(j.epoch == 0 and j.jid not in {k.jid for k in workers.jobs[0]} for j in workers.jobs[1])
             a.start()
-            b.start()
             workers.release[1].set()
             assert (await asyncio.wait_for(queued, 2)).error == "" and (await asyncio.wait_for(other, 2)).error == ""
-            # The successor (epoch 1) refuses the old copies; the clients ignore that, as they do a late answer
+            # The successor (epoch 1) refuses the old copies; the client ignores that, as it does a late answer
             workers.epochs[0] = 1
             workers.release[0].set()
             await asyncio.sleep(0.05)
-            assert (a.failed, a.resent, b.failed, b.resent) == (1, 1, 0, 1)
-            assert a._outstanding == b._outstanding == [0, 0] and not a._futures and not b._futures
+            assert (a.failed, a.resent) == (1, 2)
+            assert a._outstanding == [0, 0] and not a._futures
             routed = a.submit(tiny(), b"x")  # worker 0 is not ready: worker 1, under its epoch 0
             assert (await asyncio.wait_for(routed, 2)).error == "" and workers.jobs[1][-1].epoch == 0
             state.set(0, ready=True)
@@ -235,7 +231,6 @@ def test_a_dead_worker_fails_only_the_image_it_started() -> None:
             assert (await asyncio.wait_for(back, 2)).error == "" and workers.jobs[0][-1].epoch == 1
         finally:
             a.close()
-            b.close()
 
     try:
         asyncio.run(main())
@@ -341,7 +336,7 @@ def test_an_image_is_re_sent_once(caplog) -> None:
     state.set(0, ready=True)
 
     async def main() -> None:
-        client = PoolClient(ipc, 2, state, index=5)
+        client = PoolClient(ipc, 2, state)
         client.start()
         try:
             client._count = _COUNT_MAX - 1
@@ -360,8 +355,8 @@ def test_an_image_is_re_sent_once(caplog) -> None:
             assert job.result().error == UNSERVED and (client.failed, client.resent) == (0, 1)
             assert ("image pool worker 1 stopped before decoding 1 of this frontend's images that another had already "
                     "lost: they failed (503)") in caplog.text
-            assert [workers.jobs[0][0].jid, workers.jobs[1][0].jid] == [_COUNT_MAX << 12 | 5, 1 << 12 | 5]
-            assert _COUNT_MAX << 12 | 5 < 1 << 48
+            assert [workers.jobs[0][0].jid, workers.jobs[1][0].jid] == [_COUNT_MAX, 1]  # never 0: no job
+            assert _COUNT_MAX < 1 << 48
         finally:
             client.close()
 
@@ -463,7 +458,7 @@ def test_a_frontends_image_step_frees_every_range() -> None:
     uri = "data:image/jpeg;base64," + base64.b64encode(encoded(pattern(400, 225), "JPEG")).decode()
 
     async def main() -> None:
-        images = ImageInputs(GEMMA70, index=0, num_frontends=1, arena_bytes=8 << 20, pool_dir=ipc, workers=2,
+        images = ImageInputs(GEMMA70, arena_bytes=8 << 20, pool_dir=ipc, workers=2,
                              max_bytes=1 << 20, fetch_timeout_s=1.0, max_per_request=2, pool_state=state)
         images.start()
         try:

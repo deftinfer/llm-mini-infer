@@ -172,7 +172,7 @@ class Rig:
         s = self.sched
         slot = len(self.rows) + 1
         aid = 1000 + slot
-        msg = AddRequest(rid=slot, frontend=0, prompt=np.zeros(4, np.int32), max_tokens=64, temperature=0.0,
+        msg = AddRequest(rid=slot, prompt=np.zeros(4, np.int32), max_tokens=64, temperature=0.0,
                          top_p=1.0, top_k=0, min_p=0.0, seed=slot, stop_token_ids=[], ignore_eos=ignore_eos)
         req = Req(msg, slot, slot, 1024)
         req.matcher = matcher

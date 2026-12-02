@@ -12,7 +12,7 @@ turn (`EngineCore.step`) and the strict fake runner over random workloads. For e
 order: every `StepPlan` the runner receives (`launch_forward`: every field, values in canonical dtypes, empty arrays and
 zero scalars left out, so a field a newer tree adds and leaves empty changes nothing, and so is each ADMIT term that
 every admission carries when all its values are neutral, `NEUTRAL`), every set of grammar masks the
-engine fills (`launch_sample`: their count and words), and every `StepReport` a turn returns (each frontend's outputs,
+engine fills (`launch_sample`: their count and words), and every `StepReport` a turn returns (the frontend's outputs,
 its timing fields, the names ending in `_ns`, and the per-request verify counts, `COUNTS`, left out), then the example's
 outcome (passed, or the exception's type). The radix suite drives `RadixCache` without a scheduler: its digest is every
 match's hit and the pools after each check.
@@ -169,8 +169,11 @@ COUNTS = frozenset(("spec_rids", "spec_rows", "spec_tokens"))
 
 def report_event(report: Any) -> tuple[str, list[tuple[str, Any]]]:
     fields = [(n, v) for n, v in _fields(report, _slot_names(report)) if n != "outputs"]
-    for fe in sorted(report.outputs):
-        out = report.outputs[fe]
+    outputs = report.outputs  # the frontend's (None: none), or in a tree from before one frontend, {frontend: its}
+    if not isinstance(outputs, dict):
+        outputs = {} if outputs is None else {0: outputs}
+    for fe in sorted(outputs):
+        out = outputs[fe]
         fields += [(f"fe{fe}.{n}", v) for n, v in _fields(out, _slot_names(out)) if n not in COUNTS]
     return "report", fields
 

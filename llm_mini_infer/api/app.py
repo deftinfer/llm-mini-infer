@@ -323,12 +323,10 @@ async def respond(send: Callable, status: int, body: bytes, headers: list | None
 
 
 class App:
-    def __init__(self, cfg: Config, index: int, ipc_path: str, pool_state: Any = None,
-                 spare: frozenset[int] = frozenset()):
-        """`spare`: the cores the engine and the frontends leave (Linux, `api.server`), for this frontend's helper
-        threads (a large data URI's decode, `vision.fetch.Fetcher`); empty: they run where the loop does."""
+    def __init__(self, cfg: Config, ipc_path: str, pool_state: Any = None, spare: frozenset[int] = frozenset()):
+        """`spare`: the cores the engine and the frontend leave (Linux, `api.server`), for the frontend's helper threads
+        (a large data URI's decode, `vision.fetch.Fetcher`); empty: they run where the loop does."""
         self.cfg = cfg
-        self.index = index
         self.model_name = cfg.model.served_model_name or cfg.model.path
         self.max_model_len = cfg.model.max_model_len
         self.renderer = Renderer(cfg.model.path, cfg.model.tokenizer)
@@ -350,7 +348,7 @@ class App:
         self.metrics.set_cache_info(cfg.dev.cache.page_size, cfg.dev.cache.num_pages, cfg.dev.cache.num_state_slots,
                                     cfg.cache.enable_prefix_caching)
         debug = cfg.observability.debug_endpoints
-        self.client = EngineClient(ipc_path, index, self.metrics, cfg.dev.engine.inline_threshold,
+        self.client = EngineClient(ipc_path, self.metrics, cfg.dev.engine.inline_threshold,
                                    debug_records=100_000 if debug else 0, spin_ms=cfg.dev.server.spin_ms or 0.0)
         self.loop_lag = LoopLag() if debug else None  # /debug/loop
         self.images: ImageInputs | None = None
@@ -364,8 +362,7 @@ class App:
                 raise ValueError("images.enabled, but the checkpoint has no image family")
             if fam.name == "gemma4":  # its image token ids come from config.json: they must be the tokenizer's
                 fam.check_tokenizer(self.renderer.tokenizer, self.renderer.tokenizer_config)
-            self.images = ImageInputs(fam, index=index, num_frontends=cfg.server.num_frontends or 1,
-                                      arena_bytes=(cfg.dev.images.arena_mb or 0) << 20, pool_dir=cfg.pool_dir,
+            self.images = ImageInputs(fam, arena_bytes=(cfg.dev.images.arena_mb or 0) << 20, pool_dir=cfg.pool_dir,
                                       workers=im.workers or 1, max_bytes=im.max_bytes,
                                       fetch_timeout_s=im.fetch_timeout_s, max_per_request=im.max_per_request,
                                       allow_urls=im.allow_urls, allowed_networks=im.allowed_networks,
@@ -407,8 +404,7 @@ class App:
         self.fingerprint = fingerprint()
         self.engine_header = (ENGINE_HEADER, engine().encode())
         self.api_keys = ApiKeys()  # from the environment only (auth)
-        if index == 0:
-            log_api_key(self.api_keys, cfg.server.host)
+        log_api_key(self.api_keys, cfg.server.host)
         self.created = int(time.time())
         self.mode = Lifecycle("the frontend's mode", Mode.SERVING, _MODES)  # moved by `_set` only
         # The mode's flags, read per request (`Mode`; recomputed by `_set`)
@@ -1120,7 +1116,7 @@ class App:
             st.lp = RequestLogprobs(self.token_text, lp, req.stream)
         top_k = req.top_k if req.top_k is not None else d.top_k
         add = AddRequest(
-            rid=erid, frontend=self.index, prompt=prompt, max_tokens=max_tokens,
+            rid=erid, prompt=prompt, max_tokens=max_tokens,
             temperature=sampling_temperature(req.temperature if req.temperature is not None else d.temperature),
             top_p=req.top_p if req.top_p is not None else d.top_p,
             top_k=top_k if 0 < top_k < self.vocab else 0,  # -1, 0 and the vocabulary or more: off (no filter)

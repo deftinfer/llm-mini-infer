@@ -53,7 +53,7 @@ def by_cut(s: Scheduler, toks: list[int], n_out: int, max_out: int, stop_ids: li
 def by_held(s: Scheduler, toks: list[int], n_out: int, max_out: int, stop_ids: list[int],
             ignore_eos: bool) -> tuple[int, int]:
     """A preempted request's held sample through `_deliver_held`: (the tokens it delivers, its finish reason)."""
-    msg = AddRequest(rid=0, frontend=0, prompt=np.arange(1, 5, dtype=np.int32), max_tokens=max_out, temperature=1.0,
+    msg = AddRequest(rid=0, prompt=np.arange(1, 5, dtype=np.int32), max_tokens=max_out, temperature=1.0,
                      top_p=1.0, top_k=0, min_p=0.0, seed=1, stop_token_ids=stop_ids, ignore_eos=ignore_eos)
     req = Req(msg, 1, 0, s.max_model_len)
     req.n_out, req.first_done, req.held = n_out, True, AID
@@ -62,7 +62,7 @@ def by_held(s: Scheduler, toks: list[int], n_out: int, max_out: int, stop_ids: l
     inf = SimpleNamespace(sample=np.array([True]), aids=np.array([AID]), device=np.array([False]))
     s._held_rows.clear()
     assert s._deliver_held(inf, padded(toks), np.array([len(toks)], np.int32), np.array([False]), None, None, 0) == 1
-    _, _, new, finish, *_ = s._held_rows[0]
+    _, new, finish, *_ = s._held_rows[0]
     return len(new), finish
 
 

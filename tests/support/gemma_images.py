@@ -146,7 +146,7 @@ class Engine:
         return self.pixels.prompt(parts)
 
     def add(self, rid: int, ids: list[int], refs: list[ImageRef], n: int, hints: list[int] = ()) -> None:
-        self.core.handle(AddRequest(rid=rid, frontend=0, prompt=np.asarray(ids, np.int32), max_tokens=n,
+        self.core.handle(AddRequest(rid=rid, prompt=np.asarray(ids, np.int32), max_tokens=n,
                                     temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=rid, stop_token_ids=[],
                                     images=refs, cache_hints=list(hints)))
         self.outs[rid] = []
@@ -160,7 +160,7 @@ class Engine:
                 on_turn(turns)
             if rep is None:
                 continue
-            for o in rep.outputs.values():
+            if (o := rep.outputs) is not None:
                 for rid, c in zip(o.first_rids.tolist(), o.first_cached.tolist()):
                     self.cached[rid] = c
                 off = 0

@@ -1,41 +1,41 @@
-"""Starts the engine process and N frontend processes (`spawn`), waits until they are ready, supervises them, drains
+"""Starts the engine process and the frontend process (`spawn`), waits until they are ready, supervises them, drains
 on SIGTERM and fails fast when a process dies.
 
 Order (architecture.md, "Processes"): the checks first, which start nothing (`prepare`: a model given as a Hugging
 Face repo id is downloaded, `hub`, and every process gets its local snapshot; the derived settings; the memory the
 pixel arena needs); with images on, the pixel arena and the image pool's workers come next; the engine starts next,
-then reports its effective configuration; the frontends start with it, so nothing listens on the port, and `/health`
+then reports its effective configuration; the frontend starts with it, so nothing listens on the port, and `/health`
 cannot answer, before warm-up is done.
 
 **Stopping** (docs/operations.md, "Health, drain and restarts"). The launcher is the only process a supervisor
-signals (docker sends SIGTERM to PID 1 only); it passes the stop on to the frontends, one signal per mode:
-- **SIGTERM** (`docker compose stop`) is forwarded as SIGTERM, **SIGINT** (Ctrl-C) as SIGINT: the frontends drain
-  (`api.app.App.begin_drain`; SIGINT without the grace). Once they exited, the engine is told to stop, then the pool,
-  and the launcher exits 0, or 1 if a frontend failed or the engine died meanwhile.
-- **A second signal**, **the engine or a frontend exiting unexpectedly**, **an engine that stops making progress**
+signals (docker sends SIGTERM to PID 1 only); it passes the stop on to the frontend, one signal per mode:
+- **SIGTERM** (`docker compose stop`) is forwarded as SIGTERM, **SIGINT** (Ctrl-C) as SIGINT: the frontend drains
+  (`api.app.App.begin_drain`; SIGINT without the grace). Once it exited, the engine is told to stop, then the pool,
+  and the launcher exits 0, or 1 if the frontend failed or the engine died meanwhile.
+- **A second signal**, **the engine or the frontend exiting unexpectedly**, **an engine that stops making progress**
   (`engine.watchdog_s`; it is sent SIGABRT first, which dumps its threads' stacks, then SIGKILL), or **an image pool
   in a crash loop** (more than `POOL_DEATHS` worker deaths within `POOL_DEATH_WINDOW_S`, or one after a second
-  signal): the frontends get SIGUSR1 and fail their in-flight requests at once (a non-streamed request a 503, a
+  signal): the frontend gets SIGUSR1 and fails its in-flight requests at once (a non-streamed request a 503, a
   streamed one an error event), and the launcher exits 1, so the container's restart policy brings the server back.
   The watchdog (`Watchdog`), armed once the engine is ready, is judged once per supervision turn, and as the pool's
-  workers and the frontends start (`_check_started`), with the engine's death and, once its workers are ready, the
+  workers and the frontend start (`_check_started`), with the engine's death and, once its workers are ready, the
   pool's crash loop. Image pool workers that die or hang are respawned (`ImagePool`; what fails: `vision.pool`); on
   any exit the pool is closed first.
 - **A stop signal while the server starts** (the engine's load and warm-up, up to 900 s, the image pool's workers, the
-  frontends) ends the start (`StopWhileStarting`): the launcher logs the signal, dumps the stacks of the process it was
+  frontend) ends the start (`StopWhileStarting`): the launcher logs the signal, dumps the stacks of the process it was
   waiting for and of the engine, stops the rest and exits with 128 + the signal's number (143 for SIGTERM). During a
   model download, before these handlers, a stop signal ends the process at once with the same code (`exit_on_stop`).
 - **The parent's exit**, with `server.stop_with_parent` on (off by default): a thread polls the launcher's parent once
   a second from the start of `serve` and, once it changed, sends the main thread SIGTERM unless a stop is under way, so
   the download, the start or the drain ends as above (`_watch_parent`). A parent of pid 1, or none, is not watched.
 The engine and the pool workers ignore SIGTERM while the launcher lives (a supervisor that signals the whole process
-group must not abort requests the frontends are still draining); the launcher stops them itself.
+group must not abort requests the frontend is still draining); the launcher stops them itself.
 
 **Exit codes:**
 
 | code    | when                                                                                      |
 |---------|-------------------------------------------------------------------------------------------|
-| 0       | the frontends drained after a stop signal, none failing, the engine alive                 |
+| 0       | the frontend drained after a stop signal, not failing, the engine alive                   |
 | 1       | a process died or hung, a crash loop, a failed drain or start, a second signal            |
 | 2       | a setting the model, the hub or the host refuses (`prepare`; the pixel arena's creation)  |
 | 128 + n | stop signal n while the server starts (`StopWhileStarting`) or downloads (`exit_on_stop`) |
@@ -232,8 +232,8 @@ def serve(cfg: Config) -> int:
     from .api.server import frontend_main
     from .engine.process import engine_main
 
-    procs: list[Any] = []  # the engine and the frontends (the pool's workers are respawned instead: ImagePool)
-    frontends: list[Any] = []
+    procs: list[Any] = []  # the engine and the frontend (the pool's workers are respawned instead: ImagePool)
+    frontends: list[Any] = []  # the frontend, once spawned
     pool: ImagePool | None = None
     engine = None
     heartbeat = ctx.RawValue("q", 0)  # the engine loop's last turn, time.monotonic_ns (engine.watchdog_s)
@@ -265,24 +265,18 @@ def serve(cfg: Config) -> int:
         if pool is not None:
             log.info("image pool: %d workers ready (pids %s; arena %d MiB; job deadline %.0f s)", len(pool.procs),
                      ", ".join(str(p.pid) for p in pool.procs), cfg.dev.images.arena_mb, pool.deadline_s)
-        n = cfg.server.num_frontends or 1
         os.environ["LLM_MINI_INFER_ENGINE_PID"] = str(engine.pid)  # for /debug/engine (benchmarks' CPU accounting)
-        readies = []
-        for i in range(n):
-            r, s = ctx.Pipe(duplex=False)
-            # the pool's state by keyword: its workers' epochs, pids and readiness (a shared array, passed at the spawn)
-            p = ctx.Process(target=frontend_main, args=(cfg, i, ipc_path, s),
-                            kwargs={"pool_state": pool.state if pool is not None else None},
-                            name=f"llm-mini-infer-frontend-{i}")
-            p.start()
-            s.close()
-            frontends.append(p)
-            procs.append(p)
-            readies.append(r)
-        for i, (r, p) in enumerate(zip(readies, frontends)):
-            _recv(r, p, 300, f"frontend {i}", signals, check=lambda: _check_started(engine, watchdog, pool))
-        log.info("ready in %.1f s: http://%s:%d (%d frontend%s, %s runner)", time.perf_counter() - t0,
-                 cfg.server.host, cfg.server.port, n, "" if n == 1 else "s", cfg.runner.kind)
+        r, s = ctx.Pipe(duplex=False)
+        # the pool's state by keyword: its workers' epochs, pids and readiness (a shared array, passed at the spawn)
+        p = ctx.Process(target=frontend_main, args=(cfg, ipc_path, s), name="llm-mini-infer-frontend-0",
+                        kwargs={"pool_state": pool.state if pool is not None else None})
+        p.start()
+        s.close()
+        frontends.append(p)
+        procs.append(p)
+        _recv(r, p, 300, "the frontend", signals, check=lambda: _check_started(engine, watchdog, pool))
+        log.info("ready in %.1f s: http://%s:%d (%s runner)", time.perf_counter() - t0, cfg.server.host,
+                 cfg.server.port, cfg.runner.kind)
         code = _supervise(cfg, procs, frontends, engine, watchdog, signals, wake_r, pool)
     except StopWhileStarting as exc:
         log.error("%s: dumping %s, then stopping", exc, "the engine's stacks" if exc.proc is engine else

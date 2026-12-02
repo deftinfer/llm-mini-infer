@@ -115,19 +115,18 @@ class Engine:
                                  height=16 * im.gh, width=16 * im.gw, pixels=self.next_px))
             self.next_px += -(-n // 4096) * 4096
         self.out[rid] = []
-        self.core.handle(AddRequest(rid=rid, frontend=0, prompt=np.asarray(ids, np.int32), max_tokens=max_tokens,
+        self.core.handle(AddRequest(rid=rid, prompt=np.asarray(ids, np.int32), max_tokens=max_tokens,
                                     temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=100 + rid,
                                     stop_token_ids=[], ignore_eos=True, images=refs))
 
     def run(self) -> None:
         for _ in range(3000):
             report = self.core.step()
-            if report is not None:
-                for fo in report.outputs.values():
-                    off = 0
-                    for rid, n in zip(fo.rids.tolist(), fo.n_new.tolist()):
-                        self.out[rid].extend(fo.tokens[off:off + n].tolist())
-                        off += n
+            if report is not None and (fo := report.outputs) is not None:
+                off = 0
+                for rid, n in zip(fo.rids.tolist(), fo.n_new.tolist()):
+                    self.out[rid].extend(fo.tokens[off:off + n].tolist())
+                    off += n
             if not self.core.busy:
                 self.sched.check_accounting()
                 return

@@ -12,8 +12,8 @@ engine (the launcher gone) stops on SIGTERM, or by itself once idle.
 a pipe the poller watches beside the input socket, so a blocked loop admits its requests at once, not after its 1 s
 poll. Its write end is never closed while a job may run (the threads are daemons): the process's exit closes it.
 
-**Backpressure** (architecture.md, "Frontend and engine messages"). A frontend more than `LAG_PAUSE` StepOutputs past
-its last `Ack` gets no new admissions until it is back within `LAG_RESUME`: its waiting requests wait, its running ones
+**Backpressure** (architecture.md, "Frontend and engine messages"). With the frontend more than `LAG_PAUSE` StepOutputs
+past its last `Ack`, nothing new is admitted until it is back within `LAG_RESUME`: waiting requests wait, running ones
 go on, and nothing is dropped.
 """
 
@@ -89,12 +89,9 @@ class EngineLoop:
         self.inp = self.ctx.socket(zmq.PULL)
         ipc.configure_socket(self.inp)
         self.inp.bind(ipc.engine_input_addr(ipc_path))
-        self.out: list[zmq.Socket] = []
-        for i in range(cfg.server.num_frontends or 1):
-            sock = self.ctx.socket(zmq.PUSH)
-            ipc.configure_socket(sock)
-            sock.bind(ipc.frontend_output_addr(ipc_path, i))
-            self.out.append(sock)
+        self.out = self.ctx.socket(zmq.PUSH)
+        ipc.configure_socket(self.out)
+        self.out.bind(ipc.frontend_output_addr(ipc_path))
         self.poller = zmq.Poller()
         self.poller.register(self.inp, zmq.POLLIN)
         # The wake-up (module docstring): both ends non-blocking; only with compile threads
@@ -120,11 +117,9 @@ class EngineLoop:
         self._spin_until = 0
         self.boundary = bool(cfg.engine.plan_at_boundary)  # plan once the step in flight's forward ended (core.py)
         self._sent: StepReport | None = None  # what the current turn emitted
-        n = len(self.out)
-        self.sent_seq, self.acked_seq = [0] * n, [0] * n
-        self.paused = core.sched.paused_frontends  # frontends whose admissions wait (backpressure)
+        self.sent_seq = self.acked_seq = 0
         self.pauses = 0
-        self.waits = 0  # loop turns that blocked because the only work waited for paused frontends
+        self.waits = 0  # loop turns that blocked because the only work waited for paused admissions
         self.gc = GcStats("engine")  # installed by `run`
 
     def _wake(self) -> None:
@@ -170,7 +165,7 @@ class EngineLoop:
                     continue
                 self.core.handle(msg)
             elif isinstance(msg, Ack):
-                self.on_ack(msg.frontend, msg.seq)
+                self.on_ack(msg.seq)
             elif isinstance(msg, Shutdown):
                 log.info("shutdown requested%s", f": {msg.reason}" if msg.reason else "")
                 self._begin_stop()  # even when stopping already: a second Shutdown aborts again
@@ -229,7 +224,7 @@ class EngineLoop:
                            step_images_counts=list(c.images_hist), step_images_sum=c.images_sum,
                            page_waits=s.page_waits,
                            structured_requests=s.structured_requests, grammar_rejects=s.grammar_rejects,
-                           backpressure_pauses=self.pauses, paused_frontends=len(self.paused),
+                           backpressure_pauses=self.pauses, backpressure_paused=s.paused,
                            backpressure_waits=self.waits,
                            grammar_end_waits=s.end_waits, dropped_samples=s.dropped_samples,
                            **({} if g is None else dict(grammar_compiles=g.compiles, grammar_compile_ns=g.compile_ns,
@@ -247,49 +242,48 @@ class EngineLoop:
         self.core.phase_ns[P_SEND] += time.perf_counter_ns() - t
         self._sent = report
 
-    def _send(self, fe: int, msg: StepOutputs) -> None:
-        self.sent_seq[fe] += 1
-        msg.seq = self.sent_seq[fe]
+    def _send(self, msg: StepOutputs) -> None:
+        self.sent_seq += 1
+        msg.seq = self.sent_seq
         try:
-            self.out[fe].send_multipart(self.enc.encode(msg), flags=zmq.NOBLOCK, copy=False)
+            self.out.send_multipart(self.enc.encode(msg), flags=zmq.NOBLOCK, copy=False)
         except zmq.Again:
-            log.warning("frontend %d is not connected; dropping its outputs", fe)
-        if self.sent_seq[fe] - self.acked_seq[fe] > LAG_PAUSE and fe not in self.paused:
-            self.paused.add(fe)
+            log.warning("the frontend is not connected; dropping its outputs")
+        sched = self.core.sched
+        if self.sent_seq - self.acked_seq > LAG_PAUSE and not sched.paused:
+            sched.paused = True
             self.pauses += 1
-            log.warning("frontend %d is %d outputs behind: pausing its admissions", fe,
-                        self.sent_seq[fe] - self.acked_seq[fe])
+            log.warning("the frontend is %d outputs behind: pausing admissions", self.sent_seq - self.acked_seq)
 
-    def on_ack(self, fe: int, seq: int) -> None:
-        if not 0 <= fe < len(self.out):
-            return
-        self.acked_seq[fe] = max(self.acked_seq[fe], seq)
-        if fe in self.paused and self.sent_seq[fe] - self.acked_seq[fe] <= LAG_RESUME:
-            self.paused.discard(fe)
-            log.info("frontend %d caught up: resuming its admissions", fe)
+    def on_ack(self, seq: int) -> None:
+        self.acked_seq = max(self.acked_seq, seq)
+        sched = self.core.sched
+        if sched.paused and self.sent_seq - self.acked_seq <= LAG_RESUME:
+            sched.paused = False
+            log.info("the frontend caught up: resuming admissions")
 
     def _send_report(self, report: StepReport) -> None:
         stats = self._stats(report)
         now = time.perf_counter_ns()
-        for fe, fo in report.outputs.items():
-            self._send(fe, StepOutputs(step=report.step_id, rids=fo.rids, n_new=fo.n_new, tokens=fo.tokens,
-                                       finish=fo.finish, first_rids=fo.first_rids, first_cached=fo.first_cached,
-                                       first_t_admit_ns=fo.first_t_admit_ns, first_t_launch_ns=fo.first_t_launch_ns,
-                                       first_runner_ns=fo.first_runner_ns, t_sent_ns=now, stats=stats,
-                                       released=fo.released, spec_rids=fo.spec_rids, spec_rows=fo.spec_rows,
-                                       spec_tokens=fo.spec_tokens, first_t_queued_ns=fo.first_t_queued_ns,
-                                       logprobs=Logprobs(token=fo.logprobs[0], top_ids=fo.logprobs[1],
-                                                         top=fo.logprobs[2]) if fo.logprobs is not None else None))
+        fo = report.outputs
+        if fo is not None:
+            self._send(StepOutputs(step=report.step_id, rids=fo.rids, n_new=fo.n_new, tokens=fo.tokens,
+                                   finish=fo.finish, first_rids=fo.first_rids, first_cached=fo.first_cached,
+                                   first_t_admit_ns=fo.first_t_admit_ns, first_t_launch_ns=fo.first_t_launch_ns,
+                                   first_runner_ns=fo.first_runner_ns, t_sent_ns=now, stats=stats,
+                                   released=fo.released, spec_rids=fo.spec_rids, spec_rows=fo.spec_rows,
+                                   spec_tokens=fo.spec_tokens, first_t_queued_ns=fo.first_t_queued_ns,
+                                   logprobs=Logprobs(token=fo.logprobs[0], top_ids=fo.logprobs[1],
+                                                     top=fo.logprobs[2]) if fo.logprobs is not None else None))
 
     def _send_idle_stats(self) -> None:
         import numpy as np
 
         e64, e32, eu8 = np.zeros(0, np.int64), np.zeros(0, np.int32), np.zeros(0, np.uint8)
         stats = self._stats(None)
-        for fe in range(len(self.out)):
-            self._send(fe, StepOutputs(step=0, rids=e64, n_new=e32, tokens=e32, finish=eu8, first_rids=e64,
-                                       first_cached=e32, first_t_admit_ns=e64, first_t_launch_ns=e64,
-                                       first_runner_ns=e64, t_sent_ns=time.perf_counter_ns(), stats=stats))
+        self._send(StepOutputs(step=0, rids=e64, n_new=e32, tokens=e32, finish=eu8, first_rids=e64, first_cached=e32,
+                               first_t_admit_ns=e64, first_t_launch_ns=e64, first_runner_ns=e64,
+                               t_sent_ns=time.perf_counter_ns(), stats=stats))
 
     def run(self) -> None:
         core, ph = self.core, self.core.phase_ns
@@ -374,7 +368,7 @@ class EngineLoop:
         self.core.sched.abort_all()
 
     def close(self) -> None:
-        for s in (self.inp, *self.out):
+        for s in (self.inp, self.out):
             s.close(0)
         if self._wake_r >= 0:  # the read end only (module docstring, The wake-up): a late write fails quietly
             g = self.core.sched.grammars

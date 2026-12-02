@@ -7,8 +7,8 @@
   It counts against the container's memory limit, which the launcher checks first (`check_memory`).
 - **Who maps it:** the launcher creates it and hands its descriptor (`Handle`) to the image pool's workers, which
   write the pixels of their jobs into it, and to the engine, which reads them when it encodes an image
-  (`map_readonly`). The frontends never get it: each one owns a fixed partition and allocates byte ranges there
-  (`Allocator`), passing the offsets around.
+  (`map_readonly`). The frontend never gets it: it allocates byte ranges of it (`Allocator`), passing the offsets
+  around.
 - **Lifetime of a range:** the frontend allocates it before it submits the pool job and frees it once the engine says
   the request no longer needs its pixels (`StepOutputs.released`: after the request left the engine and every step
   launched until then completed; an encoder-cache eviction or a preemption may need the pixels again before that), or
@@ -31,8 +31,8 @@ log = logging.getLogger("llm_mini_infer.arena")
 
 ALIGN = 4096  # ranges start on page boundaries: a worker's write never shares a page with another range
 NAME = "llm-mini-infer-pixel-arena"  # the memfd's label (/proc/<pid>/fd shows it as memfd:<NAME>); it names no file
-# What `check_memory` leaves beside the arena: the pool's workers, the frontends and the engine start after it, and
-# the smallest server (the fake runner's, one frontend, one worker) takes about this much
+# What `check_memory` leaves beside the arena: the pool's workers, the frontend and the engine start after it, and
+# the smallest server (the fake runner's, one worker) takes about this much
 HEADROOM = 1 << 30
 
 
@@ -139,7 +139,7 @@ def map_writable(handle: Handle) -> Arena:
 
 
 class Allocator:
-    """First-fit ranges in one frontend's partition [base, base + size), page-aligned, with coalescing frees."""
+    """First-fit ranges in [base, base + size) of the arena, page-aligned, with coalescing frees."""
 
     def __init__(self, base: int, size: int):
         self.base, self.size = base, size

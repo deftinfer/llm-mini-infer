@@ -78,7 +78,7 @@ def test_the_engines_counts_and_the_frontends_own_reach_metrics() -> None:
     loop = EngineLoop(Config(), EngineCore(h.sched, h.runner), path)
     loop.gc.install()
     metrics = Metrics("m", 4096)
-    client = EngineClient(path, 0, metrics)
+    client = EngineClient(path, metrics)
     client.gc.install()
     e64, e32 = np.zeros(0, np.int64), np.zeros(0, np.int32)
 

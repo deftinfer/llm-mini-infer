@@ -202,7 +202,6 @@ class RunnerConfig(_Group):
 class ServerConfig(_Group):
     host: str = "0.0.0.0"
     port: int = 8000
-    num_frontends: int | None = None  # default 1 (one GPU); N processes share the port with SO_REUSEPORT
     drain_timeout_s: float = 30.0  # how long a drain waits for in-flight requests (then aborts them)
     # After SIGTERM: keep serving new requests this long while /health reports 503, so a load balancer that
     # health-checks stops routing here before the server refuses them (a balancer that does not retry a 503 would
@@ -417,7 +416,7 @@ class DevRunnerConfig(_Group):
 
 
 class DevServerConfig(_Group):
-    cpus: list[int] | None = None  # cores for the frontend processes, one each (Linux); default: below the engine's
+    cpu: int | None = None  # core for the frontend process (Linux); default: the one below the engine's
     spin_ms: float | None = None  # poll instead of sleeping while requests are in flight and this long after
 
 
@@ -519,6 +518,7 @@ RETIRED: dict[tuple[str, str | None], str] = {
     ("dev.runner.cuda.fp8_gemm", "flashinfer"): "the FP8 GEMMs take auto, cutlass, sglang or torch",
     ("dev.runner.cuda.always_split", None): "the split follows structured output: on, every step runs as a forward "
                                             "graph and a sampling graph; off, every step is fused",
+    ("dev.server.cpus", None): "one frontend process: dev.server.cpu pins it",
 }
 
 
@@ -539,7 +539,9 @@ def _retired(data: dict[str, Any]) -> list[str]:
 # Operator settings retired after 0.8.0 (CHANGELOG.md): the values their old default took (the last one shown) and what
 # holds now. For one minor release a file or an override that sets one to its old default loads without it, with a
 # warning; any other value is refused naming the release. Then each goes, and the schema refuses it as unknown
-RETIRED_OPERATOR: dict[str, tuple[tuple[Any, ...], str]] = {}
+RETIRED_OPERATOR: dict[str, tuple[tuple[Any, ...], str]] = {
+    "server.num_frontends": ((None, 1), "one frontend process serves"),
+}
 
 
 def _retired_operator(data: dict[str, Any]) -> list[str]:
@@ -772,20 +774,16 @@ def derive(cfg: Config) -> Config:
 
     cfg.cpu_budget, why = cgroup_cpu_quota()
     reasons["cpu_budget"] = why
-    if cfg.server.num_frontends is None:
-        cfg.server.num_frontends = 1
-        reasons["server.num_frontends"] = (f"1 for one GPU; CPU budget {cfg.cpu_budget:g} "
-                                           f"(each frontend takes a core of it)")
     linux = sys.platform == "linux" and hasattr(os, "sched_getaffinity")
     ds, de = cfg.dev.server, cfg.dev.engine
     if de.cpu is None and linux:
         de.cpu = max(os.sched_getaffinity(0))
         reasons["dev.engine.cpu"] = "the last CPU in the affinity mask"
-    if ds.cpus is None and linux and de.cpu is not None:
+    if ds.cpu is None and linux and de.cpu is not None:
         allowed = sorted(c for c in os.sched_getaffinity(0) if c < de.cpu)
-        if len(allowed) >= cfg.server.num_frontends:
-            ds.cpus = allowed[-cfg.server.num_frontends:][::-1]
-            reasons["dev.server.cpus"] = "the CPUs just below the engine's"
+        if allowed:
+            ds.cpu = allowed[-1]
+            reasons["dev.server.cpu"] = "the CPU just below the engine's"
     # A warm core on the TTFT path: on a Linux VM an idle core takes longer over a request's CPU work (clocking down,
     # waking the vCPU). Spinning costs the frontend's and the engine's core while there is traffic, and nothing when
     # there is none.
@@ -1310,11 +1308,10 @@ def _derive_images(cfg: Config, model_dir: Path, reasons: dict[str, str]) -> Non
     elif dim.encoder_cache_tokens < dim.encoder_budget:
         raise ValueError("dev.images.encoder_cache_tokens must be at least dev.images.encoder_budget")
     if im.workers is None:
-        free = int(cfg.cpu_budget) - 1 - (cfg.server.num_frontends or 1)
+        free = int(cfg.cpu_budget) - 2
         im.workers = max(1, min(POOL_WORKERS_MAX, free))
-        reasons["images.workers"] = (f"the CPU budget {cfg.cpu_budget:g} minus the engine's core and "
-                                     f"{cfg.server.num_frontends or 1} frontend core(s), at most {POOL_WORKERS_MAX}: "
-                                     "one process and one thread each")
+        reasons["images.workers"] = (f"the CPU budget {cfg.cpu_budget:g} minus the engine's core and the frontend's, "
+                                     f"at most {POOL_WORKERS_MAX}: one process and one thread each")
 
 
 def effective_lines(cfg: Config) -> list[str]:

@@ -190,7 +190,7 @@ def test_counts_change_across_a_preemption_and_a_readmission(pair) -> None:
         def preempting(plan=plan, turn=turn, r=r):  # before the plan's rows, inside its construction
             turn[0] += 1
             for rid, at in ((0, 6), (2, 9), (0, 15)):
-                req = r.sched.reqs.get((0, rid))
+                req = r.sched.reqs.get(rid)
                 if at == turn[0] and req is not None and req.status == RUNNING:
                     r.sched._preempt(req.slot)
             return plan()

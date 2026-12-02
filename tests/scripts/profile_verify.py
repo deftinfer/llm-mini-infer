@@ -853,7 +853,7 @@ class Harness:
     def add(self, prompt: np.ndarray, *, max_tokens: int, hints: tuple[int, ...] = ()) -> int:
         rid = self.rid
         self.rid += 1
-        self.core.handle(AddRequest(rid=rid, frontend=0, prompt=np.asarray(prompt, np.int32), max_tokens=max_tokens,
+        self.core.handle(AddRequest(rid=rid, prompt=np.asarray(prompt, np.int32), max_tokens=max_tokens,
                                     temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=1 + rid, stop_token_ids=[],
                                     ignore_eos=True, cache_hints=list(hints), grammar=GRAMMAR))
         self.got[rid] = 0
@@ -861,7 +861,7 @@ class Harness:
         return rid
 
     def abort(self, rids: list[int]) -> None:
-        self.core.handle(Abort(frontend=0, rids=list(rids)))
+        self.core.handle(Abort(rids=list(rids)))
         self.live = [r for r in self.live if r not in set(rids)]
 
     def step(self) -> Any:
@@ -869,7 +869,7 @@ class Harness:
             self.core.await_boundary(lambda: 0)
         rep = self.core.step()
         self.steps += 1
-        for fo in rep.outputs.values() if rep is not None else ():
+        if rep is not None and (fo := rep.outputs) is not None:
             for rid, cached in zip(fo.first_rids.tolist(), fo.first_cached.tolist()):
                 self.cached[rid] = cached
             for rid, n, fin in zip(fo.rids.tolist(), fo.n_new.tolist(), fo.finish.tolist()):
@@ -903,7 +903,7 @@ class Harness:
         """The live rows: KV length, tokens generated, prompt tokens served from the cache, the full pages they share
         from position 0, and the positions of each one's window that lie in the shared prefix's window."""
         s, w = self.sched, self.caps.window
-        reqs = [s.reqs[(0, r)] for r in self.live]
+        reqs = [s.reqs[r] for r in self.live]
         seq = [int(s.mirror[q.slot]) for q in reqs]
         pages = [list(q.pages) for q in reqs]
         common = 0
@@ -949,7 +949,7 @@ def warm(h: Harness, prompts: Prompts, n: int, seconds: float, *, min_steps: int
         sampler.phase = phase
     t0, steps, replaced, last = time.perf_counter(), 0, 0, 0
     while True:
-        short = [r for r in h.live if h.sched.reqs[(0, r)].max_out - h.got[r] < keep]
+        short = [r for r in h.live if h.sched.reqs[r].max_out - h.got[r] < keep]
         if short:
             h.abort(short)
         while len(h.live) < n:
@@ -983,7 +983,7 @@ def check_budget(h: Harness, steps: int, k: int) -> None:
     """Raises when a live row could reach max_tokens within `steps` steps (1 + k tokens each): it would leave the
     measured steps."""
     for r in h.live:
-        left = h.sched.reqs[(0, r)].max_out - h.got[r]
+        left = h.sched.reqs[r].max_out - h.got[r]
         if left < (steps + 2) * (1 + k):
             raise RuntimeError(f"request {r} has {left} tokens left, fewer than {steps} steps of {1 + k} may take: "
                                "raise --max-tokens or lower --steps")

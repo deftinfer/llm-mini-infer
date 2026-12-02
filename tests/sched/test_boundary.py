@@ -61,9 +61,8 @@ def _arrival_attempt(boundary: bool) -> bool | None:
         rep = h.core.step()
         if rep is None:
             continue
-        for out in rep.outputs.values():
-            if first is None and 2 in out.rids[out.n_new > 0].tolist():
-                first = rep.step_id
+        if (out := rep.outputs) is not None and first is None and 2 in out.rids[out.n_new > 0].tolist():
+            first = rep.step_id
         h.collect(rep)
     h.check()
     # The arrival must come while N's forward runs, and (off) the turn's top poll before it.

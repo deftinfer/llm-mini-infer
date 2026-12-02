@@ -348,7 +348,7 @@ class ForcedRun:
         r = self.run
         for _ in range(n):
             rep = r.core.step()
-            for out in rep.outputs.values() if rep is not None else ():
+            if rep is not None and (out := rep.outputs) is not None:
                 off = 0
                 for rid, nn, fin in zip(out.rids.tolist(), out.n_new.tolist(), out.finish.tolist()):
                     r.out[rid].extend(out.tokens[off:off + nn].tolist())

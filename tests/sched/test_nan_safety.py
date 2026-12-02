@@ -627,7 +627,7 @@ def test_the_tree_takes_a_verified_requests_pages_at_once(mode: str) -> None:
 
     def check():
         out = step()
-        r = s.reqs.get((0, 1))
+        r = s.reqs.get(1)
         if r is not None and r.slot and h.results[1].tokens and not seen:  # R decodes: its first sample is in
             path = s.cache.match(None, s._key(r), 1 << 62, 16).path
             seen.append([p for n in path if n.end <= 16 for p in n.pages] == r.pages[:16 // s.ps])

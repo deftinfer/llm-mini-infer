@@ -93,7 +93,7 @@ def test_the_engine_carries_a_runners_counters_to_metrics(monkeypatch) -> None:
         assert (stats.attention_replans, stats.attention_plans_kept, stats.attention_plans_unsplit,
                 stats.vision_plan_waits) == (5, 1, 2, 4)
         metrics = Metrics("m", 4096)
-        client = EngineClient(path, 0, metrics)
+        client = EngineClient(path, metrics)
         try:
             before = metrics.render().decode()
             client._on_stats(stats)

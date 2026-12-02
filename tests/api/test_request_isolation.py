@@ -57,7 +57,7 @@ class Sent:
 @pytest.fixture
 def client():
     path = ipc.ipc_dir()
-    c = EngineClient(path, 0, Metrics("m", 1 << 20))
+    c = EngineClient(path, Metrics("m", 1 << 20))
     real = c.push
     c.push = Sent()
     yield c
@@ -424,7 +424,7 @@ def test_close_cancels_every_request_past_a_cancel_that_raises(gemma, caplog) ->
     and the sockets close."""
     tok, _ = gemma
     path = ipc.ipc_dir()
-    c = EngineClient(path, 0, Metrics("m", 1 << 20))
+    c = EngineClient(path, Metrics("m", 1 << 20))
     c.push.close(0)
     c.push = Sent()
     try:
@@ -454,7 +454,7 @@ def test_close_closes_its_sockets_when_a_cancel_raises_past_exception(gemma) -> 
     close."""
     tok, _ = gemma
     path = ipc.ipc_dir()
-    c = EngineClient(path, 0, Metrics("m", 1 << 20))
+    c = EngineClient(path, Metrics("m", 1 << 20))
     c.push.close(0)
     c.push = Sent()
     try:

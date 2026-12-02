@@ -111,8 +111,8 @@ def engine_input_addr(path: str) -> str:
     return f"ipc://{path}/engine.sock"
 
 
-def frontend_output_addr(path: str, index: int) -> str:
-    return f"ipc://{path}/frontend-{index}.sock"
+def frontend_output_addr(path: str) -> str:
+    return f"ipc://{path}/frontend.sock"
 
 
 def configure_socket(sock: zmq.Socket) -> None:

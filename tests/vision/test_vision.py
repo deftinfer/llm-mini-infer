@@ -879,7 +879,7 @@ def test_the_frontend_refuses_a_poison_header_before_the_pool(fam) -> None:
     from llm_mini_infer.api.protocol import ApiError
 
     def inputs(**kw) -> ImageInputs:
-        im = ImageInputs(fam, index=0, num_frontends=1, arena_bytes=16 << 20, pool_dir="", workers=1,
+        im = ImageInputs(fam, arena_bytes=16 << 20, pool_dir="", workers=1,
                          max_bytes=20 << 20, fetch_timeout_s=1, max_per_request=2, **kw)
         im.pool = RecordingPool()
         im.start()
@@ -908,7 +908,7 @@ def frontend_inputs(**kw):
     """A frontend's image step (Qwen's sizing) over a pool that records its jobs."""
     from llm_mini_infer.api.images import ImageInputs
 
-    im = ImageInputs(FAMILY, index=0, num_frontends=1, arena_bytes=16 << 20, pool_dir="", workers=1,
+    im = ImageInputs(FAMILY, arena_bytes=16 << 20, pool_dir="", workers=1,
                      max_bytes=4 << 20, fetch_timeout_s=5, max_per_request=4, **kw)
     im.pool = RecordingPool()
     im.start()
@@ -1478,7 +1478,7 @@ def test_a_truncated_or_corrupt_jpeg_is_a_400_with_pillows_words(tmp_path) -> No
     proc = None
 
     async def main() -> None:
-        images = ImageInputs(GEMMA70, index=0, num_frontends=1, arena_bytes=1 << 22, pool_dir=ipc, workers=1,
+        images = ImageInputs(GEMMA70, arena_bytes=1 << 22, pool_dir=ipc, workers=1,
                              max_bytes=1 << 20, fetch_timeout_s=1.0, max_per_request=1)
         images.start()
         try:
@@ -1701,7 +1701,7 @@ def test_a_transparent_png_reaches_the_pool_composited(tmp_path) -> None:
     proc = None
 
     async def main() -> list[np.ndarray]:
-        images = ImageInputs(GEMMA70, index=0, num_frontends=1, arena_bytes=1 << 22, pool_dir=ipc, workers=1,
+        images = ImageInputs(GEMMA70, arena_bytes=1 << 22, pool_dir=ipc, workers=1,
                              max_bytes=1 << 20, fetch_timeout_s=1.0, max_per_request=3)
         images.start()
         try:
@@ -1749,7 +1749,7 @@ def data_uri(data: bytes) -> str:
 def image_inputs(family, pool_dir: str, **kw):
     from llm_mini_infer.api.images import ImageInputs
 
-    return ImageInputs(family, index=0, num_frontends=1, arena_bytes=1 << 22, pool_dir=pool_dir, workers=1,
+    return ImageInputs(family, arena_bytes=1 << 22, pool_dir=pool_dir, workers=1,
                        max_bytes=1 << 20, fetch_timeout_s=1.0, max_per_request=2, **kw)
 
 

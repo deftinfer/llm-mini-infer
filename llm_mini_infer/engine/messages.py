@@ -1,9 +1,9 @@
-"""Messages to and from the engine: the frontends' requests, aborts and acks, the launcher's `Shutdown`, and the
+"""Messages to and from the engine: the frontend's requests, aborts and acks, the launcher's `Shutdown`, and the
 engine's `StepOutputs` (docs/architecture.md, "Frontend and engine messages"); and the engine's start, reported to the
 launcher over a pipe (`EngineReady`, `EngineFailed`).
 
-msgspec Structs (`array_like`, `gc=False`) behind a one-byte type frame; the wire format is `ipc`'s. Request IDs are
-frontend-local ints: the engine keys requests by (frontend, rid), and every output message goes to one frontend only.
+msgspec Structs (`array_like`, `gc=False`) behind a one-byte type frame; the wire format is `ipc`'s. Request IDs are the
+frontend's ints, and the engine keys requests by them.
 """
 
 from __future__ import annotations
@@ -50,7 +50,6 @@ class ImageRef(_Msg):
 
 class AddRequest(_Msg):
     rid: int
-    frontend: int
     prompt: np.ndarray  # int32 token IDs
     max_tokens: int
     temperature: float
@@ -81,15 +80,13 @@ class AddRequest(_Msg):
 
 
 class Abort(_Msg):
-    frontend: int
     rids: list[int]
     reason: int = 0  # why the frontend aborts them: an ABORT_REASONS index
 
 
 class Ack(_Msg):
-    """From a frontend: it has processed its StepOutputs up to `seq` (backpressure, `engine.process`)."""
+    """From the frontend: it has processed its StepOutputs up to `seq` (backpressure, `engine.process`)."""
 
-    frontend: int
     seq: int
 
 
@@ -221,10 +218,10 @@ class EngineStats(_Msg):
     grammar_forced_tokens: int = 0
     grammar_eos_free: list[int] = []
     grammar_eos_free_gated: int = 0
-    # backpressure: admissions of a frontend paused while it lags behind its outputs (cumulative; gauge), and the loop
-    # turns that blocked on the poll because the only work waited for paused frontends (cumulative)
+    # backpressure: the frontend's admissions paused while it lags behind its outputs (cumulative; now), and the loop
+    # turns that blocked on the poll because the only work waited for its paused admissions (cumulative)
     backpressure_pauses: int = 0
-    paused_frontends: int = 0
+    backpressure_paused: bool = False
     backpressure_waits: int = 0
     # split steps (cumulative): the device time of their sampling parts (`StepResult.gpu_sample_ns`), and the engine's
     # polling for the step in flight's forward to end (planning at the boundary: phase_ns's "boundary")
@@ -246,7 +243,7 @@ class Logprobs(_Msg):
 
 
 class StepOutputs(_Msg):
-    """At most one per step per frontend: what the step produced for that frontend's requests (results by position)."""
+    """At most one per step: what the step produced for the frontend's requests (results by position)."""
 
     step: int
     rids: np.ndarray  # int64 [n]

@@ -400,9 +400,8 @@ class RequestState:
 
 
 class EngineClient:
-    def __init__(self, ipc_path: str, index: int, metrics: Metrics, inline_threshold: int = 256,
-                 debug_records: int = 0, spin_ms: float = 0.0):
-        self.index = index
+    def __init__(self, ipc_path: str, metrics: Metrics, inline_threshold: int = 256, debug_records: int = 0,
+                 spin_ms: float = 0.0):
         self.spin_ns = int(spin_ms * 1e6)
         self._spinning = False
         self._spin_until = 0
@@ -414,7 +413,7 @@ class EngineClient:
         self.push.connect(ipc.engine_input_addr(ipc_path))
         self.pull = self._sctx.socket(zmq.PULL)
         ipc.configure_socket(self.pull)
-        self.pull.connect(ipc.frontend_output_addr(ipc_path, index))
+        self.pull.connect(ipc.frontend_output_addr(ipc_path))
         self.enc = ipc.Encoder(inline_threshold)
         self.dec = ipc.Decoder()
         # The requests sent to the engine and not yet finished or aborted (in at `add`, out at `_leave` only), and the
@@ -498,7 +497,7 @@ class EngineClient:
     def abort(self, rids: list[int], reason: int = ABORT_DISCONNECT) -> None:
         for rid in rids:
             self._leave(rid)
-        self.push.send_multipart(self.enc.encode(Abort(frontend=self.index, rids=rids, reason=reason)), copy=False)
+        self.push.send_multipart(self.enc.encode(Abort(rids=rids, reason=reason)), copy=False)
 
     def _on_readable(self) -> None:
         # ZMQ's FD only says "events may have changed": drain until ZMQ_EVENTS reports no message.
@@ -516,7 +515,7 @@ class EngineClient:
                 log.exception("failed to process engine outputs")
         if self._seq - self._acked >= ACK_EVERY:
             self._acked = self._seq
-            self.push.send_multipart(self.enc.encode(Ack(frontend=self.index, seq=self._seq)), copy=False)
+            self.push.send_multipart(self.enc.encode(Ack(seq=self._seq)), copy=False)
 
     def _on_step(self, msg: StepOutputs) -> None:
         """A step's outputs: the requests' tokens first, then the pixels the engine released and its statistics, each
@@ -653,7 +652,7 @@ class EngineClient:
                 m.image_stage.observe(s.step_encoder_ns / 1e9, "vit")
         m.backpressure_pauses.set_total(s.backpressure_pauses)
         m.dropped_samples.set_total(s.dropped_samples)
-        m.paused_frontends.set(s.paused_frontends)
+        m.paused_frontends.set(int(s.backpressure_paused))
         m.backpressure_waits.set_total(s.backpressure_waits)
         if s.structured_requests or s.grammar_rejects:
             m.structured.set_total(s.structured_requests)

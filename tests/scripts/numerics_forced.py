@@ -567,7 +567,7 @@ class Engine:
         from llm_mini_infer.engine.messages import AddRequest
 
         self.out[rid] = []
-        self.core.handle(AddRequest(rid=rid, frontend=0, prompt=np.asarray(ids, np.int32), max_tokens=max_tokens,
+        self.core.handle(AddRequest(rid=rid, prompt=np.asarray(ids, np.int32), max_tokens=max_tokens,
                                     temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=1 + rid, stop_token_ids=[],
                                     ignore_eos=False, grammar=grammar, images=list(images)))
 
@@ -587,7 +587,7 @@ class Engine:
             n += 1
             if n > limit:
                 raise RuntimeError(f"not done after {limit} engine turns")
-            for out in rep.outputs.values() if rep is not None else ():
+            if rep is not None and (out := rep.outputs) is not None:
                 self.cached.update(zip(out.first_rids.tolist(), out.first_cached.tolist()))
                 off = 0
                 for rid, nn, fin in zip(out.rids.tolist(), out.n_new.tolist(), out.finish.tolist()):

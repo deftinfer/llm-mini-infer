@@ -299,7 +299,7 @@ def test_a_pinned_frontends_writer_goes_on_the_spare_cores_else_on_its_own_core(
     for rest, refuse, want in (({8, 9}, (), [{8, 9}]), (set(), (), [{3}]), ({8, 9}, ({8, 9},), [{3}]),
                                (set(), ({3},), [])):
         w = Writer(refuse)
-        server.place_writer(w, 0, 3, rest)
+        server.place_writer(w, 3, rest)
         assert w.placed == want, (rest, refuse)
 
 

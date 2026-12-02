@@ -9,10 +9,10 @@ the target turns with it), write the pixels into the arena at the job's offset, 
 image and the time it took, or with the error. (The frontend hashes the image meanwhile: a worker never loads blake3,
 which made a process's decode measurably slower.)
 
-**Clients** (`PoolClient`, one per frontend process) connect a DEALER socket to every worker and send each job to the
-ready worker with the fewest of this frontend's jobs outstanding (several frontends may queue on one worker; jobs take
-about a millisecond). Replies are read from the event loop through reader callbacks on the sockets' file descriptors,
-like the engine's outputs (`api.engine_client`), and resolve the job's future.
+**The client** (`PoolClient`, the frontend's) connects a DEALER socket to every worker and sends each job to the ready
+worker with the fewest of its jobs outstanding (jobs take about a millisecond). Replies are read from the event loop
+through reader callbacks on the sockets' file descriptors, like the engine's outputs (`api.engine_client`), and resolve
+the job's future.
 
 **A worker that dies or hangs** past the job deadline is respawned by the launcher under a new epoch (`PoolState`, in
 shared memory: each worker's epoch, pid, readiness and the job it started). A death blames that one job: the client
@@ -60,12 +60,11 @@ REFUSED = "the image reached the worker that replaced the one it was sent to"  #
 JOB_NS_PER_PIXEL = 25
 JOB_DEADLINE_MARGIN = 10
 JOB_DEADLINE_MIN_S = 5.0
-# A job's id: the client's count (wrapping), then the client's frontend index, so a dead worker's record names one
-# frontend's job; the record keeps it next to the epoch that ended, in one word
-_CLIENT_BITS = 12
+# A job's id: the client's count (wrapping, never 0: a record of 0 is no job); a dead worker's record keeps it next to
+# the epoch that ended, in one word
 _JID_BITS = 48
 _JID_MASK = (1 << _JID_BITS) - 1
-_COUNT_MAX = (1 << (_JID_BITS - _CLIENT_BITS)) - 1
+_COUNT_MAX = _JID_MASK
 _TAG = (1 << (63 - _JID_BITS)) - 1
 
 
@@ -324,12 +323,10 @@ def _warm(family: Any, np: Any) -> None:
 
 
 class PoolClient:
-    """A frontend's link to the pool workers (module docstring). `state`: the launcher's `PoolState` (None: workers
-    are never respawned, as in tests that run their own); `index`: the frontend's, part of every job id."""
+    """The frontend's link to the pool workers (module docstring). `state`: the launcher's `PoolState` (None: workers
+    are never respawned, as in tests that run their own)."""
 
-    def __init__(self, ipc_dir: str, workers: int, state: PoolState | None = None, index: int = 0):
-        if not 0 <= index < 1 << _CLIENT_BITS:
-            raise ValueError(f"a pool client's index must be below {1 << _CLIENT_BITS}, got {index}")
+    def __init__(self, ipc_dir: str, workers: int, state: PoolState | None = None):
         self._ctx = zmq.Context()
         self._socks: list[zmq.Socket] = []
         for i in range(workers):
@@ -343,7 +340,6 @@ class PoolClient:
         # jid -> (its future, its worker, the worker's epoch it went under, the job and its bytes: kept to re-send it
         # if the worker stops before decoding it, and how many times it was sent)
         self._futures: dict[int, tuple[asyncio.Future, int, int, Job, Any, int]] = {}
-        self._index = index
         self._count = 0
         self._enc = msgspec.msgpack.Encoder()
         self._dec = msgspec.msgpack.Decoder(Done)
@@ -389,7 +385,7 @@ class PoolClient:
         """Send the job under a new id (a re-sent job's old copy may still reach its old worker's successor), or fail
         it at once when no worker will ever serve it (`CLOSED`; False)."""
         self._count = self._count % _COUNT_MAX + 1
-        job.jid = jid = self._count << _CLIENT_BITS | self._index
+        job.jid = jid = self._count
         w = self._pick()
         if w is None:
             if not fut.done():

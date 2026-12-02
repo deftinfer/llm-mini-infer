@@ -42,7 +42,8 @@ def serve_args(s: argparse.ArgumentParser) -> argparse.ArgumentParser:
     s.add_argument(
         "--frontends",
         type=int,
-        help="number of frontend processes (default: 1; overrides server.num_frontends)",
+        help=("retired after 0.8.0: one frontend process serves; 1 is still accepted with a warning that names "
+              "server.num_frontends, any other value refused"),
     )
     s.add_argument(
         "--served-model-name",

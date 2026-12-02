@@ -2,7 +2,7 @@
 
 `Scheduler` owns the requests (`Req`), the slot arrays, the pools' bookkeeping, the radix cache (`cache.radix`) and the
 encoder cache's bookkeeping (`cache.encoder`). The engine calls `add` and `abort` as messages arrive, `schedule` for
-step N + 1's plan, `process` with step N's results (it returns each frontend's outputs, `FrontendOutputs`), then
+step N + 1's plan, `process` with step N's results (it returns the frontend's outputs, `FrontendOutputs`), then
 `fill_masks` for step N + 1's grammar masks. `Inflight` keeps what reading a plan's results needs; `StepBudget` what
 the plan under construction may still take. The policies are architecture.md's: "The scheduler", "The cache",
 "Structured output", "Grammar-aware heads" and "Batch invariance".
@@ -192,7 +192,6 @@ class Req:
         "enc",
         "first_done",
         "forced",
-        "frontend",
         "future",
         "grammar",
         "held",
@@ -261,9 +260,7 @@ class Req:
     )
 
     def __init__(self, msg: AddRequest, seed: int, arrival: int, max_model_len: int):
-        self.key = (msg.frontend, msg.rid)
-        self.label = msg.request_id or f"{msg.frontend}:{msg.rid}"  # in log lines: the request's id (X-Request-Id)
-        self.frontend = msg.frontend
+        self.label = msg.request_id or str(msg.rid)  # in log lines: the request's id (X-Request-Id)
         self.rid = msg.rid
         self.tokens = np.ascontiguousarray(msg.prompt, dtype=np.int32).copy()  # prompt (+ outputs after preemption)
         self.prompt_len = len(self.tokens)
@@ -405,7 +402,7 @@ class Inflight:
 
 @dataclass
 class FrontendOutputs:
-    """One frontend's share of a step: rows in plan order, plus requests finished without a token."""
+    """The frontend's outputs of a step: rows in plan order, plus requests finished without a token."""
 
     rids: np.ndarray
     n_new: np.ndarray
@@ -662,7 +659,7 @@ class Scheduler:
     def __init__(self, *, max_num_seqs: int, max_num_batched_tokens: int, max_model_len: int, page_size: int,
                  num_pages: int, num_state_slots: int, eos_token_ids: tuple[int, ...] | list[int],
                  policy: Literal["fcfs", "priority"] = "fcfs", long_prefill_token_threshold: int = 0,
-                 steps_in_flight: int = 2, mtp_k: int = 0, num_frontends: int = 1, seed: int | None = None,
+                 steps_in_flight: int = 2, mtp_k: int = 0, seed: int | None = None,
                  num_live_slots: int | None = None, hybrid: bool = True, prefix_caching: bool = True,
                  checkpoint_grid: int = CKPT_GRID, decode_checkpoint_interval: int = 256,
                  demote_superseded: bool = True, mixed_step_row_tokens: int = 0, encoder_rows: int = 0,
@@ -703,7 +700,6 @@ class Scheduler:
         # a final chunk's pages cover the positions its drafter's chain writes past its row (`chain`: `_chunk_pages`)
         self.draft_kv = bool(mtp_k) and draft_kv
         self.chain = mtp_k - 1 if self.draft_kv else 0
-        self.num_frontends = num_frontends
         self.eos_ids = np.asarray(sorted(set(eos_token_ids)), np.int32)
         self._eos = tuple(self.eos_ids.tolist())  # the same, for `among`
         self.kv = PagePool(num_pages)
@@ -781,7 +777,6 @@ class Scheduler:
 
         s = max_num_seqs + 1
         self.aid = np.zeros(s, np.int64)  # admission ID; 0 = free slot
-        self.fe = np.zeros(s, np.int32)
         self.fe_rid = np.zeros(s, np.int64)
         self.mirror = np.zeros(s, np.int64)  # device seq_len as known to the CPU
         self.dev_inflight = np.zeros(s, np.int64)  # device-input rows in flight
@@ -813,7 +808,7 @@ class Scheduler:
         self._mark_id = 0
         self.slot_req: list[Req | None] = [None] * s
 
-        self.reqs: dict[tuple[int, int], Req] = {}
+        self.reqs: dict[int, Req] = {}
         self._waiting: list[tuple[int, int, Req]] = []  # heap of (priority key, arrival, req); lazy deletion
         self.num_waiting = 0
         self.pending_free: list[int] = []
@@ -821,11 +816,10 @@ class Scheduler:
         # window mode: (slot, first index, n) entries of released window pages to clear in the next plan built (a
         # plan may be abandoned for want of rows; a slot FREEd meanwhile needs none: FREE clears its table)
         self.pending_wclear: list[tuple[int, int, int]] = []
-        self._extra: list[tuple[int, int, int]] = []  # (frontend, rid, FinishReason) finished without a token
+        self._extra: list[tuple[int, int]] = []  # (rid, FinishReason) finished without a token
         self._held: dict[int, Req] = {}  # admission ID -> request preempted while a sample of it was in flight
-        # (fe, rid, tokens, finish, first req, (verify rows, verify tokens) of a finishing request under MTP)
-        # (frontend, rid, tokens, finish, its first-token request, its verify counts, its logprobs and their width)
-        self._held_rows: list[tuple[int, int, list[int], int, Req | None, tuple[int, int] | None,
+        # (rid, tokens, finish, its first-token request, its verify counts, its logprobs and their width)
+        self._held_rows: list[tuple[int, list[int], int, Req | None, tuple[int, int] | None,
                                     tuple[tuple, int] | None]] = []
         self._order = _E64
         self._order_dirty = False
@@ -878,7 +872,7 @@ class Scheduler:
         self.spec_trimmed = 0
         self.resampled = 0
         # Images: the encoder cache, the encoder's budget of image tokens per step, the family's M-RoPE positions, and
-        # the pixel releases owed to the frontends: (frontend, rid, step that must complete first)
+        # the pixel releases owed to the frontend: (rid, step that must complete first)
         self.encoder = EncoderCache(encoder_rows) if encoder_rows else None
         self.enc_budget = encoder_budget or encoder_rows
         self._enc_left = 0
@@ -886,7 +880,7 @@ class Scheduler:
         self.positions = positions
         self.bidi = bidirectional_images  # image spans attend bidirectionally: keep each whole
         self._budget = StepBudget(0)  # the plan being built's (`_schedule`)
-        self._released: list[tuple[int, int, int]] = []
+        self._released: list[tuple[int, int]] = []
         self.encoder_images = 0  # images encoded (encoder-cache misses)
         self.page_waits = 0  # admissions and later prefill chunks that waited for KV pages
                              # (llm_mini_infer:page_waits_total)
@@ -938,8 +932,8 @@ class Scheduler:
         self.forced_declined = 0  # final chunks that sampled theirs: a CKPT record off the grid at the prompt's end
         self.eos_free = np.zeros(2, np.int64)  # EOS-free finishes: no row of the request in flight, its row in flight
         self.eos_free_gated = 0  # requests left to the EOS the step in flight samples (the gate: nothing else stays)
-        # Backpressure (engine.process): frontends lagging behind their outputs; their waiting requests are not admitted
-        self.paused_frontends: set[int] = set()
+        # Backpressure (engine.process): the frontend lags behind its outputs, and waiting requests are not admitted
+        self.paused = False
         self.grammar_rejects = 0  # requests whose grammar the engine could not compile, or not in time
         # Requests whose grammar is being built (COMPILING), in arrival order; how long one may wait for it, from `add`;
         # and whether one entered or left the set since the engine loop last looked (it then reports the waiting count)
@@ -958,17 +952,17 @@ class Scheduler:
             req = self._new_request(msg)
         except Exception as exc:  # its message can quote the request: the types and frames only
             log.error("rejecting request %s: admission failed (exception messages left out)\n%s",
-                      msg.request_id or f"{msg.frontend}:{msg.rid}", traceback_without_messages(exc).rstrip())
+                      msg.request_id or msg.rid, traceback_without_messages(exc).rstrip())
             req = None
         if req is None:
-            self._extra.append((msg.frontend, msg.rid, FinishReason.ERROR))
+            self._extra.append((msg.rid, FinishReason.ERROR))
             if msg.images:
-                self._released.append((msg.frontend, msg.rid, self.step_id))
+                self._released.append((msg.rid, self.step_id))
             return
         if req.compiled is not None:
             self.structured_requests += 1
         self._next_arrival += 1
-        self.reqs[req.key] = req
+        self.reqs[req.rid] = req
         if req.future is not None:
             req.status = COMPILING
             self._compiling[req] = None
@@ -988,10 +982,9 @@ class Scheduler:
 
     def _new_request(self, msg: AddRequest) -> Req | None:
         """`add`'s checks and its request, built; None (the reason logged) when a check rejects it."""
-        key = (msg.frontend, msg.rid)
         n = len(msg.prompt)
         reason = None
-        if key in self.reqs:
+        if msg.rid in self.reqs:
             reason = "duplicate request id"
         elif n == 0:
             reason = "empty prompt"
@@ -1022,11 +1015,11 @@ class Scheduler:
                         self.grammar_rejects += 1
                         reason = GRAMMAR_FAILED
         if reason is not None:
-            log.warning("rejecting request %s: %s", msg.request_id or f"{key[0]}:{key[1]}", reason)
+            log.warning("rejecting request %s: %s", msg.request_id or msg.rid, reason)
             return None
         seed = msg.seed if msg.seed is not None else self._rng.getrandbits(63)
         if msg.seed is None:
-            log.debug("request %s: drew seed %d", msg.request_id or f"{key[0]}:{key[1]}", seed)
+            log.debug("request %s: drew seed %d", msg.request_id or msg.rid, seed)
         req = Req(msg, seed, self._next_arrival, self.max_model_len)
         if built is not None:
             self._set_grammar(req, *built)
@@ -1084,10 +1077,10 @@ class Scheduler:
             end = im.offset + im.tokens
         return None
 
-    def abort(self, frontend: int, rids: list[int], reason: int = 0) -> None:
+    def abort(self, rids: list[int], reason: int = 0) -> None:
         """The frontend's Abort of `rids`, for `reason` (an ABORT_REASONS index)."""
         for rid in rids:
-            req = self.reqs.get((frontend, rid))
+            req = self.reqs.get(rid)
             if req is None:
                 continue  # already finished: its outputs crossed the Abort
             self.num_aborts += 1
@@ -1150,7 +1143,7 @@ class Scheduler:
 
     def _reject(self, req: Req) -> None:
         """A COMPILING request fails: an ERROR finish to its frontend (`_to_finished` releases its images)."""
-        self._extra.append((req.frontend, req.rid, FinishReason.ERROR))
+        self._extra.append((req.rid, FinishReason.ERROR))
         self._to_finished(req)
 
     @property
@@ -1159,10 +1152,10 @@ class Scheduler:
         return len(self._compiling)
 
     def abort_all(self, reason: FinishReason = FinishReason.ABORT) -> None:
-        """Engine-side abort of everything (shutdown): the frontends get a finish row for each request."""
+        """Engine-side abort of everything (shutdown): the frontend gets a finish row for each request."""
         for req in list(self.reqs.values()):
-            self._extra.append((req.frontend, req.rid, reason))
-            self.abort(req.frontend, [req.rid], ABORT_SHUTDOWN)
+            self._extra.append((req.rid, reason))
+            self.abort([req.rid], ABORT_SHUTDOWN)
 
     @property
     def num_running(self) -> int:
@@ -1175,18 +1168,17 @@ class Scheduler:
         return bool(self._extra) or bool(self._released)
 
     def paused_only(self) -> bool:
-        """Whether the only work is waiting requests of paused frontends (backpressure): nothing runs or is unsent,
-        and every waiting request waits for its frontend, none for a held sample or a better hit (`_admit`). Only an
-        `Ack` can change that, and the engine's poll brings it (`EngineLoop.run` blocks)."""
-        paused = self.paused_frontends
-        if not paused or self.num_running or not self.num_waiting or self.has_unsent():
+        """Whether the only work is waiting requests while the frontend's admissions are paused (backpressure): nothing
+        runs or is unsent, and every waiting request waits for the frontend, none for a held sample or a better hit
+        (`_admit`). Only an `Ack` can change that, and the engine's poll brings it (`EngineLoop.run` blocks)."""
+        if not self.paused or self.num_running or not self.num_waiting or self.has_unsent():
             return False
-        return all(r.frontend in paused and not r.held for r in self._waiting_reqs())
+        return not any(r.held for r in self._waiting_reqs())
 
     def _release_pixels(self, req: Req) -> None:
-        """The request left: its frontend may free its pixels once every step planned so far has completed."""
+        """The request left: the frontend may free its pixels once every step planned so far has completed."""
         if req.images:
-            self._released.append((req.frontend, req.rid, self.step_id))
+            self._released.append((req.rid, self.step_id))
 
     # -- the step plan ---------------------------------------------------------------------------------------
 
@@ -1658,8 +1650,8 @@ class Scheduler:
             req = self._peek_waiting()
             if self.slots.num_free == 0 or self.states.num_free_live == 0:
                 break
-            if req.held or (self.paused_frontends and req.frontend in self.paused_frontends):
-                # held: its in-flight sample comes with this turn's results, readmit it with that token; paused: its
+            if req.held or self.paused:
+                # held: its in-flight sample comes with this turn's results, readmit it with that token; paused: the
                 # frontend lags behind its outputs (backpressure)
                 self._pop_waiting()
                 deferred.append(req)
@@ -1854,7 +1846,6 @@ class Scheduler:
                 self.ckpt_misses += 1
         self.slot_req[slot] = req
         self.aid[slot] = aid
-        self.fe[slot] = req.frontend
         self.fe_rid[slot] = req.rid
         self.mirror[slot] = self.num_sched[slot] = hit  # its chunk's row moves both (`_chunk_row`)
         self.dev_inflight[slot] = 0
@@ -1953,7 +1944,7 @@ class Scheduler:
         ok, ended = advance_matcher(m, gen, g.eos)
         if not ok:
             self._grammar_failed(req, m, "rebuilding it after a preemption")
-            self._extra.append((req.frontend, req.rid, FinishReason.ERROR))
+            self._extra.append((req.rid, FinishReason.ERROR))
             self.num_failed += 1
             self._to_finished(req)  # still waiting, and the heap's head (`_admit`)
             self._settle_unverified(req, Unverified.ORPHAN)  # this plan, being built, may read them
@@ -2582,10 +2573,10 @@ class Scheduler:
 
     def process(self, inf: Inflight, tokens: np.ndarray, n_out: np.ndarray, gpu_busy_ns: int,
                 status: np.ndarray | None = None, drafts: np.ndarray | None = None,
-                logprobs: Any = None) -> dict[int, FrontendOutputs]:
-        """Fold one step's results in (vectorized) and return the outputs for each frontend. `drafts` (MTP): each
-        SAMPLE row's drafts for its slot's next step (kept for the masks of structured output). `logprobs`: the
-        LOGPROBS rows' values (`runner.base.LogprobRows`), which go out with their tokens."""
+                logprobs: Any = None) -> FrontendOutputs | None:
+        """Fold one step's results in (vectorized) and return the frontend's outputs (None: nothing to send).
+        `drafts` (MTP): each SAMPLE row's drafts for its slot's next step (kept for the masks of structured output).
+        `logprobs`: the LOGPROBS rows' values (`runner.base.LogprobRows`), which go out with their tokens."""
         slots = inf.slots
         valid = self.aid[slots] == inf.aids
         self._done_step = inf.step_id
@@ -2950,7 +2941,7 @@ class Scheduler:
                     lp = _lp_cat([forced_logprobs(req.unrep), lp])
                 new, req.unrep = req.unrep + new, []
             spec = (req.verify_rows, req.verify_tokens) if finish and self.k else None
-            self._held_rows.append((req.frontend, req.rid, new, int(finish), first, spec,
+            self._held_rows.append((req.rid, new, int(finish), first, spec,
                                     (lp, req.logprobs) if lp is not None else None))
             if finish:
                 self._to_finished(req)  # still waiting
@@ -2998,83 +2989,54 @@ class Scheduler:
             self._supersede(req, node)
 
     def _outputs(self, s: np.ndarray, tok: np.ndarray, finish: np.ndarray, first_idx: np.ndarray | None,
-                 n_new: np.ndarray | None, done_step: int, lp: tuple | None = None) -> dict[int, FrontendOutputs]:
-        """Group rows by frontend (one message per frontend per step). `n_new`: tokens per row (None: one each), with
+                 n_new: np.ndarray | None, done_step: int, lp: tuple | None = None) -> FrontendOutputs | None:
+        """The frontend's outputs of a step (None: nothing to send). `n_new`: tokens per row (None: one each), with
         `tok` holding them flattened in row order, and `lp` their logprobs (None: no request among them asked). Pixel
         releases go out once `done_step` (every step up to it has completed) reaches the step they wait for."""
         extra = self._extra
         self._extra = []
-        result: dict[int, FrontendOutputs] = {}
-        lp_k: dict[int, int] = {}  # per frontend with logprobs: the most top entries its requests asked
+        fo: FrontendOutputs | None = None
+        lp_k: int | None = None  # with logprobs: the most top entries a request asked
         if len(s):
             rids = self.fe_rid[s]
-            fes = self.fe[s] if self.num_frontends > 1 else None
+            fo = FrontendOutputs(rids=rids, n_new=np.ones(len(rids), np.int32) if n_new is None else n_new, tokens=tok,
+                                 finish=finish, first_rids=_E64, first_cached=_E32, first_t_admit_ns=_E64,
+                                 first_t_launch_ns=_E64, first_runner_ns=_E64)
             if first_idx is not None:
                 first_slots = s[first_idx]
                 first_reqs = [self.slot_req[x] for x in first_slots.tolist()]
                 for r, rn in zip(first_reqs, self.runner_ns[first_slots].tolist()):
                     r.first_done = True
                     r.runner_ns = rn
-                f_rids = rids[first_idx]
-                f_cached = np.fromiter((max(0, r.cached) for r in first_reqs), np.int32, len(first_reqs))
-                f_admit = np.fromiter((r.t_admit_ns for r in first_reqs), np.int64, len(first_reqs))
-                f_launch = np.fromiter((r.t_launch_ns for r in first_reqs), np.int64, len(first_reqs))
-                f_runner = self.runner_ns[first_slots].copy()
-                f_queued = np.fromiter((r.t_queued_ns for r in first_reqs), np.int64, len(first_reqs))
-                f_fes = self.fe[first_slots] if fes is not None else None
-            spec = None
+                n = len(first_reqs)
+                fo.first_rids = rids[first_idx]
+                fo.first_cached = np.fromiter((max(0, r.cached) for r in first_reqs), np.int32, n)
+                fo.first_t_admit_ns = np.fromiter((r.t_admit_ns for r in first_reqs), np.int64, n)
+                fo.first_t_launch_ns = np.fromiter((r.t_launch_ns for r in first_reqs), np.int64, n)
+                fo.first_runner_ns = self.runner_ns[first_slots].copy()
+                fo.first_t_queued_ns = np.fromiter((r.t_queued_ns for r in first_reqs), np.int64, n).tolist()
             if self.k and finish.any():  # MTP: the finishing requests' verify rows and tokens
                 fi = np.flatnonzero(finish)
-                spec = (rids[fi], self.verify_rows[s[fi]], self.verify_tokens[s[fi]],
-                        fes[fi] if fes is not None else None)
-            if n_new is not None and fes is not None:
-                tok_row = np.repeat(np.arange(len(s)), n_new)  # the row of each flattened token
-            for fe in (range(self.num_frontends) if fes is not None else (0,)):
-                if fes is not None:
-                    sel = fes == fe
-                    if not sel.any():
-                        continue
-                    r_, f_ = rids[sel], finish[sel]
-                    t_ = tok[sel] if n_new is None else tok[sel[tok_row]]
-                    nn = np.ones(len(r_), np.int32) if n_new is None else n_new[sel]
-                else:
-                    r_, t_, f_ = rids, tok, finish
-                    nn = np.ones(len(r_), np.int32) if n_new is None else n_new
-                fo = FrontendOutputs(rids=r_, n_new=nn, tokens=t_, finish=f_,
-                                     first_rids=_E64, first_cached=_E32, first_t_admit_ns=_E64,
-                                     first_t_launch_ns=_E64, first_runner_ns=_E64)
-                if first_idx is not None:
-                    fsel = slice(None) if f_fes is None else (f_fes == fe)
-                    fo.first_rids = f_rids[fsel]
-                    fo.first_cached = f_cached[fsel]
-                    fo.first_t_admit_ns = f_admit[fsel]
-                    fo.first_t_launch_ns = f_launch[fsel]
-                    fo.first_runner_ns = f_runner[fsel]
-                    fo.first_t_queued_ns = f_queued[fsel].tolist()
-                if spec is not None:
-                    ssel = slice(None) if spec[3] is None else (spec[3] == fe)
-                    fo.spec_rids, fo.spec_rows, fo.spec_tokens = (a[ssel].tolist() for a in spec[:3])
-                if lp is not None:
-                    k = int(self.lp[s if fes is None else s[sel]].max())
-                    if k >= 0:
-                        lp_k[fe] = k
-                        tsel = slice(None) if fes is None else (sel if n_new is None else sel[tok_row])
-                        fo.logprobs = (lp[0][tsel], lp[1][tsel], lp[2][tsel])
-                result[fe] = fo
+                fo.spec_rids, fo.spec_rows, fo.spec_tokens = (a.tolist() for a in (
+                    rids[fi], self.verify_rows[s[fi]], self.verify_tokens[s[fi]]))
+            if lp is not None:
+                k = int(self.lp[s].max())
+                if k >= 0:
+                    lp_k = k
+                    fo.logprobs = (lp[0], lp[1], lp[2])
         held = self._held_rows
         if held:
             self._held_rows = []
-            for fe, rid, ts, fin, freq, spec, hlp in held:
-                fo = result.get(fe)
+            for rid, ts, fin, freq, spec, hlp in held:
                 if fo is None:
-                    fo = result[fe] = FrontendOutputs(rids=_E64, n_new=_E32, tokens=_E32, finish=np.zeros(0, np.uint8),
-                                                      first_rids=_E64, first_cached=_E32, first_t_admit_ns=_E64,
-                                                      first_t_launch_ns=_E64, first_runner_ns=_E64)
+                    fo = FrontendOutputs(rids=_E64, n_new=_E32, tokens=_E32, finish=np.zeros(0, np.uint8),
+                                         first_rids=_E64, first_cached=_E32, first_t_admit_ns=_E64,
+                                         first_t_launch_ns=_E64, first_runner_ns=_E64)
                 if hlp is not None or fo.logprobs is not None:  # its tokens' logprobs, after the message's
                     have = fo.logprobs if fo.logprobs is not None else _lp_unused(len(fo.tokens))
                     fo.logprobs = _lp_cat([have, hlp[0] if hlp is not None else _lp_unused(len(ts))])
                     if hlp is not None:
-                        lp_k[fe] = max(lp_k.get(fe, -1), hlp[1])
+                        lp_k = hlp[1] if lp_k is None else max(lp_k, hlp[1])
                 fo.rids = np.append(fo.rids, np.int64(rid))
                 fo.n_new = np.append(fo.n_new, np.int32(len(ts)))
                 fo.tokens = np.append(fo.tokens, np.asarray(ts, np.int32))
@@ -3090,36 +3052,34 @@ class Scheduler:
                     fo.spec_rids.append(rid)
                     fo.spec_rows.append(spec[0])
                     fo.spec_tokens.append(spec[1])
-        for fe, rid, reason in extra:
-            fo = result.get(fe)
+        for rid, reason in extra:
             row = (np.array([rid], np.int64), np.zeros(1, np.int32), np.array([reason], np.uint8))
             if fo is None:
-                result[fe] = FrontendOutputs(rids=row[0], n_new=row[1], tokens=_E32, finish=row[2], first_rids=_E64,
-                                             first_cached=_E32, first_t_admit_ns=_E64, first_t_launch_ns=_E64,
-                                             first_runner_ns=_E64)
+                fo = FrontendOutputs(rids=row[0], n_new=row[1], tokens=_E32, finish=row[2], first_rids=_E64,
+                                     first_cached=_E32, first_t_admit_ns=_E64, first_t_launch_ns=_E64,
+                                     first_runner_ns=_E64)
             else:
                 fo.rids = np.concatenate([fo.rids, row[0]])
                 fo.n_new = np.concatenate([fo.n_new, row[1]])
                 fo.finish = np.concatenate([fo.finish, row[2]])
         if self._released:
             keep = []
-            for fe, rid, after in self._released:
+            for rid, after in self._released:
                 if after > done_step:
-                    keep.append((fe, rid, after))
+                    keep.append((rid, after))
                     continue
-                fo = result.get(fe)
                 if fo is None:
-                    fo = result[fe] = FrontendOutputs(rids=_E64, n_new=_E32, tokens=_E32, finish=np.zeros(0, np.uint8),
-                                                      first_rids=_E64, first_cached=_E32, first_t_admit_ns=_E64,
-                                                      first_t_launch_ns=_E64, first_runner_ns=_E64)
+                    fo = FrontendOutputs(rids=_E64, n_new=_E32, tokens=_E32, finish=np.zeros(0, np.uint8),
+                                         first_rids=_E64, first_cached=_E32, first_t_admit_ns=_E64,
+                                         first_t_launch_ns=_E64, first_runner_ns=_E64)
                 fo.released.append(rid)
             self._released = keep
-        for fe, k in lp_k.items():  # each frontend's top entries: as many as its requests asked for at most
-            t, ids, top = result[fe].logprobs
-            result[fe].logprobs = (t, ids[:, :k], top[:, :k])
-        return result
+        if lp_k is not None:  # the top entries: as many as its requests asked for at most
+            t, ids, top = fo.logprobs
+            fo.logprobs = (t, ids[:, :lp_k], top[:, :lp_k])
+        return fo
 
-    def take_extra(self) -> dict[int, FrontendOutputs]:
+    def take_extra(self) -> FrontendOutputs | None:
         """Rejections, engine-side aborts and pixel releases to send in a turn without a step result: every step they
         wait for has completed."""
         return self._outputs(_E64, _E32, _E32, None, None, 1 << 62)
@@ -3151,12 +3111,12 @@ class Scheduler:
             # Its forced prefix, then ERROR: the sampled path's output when it fails where it samples
             # after them (an empty mask, a NaN arising there); no first-token record, as for any failed request
             self.generation_tokens += len(req.unrep)
-            self._held_rows.append((req.frontend, req.rid, req.unrep, int(FinishReason.ERROR), None, None,
+            self._held_rows.append((req.rid, req.unrep, int(FinishReason.ERROR), None, None,
                                     (forced_logprobs(req.unrep), req.logprobs) if req.logprobs >= 0 else None))
             req.unrep = []
         else:  # a cascade fails the sampled path before any output: the forced prefix is never sent
             req.unrep = []
-            self._extra.append((req.frontend, req.rid, FinishReason.ERROR))
+            self._extra.append((req.rid, FinishReason.ERROR))
         self.num_failed += 1
         self._release(req, keep=False)
         self._drop_images(req, failed=rollback)
@@ -3619,7 +3579,7 @@ class Scheduler:
     def _to_finished(self, req: Req) -> None:
         """`req` ends (finished, failed or aborted), waiting or running: it leaves `reqs`, and the count if it waited
         (its heap entry is dropped when it reaches the head); its pixels go once the steps planned so far complete."""
-        self.reqs.pop(req.key, None)
+        self.reqs.pop(req.rid, None)
         if req.status == WAITING:
             self.num_waiting -= 1
         elif req.status == COMPILING:  # its build goes on, never cancelled: it may be shared, and fills the cache
@@ -3716,7 +3676,7 @@ class Scheduler:
             g = self.grammars
             flying = {id(f) for f in g._inflight.values()} if g is not None else set()
             for r in self._compiling:
-                assert r.status == COMPILING and self.reqs.get(r.key) is r, \
+                assert r.status == COMPILING and self.reqs.get(r.rid) is r, \
                     f"request {r.label}: compiling set out of sync"
                 assert r.future is not None and not r.future.done() and id(r.future) in flying, \
                     f"request {r.label}: compiling, but its build is not in flight"

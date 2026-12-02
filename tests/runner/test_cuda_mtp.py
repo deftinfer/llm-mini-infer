@@ -138,13 +138,12 @@ def _drafter_trace(model, prompts: list[list[int]], rid_of_interest: int, cachin
         r.add(i, p, max_tokens=12)
         while r.core.busy:
             rep = r.core.step()
-            if rep is not None:
-                for out in rep.outputs.values():
-                    r.cached.update(zip(out.first_rids.tolist(), out.first_cached.tolist()))
-                    off = 0
-                    for rid, nn in zip(out.rids.tolist(), out.n_new.tolist()):
-                        r.out[rid].extend(out.tokens[off:off + nn].tolist())
-                        off += nn
+            if rep is not None and (out := rep.outputs) is not None:
+                r.cached.update(zip(out.first_rids.tolist(), out.first_cached.tolist()))
+                off = 0
+                for rid, nn in zip(out.rids.tolist(), out.n_new.tolist()):
+                    r.out[rid].extend(out.tokens[off:off + nn].tolist())
+                    off += nn
             slot = next((s for s in range(1, len(r.sched.slot_req)) if r.sched.slot_req[s] is not None
                          and r.sched.slot_req[s].rid == rid_of_interest), None)
             if slot is None or not r.out.get(rid_of_interest):
