@@ -521,6 +521,35 @@ def test_settings_removed_after_0_8_0_are_refused_by_name(tmp_path, monkeypatch,
             assert config.load(None, {name: other}).dev.runner.cuda.fp8_gemm == other
 
 
+def test_a_retired_operator_setting_loads_at_its_old_default_with_a_warning(tmp_path, monkeypatch, caplog) -> None:
+    """For one minor release, an operator setting retired after 0.8.0 (`config.RETIRED_OPERATOR`) loads from a file or
+    an override at its old default, without it and with a warning; any other value, a type that merely compares equal
+    included, fails the load naming the release, before the state fields' and the moved settings' checks."""
+    import logging
+
+    import pytest
+    import yaml
+
+    monkeypatch.setitem(config.RETIRED_OPERATOR, "server.port", ((None, 8000), "the port is chosen for you"))
+    monkeypatch.setitem(config.RETIRED_OPERATOR, "server.stop_with_parent", ((False,), "it never stops"))
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"server": {"port": 8000, "host": "127.0.0.1"}}))
+    warned = "server.port: retired after 0.8.0 (the port is chosen for you): ignored at its old default; remove it"
+    for path_, overrides in ((str(path), {}), (None, {"server.port": 8000}), (None, {"server.port": None})):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="llm_mini_infer.config"):
+            cfg = config.load(path_, overrides)
+        assert [r.getMessage() for r in caplog.records] == [warned] and cfg.server.port == 8000
+    for value, shown in ((8001, "8001"), (8000.0, "8000.0")):  # 8000.0 compares equal, but is not the old default
+        with pytest.raises(ValueError) as err:
+            config.load(None, {"server.port": value})
+        assert str(err.value) == (f"invalid configuration: server.port {shown}: retired after 0.8.0 (the port is "
+                                  "chosen for you): only its old default, 8000, is still accepted; remove it")
+    with pytest.raises(ValueError, match=r"server.stop_with_parent true: .*; remove it$"):
+        config.load(None, {"server.stop_with_parent": True, "pool_dir": "/x"})  # before the state fields' check
+    assert config.load(None, {"server.stop_with_parent": False}).server.stop_with_parent is False
+
+
 def test_the_runner_is_cuda_unless_fake_is_set(tmp_path, monkeypatch) -> None:
     """runner.kind is cuda unless a config sets fake, and never derived from what torch sees: a config that names no
     runner serves the model or fails at startup, never random tokens behind a passing /health. Here torch sees no GPU,

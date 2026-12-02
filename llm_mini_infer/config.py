@@ -536,10 +536,41 @@ def _retired(data: dict[str, Any]) -> list[str]:
     return out
 
 
+# Operator settings retired after 0.8.0 (CHANGELOG.md): the values their old default took (the last one shown) and what
+# holds now. For one minor release a file or an override that sets one to its old default loads without it, with a
+# warning; any other value is refused naming the release. Then each goes, and the schema refuses it as unknown
+RETIRED_OPERATOR: dict[str, tuple[tuple[Any, ...], str]] = {}
+
+
+def _retired_operator(data: dict[str, Any]) -> list[str]:
+    """The retired operator settings (`RETIRED_OPERATOR`) a file or override sets: each at its old default is taken out
+    of `data` and its warning returned; any other value is a ValueError that names the release."""
+    warned, refused = [], []
+    for name, (olds, now) in RETIRED_OPERATOR.items():
+        *parents, leaf = name.split(".")
+        node: Any = data
+        for p in parents:
+            node = node.get(p) if isinstance(node, dict) else None
+        if not isinstance(node, dict) or leaf not in node:
+            continue
+        value = node[leaf]
+        if any(value is old or (type(value) is type(old) and value == old) for old in olds):  # True is not 1
+            del node[leaf]
+            warned.append(f"{name}: retired after 0.8.0 ({now}): ignored at its old default; remove it")
+        else:
+            refused.append(f"{name} {json.dumps(value, default=str)}: retired after 0.8.0 ({now}): only its old "
+                           f"default, {json.dumps(olds[-1])}, is still accepted; remove it")
+    if refused:
+        raise ValueError(f"invalid configuration: {'; '.join(refused)}")
+    return warned
+
+
 def load(path: str | None, overrides: dict[str, Any]) -> Config:
-    """YAML file, then dotted overrides (`scheduler.max_num_seqs: 128`), validated against the schema. The state
-    fields are refused (a value there would be used as given, or overwritten), and so are dev settings given outside
-    the dev group, naming where they go, and dev settings or values removed after 0.8.0, naming what holds now."""
+    """YAML file, then dotted overrides (`scheduler.max_num_seqs: 128`), validated against the schema. An operator
+    setting retired after 0.8.0 is dropped with a warning at its old default and refused at any other value, first.
+    The state fields are refused (a value there would be used as given, or overwritten), and so are dev settings given
+    outside the dev group, naming where they go, and dev settings or values removed after 0.8.0, naming what holds
+    now."""
     data: dict[str, Any] = {}
     if path:
         try:
@@ -556,6 +587,8 @@ def load(path: str | None, overrides: dict[str, Any]) -> Config:
             if not isinstance(node, dict):
                 raise ValueError(f"override {dotted}: {p} is not a group")
         node[leaf] = value
+    for warning in _retired_operator(data):
+        log.warning("%s", warning)
     state = sorted(k for k in data if k in STATE_FIELDS)
     if state:
         raise ValueError(f"invalid configuration: {', '.join(state)}: the server's own state (derived from the model "
