@@ -563,9 +563,7 @@ class App:
     async def http(self, scope: dict, receive: Callable, send: Callable) -> None:
         path, method = scope["path"], scope["method"]
         rid = request_id(scope)
-        extra = [self.engine_header]
-        if self.cfg.server.request_id_header:
-            extra.append((b"x-request-id", rid.encode()))
+        extra = [self.engine_header, (b"x-request-id", rid.encode())]  # on every response
         tally = tally_for(self.metrics, self.routes, path, method)
         send = _with_headers(send, extra, self, tally)
         try:

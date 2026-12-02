@@ -550,6 +550,7 @@ def test_a_retired_operator_setting_loads_at_its_old_default_with_a_warning(tmp_
 
 RETIRED_OPERATOR = [  # (dotted name, its old default, another value): operator settings retired after 0.8.0
     ("server.num_frontends", 1, 2),
+    ("server.request_id_header", True, False),
 ]
 START = """
 import sys
@@ -1004,7 +1005,7 @@ def test_the_settings_split(tmp_path, monkeypatch, caplog) -> None:
     import yaml
 
     dev = [k.removeprefix("dev.") for k in config.leaves(config.Config) if k.startswith("dev.")]
-    assert len(config.SETTINGS) == 60 < 62 and len(dev) == 63 and not set(dev) & set(config.SETTINGS)
+    assert len(config.SETTINGS) == 59 < 62 and len(dev) == 63 and not set(dev) & set(config.SETTINGS)
     for name, value in (("runner.cuda.fused_ops", False), ("cache.num_pages", 10), ("runner.fake.step_ms", 1.0),
                         ("scheduler.mixed_step_row_tokens", 100)):
         got = config.load(None, {f"dev.{name}": value}).dev

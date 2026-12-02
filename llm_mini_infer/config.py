@@ -211,7 +211,6 @@ class ServerConfig(_Group):
     # Stop as on SIGTERM when the process that started the server exits: for a supervisor that is not PID 1 and may die
     # without stopping it (a test runner, a script). Off, the server outlives its parent, as one started with nohup.
     stop_with_parent: bool = False
-    request_id_header: bool = True  # echo X-Request-Id on every response, as vLLM's --enable-request-id-headers
     # Chat completions' `logprobs` and `top_logprobs` (at most 20: the OpenAI API's bound). Off (a request that
     # asks is a 400), the head runs as without them; on, the CUDA runner keeps its head's logits in a buffer of
     # max_num_seqs x (1 + k) x the vocabulary in fp32, taken from the KV pool (403 MB at 64 sequences, k = 5 and a
@@ -541,6 +540,7 @@ def _retired(data: dict[str, Any]) -> list[str]:
 # warning; any other value is refused naming the release. Then each goes, and the schema refuses it as unknown
 RETIRED_OPERATOR: dict[str, tuple[tuple[Any, ...], str]] = {
     "server.num_frontends": ((None, 1), "one frontend process serves"),
+    "server.request_id_header": ((True,), "X-Request-Id is always echoed"),
 }
 
 
