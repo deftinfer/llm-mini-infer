@@ -543,8 +543,11 @@ def test_a_retired_operator_setting_loads_at_its_old_default_with_a_warning(tmp_
             config.load(None, {"server.port": value})
         assert str(err.value) == (f"invalid configuration: server.port {shown}: retired after 0.8.0 (the port is "
                                   "chosen for you): only its old default, 8000, is still accepted; remove it")
-    with pytest.raises(ValueError, match=r"server.stop_with_parent true: .*; remove it$"):
-        config.load(None, {"server.stop_with_parent": True, "pool_dir": "/x"})  # before the state fields' check
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="llm_mini_infer.config"), \
+            pytest.raises(ValueError, match=r"server.stop_with_parent true: .*; remove it$"):
+        config.load(None, {"server.stop_with_parent": True, "server.port": 8000, "pool_dir": "/x"})  # before the state
+    assert [r.getMessage() for r in caplog.records] == [warned]  # the other key's warning, beside the refusal
     assert config.load(None, {"server.stop_with_parent": False}).server.stop_with_parent is False
 
 

@@ -544,9 +544,9 @@ RETIRED_OPERATOR: dict[str, tuple[tuple[Any, ...], str]] = {
 }
 
 
-def _retired_operator(data: dict[str, Any]) -> list[str]:
+def _retired_operator(data: dict[str, Any]) -> None:
     """The retired operator settings (`RETIRED_OPERATOR`) a file or override sets: each at its old default is taken out
-    of `data` and its warning returned; any other value is a ValueError that names the release."""
+    of `data` with a warning; any other value is a ValueError that names the release."""
     warned, refused = [], []
     for name, (olds, now) in RETIRED_OPERATOR.items():
         *parents, leaf = name.split(".")
@@ -562,9 +562,10 @@ def _retired_operator(data: dict[str, Any]) -> list[str]:
         else:
             refused.append(f"{name} {json.dumps(value, default=str)}: retired after 0.8.0 ({now}): only its old "
                            f"default, {json.dumps(olds[-1])}, is still accepted; remove it")
+    for warning in warned:  # also beside a refusal: both are to fix
+        log.warning("%s", warning)
     if refused:
         raise ValueError(f"invalid configuration: {'; '.join(refused)}")
-    return warned
 
 
 def load(path: str | None, overrides: dict[str, Any]) -> Config:
@@ -589,8 +590,7 @@ def load(path: str | None, overrides: dict[str, Any]) -> Config:
             if not isinstance(node, dict):
                 raise ValueError(f"override {dotted}: {p} is not a group")
         node[leaf] = value
-    for warning in _retired_operator(data):
-        log.warning("%s", warning)
+    _retired_operator(data)
     state = sorted(k for k in data if k in STATE_FIELDS)
     if state:
         raise ValueError(f"invalid configuration: {', '.join(state)}: the server's own state (derived from the model "
