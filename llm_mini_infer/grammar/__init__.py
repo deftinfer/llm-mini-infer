@@ -1,6 +1,6 @@
 """Structured output (docs/architecture.md, "Structured output"): grammars with llguidance.
 
-- `spec`: in the frontends. `response_format` → the grammar text the engine compiles, checked (without a tokenizer)
+- `spec`: in the frontend. `response_format` → the grammar text the engine compiles, checked (without a tokenizer)
   so that an invalid schema is a 400 that carries llguidance's error. Cached per schema.
 - `engine`: in the engine process. The llguidance backend (its tokenizer built from `tokenizer.json`, without
   transformers), compiled grammars cached by their text and cloned per request, and the parallel mask fill into the

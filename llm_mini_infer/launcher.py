@@ -173,8 +173,9 @@ def prepare(cfg: Config) -> Config:
     (`hub.resolve`), the CUDA runner's checkpoint has its `config.json` (the fake runner reads none), the derived
     settings are filled (`config.derive`) and, with images on, the memory holds the pixel arena
     (`vision.arena.check_memory`: past the limit the kernel kills, it returns no error). A JIT cache that is set and
-    not writable is a warning (CACHES): its cache does not persist. Raises `hub.HubError` or ValueError, each naming
-    what to fix (`serve` exits 2). `serve` runs it first; the image's checks and the tests call it alone."""
+    not writable is a warning (CACHES): its cache does not persist. Raises `hub.HubError`, ValueError, or OSError for
+    a model file it cannot read, each naming what to fix (`serve` exits 2). `serve` runs it first; the image's checks
+    and the tests call it alone."""
     hub.resolve(cfg)
     model = Path(cfg.model.path)
     if cfg.runner.kind == "cuda" and not (model / "config.json").is_file():
@@ -214,7 +215,7 @@ def serve(cfg: Config) -> int:
     except hub.HubError as exc:  # the repo, its revision, a gated repo, offline, an unwritable cache
         log.error("%s", exc)
         return 2
-    except ValueError as exc:  # a setting the model or the host refuses
+    except (OSError, ValueError) as exc:  # a setting the model or the host refuses, a model file it cannot read
         log.error("configuration: %s", exc)
         return 2
     ipc_path = ipc.ipc_dir()

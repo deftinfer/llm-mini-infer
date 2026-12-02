@@ -3,7 +3,7 @@
 `model.path` and `speculative.model` (Gemma 4's assistant) each take a local directory (a mounted checkpoint) or a repo
 id (`org/name`). For a repo id, `resolve()` fetches the snapshot with huggingface_hub into the Hugging Face cache
 (`HF_HOME`: on Kubernetes a volume, in the image `/cache/huggingface`) and points that setting at its local snapshot;
-the launcher calls it once, before the image pool, the engine and the frontends start, so all of them read the same
+the launcher calls it once, before the image pool, the engine and the frontend start, so all of them read the same
 local directory. The served name stays the repo id (the model as given; `config.derive`).
 
 - **Revision:** `model.revision` and `speculative.revision` (a branch, a tag or a commit); default `main`.

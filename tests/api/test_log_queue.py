@@ -282,8 +282,8 @@ def test_the_writer_lives_on_past_a_write_that_raises(monkeypatch, exc) -> None:
 
 
 def test_a_pinned_frontends_writer_goes_on_the_spare_cores_else_on_its_own_core() -> None:
-    """`api.server.place_writer`: the cores the engine and the frontends leave; with none, or when that fails, the
-    frontend's own core, never the process's whole mask (where the engine and the other frontends run)."""
+    """`api.server.place_writer`: the cores the engine and the frontend leave; with none, or when that fails, the
+    frontend's own core, never the process's whole mask (where the engine runs)."""
     from llm_mini_infer.api import server
 
     class Writer:
@@ -305,7 +305,7 @@ def test_a_pinned_frontends_writer_goes_on_the_spare_cores_else_on_its_own_core(
 
 @pytest.mark.skipif(not hasattr(os, "sched_setaffinity"), reason="no thread affinity on this platform")
 def test_the_writer_thread_runs_on_the_cores_it_is_placed_on(monkeypatch) -> None:
-    """A frontend places its log's writer on the cores the engine and the frontends leave (`api.server`): the writer
+    """The frontend places its log's writer on the cores the engine and the frontend leave (`api.server`): the writer
     thread's own affinity, not the process's."""
     root = logging.getLogger()
     saved = root.handlers[:], root.level

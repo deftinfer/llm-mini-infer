@@ -71,7 +71,7 @@ class SchedulerConfig(_Group):
     # running request a page shortage preempts first; a waiting request never preempts a running one
     policy: Literal["fcfs", "priority"] = "fcfs"
     seed: int | None = None  # seeds the per-request seeds drawn for requests without one
-    # vLLM's queue caps (None: off), checked by each frontend before a chat completion's response starts: past one, a
+    # vLLM's queue caps (None: off), checked by the frontend before a chat completion's response starts: past one, a
     # 503 the client can retry on another instance. The requests in flight, waiting or running: size it as
     # max_num_seqs plus the queue depth wanted
     max_num_queued_reqs: int | None = None
@@ -138,7 +138,7 @@ class ImageConfig(_Group):
     # Only these hostnames, exactly, on the URL and on every redirect (vLLM's --allowed-media-domains); empty: any
     allowed_domains: list[str] = []
     fetch_timeout_s: float = 10.0  # an http(s) image's whole download
-    workers: int | None = None  # image pool processes; default: the CPU quota after the engine and frontends, capped
+    workers: int | None = None  # image pool processes; default: the CPU quota after the engine and frontend, capped
 
 
 class StructuredOutputConfig(_Group):

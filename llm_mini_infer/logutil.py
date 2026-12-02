@@ -120,7 +120,7 @@ def __getattr__(name: str) -> type:  # `logutil.Queued` and `logutil._Writer`, a
 def setup_logging(level: str, process: str, without_messages: bool = False, queued: bool = False) -> Any:
     """One format for every process: `INFO 10-03 14:00:00.123 [engine] message`. `without_messages`: logged
     exceptions without their messages (`WithoutMessages`), for the processes that handle requests' contents. `queued`
-    (the frontends): the lines go through `Queued` to a writer thread, stopped at the process's exit once it has written
+    (the frontend): the lines go through `Queued` to a writer thread, stopped at the process's exit once it has written
     every line or `LOG_STOP_S` has passed (the writer, returned); the other processes write directly (the launcher exits
     by `os._exit` on a signal and the pool's workers are killed at a stop: a queue would lose their last lines)."""
     handler = logging.StreamHandler(sys.stderr)

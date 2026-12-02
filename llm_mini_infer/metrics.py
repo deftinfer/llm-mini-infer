@@ -330,10 +330,10 @@ class Metrics:
                                      "Engine time polling for the end of the step in flight's forward before planning "
                                      "the next (engine.plan_at_boundary).", base)
         self.engine_phase = Counter("llm_mini_infer:engine_phase_seconds_total",
-                                    "Engine loop time by phase: poll (the frontends' messages, blocking idle "
+                                    "Engine loop time by phase: poll (the frontend's messages, blocking idle "
                                     "excluded), schedule (the next step's plan), launch_forward and launch_sample (the "
                                     "runner's host calls), wait (for the step in flight's results), process (those "
-                                    "results folded in), send (the outputs to the frontends), masks (grammar masks), "
+                                    "results folded in), send (the outputs to the frontend), masks (grammar masks), "
                                     "boundary (as llm_mini_infer:boundary_wait_seconds_total).", base,
                                     labels=("phase",))
         self.gc_seconds = Counter("llm_mini_infer:gc_seconds_total",

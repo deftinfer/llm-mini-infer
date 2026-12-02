@@ -198,7 +198,7 @@ def test_image_errors_are_400s(server, messages, match) -> None:
 
 
 def test_pixels_are_released_after_finishes_and_disconnects(server) -> None:
-    """Every request's pixels go back to the frontend's arena partition once the engine releases the request: after
+    """Every request's pixels go back to the pixel arena once the engine releases the request: after
     a finish, after a client disconnect mid-stream (an abort with steps in flight)."""
     img = jpeg(400, 225, seed=7)
     for _ in range(3):

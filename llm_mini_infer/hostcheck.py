@@ -258,7 +258,7 @@ class Server:
     def stop(self) -> None:
         """SIGINT (drain without a grace), then SIGKILL after 120 s; the child is reaped and the log closed (a second
         call does nothing more). The launcher's children are not in a new session: a launcher that had to be killed
-        may leave its engine or frontends running, so after a kill the port is not known to be free."""
+        may leave its engine or frontend running, so after a kill the port is not known to be free."""
         try:
             if self.proc.poll() is None:
                 self.proc.send_signal(2)

@@ -1,5 +1,5 @@
-"""The image process pool (architecture.md, "The image pool"): the exact CPU half of every image, off the frontends'
-event loops.
+"""The image process pool (architecture.md, "The image pool"): the exact CPU half of every image, off the frontend's
+event loop.
 
 **Workers** (`worker_main`), spawned by the launcher before the engine, so they import torch while it loads the model.
 Each runs one torch thread (`OMP_NUM_THREADS=1` and friends are set before torch is imported), so the pool never
@@ -98,8 +98,8 @@ class Done(msgspec.Struct, array_like=True, gc=False):
 
 
 class PoolState:
-    """The pool's shared state, in shared memory: created before the workers and frontends spawn, and passed to them as
-    a process argument. Every word has one writer at a time. Per worker:
+    """The pool's shared state, in shared memory: created before the workers and the frontend spawn, and passed to them
+    as a process argument. Every word has one writer at a time. Per worker:
     - its epoch (how many workers this index had before), pid and readiness: the launcher writes them, every client
       reads them;
     - the job it is running and since when (`time.monotonic_ns`; 0 between jobs): the worker writes them, the launcher

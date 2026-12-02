@@ -1,5 +1,5 @@
 """The garbage-collector counters (`llm_mini_infer.gcstats`): a `gc.callbacks` timer per generation in the engine and
-in each frontend, on /metrics as llm_mini_infer:gc_seconds_total and llm_mini_infer:gc_collections_total
+in the frontend, on /metrics as llm_mini_infer:gc_seconds_total and llm_mini_infer:gc_collections_total
 {process,generation}, the engine's carried in `EngineStats`; and the rate-limited warning for long pauses, logged
 outside the collector."""
 

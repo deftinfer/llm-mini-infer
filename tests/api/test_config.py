@@ -950,6 +950,20 @@ main(sys.argv[1:])
 """
 
 
+def test_a_model_file_the_checks_cannot_read_exits_2_on_both_routes(tmp_path) -> None:
+    """A checkpoint file the checks cannot read (here a config.json that is a directory) is one line and exit 2 on both
+    routes, not a traceback and exit 1."""
+    import yaml
+
+    (tmp_path / "model" / "config.json").mkdir(parents=True)
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"model": {"path": str(tmp_path / "model")}, "runner": {"kind": "fake"}}))
+    for route in ("cli", "entrypoint"):
+        p = start(route, path, [])
+        assert p.returncode == 2 and "Traceback" not in p.stderr, p.stderr[-3000:]
+        assert "] configuration: [Errno 21] Is a directory: " in p.stderr, p.stderr[-3000:]
+
+
 def test_a_pixel_arena_the_host_cannot_allocate_exits_2_with_its_setting() -> None:
     """Past the checks, the pixel arena's creation can still fail (a full filesystem under a temporary file's arena):
     one line naming the setting and exit 2, as the checks' refusals, not a traceback and exit 1."""

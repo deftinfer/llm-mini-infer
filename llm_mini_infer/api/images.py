@@ -2,8 +2,8 @@
 have the image pool write the pixels into the arena, and hash the image meanwhile.
 
 Per request (`App.chat`): `prepare` fetches every image concurrently, probes and sizes each from its header (the
-stored size: the orientation is the pool's decode's, `vision.family`), allocates its pixels in this frontend's arena
-partition and submits the pool job; rendering and tokenizing run while the pool decodes. `expand` turns the one
+stored size: the orientation is the pool's decode's, `vision.family`), allocates its pixels in the pixel arena
+and submits the pool job; rendering and tokenizing run while the pool decodes. `expand` turns the one
 placeholder token per image of the tokenized prompt into the image's span (its token count does not depend on the
 orientation), and `wait` collects the pool's results: whether the pool turned the image (its size and grid then turn).
 Meanwhile each image's bytes are hashed (on the fetcher's thread from `OFF_LOOP_BYTES`, `vision.fetch.Fetcher.offload`;
@@ -271,7 +271,7 @@ class ImageInputs:
             for im in self.owned.pop(rid, ()):
                 self._free_when_done(im)
 
-    # -- the arena partition -----------------------------------------------------------------------------------------
+    # -- the arena ranges ----------------------------------------------------------------------------------------------
 
     def _free_when_done(self, im: Image) -> None:
         if im.offset < 0:
@@ -290,7 +290,7 @@ class ImageInputs:
 
     async def _alloc(self, n: int) -> int:
         if n > self.alloc.size:
-            raise ApiError(400, f"the image's pixels ({n} bytes) exceed this frontend's arena ({self.alloc.size} "
+            raise ApiError(400, f"the image's pixels ({n} bytes) exceed the pixel arena ({self.alloc.size} "
                                 "bytes; dev.images.arena_mb)", "messages")
         deadline = time.monotonic() + SPACE_TIMEOUT_S
         while (off := self.alloc.alloc(n)) is None:

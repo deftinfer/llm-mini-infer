@@ -145,7 +145,7 @@ class Server:
     def stop(self) -> None:
         """SIGTERM, then SIGKILL after 60 s; the child is reaped and the config file removed. Safe to call twice, and
         before the child exists (a failed start). The launcher's children are not in a new session: a killed launcher
-        may leave its engine or frontends running."""
+        may leave its engine or frontend running."""
         try:
             if self.proc is not None and self.proc.poll() is None:
                 self.proc.send_signal(signal.SIGTERM)

@@ -261,7 +261,7 @@ class StepOutputs(_Msg):
     # Requests with images whose pixels the frontend may free: they left the engine and every step launched until
     # then completed (an abort in flight included). Sent once per request, finished or not.
     released: list[int] = []
-    seq: int = 0  # this frontend's message number (from 1), which it acknowledges (`Ack`)
+    seq: int = 0  # the message's number (from 1), which the frontend acknowledges (`Ack`)
     # MTP: requests finishing in this message, with their verify rows and the tokens those delivered (all admissions)
     spec_rids: list[int] = []
     spec_rows: list[int] = []

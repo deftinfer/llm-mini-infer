@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from vllm/v1/serial_utils.py of vLLM v0.30.0 (https://github.com/vllm-project/vllm), and changed for
 # llm-mini-infer.
-"""Wire format and ZMQ `ipc://` sockets of the engine's messages: the frontends' and the launcher's to it, its outputs
-to the frontends (architecture.md, "Frontend and engine messages").
+"""Wire format and ZMQ `ipc://` sockets of the engine's messages: the frontend's and the launcher's to it, its outputs
+to the frontend (architecture.md, "Frontend and engine messages").
 
 A msgpack-encoded msgspec Struct, with numpy arrays of `inline_threshold` bytes or more sent as separate frames that are
 read back with `np.frombuffer` (no copy on receipt); smaller arrays are inlined as raw msgpack extension bytes. Frames:

@@ -675,7 +675,7 @@ class App:
         at its preflight (after the model's check, before the chat template's), and again once the request is
         prepared, as vLLM's add does, so the requests prepared meanwhile count. Nothing is sent before either, so a
         stream is refused with a plain 503. Counted on `vllm:admission_rejections_total` by the cap, the requests'
-        first. The counts are this frontend's own (`EngineClient.reqs`, `queued_tokens`): the requests sent to the
+        first. The counts are the frontend's (`EngineClient.reqs`, `queued_tokens`): the requests sent to the
         engine and not ended, which a request joins after its preparation, as vLLM counts those it added; and their
         prompt tokens until their first output, each whole. The token cap looks at that backlog alone, not at the new
         prompt."""

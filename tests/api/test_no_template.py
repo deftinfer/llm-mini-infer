@@ -45,7 +45,7 @@ def _app(tmp_path: Path, monkeypatch, chat_template=None):
     d = _model_dir(tmp_path, chat_template)
     cfg = config.derive(config.load(None, {"model.path": str(d)}))
     monkeypatch.setattr(appmod, "EngineClient", _StubClient)
-    return appmod.App(cfg, 0, str(tmp_path / "ipc"))
+    return appmod.App(cfg, str(tmp_path / "ipc"))
 
 
 class _Receive:

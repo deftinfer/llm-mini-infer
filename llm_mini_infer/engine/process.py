@@ -4,7 +4,7 @@ I/O thread moves the bytes).
 **Supervision** (`launcher`; docs/architecture.md, "Processes"). Each loop turn stamps `heartbeat` (shared memory,
 `time.monotonic_ns`): a turn is at most one step, or a 1 s idle poll, and the launcher stops an engine whose stamp is
 older than `engine.watchdog_s`. `faulthandler` is on, so a SIGABRT (the watchdog), SIGSEGV or SIGBUS prints every
-thread's stack. SIGTERM is ignored while the launcher lives: the launcher drains the frontends first and then sends
+thread's stack. SIGTERM is ignored while the launcher lives: the launcher drains the frontend first and then sends
 `Shutdown`; a supervisor that signals the whole process group must not abort what they are still serving. An orphaned
 engine (the launcher gone) stops on SIGTERM, or by itself once idle.
 
@@ -300,7 +300,7 @@ class EngineLoop:
             if self._sigterm:
                 self._sigterm = False
                 if os.getppid() == self.parent:
-                    log.info("SIGTERM ignored: the launcher stops the engine once the frontends have drained")
+                    log.info("SIGTERM ignored: the launcher stops the engine once the frontend has drained")
                 elif not self.stopping:
                     log.info("SIGTERM (the launcher is gone): aborting in-flight requests")
                     self._begin_stop()
@@ -313,7 +313,7 @@ class EngineLoop:
                 self._block()
                 blocked = clock() - t0
             elif busy and core.compiling_only:  # only a build's end (the wake-up) or a message brings work
-                if not self.idle_reported:  # the frontends see the waiting count while nothing steps
+                if not self.idle_reported:  # the frontend sees the waiting count while nothing steps
                     self._send_idle_stats()
                     self.idle_reported = True
                 self._block()

@@ -6,9 +6,9 @@ holds everything it starts; `Server.stop` kills what is left of the group once t
 (`servers_dir`): `sweep` kills the servers this process never stopped (pytest's session finish, tests/conftest.py, and
 this process's exit), and `sweep_stale` those of a pytest process that was killed and so ran neither (the OOM killer, a
 timeout). A launcher stops by itself once the process that started it exits (`server.stop_with_parent`, on in the
-configuration written here); these remain for what that misses: a pytest process stopped rather than killed, and the
-entrypoint's checks, which run before the launcher watches its parent. A launcher killed outright leaves its socket
-directory, a few socket files in the session's root, which goes when the session finishes (tests/conftest.py).
+configuration written here); these remain for what that misses: a pytest process stopped rather than killed. A
+launcher killed outright leaves its socket directory, a few socket files in the session's root, which goes when the
+session finishes (tests/conftest.py).
 `Server.start(under_parent=True)` puts a process between the launcher and this one, for the tests to kill."""
 
 from __future__ import annotations

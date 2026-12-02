@@ -519,7 +519,7 @@ def test_the_request_takes_the_penalties_and_the_bias(tmp_path) -> None:
         if on:
             cfg.sampling_penalties = {"repetition_penalty": 1.05, "presence_penalty": 0.5, "frequency_penalty": 0.0}
         ipc_dir = ipc.ipc_dir()
-        app = App(cfg, 0, ipc_dir)
+        app = App(cfg, ipc_dir)
         try:
             if on:
                 add = add_of(app, {})

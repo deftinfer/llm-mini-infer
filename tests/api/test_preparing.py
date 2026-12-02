@@ -44,7 +44,7 @@ def make_app() -> Iterator[Callable[[float], App]]:
         cfg = config.derive(config.load(None, {"model.path": str(require_qwen()),
                                                "server.drain_timeout_s": drain_timeout_s}))
         path = ipc.ipc_dir()
-        app = App(cfg, 0, path)
+        app = App(cfg, path)
         made.append((app, path))
         return app
 
