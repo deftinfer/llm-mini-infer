@@ -76,7 +76,7 @@ The chart's ClusterIP Service listens on port 80.
 - `--set group.key=value`, repeatable, the value parsed as YAML. A few flags too (`--model`, `--max-model-len`, `--port`, ...: `llm-mini-infer serve --help`).
 - Environment variables for secrets and paths ([below](#environment-variables)).
 
-Every setting has a default: a constant, or a value derived from the model's files, the GPU's memory or the CPU quota. The startup log (`effective configuration:`) and `GET /server_info` give every value with its reason. Invalid YAML, an unknown key, a wrong type or a dev setting outside `dev.` stops the load, and the container exits 2. A setting retired after 0.8.0 still loads at its old default, with a warning, until the next minor release.
+Every setting has a default: a constant, or a value derived from the model's files, the GPU's memory or the CPU quota. The startup log (`effective configuration:`) and `GET /server_info` give every value with its reason. Invalid YAML, an unknown key, a wrong type or a dev setting outside `dev.` stops the load, and the container exits 2. An operator setting retired after 0.8.0 still loads at its old default, with a warning, until the next minor release; a removed dev setting fails at any value.
 
 ### The image's configuration file
 

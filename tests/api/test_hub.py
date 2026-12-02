@@ -88,6 +88,7 @@ def test_offline_uses_a_complete_cached_snapshot_and_fails_clearly_without_one(t
         assert "HF_HUB_OFFLINE" in cold["error"] and len(hub.requests) == n
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes through a read-only directory's mode")
 def test_a_read_only_cache_serves_its_complete_snapshot_and_a_fetch_into_it_names_it(tmp_path) -> None:
     """A cache that is not writable (a volume mounted read-only) serves a snapshot it holds whole, offline or online;
     a fetch it cannot hold fails naming the cache and the setting, on either start route (`launcher.prepare`)."""

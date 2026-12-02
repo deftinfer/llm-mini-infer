@@ -151,7 +151,9 @@ def test_only_paused_frontends_waiting_requests_let_the_loop_block() -> None:
     req.held = False
     assert s.paused_only()
     s.paused = False
-    h.core.step()  # the request runs
-    assert s.num_running == 1 and s.num_waiting == 0
+    h.core.step()  # request 0 runs
     s.paused = True
+    _add(h, Spec(rid=1, prompt_len=12, max_tokens=4, seed=11))
+    h.core.step()  # request 1 waits, paused, while request 0 runs
+    assert s.num_running == 1 and s.num_waiting == 1
     assert not s.paused_only()
