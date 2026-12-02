@@ -1,16 +1,16 @@
 """The deploy contract: an example values file (tests/data/chart-values.yaml), rendered by the chart, give a
-configuration the container's preflight passes and that derives what the values ask for: the served name, the drafter
-at llm-mini-infer's own k, the image budget, the images a request, the context and with it batch invariance, the rows,
-the seed, the memory share, the keep-alive and the grammar. The
-image's own configuration (deploy/config.yaml) plus the host check Job's --set, and the chart's defaults with the same
-model, both derive the image's: the model's own context (which leaves batch invariance off) and image budget, the
-engine's defaults, the image's seed and grammar.
+configuration the container's checks pass (`launcher.prepare`) and that derives what the values ask for: the served
+name, the drafter at llm-mini-infer's own k, the image budget, the images a request, the context and with it batch
+invariance, the rows, the seed, the memory share, the keep-alive and the grammar. The image's own configuration
+(deploy/config.yaml) plus the host check Job's --set, and the chart's defaults with the same model, both derive the
+image's: the model's own context (which leaves batch invariance off) and image budget, the engine's defaults, the
+image's seed and grammar.
 
 The model is Gemma 4 31B's own configuration (tests/data: the FP8 checkpoint's config.json and generation_config.json,
 google/gemma-4-31B-it's processor_config.json and tokenizer_config.json, the same bytes in the FP8 repository), a
 placeholder tokenizer.json (derive checks only that it exists) and an assistant's config.json. hub.download is
 stubbed: nothing is downloaded, and every model repository id resolves to these files, so a wrong id shows as a wrong
-served name. Values written for another model fail the contract both ways: Qwen's pixel bounds make the preflight
+served name. Values written for another model fail the contract both ways: Qwen's pixel bounds make the checks
 refuse Gemma 4 (the container exits 2), and without them the served name, the drafter, the image budget and the
 grammar are not the ones asked for.
 """
@@ -24,7 +24,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from llm_mini_infer import config, entrypoint, hub
+from llm_mini_infer import config, hub, launcher
+from llm_mini_infer.cli import serve_config
 
 from ..support.helm import HELM, HELM_BIN, VALUES, kind, render
 from ..support.paths import DATA, ROOT
@@ -47,10 +48,8 @@ def checkpoints(tmp_path, monkeypatch) -> None:
     (target / "tokenizer.json").write_text("{}")
     (assistant / "config.json").write_text(json.dumps({"architectures": ["Gemma4AssistantForCausalLM"],
                                                        "model_type": "gemma4_assistant"}))
-    for var in entrypoint.CACHES:
+    for var in launcher.CACHES:
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setattr(hub, "_resolved", {})
-    monkeypatch.setattr(hub, "cache_dir", lambda: tmp_path / "hf")
     monkeypatch.setattr(hub, "download", lambda repo, revision: str(assistant if repo == ASSISTANT else target))
 
 
@@ -90,17 +89,15 @@ IMAGE = {**EXAMPLE, "image tokens": 280, "images per request": 16, "context": 26
 
 
 def violations(path: Path, extra: list[str] | None = None, want: dict | None = None) -> list[str]:
-    """The preflight's problems (the container exits 2 on any), else every setting that differs from `want` (default:
-    what the example values ask for), and k: set at all, or effectively other than llm-mini-infer's default with an
+    """The checks' refusal (the container exits 2), else every setting that differs from `want` (default: what the
+    example values ask for), and k: set at all, or effectively other than llm-mini-infer's default with an
     assistant."""
-    extra = extra or []
-    problems = entrypoint.preflight(str(path), extra)
-    if problems:
-        return problems
-    cfg = entrypoint.load(str(path), extra)
+    cfg = serve_config(extra or [], str(path))
     k_set = cfg.speculative.num_speculative_tokens  # None: left to llm-mini-infer
-    hub.resolve(cfg)
-    config.derive(cfg)
+    try:
+        launcher.prepare(cfg)
+    except (hub.HubError, ValueError) as exc:
+        return [str(exc)]
     so = cfg.structured_output
     got = {
         "served name": cfg.model.served_model_name,
@@ -170,7 +167,7 @@ def test_a_k_in_the_values_fails_the_contract(checkpoints, tmp_path) -> None:
 @helm
 def test_values_for_another_model_fail_the_contract(checkpoints, tmp_path) -> None:
     """Values written for Qwen3.8 27B (its repository, its pixel bounds, no drafter, no grammar settings of their own)
-    on Gemma 4: the preflight refuses the pixel bounds (the container would exit 2 and restart forever); without them,
+    on Gemma 4: the checks refuse the pixel bounds (the container would exit 2 and restart forever); without them,
     every request would name a model the server does not serve (a 404), with no MTP and the image budget missing. The
     grammar is the chart's default, the image's."""
     values = yaml.safe_load(VALUES.read_text())

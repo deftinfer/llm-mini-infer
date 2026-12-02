@@ -1,17 +1,26 @@
 """`llm-mini-infer serve --model <dir or repo id> [--runner cuda|fake] [--config x.yaml] [--set group.key=value ...]`;
-`llm-mini-infer hostcheck` (llm_mini_infer.hostcheck)."""
+`llm-mini-infer hostcheck` (llm_mini_infer.hostcheck).
+
+`serve` is also the container's (`llm_mini_infer.entrypoint`). A start it or the launcher refuses (a configuration that
+cannot be read or that the schema, the model, the hub or the host refuses: `launcher.prepare`) logs one ERROR line in
+every process's format, `ERROR MM-DD HH:MM:SS.mmm [launcher] ...`, and exits 2; argparse's own refusals of a flag keep
+its usage line, and exit 2 too.
+"""
 
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 from typing import Any
 
 from . import config
 
+log = logging.getLogger("llm_mini_infer.cli")
+
 
 def serve_args(s: argparse.ArgumentParser) -> argparse.ArgumentParser:
-    """`serve`'s flags, added to `s` (the container's entrypoint parses them the same way for its checks)."""
+    """`serve`'s flags, added to `s`."""
     s.add_argument(
         "--model",
         help="model directory (config.json, tokenizer.json, chat template) or a Hugging Face repo id",
@@ -101,6 +110,15 @@ def overrides(args: argparse.Namespace) -> dict[str, Any]:
     return out
 
 
+def serve_config(argv: list[str], config_path: str | None = None) -> config.Config:
+    """The configuration that `llm-mini-infer serve <argv>` loads, `config_path` its file unless `argv` names one with
+    `--config` (the container's: `LLM_MINI_INFER_CONFIG`); flags `serve` does not know are left out. Raises OSError
+    or ValueError; a malformed flag exits through argparse with status 2. The image's checks and the tests build
+    their configuration with it, then check it with `launcher.prepare`."""
+    args, _ = serve_args(argparse.ArgumentParser(add_help=False)).parse_known_args(argv)
+    return config.load(args.config or config_path, overrides(args))
+
+
 def main(argv: list[str] | None = None) -> None:
     args = sys.argv[1:] if argv is None else list(argv)
     if args[:1] == ["hostcheck"]:  # its own flags
@@ -113,12 +131,17 @@ def main(argv: list[str] | None = None) -> None:
                                      "reference numbers (llm-mini-infer hostcheck --help)")
     serve_args(sub.add_parser("serve", help="run the OpenAI-compatible server"))
     args = parser.parse_args(args)
+    from .logutil import start_logging
+
+    start_logging("launcher")  # before the load: a retired setting's warning (`config.RETIRED_OPERATOR`)
     try:
         cfg = config.load(args.config, overrides(args))
-        if not cfg.model.path:
-            parser.error("--model (or model.path in the config file) is required")
-    except ValueError as exc:
-        parser.error(str(exc))
+    except (OSError, ValueError) as exc:  # a missing or unreadable file, or a setting refused
+        log.error("configuration%s: %s", f" {args.config}" if args.config else "", exc)
+        sys.exit(2)
+    if not cfg.model.path:
+        log.error("configuration: --model (or model.path in the configuration file) is required")
+        sys.exit(2)
     from .launcher import serve
 
     sys.exit(serve(cfg))

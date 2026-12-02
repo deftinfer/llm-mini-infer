@@ -1,10 +1,11 @@
 """Starts the engine process and N frontend processes (`spawn`), waits until they are ready, supervises them, drains
 on SIGTERM and fails fast when a process dies.
 
-Order (architecture.md, "Processes"): a model given as a Hugging Face repo id is downloaded first (`hub`), and every
-process gets its local snapshot; with images on, the pixel arena and the image pool's workers come next; the engine
-starts next, then reports its effective configuration; the frontends start with it, so nothing listens on the port,
-and `/health` cannot answer, before warm-up is done.
+Order (architecture.md, "Processes"): the checks first, which start nothing (`prepare`: a model given as a Hugging
+Face repo id is downloaded, `hub`, and every process gets its local snapshot; the derived settings; the memory the
+pixel arena needs); with images on, the pixel arena and the image pool's workers come next; the engine starts next,
+then reports its effective configuration; the frontends start with it, so nothing listens on the port, and `/health`
+cannot answer, before warm-up is done.
 
 **Stopping** (docs/operations.md, "Health, drain and restarts"). The launcher is the only process a supervisor
 signals (docker sends SIGTERM to PID 1 only); it passes the stop on to the frontends, one signal per mode:
@@ -35,8 +36,8 @@ group must not abort requests the frontends are still draining); the launcher st
 | code    | when                                                                                      |
 |---------|-------------------------------------------------------------------------------------------|
 | 0       | the frontends drained after a stop signal, none failing, the engine alive                 |
-| 1       | a process died or hung, a crash loop, a failed drain, start or download, a second signal  |
-| 2       | a setting the model or the host refuses (`config.derive`, `vision.arena.check_memory`)    |
+| 1       | a process died or hung, a crash loop, a failed drain or start, a second signal            |
+| 2       | a setting the model, the hub or the host refuses (`prepare`; the pixel arena's creation)  |
 | 128 + n | stop signal n while the server starts (`StopWhileStarting`) or downloads (`exit_on_stop`) |
 """
 
@@ -55,6 +56,7 @@ from collections import deque
 from collections.abc import Callable
 from enum import IntEnum
 from multiprocessing.connection import Connection, wait
+from pathlib import Path
 from typing import Any
 
 import zmq
@@ -78,6 +80,13 @@ TURN_S = 1.0  # a supervision turn's wait for its processes and signals
 OVERSLEEP_S = 5.0  # a turn this much later than its wait (or half the watchdog's period, if shorter) overslept
 PARENT_POLL_S = 1.0  # server.stop_with_parent: how often the launcher's parent is checked (`_watch_parent`)
 PARENT_SETTLE_S = 0.5  # and the wait from its exit to the check for a stop under way
+# The JIT caches that persist on the image's cache volume (`prepare` warns of an unwritable one; the image prebuilds our
+# kernels: LLM_MINI_INFER_KERNEL_CACHE is never written there)
+CACHES = ("FLASHINFER_WORKSPACE_BASE", "CUTE_DSL_CACHE_DIR", "CUDA_CACHE_PATH")
+
+
+class Refused(Exception):
+    """A setting the host refuses once the start is under way (the pixel arena's creation): exit 2, as `prepare`'s."""
 
 
 class StopWhileStarting(Exception):
@@ -159,6 +168,37 @@ def _watch_parent(cfg: Config, parent: int, signals: list[int]) -> threading.Thr
     return t
 
 
+def prepare(cfg: Config) -> Config:
+    """The start's checks, which start nothing: a model or drafter given as a repo id is fetched into the cache
+    (`hub.resolve`), the CUDA runner's checkpoint has its `config.json` (the fake runner reads none), the derived
+    settings are filled (`config.derive`) and, with images on, the memory holds the pixel arena
+    (`vision.arena.check_memory`: past the limit the kernel kills, it returns no error). A JIT cache that is set and
+    not writable is a warning (CACHES): its cache does not persist. Raises `hub.HubError` or ValueError, each naming
+    what to fix (`serve` exits 2). `serve` runs it first; the image's checks and the tests call it alone."""
+    hub.resolve(cfg)
+    model = Path(cfg.model.path)
+    if cfg.runner.kind == "cuda" and not (model / "config.json").is_file():
+        raise ValueError(f"model.path {model} has no config.json: mount the checkpoint there (compose: "
+                         "LLM_MINI_INFER_MODEL_DIR), or give a Hugging Face repo id")
+    derive(cfg)
+    if cfg.images.enabled:
+        from .vision import arena
+
+        arena.check_memory(cfg.dev.images.arena_mb << 20)
+    for var in CACHES:
+        path = os.environ.get(var)
+        if path:
+            try:
+                Path(path).mkdir(parents=True, exist_ok=True)
+                ok = os.access(path, os.W_OK)
+            except OSError:
+                ok = False
+            if not ok:
+                log.warning("%s=%s is not writable: its cache does not persist across starts (mount the cache "
+                            "volume)", var, path)
+    return cfg
+
+
 def serve(cfg: Config) -> int:
     parent = os.getppid()  # first: a parent that exits while the server starts is still the one watched
     setup_logging(cfg.observability.log_level, "launcher")
@@ -170,17 +210,11 @@ def serve(cfg: Config) -> int:
         log.warning("runner.kind is fake: this server answers with random tokens (tests and benchmarks only; "
                     "set runner.kind: cuda to serve the model)")
     try:
-        hub.resolve(cfg)
-    except hub.HubError as exc:
+        prepare(cfg)
+    except hub.HubError as exc:  # the repo, its revision, a gated repo, offline, an unwritable cache
         log.error("%s", exc)
-        return 1
-    try:
-        derive(cfg)
-        if cfg.images.enabled:  # before anything is allocated: past the limit the kernel kills, it returns no error
-            from .vision import arena
-
-            arena.check_memory(cfg.dev.images.arena_mb << 20)
-    except ValueError as exc:  # a setting the model or the host refuses: exit 2, as the image's checks do
+        return 2
+    except ValueError as exc:  # a setting the model or the host refuses
         log.error("configuration: %s", exc)
         return 2
     ipc_path = ipc.ipc_dir()
@@ -259,6 +293,9 @@ def serve(cfg: Config) -> int:
         _signal(frontends, signal.SIGUSR1)
         _kill_engine(engine)
         code = 128 + exc.signum
+    except Refused as exc:
+        log.error("configuration: %s", exc)
+        code = 2
     except RuntimeError as exc:
         log.error("%s", exc)
         _signal(frontends, signal.SIGUSR1)
@@ -404,12 +441,17 @@ def _kill_engine(engine: Any) -> None:
 def _start_images(cfg: Config, ctx: Any, ipc_path: str) -> ImagePool | None:
     """With images on: create the pixel arena (`vision.arena`: anonymous memory, the launcher's open descriptor) and
     the image pool that will spawn into it (architecture.md, "The image pool"). The pool keeps the handle
-    (`ImagePool.arena`): the engine gets it from there, and the launcher closes it once everything stopped."""
+    (`ImagePool.arena`): the engine gets it from there, and the launcher closes it once everything stopped. An arena
+    the host cannot allocate (a full filesystem under a temporary file's arena) is `Refused`."""
     if not cfg.images.enabled:
         return None
     from .vision import arena
 
-    pool = ImagePool(cfg, ctx, ipc_path, arena.create(cfg.dev.images.arena_mb << 20))
+    try:
+        handle = arena.create(cfg.dev.images.arena_mb << 20)
+    except OSError as exc:
+        raise Refused(f"dev.images.arena_mb {cfg.dev.images.arena_mb}: {exc}") from None
+    pool = ImagePool(cfg, ctx, ipc_path, handle)
     cfg.pool_dir = ipc_path
     return pool
 

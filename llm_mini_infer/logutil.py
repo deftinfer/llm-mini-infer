@@ -149,6 +149,14 @@ def setup_logging(level: str, process: str, without_messages: bool = False, queu
     return writer
 
 
+def start_logging(process: str) -> None:
+    """Before the configuration, and its log level, is read: INFO and up in `setup_logging`'s format, unless the
+    process has a handler already (`logging.basicConfig`'s rule: the container's entrypoint set one, or a test captures
+    the log). `setup_logging` replaces it once the configuration is read."""
+    if not logging.getLogger().handlers:
+        setup_logging("info", process)
+
+
 def traceback_without_messages(exc: BaseException) -> str:
     """`exc`'s traceback as Python prints it (after those of the exceptions it was raised from or while handling; an
     exception group's members, numbered, after the group's own), but each exception named by its type alone: no message

@@ -429,6 +429,21 @@ def test_the_url_allow_lists_are_validated(tmp_path) -> None:
             config.derive(config.load(None, {"model.path": path, "images.allowed_domains": [bad]}))
 
 
+def refused_on_both_routes(caplog, monkeypatch, path, extra: list[str], text: str) -> None:
+    """`llm-mini-infer serve --config <path> <extra>` and the container's entrypoint (`LLM_MINI_INFER_CONFIG=<path>`,
+    `serve <extra>`) each exit 2 with one ERROR line that holds `text`, before anything starts."""
+    from llm_mini_infer import cli, entrypoint
+
+    monkeypatch.setenv("LLM_MINI_INFER_CONFIG", str(path))
+    routes = (lambda: cli.main(["serve", "--config", str(path), *extra]), lambda: entrypoint.main(["serve", *extra]))
+    for route in routes:
+        caplog.clear()
+        with pytest.raises(SystemExit) as exc:
+            route()
+        errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+        assert exc.value.code == 2 and len(errors) == 1 and text in errors[0], errors
+
+
 DELETED = [  # (group, key, a value it took): every deleted setting, refused whatever the value, its old default too
     ("engine", "first_tokens_first", False),  # under MTP its decode-only test never matches
     # the HTTP server's choice (Granian or uvicorn), KV events, and A/B switches of which one side is kept
@@ -441,12 +456,10 @@ DELETED = [  # (group, key, a value it took): every deleted setting, refused wha
 
 
 @pytest.mark.parametrize(("group", "key", "value"), DELETED, ids=[f"{g}.{k}" for g, k, _ in DELETED])
-def test_deleted_settings_are_refused(tmp_path, monkeypatch, capsys, caplog, group, key, value) -> None:
+def test_deleted_settings_are_refused(tmp_path, monkeypatch, caplog, group, key, value) -> None:
     """A deleted setting fails the load whatever its value, from a file or an override, and the cli and the
-    container's entrypoint (its preflight) exit 2 naming it."""
+    container's entrypoint exit 2 naming it."""
     import yaml
-
-    from llm_mini_infer import cli, entrypoint
 
     refused = f"unknown field `{key}`"
     nested: dict = {key: value}
@@ -457,16 +470,10 @@ def test_deleted_settings_are_refused(tmp_path, monkeypatch, capsys, caplog, gro
     for path_, overrides in ((str(path), {}), (None, {f"{group}.{key}": value})):
         with pytest.raises(ValueError, match=refused):
             config.load(path_, overrides)
-    with pytest.raises(SystemExit) as exc:
-        cli.main(["serve", "--model", str(tmp_path), "--set", f"{group}.{key}={yaml.safe_dump(value).split()[0]}"])
-    assert exc.value.code == 2 and refused in capsys.readouterr().err
-    assert refused in entrypoint.preflight(str(path), [])[0]
-    monkeypatch.setenv("LLM_MINI_INFER_CONFIG", str(path))
-    with pytest.raises(SystemExit) as exc:
-        entrypoint.main(["serve"])
-    logged = [r.getMessage() for r in caplog.records
-              if r.name == "llm_mini_infer.entrypoint" and r.levelname == "ERROR"]
-    assert exc.value.code == 2 and len(logged) == 1 and refused in logged[0]  # not merely a missing model
+    refused_on_both_routes(caplog, monkeypatch, path, [], refused)  # not merely a missing model
+    (tmp_path / "empty.yaml").write_text("{}\n")
+    refused_on_both_routes(caplog, monkeypatch, tmp_path / "empty.yaml",
+                           ["--set", f"{group}.{key}={yaml.safe_dump(value).split()[0]}"], refused)
 
 
 REMOVED = [  # (dotted name, a value it took, the value refused or None for any): removed after 0.8.0
@@ -478,14 +485,11 @@ REMOVED = [  # (dotted name, a value it took, the value refused or None for any)
 
 
 @pytest.mark.parametrize(("name", "value", "only"), REMOVED, ids=[n for n, _, _ in REMOVED])
-def test_settings_removed_after_0_8_0_are_refused_by_name(tmp_path, monkeypatch, capsys, caplog, name, value,
-                                                          only) -> None:
+def test_settings_removed_after_0_8_0_are_refused_by_name(tmp_path, monkeypatch, caplog, name, value, only) -> None:
     """A dev setting removed after 0.8.0, or a value removed from one, fails the load from a file or an override with a
     message that names it, says when it left and what holds now, before the schema's own message, and so does a removed
-    setting given outside the dev group; the cli and the container's entrypoint (its preflight) exit 2 with it."""
+    setting given outside the dev group; the cli and the container's entrypoint exit 2 with it."""
     import yaml
-
-    from llm_mini_infer import cli, entrypoint
 
     shown = name if only is None else f"{name} {only}"
     refused = f"invalid configuration: {shown}: removed after 0.8.0 ({config.RETIRED[name, only]})"
@@ -506,16 +510,9 @@ def test_settings_removed_after_0_8_0_are_refused_by_name(tmp_path, monkeypatch,
         with pytest.raises(ValueError) as err:
             config.load(None, {outside: value})
         assert str(err.value) == refused.replace(name, outside, 1)
-    with pytest.raises(SystemExit) as exc:
-        cli.main(["serve", "--model", str(tmp_path), "--set", f"{name}={value}"])
-    assert exc.value.code == 2 and refused in capsys.readouterr().err
-    assert refused in entrypoint.preflight(str(path), [])[0]
-    monkeypatch.setenv("LLM_MINI_INFER_CONFIG", str(path))
-    with pytest.raises(SystemExit) as exc:
-        entrypoint.main(["serve"])
-    logged = [r.getMessage() for r in caplog.records
-              if r.name == "llm_mini_infer.entrypoint" and r.levelname == "ERROR"]
-    assert exc.value.code == 2 and len(logged) == 1 and refused in logged[0]
+    refused_on_both_routes(caplog, monkeypatch, path, [], refused)
+    (tmp_path / "empty.yaml").write_text("{}\n")
+    refused_on_both_routes(caplog, monkeypatch, tmp_path / "empty.yaml", ["--set", f"{name}={value}"], refused)
     if name == "dev.runner.cuda.fp8_gemm":  # the value alone left: the setting's others still load
         for other in ("auto", "cutlass", "sglang", "torch"):
             assert config.load(None, {name: other}).dev.runner.cuda.fp8_gemm == other
@@ -872,16 +869,38 @@ def test_a_setting_derive_refuses_exits_2_from_the_cli() -> None:
     assert "configuration: model.max_model_len 300000: at most the model's position limit" in r.stderr, r.stderr
 
 
-def test_state_fields_are_refused_at_load(tmp_path, monkeypatch, capsys, caplog) -> None:
+ARENA_FULL = """
+import sys
+import llm_mini_infer.vision.arena as arena
+def create(size):
+    raise OSError(28, "No space left on device")
+arena.create = create
+from llm_mini_infer.cli import main
+main(sys.argv[1:])
+"""
+
+
+def test_a_pixel_arena_the_host_cannot_allocate_exits_2_with_its_setting() -> None:
+    """Past the checks, the pixel arena's creation can still fail (a full filesystem under a temporary file's arena):
+    one line naming the setting and exit 2, as the checks' refusals, not a traceback and exit 1."""
+    from ..support.fixtures import QWEN, require_qwen
+
+    require_qwen()
+    r = subprocess.run([sys.executable, "-c", ARENA_FULL, "serve", "--model", str(QWEN), "--runner", "fake", "--set",
+                        "images.enabled=true", "--set", "dev.images.arena_mb=64"], capture_output=True, text=True,
+                       timeout=120)
+    assert r.returncode == 2 and "Traceback" not in r.stderr, r.stderr
+    assert "] configuration: dev.images.arena_mb 64: [Errno 28] No space left on device\n" in r.stderr, r.stderr
+
+
+def test_state_fields_are_refused_at_load(tmp_path, monkeypatch, caplog) -> None:
     """The server's state (Config's fields that are not groups, which the hub, derive(), the launcher and the engine
-    fill) is refused from a file and from an override, and the cli and the entrypoint's preflight exit 2 naming it.
+    fill) is refused from a file and from an override, and the cli and the container's entrypoint exit 2 naming it.
     Were it accepted, a set model_source would name the served model, and a set grammar_eos_token_ids would show in
     /server_info."""
     import msgspec
     import pytest
     import yaml
-
-    from llm_mini_infer import cli, entrypoint
 
     assert config.STATE_FIELDS == ("model_source", "speculative_source", "eos_token_ids", "grammar_eos_token_ids",
                                    "sampling_penalties", "mtp_k_max", "draft_counts", "vocab_size", "cpu_budget",
@@ -899,18 +918,10 @@ def test_state_fields_are_refused_at_load(tmp_path, monkeypatch, capsys, caplog)
                 config.load(path_, overrides)
     with pytest.raises(ValueError, match="model_source, pool_dir: the server's own state"):
         config.load(None, {"pool_dir": str(keep), "model_source": "org/name@abc"})
-    with pytest.raises(SystemExit) as exc:
-        cli.main(["serve", "--model", str(tmp_path), "--runner", "fake", "--set", f"pool_dir={keep}"])
-    assert exc.value.code == 2 and "pool_dir: the server's own state" in capsys.readouterr().err
-    path = tmp_path / "pool_dir.yaml"
-    assert "pool_dir: the server's own state" in entrypoint.preflight(str(path), [])[0]
-    monkeypatch.setenv("LLM_MINI_INFER_CONFIG", str(tmp_path / "none.yaml"))
+    refused_on_both_routes(caplog, monkeypatch, tmp_path / "pool_dir.yaml", [], "pool_dir: the server's own state")
     (tmp_path / "none.yaml").write_text("runner:\n  kind: fake\n")
-    with pytest.raises(SystemExit) as exc:
-        entrypoint.main(["serve", "--set", f"pool_dir={keep}"])  # the container's --set route
-    logged = [r.getMessage() for r in caplog.records
-              if r.name == "llm_mini_infer.entrypoint" and r.levelname == "ERROR"]
-    assert exc.value.code == 2 and len(logged) == 1 and "pool_dir: the server's own state" in logged[0]
+    refused_on_both_routes(caplog, monkeypatch, tmp_path / "none.yaml", ["--set", f"pool_dir={keep}"],
+                           "pool_dir: the server's own state")
 
 
 def test_superseded_checkpoints_are_demoted_by_default() -> None:
@@ -918,15 +929,13 @@ def test_superseded_checkpoints_are_demoted_by_default() -> None:
     assert config.load(None, {}).dev.cache.demote_superseded is True
 
 
-def test_the_settings_split(tmp_path, monkeypatch, capsys, caplog) -> None:
+def test_the_settings_split(tmp_path, monkeypatch, caplog) -> None:
     """An operator's settings are fewer than 62, the tests' and benchmarks' live in the dev group under the same names,
     and the server's state apart. A dev setting given outside the dev group, from a file or an override, fails the load
-    naming it and where it goes, and so do the cli and the entrypoint's preflight (exit 2); a dev subgroup (the fake
+    naming it and where it goes, and so do the cli and the container's entrypoint (exit 2); a dev subgroup (the fake
     runner's) is refused whole."""
     import pytest
     import yaml
-
-    from llm_mini_infer import cli, entrypoint
 
     dev = [k.removeprefix("dev.") for k in config.leaves(config.Config) if k.startswith("dev.")]
     assert len(config.SETTINGS) == 61 < 62 and len(dev) == 63 and not set(dev) & set(config.SETTINGS)
@@ -950,16 +959,10 @@ def test_the_settings_split(tmp_path, monkeypatch, capsys, caplog) -> None:
     cfg = config.load(None, {"runner.cuda.memory_utilization": 0.8, "dev.runner.fake.step_ms": 1,
                              "dev.cache.page_size": 32})
     assert (cfg.runner.cuda.memory_utilization, cfg.dev.runner.fake.step_ms, cfg.dev.cache.page_size) == (0.8, 1, 32)
-    with pytest.raises(SystemExit) as exc:
-        cli.main(["serve", "--model", str(tmp_path), "--set", "runner.cuda.graphs=false"])
-    assert exc.value.code == 2 and "runner.cuda.graphs: dev settings" in capsys.readouterr().err
-    assert msg in entrypoint.preflight(str(path), [])[0]
-    monkeypatch.setenv("LLM_MINI_INFER_CONFIG", str(path))
-    with pytest.raises(SystemExit) as exc:
-        entrypoint.main(["serve"])
-    logged = [r.getMessage() for r in caplog.records
-              if r.name == "llm_mini_infer.entrypoint" and r.levelname == "ERROR"]
-    assert exc.value.code == 2 and len(logged) == 1 and "dev settings (tests" in logged[0]
+    refused_on_both_routes(caplog, monkeypatch, path, [], msg)
+    (tmp_path / "empty.yaml").write_text("{}\n")
+    refused_on_both_routes(caplog, monkeypatch, tmp_path / "empty.yaml", ["--set", "runner.cuda.graphs=false"],
+                           "runner.cuda.graphs: dev settings")
     lines = config.effective_lines(config.Config())  # the startup log: the settings, then the dev group, then state
     assert [line.split(" = ")[0] for line in lines[:len(config.SETTINGS)]] == list(config.SETTINGS)
     assert lines[len(config.SETTINGS)].startswith("dev.") and lines[-1].startswith("runner_info = ")

@@ -272,10 +272,10 @@ def test_a_stop_signal_while_starting_dumps_the_engines_stacks(model, tmp_path, 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
 def test_a_stop_before_the_drain_exits_at_once(sig) -> None:
-    """Before the launcher's drain exists (a model download in the entrypoint's checks or the launcher), SIGTERM and
-    SIGINT exit at once with 128 + the signal's number: as PID 1 (a pod without an init) a signal without a handler
-    would be ignored until SIGKILL. At once also while a thread pool fetches files, as huggingface_hub's does: a
-    `SystemExit` would wait for its threads."""
+    """Before the launcher's drain exists (a model download in its checks), SIGTERM and SIGINT exit at once with 128 +
+    the signal's number: as PID 1 (a pod without an init) a signal without a handler would be ignored until SIGKILL. At
+    once also while a thread pool fetches files, as huggingface_hub's does: a `SystemExit` would wait for its
+    threads."""
     code = ("import time\nfrom concurrent.futures import ThreadPoolExecutor\n"
             "from llm_mini_infer.launcher import exit_on_stop\n"
             "exit_on_stop()\nwith ThreadPoolExecutor(2) as ex:\n    ex.submit(time.sleep, 60)\n"

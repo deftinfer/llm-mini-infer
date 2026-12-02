@@ -146,10 +146,12 @@ def imports() -> dict:
     return {"modules": names, "failed": failed}
 
 
-def preflight(model_data: Path) -> dict:
-    """The entrypoint's preflight on the image's configuration with the host check Job's settings, over Gemma 4's own
-    configuration files (as tests/deploy/test_deploy_contract.py): load, derive, the caches, as the image's user."""
-    from llm_mini_infer import entrypoint
+def checks(model_data: Path) -> dict:
+    """The launcher's checks (`launcher.prepare`) on the image's configuration with the host check Job's settings, over
+    Gemma 4's own configuration files (as tests/deploy/test_deploy_contract.py): load, config.json, derive, the
+    arena's memory and the caches, as the image's user. Its refusal, or none."""
+    from llm_mini_infer import entrypoint, hub, launcher
+    from llm_mini_infer.cli import serve_config
 
     with tempfile.TemporaryDirectory() as tmp:
         target, assistant = Path(tmp) / "target", Path(tmp) / "assistant"
@@ -165,7 +167,11 @@ def preflight(model_data: Path) -> dict:
                                                            "model_type": "gemma4_assistant"}))
         sets = [f"model.path={target}", f"speculative.model={assistant}", *JOB_SETS]
         config = os.environ.get("LLM_MINI_INFER_CONFIG", entrypoint.CONFIG)
-        return {"config": config, "problems": entrypoint.preflight(config, [x for s in sets for x in ("--set", s)])}
+        try:
+            launcher.prepare(serve_config([x for s in sets for x in ("--set", s)], config))
+        except (hub.HubError, ValueError) as exc:
+            return {"config": config, "refused": str(exc)}
+        return {"config": config, "refused": None}
 
 
 def main() -> None:
@@ -188,7 +194,7 @@ def main() -> None:
                                                            "cudafe++", "nvcc", "ptxas") if shutil.which(t)},
         "notices": notices,
         "imports": imports,
-        "preflight": lambda: preflight(args.model_data),
+        "checks": lambda: checks(args.model_data),
         "version": lambda: __import__("llm_mini_infer.version", fromlist=["version"]).version(),
         "uid": os.getuid,
         "cache_writable": lambda: os.access("/cache", os.W_OK),
