@@ -246,7 +246,8 @@ def test_the_image_config_leaves_the_workload_to_the_model_and_compose_outlasts_
     chart's values, the host check Job's --set or compose's command; tests/deploy/test_deploy_contract.py): the CUDA
     runner, the default, named explicitly (the fake runner answers with random tokens), seed 0 and guidance with compact
     JSON; the workload's settings left to their defaults (the model's context and image budget, the engine's images per
-    request, keep-alive and drain). Compose's stop period outlasts the drain."""
+    request, keep-alive and drain). Compose's stop period outlasts the drain, and its /tmp, where a killed server leaves
+    its sockets, is a tmpfs."""
 
     from llm_mini_infer import config as cfgmod
 
@@ -264,7 +265,7 @@ def test_the_image_config_leaves_the_workload_to_the_model_and_compose_outlasts_
         assert getattr(cfg.server, key) == getattr(default.server, key), key
     compose = yaml.safe_load((root / "deploy" / "docker-compose.yaml").read_text())["services"]["llm-mini-infer"]
     assert int(compose["stop_grace_period"].rstrip("s")) >= cfg.server.drain_grace_s + cfg.server.drain_timeout_s + 15
-    assert compose["init"] is True and compose["restart"] == "unless-stopped"
+    assert compose["init"] is True and compose["restart"] == "unless-stopped" and "/tmp" in compose["tmpfs"]
     assert any(v.endswith(f":{cfg.model.path}:ro") for v in compose["volumes"])  # the checkpoint where it is read
 
 

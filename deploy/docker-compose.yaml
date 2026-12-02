@@ -23,6 +23,8 @@ services:
         GIT_REVISION: ${GIT_REVISION:-unknown}   # the OCI revision label: git rev-parse HEAD
     init: true                   # tini as PID 1: it reaps children and passes SIGTERM to the launcher alone
     restart: unless-stopped      # a crash or a hung engine exits 1 and comes back; `docker compose stop` stays stopped
+    tmpfs:                       # /tmp holds the servers' sockets: a killed server's are gone at the next start
+      - /tmp
     # SIGTERM drains (llm_mini_infer/launcher.py): drain_grace_s (0: behind a health-checking router, set it above the
     # router's detection time) + drain_timeout_s (30) + about 20 s to stop the frontends, the engine and the image pool.
     # Past it docker sends SIGKILL.

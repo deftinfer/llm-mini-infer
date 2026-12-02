@@ -12,7 +12,7 @@ The image is `ghcr.io/deftinfer/llm-mini-infer:0.8.0` ([tags](development.md#bui
 
 The image runs as the user `llm-mini-infer` (uid 10001), listens on port 8000, and keeps its caches and downloads in `/cache`. Its entrypoint runs `serve` (the default: `llm-mini-infer serve` with `$LLM_MINI_INFER_CONFIG` and the further arguments), `hostcheck` ([the host check](#the-host-check)), or any other command as given.
 
-Before the server starts, `serve` checks the configuration, the model (a mounted `config.json`, or a repo id that it downloads into a writable cache) and, with images on, that the container's memory holds the pixel arena. A failed check exits 2 with a message that tells what to fix. The arena is anonymous shared memory (`dev.images.arena_mb`, at least 256 MiB): it counts against the container's memory limit and needs no `/dev/shm` beyond a runtime's default. A server that was killed (SIGKILL, the OOM killer) leaves only its socket directory in `/tmp`, a few socket files, until `/tmp` is cleaned or the container is replaced (Kubernetes replaces it at a restart; `docker restart` and a restart policy keep it).
+Before the server starts, `serve` checks the configuration, the model (a mounted `config.json`, or a repo id that it downloads into a writable cache) and, with images on, that the container's memory holds the pixel arena. A failed check exits 2 with a message that tells what to fix. The arena is anonymous shared memory (`dev.images.arena_mb`, at least 256 MiB): it counts against the container's memory limit and needs no `/dev/shm` beyond a runtime's default. A server that was killed (SIGKILL, the OOM killer) leaves only its socket directory in `/tmp`, a few socket files, until `/tmp` is cleaned: at a restart when `/tmp` is a tmpfs (`--tmpfs /tmp` below, the compose file) or the container is replaced (Kubernetes).
 
 **Requirements:** those of the [quickstart](../README.md#quickstart).
 
@@ -27,7 +27,7 @@ The [quickstart](../README.md#quickstart) gives the command. `--init` reaps chil
 `model.path` takes a repo id, downloaded into the cache volume (`HF_HOME=/cache/huggingface`) with `HF_TOKEN` if set. `HF_HUB_OFFLINE=1` uses only the cache. To serve a local checkpoint, mount it at `/models/checkpoint`, the image's default `model.path`:
 
 ```bash
-docker run -d --name llm-mini-infer --gpus all --init -p 8000:8000 \
+docker run -d --name llm-mini-infer --gpus all --init --tmpfs /tmp -p 8000:8000 \
     -v llm-mini-infer-cache:/cache -v /models/gemma-4-31B-it-FP8-block:/models/checkpoint:ro -e LLM_MINI_INFER_API_KEY \
     "$IMAGE" serve --set speculative.model=google/gemma-4-31B-it-assistant
 curl -s localhost:8000/health               # {"status":"ok","ready":true}
