@@ -34,6 +34,25 @@ def check_no_masks(step: int, n_masks: int) -> None:
         raise PlanError(f"step {step}: {n_masks} masks for a step without MASKED rows")
 
 
+def check_overrides(step: int, buf: Any, vocab: int, capacity: int, max_deltas: int) -> None:
+    """A step's draft-override input (`runner.base.OverrideBuffer`): context tokens in the vocabulary or −1 (before a
+    reply's start); at most `max_deltas` table changes, each to its own slot of 1 .. capacity − 1, a key's token in the
+    vocabulary (it reaches the embedding) and a cleared slot's (key 0) −1."""
+    ctx = buf.ctx[:, :-1]
+    if int(ctx.min()) < -1 or int(ctx.max()) >= vocab:
+        raise PlanError(f"step {step}: a draft-override context token out of vocabulary")
+    m = int(buf.n_deltas[0])
+    if not 0 <= m <= max_deltas:
+        raise PlanError(f"step {step}: {m} draft-override table changes (at most {max_deltas})")
+    if m:
+        s, key, tok = buf.deltas[:m].T
+        if int(s.min()) < 1 or int(s.max()) >= capacity or len(np.unique(s)) != m:
+            raise PlanError(f"step {step}: draft-override table changes to slots out of range or repeated")
+        live = key != 0
+        if (live & ((tok < 0) | (tok >= vocab))).any() or (~live & (tok != -1)).any():
+            raise PlanError(f"step {step}: a draft-override table token out of vocabulary")
+
+
 def check_mask_count(step: int, n_masks: int, drawn: int) -> None:
     """A split step takes a mask for each sample token of its MASKED rows (`drawn`)."""
     if n_masks != drawn:
