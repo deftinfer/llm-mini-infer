@@ -103,6 +103,7 @@ from ..engine.messages import (
 from ..grammar import GrammarError
 from ..logutil import traceback_without_messages
 from .draft_counts import DraftCounts
+from .forced_table import CONTEXT, MAX_DELTAS, START, ForcedTable, grammar_id, hashes
 from .plan import (
     ADMIT_CONSTRAINED,
     ADMIT_LOGPROBS,
@@ -193,6 +194,7 @@ class Req:
         "first_done",
         "forced",
         "future",
+        "gid",
         "grammar",
         "held",
         "hints",
@@ -296,6 +298,7 @@ class Req:
         # `_seq_tokens` reads both
         self.out_chunks: list[np.ndarray] = []
         self.n_out = 0
+        self.gid = 0  # its grammar's id in the draft overrides' keys (`sched.forced_table.grammar_id`; 0: not yet)
         self.num_preemptions = 0
         self.t_admit_ns = 0
         self.t_launch_ns = 0
@@ -398,6 +401,14 @@ class Inflight:
     decode_only: bool = False
     expected: bool = False
     bucket: int = 0  # the policy's bucket of the plan's count (`DraftCounts.last_bucket`)
+    # Draft overrides (`fill_masks`, `_learn`; None without): per row its index among the MASKED rows (−1: none), and
+    # per MASKED row the context staged for it, its grammar's id where it may teach (0: not), how many of its masks
+    # verification may read, and which of those allowed one token
+    ov_pos: np.ndarray | None = None
+    ov_tail: np.ndarray | None = None
+    ov_gid: np.ndarray | None = None
+    ov_read: np.ndarray | None = None
+    ov_single: np.ndarray | None = None
 
 
 @dataclass
@@ -671,7 +682,8 @@ class Scheduler:
                  forced_prefix: bool = False, eos_free_finish: bool = False, batch_invariant: bool = False,
                  logprobs: bool = False, penalties_vocab: int = 0, compile_timeout_s: float = COMPILE_TIMEOUT_S,
                  draft_counts: tuple[int, ...] = (), count_schedule: tuple[int, ...] = (),
-                 mixed_draft_counts: bool = False, draft_cap: tuple[int, int] | None = None):
+                 mixed_draft_counts: bool = False, draft_cap: tuple[int, int] | None = None,
+                 draft_overrides: int = 0):
         self.max_num_seqs = max_num_seqs
         self.max_tokens = max_num_batched_tokens
         self.max_model_len = max_model_len
@@ -924,6 +936,15 @@ class Scheduler:
         # request: the EOS-free finish appends it; −1: off (a grammar with several EOS ids leaves the pick to the model)
         geos = sorted(grammars.eos) if grammars is not None else []
         self.grammar_eos = geos[0] if len(geos) == 1 and geos[0] in set(self.eos_ids.tolist()) else -1
+        # Draft overrides at the grammar's forced positions (the runner's `Capabilities.draft_overrides`: its context's
+        # tokens; `sched.forced_table`): the table this scheduler learns in `process` from the masks `fill_masks`
+        # classifies, and stages with the masks; None: off
+        self.ftable: ForcedTable | None = None
+        if draft_overrides and mtp_k and grammars is not None:
+            if draft_overrides != CONTEXT:
+                raise ValueError(f"draft overrides of {draft_overrides} tokens: this scheduler keys {CONTEXT}")
+            self.ftable = ForcedTable()
+            self._geos = np.asarray(sorted(grammars.eos), np.int64)
         self.unrep = np.zeros(s, bool)  # its request has output tokens its frontend has not received (`Req.unrep`)
         self._n_unrep = 0
         self._last_inf: Inflight | None = None  # the last plan built (in flight while `process` reads the one before)
@@ -2056,7 +2077,7 @@ class Scheduler:
                 d = self.drafts[slot]  # the drafts this step made (−1 past them: `StepPlan.draft_n`)
                 self.end_at[slot] = end_drafts(req.matcher, d[d >= 0].tolist() if self.k else [])
 
-    def fill_masks(self, inf: Inflight, buf: np.ndarray) -> int:
+    def fill_masks(self, inf: Inflight, buf: np.ndarray, ob: Any = None) -> int:
         """The masks of a plan's MASKED rows, in plan order (`plan.py`), after `process` of the step before it:
         returns how many rows of `buf` it wrote, every one of them defined (the sparse head ORs a step's masks into the
         union it samples over, so none may keep what an earlier step left there):
@@ -2076,7 +2097,9 @@ class Scheduler:
         Under MTP it also counts the drafts each row's grammar refuses (`Inflight.invalid`; all of them once the
         grammar has stopped): `vllm:spec_decode_num_draft_tokens` counts the drafts the grammar takes (and under
         ignore_eos the accepted ones past a drafted EOS: `_count_verify`), so these are not counted as drafted, here
-        or in `process`."""
+        or in `process`.
+        With draft overrides (`ob`, the runner's `override_buffer`; `sched.forced_table`) it also classifies the masks
+        verification may read and stages each row's context and the table's changes in `ob` (`_stage_overrides`)."""
         k, g = self._v(inf) if self.k else 0, self.grammars  # the drafts the plan's device rows verify
         eos = g.eos
         only = eos_only(buf.shape[1], min(eos)) if eos else -1  # a grammar with no EOS ids: all ones
@@ -2084,17 +2107,27 @@ class Scheduler:
         drafts: list[tuple[Any, int, list[int]]] = []
         unread: list[tuple[int, int]] = []  # masks along drafts that verification never reads: [start, end) in `buf`
         invalid = np.zeros(len(inf.slots), np.int64) if k else None
+        ov = ob is not None and self.ftable is not None
+        if ov:  # per MASKED row: its first mask, the masks it may teach from, its grammar's id there and as staged
+            nm = len(inf.masked)
+            o_off, o_read = np.zeros(nm, np.int64), np.zeros(nm, np.int64)
+            o_gid, o_stage = np.zeros(nm, np.int64), np.zeros(nm, np.int64)
         off = 0
-        for r in inf.masked.tolist():
+        for mi, r in enumerate(inf.masked.tolist()):
             slot = int(inf.slots[r])
             n = 1 + k if k and inf.device[r] else 1
             req = self.slot_req[slot]
+            if ov:
+                o_off[mi] = off
             if self.aid[slot] != inf.aids[r] or req is None:
                 buf[off:off + n] = only
             elif req.matcher is None:
                 buf[off:off + n] = -1  # its grammar terminated (ignore_eos): unconstrained
             elif n == 1:
                 singles.append((req.matcher, off))
+                if ov:
+                    o_read[mi], o_gid[mi] = 1, self._gid(req)
+                    o_stage[mi] = 0 if req.matcher.is_stopped() else o_gid[mi]
             else:
                 m, d = req.matcher, self.drafts[slot, :k].tolist()
                 v = 0 if m.is_stopped() else m.validate_tokens(d)
@@ -2110,12 +2143,92 @@ class Scheduler:
                 w = min(v, e)
                 if w < len(d):
                     unread.append((off + 1 + w, off + 1 + len(d)))
+                if ov:
+                    o_read[mi], o_gid[mi] = 1 + w, self._gid(req)
+                    o_stage[mi] = 0 if v == 0 and m.is_stopped() else o_gid[mi]
             off += n
         g.fill(singles, drafts, buf, off)
         for start, end in unread:  # after the fill, so they never depend on what the backend wrote past w
             buf[start:end] = only
         inf.invalid = invalid
+        if ov:
+            self._stage_overrides(inf, buf, ob, o_off, o_read, o_gid, o_stage)
         return off
+
+    def _gid(self, req: Req) -> int:
+        if not req.gid:
+            req.gid = grammar_id(req.grammar)
+        return req.gid
+
+    def _stage_overrides(self, inf: Inflight, buf: np.ndarray, ob: Any, o_off: np.ndarray, o_read: np.ndarray,
+                         o_gid: np.ndarray, o_stage: np.ndarray) -> None:
+        """Draft overrides (`fill_masks`, `sched.forced_table`): which of each MASKED row's first `o_read` masks allowed
+        one token (`Inflight.ov_single`; the token is the one committed under it: `_learn`), and into `ob` each row's
+        context (`_reply_tails`), its grammar id as staged (`o_stage`: 0 where the row may not be overridden: it left,
+        its grammar terminated or stopped) and the table's changes. A mask past those `o_read` is never read by
+        verification, and those of a grammar that terminated or of a request that left teach nothing (`o_gid` 0)."""
+        words = buf.shape[1]
+        view = buf.view(np.uint64) if words % 2 == 0 else buf.view(np.uint32)
+        nm, width = len(o_off), int(o_read.max()) if len(o_read) else 0
+        single = np.zeros((nm, max(width, 1)), bool)
+        for mi in np.flatnonzero(o_read).tolist():
+            o, c = int(o_off[mi]), int(o_read[mi])
+            blk = view[o:o + c]
+            one = np.count_nonzero(blk, axis=1) == 1  # one non-zero word: then is it one bit?
+            if one.any():
+                w = blk[one].max(axis=1)
+                one[one] = (w & (w - 1)) == 0
+            single[mi, :c] = one
+        slots = inf.slots[inf.masked]
+        tail = self._reply_tails(slots)
+        ob.ctx[slots, :CONTEXT] = tail
+        ob.ctx[slots, CONTEXT] = o_stage
+        dl = self.ftable.deltas(MAX_DELTAS)
+        ob.deltas[:len(dl)] = dl
+        ob.n_deltas[0] = len(dl)
+        pos = np.full(len(inf.slots), -1, np.int64)
+        pos[inf.masked] = np.arange(nm)
+        inf.ov_pos, inf.ov_tail, inf.ov_gid, inf.ov_read, inf.ov_single = pos, tail, o_gid, o_read, single
+
+    def _reply_tails(self, slots: np.ndarray) -> np.ndarray:
+        """int64 [len(slots), CONTEXT]: each slot's last CONTEXT reply tokens (`n_out` of them, START before the
+        reply's start), from its output ring; a tail that reaches into the ring's previous row reads that from the
+        request's full rows (`Req.out_chunks`: after a readmission the ring holds only the partial row)."""
+        q = self.n_out[slots]
+        cols = q[:, None] - CONTEXT + np.arange(CONTEXT)[None, :]
+        tail = self.out_buf[slots[:, None], cols % _OUT_W].astype(np.int64)
+        tail[cols < 0] = START
+        for i in np.flatnonzero((q >= _OUT_W) & (q % _OUT_W < CONTEXT)).tolist():
+            slot, c = int(slots[i]), int(q[i] % _OUT_W)
+            req = self.slot_req[slot]
+            if req is not None and req.out_chunks:
+                tail[i, :CONTEXT - c] = req.out_chunks[-1][-(CONTEXT - c):]
+        return tail
+
+    def _learn(self, inf: Inflight, rows: np.ndarray, tokens: np.ndarray, n_out: np.ndarray) -> None:
+        """Draft overrides: the table learns from the rows `rows` (plan indices) whose results their requests get, at
+        each mask verification read (the row's first `n_out`, within those `fill_masks` classified): the key, the
+        staged context then the tokens committed before it; the committed token; forced when its mask allowed that one
+        token and it is not an EOS (a grammar's end teaches that its key is not forced)."""
+        pos = inf.ov_pos[rows]
+        keep = pos >= 0
+        rows, pos = rows[keep], pos[keep]
+        if not len(rows):
+            return
+        gid = inf.ov_gid[pos]
+        cnt = np.minimum(n_out[rows].astype(np.int64), inf.ov_read[pos]) * (gid != 0)
+        total = int(cnt.sum())
+        if not total:
+            return
+        rr = np.repeat(np.arange(len(rows)), cnt)
+        ii = np.arange(total) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+        e = ii[:, None] + np.arange(CONTEXT)[None, :]  # each key token's index in [context, committed tokens]
+        tk = tokens[rows[rr]].astype(np.int64)
+        ctx = np.where(e < CONTEXT, inf.ov_tail[pos[rr][:, None], np.minimum(e, CONTEXT - 1)],
+                       np.take_along_axis(tk, np.maximum(e - CONTEXT, 0), axis=1))
+        tok = tk[np.arange(total), ii]
+        forced = inf.ov_single[pos[rr], ii] & ~np.isin(tok, self._geos)
+        self.ftable.observe(hashes(ctx, gid[rr]), tok, forced)
 
     # -- images -----------------------------------------------------------------------------------------------
 
@@ -2622,6 +2735,8 @@ class Scheduler:
             self.dropped_samples += n_drop
         if bad_aids or self._removed:
             self._mark_nocache()
+        if inf.ov_pos is not None:  # draft overrides: the table learns from the masks verification read
+            self._learn(inf, np.flatnonzero(valid & inf.sample), tokens, n_out)
         live = slots[valid]
         if len(live):
             waiting_first = live[~self.has_first[live]]
@@ -2900,6 +3015,8 @@ class Scheduler:
                 continue
             delivered += 1
             self._settle_unverified(req, Unverified.KEEP)
+            if inf.ov_pos is not None:  # draft overrides: its context was staged with its masks (`fill_masks`)
+                self._learn(inf, np.array([i]), tokens, n_out)
             n = max(1, int(n_out[i]))
             row = tokens[i:i + 1, :n]  # its tokens up to its first finish (`_finish_at`, as a running row's)
             m = row.shape[1]
