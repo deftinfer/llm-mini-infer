@@ -119,7 +119,7 @@ class Capabilities(msgspec.Struct, frozen=True, kw_only=True):
     # "MTP drafting"). False: it reads the target's KV and writes none (Gemma 4's assistant, cross-model KV sharing)
     draft_kv: bool = True
     # Draft overrides at the grammar's forced positions: the context's tokens (`sched.forced_table.CONTEXT`); 0: none.
-    # The scheduler learns and stages for the runner exactly when it is set (`override_buffer`)
+    # The scheduler learns and stages for the runner when it is set and it has MTP and grammars (`override_buffer`)
     draft_overrides: int = 0
     cuda_graphs: bool = False
     images: bool = False  # runs ENCODE: an image encoder and its pool of embedding rows

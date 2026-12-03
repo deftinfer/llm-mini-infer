@@ -50,12 +50,13 @@ class DraftOverrides:
         self.g_const = int(ft._i64(int(pw.astype(object).sum()) * ft.TOK_OFF))  # Σ TOK_OFF · MUL^(n−i), wrapped
         self.kernel = False
         self.capacity, self.max_deltas = ft.CAPACITY, ft.MAX_DELTAS
+        self.totals = np.zeros(2, np.int64)
         self.release()
         self._pw = torch.as_tensor(pw, device=device)
 
     def release(self) -> None:
         self.table = self.ctx = self.host = self.views = self.delta_dev = self.count = None
-        self.count_host = self.win = self.flags = self.poff = None
+        self.count_host = self.win = self.flags = self.poff = self.gterm = self.gmask = self.acc = None
 
     def allocate(self, slots: int) -> None:
         dev, n, k, pin = self.device, self.n, self.k, self.cuda
@@ -77,9 +78,16 @@ class DraftOverrides:
         self.count_host = [torch.zeros(2, dtype=torch.int64, pin_memory=pin) for _ in range(2)]
         self.totals = np.zeros(2, np.int64)
         self.poff = torch.arange(ft.PROBES, dtype=torch.int64, device=dev)
-        if not self.kernel:  # the torch form's window ([n + k, rows]: the context, then the drafts) and flags
+        # What every draft reads of the step lives in buffers allocated before capture, never in a tensor one draft
+        # makes for the next: a breakable graph records the drafts as separate graphs around the drafter's eager
+        # attention, and a tensor made at draft 0 and read by later drafts was not safe there
+        self.acc = torch.zeros(slots, dtype=torch.int64, device=dev)  # the step's accepted drafts per row (`a`)
+        if not self.kernel:  # the torch form's window ([n + k, rows]: the context, then the drafts), flags, and each
+            # row's grammar term and gate
             self.win = torch.zeros((n + k, slots), dtype=torch.int64, device=dev)
             self.flags = torch.zeros((2, k, slots), dtype=torch.int64, device=dev)
+            self.gterm = torch.zeros(slots, dtype=torch.int64, device=dev)
+            self.gmask = torch.zeros(slots, dtype=torch.int64, device=dev)
 
     def buffer(self, parity: int) -> OverrideBuffer:
         """The engine's late input of a staging parity (`Runner.override_buffer`)."""
@@ -125,14 +133,17 @@ class DraftOverrides:
         if self.kernel:
             from ...kernels.ops import draft_override
 
-            draft_override(s.drafts, j, self.ctx, s.c_row[:cr], s.c_slot[:cr], s.r_s0, s.s_mask, a, s.y, st,
+            if j == 0:
+                self.acc[:a.shape[0]].copy_(a)
+            draft_override(s.drafts, j, self.ctx, s.c_row[:cr], s.c_slot[:cr], s.r_s0, s.s_mask, self.acc, s.y, st,
                            self.table, self._pw, self.gmul, self.g_const, self.count, cr)
             return
         self.apply_ref(s, a, st, cr, j, d)
 
     def apply_ref(self, s: Any, a: torch.Tensor, st: int, cr: int, j: int, d: int) -> None:
-        """The torch form: at j = 0 the rows' windows (`win`'s first n rows), their grammar terms and gates; per draft
-        the hash, the probes and the write; after the last draft the counters."""
+        """The torch form: at j = 0 the rows' windows (`win`'s first n rows), their grammar terms and gates (`gterm`,
+        `gmask`); per draft the hash, the probes and the write; after the last draft the counters. What one draft
+        leaves for the next lives in the fixed buffers (`allocate`)."""
         n, k = self.n, self.k
         win = self.win
         if j == 0:
@@ -140,16 +151,16 @@ class DraftOverrides:
             r0 = s.r_s0.index_select(0, c_row)
             ctx = self.ctx.index_select(0, c_slot)
             gid = ctx[:, n]
-            gate = (s.s_mask.index_select(0, r0.clamp(max=max(st - 1, 0))) >= 0) & (gid != 0)
+            open_ = (s.s_mask.index_select(0, r0.clamp(max=max(st - 1, 0))) >= 0) & (gid != 0)  # not gated
             y = s.y[(r0[:, None] + s.arange64[None, :k + 1]).clamp(max=max(st - 1, 0))]
             seq = torch.cat([ctx[:, :n], y], 1)
             w0 = seq.gather(1, a.index_select(0, c_row)[:, None] + 1 + s.arange64[None, :n])
             win[:n, :cr] = w0.t()
-            self._g = gid * self.gmul + self.g_const  # [cr]: the grammar's term and the tokens' offsets
-            self._gm = torch.where(gate, ft.CAPACITY - 1, 0)  # a gated row probes slot 0 only
+            torch.add(gid * self.gmul, self.g_const, out=self.gterm[:cr])  # the grammar's term, the tokens' offsets
+            torch.mul(open_, ft.CAPACITY - 1, out=self.gmask[:cr])  # a gated row probes slot 0 only
         dj = s.drafts[j, :cr]
-        h = (win[j:j + n, :cr] * self._pw[:, None]).sum(0) + self._g
-        idx = ((h >> ft.SHIFT)[None, :] + self.poff[:, None]) & self._gm[None, :]
+        h = (win[j:j + n, :cr] * self._pw[:, None]).sum(0) + self.gterm[:cr]
+        idx = ((h >> ft.SHIFT)[None, :] + self.poff[:, None]) & self.gmask[:cr][None, :]
         kv = self.table[idx]  # [P, cr, 2]
         best = torch.where(kv[..., 0] == h[None, :], kv[..., 1], ft.EMPTY).amax(0)
         hit = best >= 0

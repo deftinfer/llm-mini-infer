@@ -270,9 +270,17 @@ def test_the_table_learns_kills_coalesces_and_forgets() -> None:
     t.observe(h[:1], np.array([4]), np.array([True]))
     assert t.lookup(h[:1]).tolist() == [4]
     full = ft.ForcedTable(capacity=8)  # one base slot: PROBES - 1 room past slot 0's skip, then full
-    for x in range(8):
-        full.observe(np.array([(x << 3) | (1 << 40)], np.int64), np.array([1]), np.array([True]))
-    assert full.learned == ft.PROBES and full.full == 8 - ft.PROBES
+    keys = [(x << 3) | (1 << 40) for x in range(8)]
+    for x in keys:
+        full.observe(np.array([x], np.int64), np.array([1]), np.array([True]))
+    assert full.learned == ft.PROBES
+    refused = [x for x in keys if x not in full.live]
+    assert full.full == len(refused) and set(full.refused) == set(refused)
+    full.observe(np.array(refused[:1], np.int64), np.array([2]), np.array([True]))  # another token: dead
+    assert refused[0] in full.dead and refused[0] not in full.refused
+    t0 = ft.ForcedTable()
+    t0.observe(np.array([0], np.int64), np.array([5]), np.array([True]))  # an empty slot's key: never learned
+    assert not t0.live and not t0.pending and not t0.dead
 
 
 def test_the_override_is_the_host_tables_answer() -> None:

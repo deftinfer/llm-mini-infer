@@ -95,7 +95,7 @@ def test_the_kernel_is_the_torch_form(k, d) -> None:
     assert hits > 100  # the cases reach the table
 
 
-def gpu_override_run(pair, graphs: bool, refs: dict[int, list[int]]) -> Run:
+def gpu_override_run(pair, graphs: bool, refs: dict[int, list[int]], k: int = 3) -> Run:
     from llm_mini_infer.runner.cuda.gemma import GemmaRunner
 
     def make(t, pc, **kw):
@@ -107,7 +107,7 @@ def gpu_override_run(pair, graphs: bool, refs: dict[int, list[int]]) -> Run:
 
     from llm_mini_infer.grammar.engine import Grammars
 
-    r = Run(pair, 3, make=make, window=W, wps=16, grammars=Grammars(Forced(512, EOS, refs, forced=2)),
+    r = Run(pair, k, make=make, window=W, wps=16, grammars=Grammars(Forced(512, EOS, refs, forced=2)),
             sparse_head=True, draft_universe=True, draft_overrides=True, forced_prefix=True)
     r.drafted = []
     process = r.sched.process
@@ -122,18 +122,20 @@ def gpu_override_run(pair, graphs: bool, refs: dict[int, list[int]]) -> Run:
     return r
 
 
+@pytest.mark.parametrize("k", [3, 7])
 @pytest.mark.parametrize("form", ["kernel", "torch"])
 @pytest.mark.parametrize("graphs", [True, False])
-def test_overrides_on_cuda_graphs_and_eagerly(pair, monkeypatch, form, graphs) -> None:
-    """Each form, on graphs and eagerly, under the sync check at error: a first pass teaches (the table's changes
-    installed step by step), a second pass of the same requests, two at once, drafts their references' tokens at
-    every position (every draft of a row taught by the first pass, the last of the chain included) and accepts them;
-    the outputs are the references; the overrides counted."""
+def test_overrides_on_cuda_graphs_and_eagerly(pair, monkeypatch, form, graphs, k) -> None:
+    """Each form, on graphs and eagerly, under the sync check at error, at k = 3 and 7 (the torch form keeps what one
+    draft leaves the next in fixed buffers: a breakable graph's drafter attention runs eagerly between the drafts): a
+    first pass teaches (the table's changes installed step by step), a second pass of the same requests, two at once,
+    drafts their references' tokens at every position (every draft of a row taught by the first pass, the last of the
+    chain included) and accepts them; the outputs are the references; the overrides counted."""
     from llm_mini_infer.runner.cuda import overrides
 
     monkeypatch.setattr(overrides, "FORM", form)
     refs = {i: [int(x) for x in np.random.default_rng(50 + i).permutation(np.arange(3, 500))[:36]] for i in range(2)}
-    r = gpu_override_run(pair, graphs, refs)
+    r = gpu_override_run(pair, graphs, refs, k)
     assert r.r.ov.kernel == (form == "kernel")
     for p in range(2):
         for i in range(2):
@@ -146,11 +148,11 @@ def test_overrides_on_cuda_graphs_and_eagerly(pair, monkeypatch, form, graphs) -
     for i in range(2):
         full, at = refs[i] + [EOS], 3
         for d in (d for rid, d in r.drafted if rid == 10 + i):
-            want = full[at:at + 3]
-            if len(want) == 3 and EOS not in want:
+            want = full[at:at + k]
+            if len(want) == k and EOS not in want:
                 assert d == want, (i, at, d, want)
                 checked += 1
-            at += 4
-    assert checked >= 12
+            at += k + 1
+    assert checked >= 24 // k
     c = r.r.head_counters()
-    assert c.overrides >= 3 * checked and c.sparse > 0, c
+    assert c.overrides >= k * checked and c.sparse > 0, c

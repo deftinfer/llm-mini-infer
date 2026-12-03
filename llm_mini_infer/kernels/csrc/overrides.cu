@@ -28,7 +28,7 @@ __global__ void draft_override_kernel(int64_t* __restrict__ drafts, int64_t draf
   const int64_t* cx = ctx + slot * (n + 1);
   const int64_t gid = cx[n];
   const int64_t m = s_mask[min(r0, (int64_t)max(st - 1, 0))];
-  const bool gate = m >= 0 && gid != 0;
+  const bool open = m >= 0 && gid != 0;  // not gated
   const int64_t a = acc[row];
   // The sequence [ctx (n), y_0 .. y_a (a + 1), drafts 0 .. j - 1 (j)]: its last n tokens, from index a + 1 + j
   unsigned long long h = (unsigned long long)gid * (unsigned long long)gmul + (unsigned long long)g_const;
@@ -46,7 +46,7 @@ __global__ void draft_override_kernel(int64_t* __restrict__ drafts, int64_t draf
     h += (unsigned long long)t * (unsigned long long)pw[i];
   }
   const int64_t hk = (int64_t)h;
-  const int64_t mask = gate ? cap - 1 : 0;
+  const int64_t mask = open ? cap - 1 : 0;
   const int64_t base = hk >> shift;  // arithmetic, as torch's and numpy's on int64
   int64_t best = -1;
   for (int p = 0; p < probes; ++p) {

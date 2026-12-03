@@ -2,7 +2,8 @@
 each is one condition and one `PlanError` message, whichever runner raises it. A runner calls each where it checks
 (`_stage_effects`, `_layout`, the launches), in its order among the checks only that runner makes, so a plan that
 breaks two rules reports the rule that comes first there; every check is vectorised over the plan's arrays, once a
-step, and builds its message only when it raises. The fake runner keeps its own (`runner.fake_checks`)."""
+step, and builds its message only when it raises. The fake runner keeps its own (`runner.fake_checks`), but for the
+draft overrides' input, Gemma 4's runner's alone, which it checks here too (`check_overrides`)."""
 
 from __future__ import annotations
 

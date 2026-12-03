@@ -2145,7 +2145,7 @@ class Scheduler:
                     unread.append((off + 1 + w, off + 1 + len(d)))
                 if ov:
                     o_read[mi], o_gid[mi] = 1 + w, self._gid(req)
-                    o_stage[mi] = 0 if v == 0 and m.is_stopped() else o_gid[mi]
+                    o_stage[mi] = 0 if m.is_stopped() else o_gid[mi]
             off += n
         g.fill(singles, drafts, buf, off)
         for start, end in unread:  # after the fill, so they never depend on what the backend wrote past w

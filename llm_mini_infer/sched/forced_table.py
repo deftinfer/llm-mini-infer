@@ -13,13 +13,14 @@ the draft chain (`runner.cuda.overrides`). Verification is unchanged: a wrong ov
   wraparound, an arithmetic shift for the slot), so the host and the device agree bit for bit.
 - **Live and dead.** A key is live once it was seen at a forced position, while every sighting was forced with the same
   token; a sighting at a mask with a choice (more than one token, or the EOS alone: a grammar's end) or with another
-  token kills it, and a dead key never revives while it is remembered. Only the masks verification read teach: those
-  before each committed token (`observe`).
+  token kills it, and a dead key never revives while it is remembered. Key 0 (an empty slot's) is never learned. Only
+  the masks verification read teach: those before each committed token (`observe`).
 - **The device table** holds the live keys in `CAPACITY` slots of (key, token), open addressing over `PROBES`
   consecutive slots from the key's base slot; slot 0 is never used (a gated row probes it, `runner.cuda.overrides`),
-  and an empty slot is (0, −1). A live key whose probe slots are all taken is not learned (`full`); it is tried again
-  at its next sighting. Dead keys are remembered up to `MAX_DEAD`, the oldest forgotten first (`forgotten`): a
-  forgotten key can be learned again, which costs acceptance at worst.
+  and an empty slot is (0, −1). A live key whose probe slots are all taken is not learned (`full`; logged once) but
+  remembered with its token (`refused`, as many as dead keys), so a later sighting with another token kills it; it is
+  tried again at its next sighting. Dead keys are remembered up to `MAX_DEAD`, the oldest forgotten first
+  (`forgotten`): a forgotten key can be learned again, which costs acceptance at worst.
 - **Changes** reach the device as (slot, key, token) rows (`deltas`): one row per changed slot, its last state (a key
   learned and killed in one step leaves only the clear), clears first, at most a cap per step; the rest wait for the
   next install."""
@@ -27,8 +28,11 @@ the draft chain (`runner.cuda.overrides`). Verification is unchanged: a wrong ov
 from __future__ import annotations
 
 import hashlib
+import logging
 
 import numpy as np
+
+log = logging.getLogger(__name__)
 
 CONTEXT = 4  # reply tokens of a key
 START = -1  # pads a context before the reply's first token
@@ -72,9 +76,9 @@ def hashes(ctx: np.ndarray, gid: np.ndarray | int) -> np.ndarray:
     return np.asarray(gid, np.int64) * np.int64(gm) + ((ctx + TOK_OFF) * pw).sum(axis=1, dtype=np.int64)
 
 
-def base_slot(h: np.ndarray) -> np.ndarray:
+def base_slot(h: np.ndarray | int, capacity: int = CAPACITY) -> np.ndarray | int:
     """A key's first probe slot (the device's: an arithmetic shift, then the low bits)."""
-    return (np.asarray(h, np.int64) >> SHIFT) & (CAPACITY - 1)
+    return (np.asarray(h, np.int64) if isinstance(h, np.ndarray) else h) >> SHIFT & (capacity - 1)
 
 
 class ForcedTable:
@@ -88,38 +92,51 @@ class ForcedTable:
         self.capacity, self.max_dead = capacity, max_dead
         self.live: dict[int, tuple[int, int]] = {}  # key -> (token, slot)
         self.dead: dict[int, None] = {}  # insertion order: the oldest is forgotten first
+        self.refused: dict[int, int] = {}  # key -> its token: live by its sightings, no probe slot free (bounded)
         self.keys = np.zeros(capacity, np.int64)  # the slots' keys as the device will hold them (0: empty)
         self.pending: dict[int, tuple[int, int]] = {}  # slot -> (key, token): changes not yet installed
         self.learned = self.killed = self.full = self.forgotten = 0
 
     def observe(self, h: np.ndarray, tok: np.ndarray, forced: np.ndarray) -> None:
         """Positions in order: key `h`, the committed token `tok`, and whether its mask allowed that token alone."""
-        live, dead = self.live, self.dead
+        live, dead, refused = self.live, self.dead, self.refused
         for k, t, f in zip(h.tolist(), tok.tolist(), forced.tolist()):
-            if k in dead:
+            if k in dead or not k:  # key 0 is an empty slot's: never learned (the device never hits it either)
                 continue
             cur = live.get(k)
             if f:
                 if cur is None:
-                    self._learn(k, t)
+                    if refused.get(k, t) != t:
+                        del refused[k]
+                        self._bury(k)
+                    else:
+                        self._learn(k, t)
                 elif cur[0] != t:
                     self._kill(k)
             elif cur is not None:
                 self._kill(k)
             else:
+                refused.pop(k, None)
                 self._bury(k)
 
     def _learn(self, k: int, t: int) -> None:
-        base, cap = (k >> SHIFT) & (self.capacity - 1), self.capacity
+        base, cap = base_slot(k, self.capacity), self.capacity
         for p in range(PROBES):
             s = (base + p) & (cap - 1)
             if s and not self.keys[s]:
                 self.keys[s] = k
                 self.pending[s] = (k, t)
                 self.live[k] = (t, s)
+                self.refused.pop(k, None)
                 self.learned += 1
                 return
+        if not self.full:
+            log.warning("draft overrides: the forced-token table refused a live key: its probe slots are taken (%d "
+                        "slots, %d live keys; logged once)", cap, len(self.live))
         self.full += 1
+        self.refused[k] = t
+        if len(self.refused) > self.max_dead:
+            del self.refused[next(iter(self.refused))]
 
     def _kill(self, k: int) -> None:
         _, s = self.live.pop(k)
@@ -140,8 +157,7 @@ class ForcedTable:
         if not self.pending:
             return np.zeros((0, 3), np.int64)
         order = sorted(self.pending, key=lambda s: self.pending[s][0] != 0)[:cap]
-        out = np.array([(s, *self.pending.pop(s)) for s in order], np.int64)
-        return out
+        return np.array([(s, *self.pending.pop(s)) for s in order], np.int64)
 
     def lookup(self, h: np.ndarray) -> np.ndarray:
         """int64 [m]: the live token of each key, −1 where none (the device's answer once every change is installed;
