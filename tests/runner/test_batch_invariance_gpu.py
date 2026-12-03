@@ -20,7 +20,7 @@ different mask unions, so a token's column in the sparse head moves between them
   other bits than over BF16 KV.
 - **Draft overrides** (`dev.speculative.draft_overrides`): the table taught by a first pass of request 0's own
   grammar, so that every draft of its measured run it taught is its answer's; the target's bits are the run's without
-  them, alone and beside, and its alone run's digest is the golden of the text case.
+  them, alone and beside, and its alone run's hidden states have the text case's golden digest.
 - **The dense head** (the sparse head off): its GEMM runs at each step's M, which batch invariance leaves as it is; an
   expected failure that records whether its logits' bits move.
 - **The golden:** each alone run's digest, recorded per GPU (its architecture and SM count) and tiny weights in
@@ -30,6 +30,8 @@ different mask unions, so a token's column in the sparse head moves between them
 CUDA, the kernel library and the CUTLASS library only."""
 
 from __future__ import annotations
+
+import json
 
 import numpy as np
 import pytest
@@ -235,7 +237,9 @@ def test_the_forced_prefix_is_taken_whole(runs) -> None:
 def test_draft_overrides_leave_a_requests_bits(runs, fp8_pair) -> None:
     """Draft overrides on, the table taught by a first pass of request 0's grammar: request 0 alone and beside requests
     1-3 has the hidden states' and logits' bits of its alone run without them, every step on the sparse head, the
-    overrides applied (most of its drafts); its alone run's digest is the text case's golden, never refreshed here."""
+    overrides applied (most of its drafts); its alone run's hidden states have the text case's golden digest, never
+    refreshed here. (Its logits' digest holds each position's columns, the union of its step's masks, which the
+    overrides widen: longer runs of valid drafts fill more masks. Every token both runs scored keeps its bits.)"""
     base = runs("text", False)
     for beside in (False, True):
         other = runs("text", beside, teach=True)
@@ -245,9 +249,8 @@ def test_draft_overrides_leave_a_requests_bits(runs, fp8_pair) -> None:
         n, _, differ = logits_compared(base, other, common)
         assert n >= len(common) and not differ, f"beside {beside}: {len(differ)} of {n} logits differ, {differ[:1]}"
     alone = runs("text", False, teach=True)
-    entry = golden.key("text", golden.gpu(), golden.weights_digest(fp8_pair))
-    golden.check(GOLDEN, entry, golden.bits_digest(alone.hidden, alone.logits, alone.images), refresh=False,
-                 stack=golden.versions(), test="tests/runner/test_batch_invariance_gpu.py")
+    rec = json.loads(GOLDEN.read_text())[golden.key("text", golden.gpu(), golden.weights_digest(fp8_pair))]
+    assert golden.bits_digest(alone.hidden, alone.logits, alone.images)["hidden"] == rec["hidden"]
 
 
 @pytest.mark.xfail(raises=LogitsDiffer, strict=False,
