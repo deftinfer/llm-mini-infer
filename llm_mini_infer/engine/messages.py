@@ -181,6 +181,14 @@ class EngineStats(_Msg):
     draft_universe_tokens: int = 0
     draft_universe_steps: int = 0
     draft_universe_rebuilds: int = 0
+    # draft overrides at the grammar's forced positions (`dev.speculative.draft_overrides`, `_on`): the drafts the
+    # table's token replaced and of them those it changed (the runner's `HeadCounters`), the table's live keys now (a
+    # gauge) and the keys it killed (cumulative; `sched.forced_table`)
+    draft_overrides_on: bool = False
+    draft_overrides: int = 0
+    draft_overrides_changed: int = 0
+    draft_override_keys: int = 0
+    draft_override_kills: int = 0
     # images (cumulative)
     encoder_images: int = 0  # images encoded (encoder cache misses)
     encoder_tokens: int = 0  # embeddings computed

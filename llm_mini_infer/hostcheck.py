@@ -909,12 +909,17 @@ def engine_delta(a: dict[str, float], b: dict[str, float], completed: int) -> di
     out["draft_universe_tokens"] = total(b, "llm_mini_infer:draft_universe_tokens") or None
     for key, name in (("draft_universe_steps", "llm_mini_infer:draft_universe_steps_total"),
                       ("draft_universe_rebuilds", "llm_mini_infer:draft_universe_rebuilds_total"),
+                      ("draft_overrides", "llm_mini_infer:draft_overrides_total"),
                       ("forced_requests", "llm_mini_infer:grammar_forced_requests_total"),
                       ("forced_tokens", "llm_mini_infer:grammar_forced_tokens_total"),
                       ("eos_free_gated", "llm_mini_infer:grammar_eos_free_gated_total"),
                       ("requests_failed", "llm_mini_infer:requests_failed_total"),
                       ("grammar_errors", "llm_mini_infer:grammar_errors_total")):
         out[key] = round(d(name)) if counted(name) else None
+    ov = "llm_mini_infer:draft_overrides_total"  # samples only with the setting on: the others' None follows it
+    out["draft_overrides_changed"] = round(d(ov, token="changed")) if counted(ov) else None
+    out["draft_override_keys"] = round(total(b, "llm_mini_infer:draft_override_keys")) if counted(ov) else None
+    out["draft_override_kills"] = round(d("llm_mini_infer:draft_override_kills_total")) if counted(ov) else None
     out["generation_tokens"] = round(gen[1] - total(a, gen[0])) if gen else None
     forced = out["forced_tokens"]
     out["forced_tokens_per_request"] = round(forced / completed, 2) if completed and forced is not None else None
