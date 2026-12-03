@@ -577,7 +577,8 @@ def override_workloads(draw):
         if s.grammar and draw(st.integers(0, 2)):
             seed, lo, hi, *rest = (int(x) for x in s.grammar.split(":")[1:])
             one_in, universe = rest[:2] if rest else (0, 0)
-            s.grammar = spec(seed, lo, hi, one_in, universe, lead=draw(st.integers(1, 6)), tail=draw(st.integers(0, 3)))
+            s.grammar = spec(seed, lo, hi, one_in, universe, lead=draw(st.integers(1, 6)),
+                             tail=draw(st.integers(0, min(3, hi))))
     return w
 
 

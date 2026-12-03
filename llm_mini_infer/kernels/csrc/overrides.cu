@@ -20,6 +20,7 @@ __global__ void draft_override_kernel(int64_t* __restrict__ drafts, int64_t draf
                                       int64_t gmul, int64_t g_const, int n, unsigned long long* __restrict__ count,
                                       int cr) {
   lmk_pdl_wait();  // PDL: wait for the predecessor (common.cuh)
+  lmk_pdl_trigger();
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= cr) return;
   const int64_t row = c_row[c], slot = c_slot[c];
