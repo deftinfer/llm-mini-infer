@@ -87,7 +87,7 @@ PREFILL_KEYS = 16384
 # "split": split-major; a "unsplit-first-" prefix moves the groups of one split ahead). Set from the kernel's timing on
 # SM120 (RTX PRO 6000, 600 W, decode graphs at about 4,096 keys: the fold is slower at 16 decode rows, 192 groups, and
 # faster from 20, 240; group-major and the unsplit-first row-head order are the fastest). FOLD_PREFILL_APART: a folding
-# eager launch's prefill groups run as a launch of their own, with the merge kernel (`fold_launches`)
+# eager step's prefill groups run in launches of their own, with the merge kernel (`fold_launches`)
 FOLD_GROUPS = 240
 FOLD_ORDER = "unsplit-first-row-head"
 FOLD_PREFILL_APART = True
@@ -210,8 +210,8 @@ def fold_launches(items: np.ndarray, groups: np.ndarray, decode_rows: int, split
     """A step's launches under the fixed split (`split_keys` > 0; `launches`, within `cap` partials) with whether each
     merges in the split kernel (the last-arriver merge, module docstring): one whose decode rows' groups (rows [0,
     `decode_rows`), the first ones) number at least `FOLD_GROUPS` and split. With `FOLD_PREFILL_APART`, when the decode
-    rows' groups fold, the prefill rows' groups (after them) take launches of their own, cut by `cap` apart from the
-    decode rows', which keep the merge kernel."""
+    rows' groups fold, the prefill rows' groups (after them) keep the merge kernel, in launches of their own: the decode
+    rows' groups and the prefill rows' are each cut by `cap` alone."""
     n = len(groups)
     nd = int((items[groups[:, 0], 0] < decode_rows).sum()) if split_keys and n else 0
 
