@@ -18,6 +18,9 @@ different mask unions, so a token's column in the sparse head moves between them
 - **The forced prefix** (an answer's first tokens forced): taken whole by the final chunk, alone and beside.
 - **An FP8 KV cache** (`cache.kv_cache_dtype fp8`, the full layers' KV in E4M3): the text case alone and beside,
   other bits than over BF16 KV.
+- **Draft overrides** (`dev.speculative.draft_overrides`): the table taught by a first pass of request 0's own
+  grammar, so that every draft of its measured run it taught is its answer's; the target's bits are the run's without
+  them, alone and beside, and its alone run's digest is the golden of the text case.
 - **The dense head** (the sparse head off): its GEMM runs at each step's M, which batch invariance leaves as it is; an
   expected failure that records whether its logits' bits move.
 - **The golden:** each alone run's digest, recorded per GPU (its architecture and SM count) and tiny weights in
@@ -77,13 +80,22 @@ def mm_pair(tmp_path_factory):
     return target, assistant
 
 
-def run(pair, case: str, beside: bool, forced: int = 0, **switches) -> Bits:
+def run(pair, case: str, beside: bool, forced: int = 0, teach: bool = False, **switches) -> Bits:
     """Request 0's forced answer, alone or beside requests 1-3; its captures where its inputs are the reference's.
-    `forced`: the forced prefix's tokens."""
+    `forced`: the forced prefix's tokens. `teach`: draft overrides on, the table taught first by a pass of request 0's
+    prompt under its grammar (request 100), the prefix cache off so that the pass leaves the run no hit."""
     prompts, answers = CASES[case]
+    if teach:
+        prompts, answers = {**prompts, 100: prompts[0]}, {**answers, 100: answers[0]}
+        switches = dict(switches, draft_overrides=True, caching=False)
     f = ForcedRun(pair, prompts, answers, device="cuda", arena=case == "image", window=W, wps=16,
                   max_num_seqs=8, budget=256, num_pages=2048, forced=forced, forced_prefix=forced > 0,
                   **{**INVARIANT, **switches})
+    if teach:
+        ids, refs = f.prompts[100]
+        f.run.add(100, ids, max_tokens=len(answers[0]) + 8, grammar="forced:0", ignore_eos=False, images=refs)
+        f.run.run()
+        assert f.run.sched.ftable.learned >= len(answers[0]) - forced - 1
     if "attn512_prefill" in switches:  # the settings reached the full layers' kernel (a run without them is invariant)
         a = f.run.r.attn_f
         assert (a.split_keys, (a.prefill_from, a.prefill_keys)) == (switches["attn512_split_keys"],
@@ -218,6 +230,24 @@ def test_the_forced_prefix_is_taken_whole(runs) -> None:
     common = same_states(alone, beside, "text", forced=4)
     n, _, differ = logits_compared(alone, beside, common)
     assert n >= len(common) and not differ, f"{len(differ)} of {n} logits differ, the first at {differ[:1]}"
+
+
+def test_draft_overrides_leave_a_requests_bits(runs, fp8_pair) -> None:
+    """Draft overrides on, the table taught by a first pass of request 0's grammar: request 0 alone and beside requests
+    1-3 has the hidden states' and logits' bits of its alone run without them, every step on the sparse head, the
+    overrides applied (most of its drafts); its alone run's digest is the text case's golden, never refreshed here."""
+    base = runs("text", False)
+    for beside in (False, True):
+        other = runs("text", beside, teach=True)
+        h = other.heads
+        assert h.overrides > 0 and h.dense_over_cap == h.dense_unconstrained == h.dense_off == 0, h
+        common = same_states(base, other, "text")
+        n, _, differ = logits_compared(base, other, common)
+        assert n >= len(common) and not differ, f"beside {beside}: {len(differ)} of {n} logits differ, {differ[:1]}"
+    alone = runs("text", False, teach=True)
+    entry = golden.key("text", golden.gpu(), golden.weights_digest(fp8_pair))
+    golden.check(GOLDEN, entry, golden.bits_digest(alone.hidden, alone.logits, alone.images), refresh=False,
+                 stack=golden.versions(), test="tests/runner/test_batch_invariance_gpu.py")
 
 
 @pytest.mark.xfail(raises=LogitsDiffer, strict=False,
