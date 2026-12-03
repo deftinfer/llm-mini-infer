@@ -23,6 +23,16 @@ capture, the FP8 path, the image path and the grammar-aware heads are the shared
 - **The body** (`_body`) runs eagerly, as a full CUDA graph per decode bucket, or as a breakable graph per token bucket
   (both attentions as eager breaks); the logits are softcapped (`models.gemma4.model.softcap`), and with
   logprobs kept for the LOGPROBS rows' pass after the sampling (`runner.cuda.logprobs`, the Qwen runner's too).
+- **The last layer on the kept rows** (`_forward_kept`). Outside the decode graphs only the kept tokens' final hidden
+  states are read: each sample token (a verify row's window, a SAMPLE row's last token) and each row's last token
+  (its NaN flag). The last layer is a full layer, and every other token needs only its V in the KV pages, which the
+  assistant and later steps read. So it projects K over every token (whole 128-row blocks of qkv_proj's FP8 weight and
+  scales) and stores V, then runs the rest on the kept tokens alone: the q part, a second attn512 plan of each row's
+  kept suffix at its own KV length (each query keeps its fixed split), o_proj, the MLP and the norms; in a breakable
+  graph that tail is one eager break. Every row keeps its bits: the FP8 GEMMs (CUTLASS) give the same bits at every M
+  and N, the row-wise kernels per row. Where that is not shown it runs the full forward: a step holding PRECISE rows or
+  BF16 activations, BF16 projections, FP8 GEMMs off CUTLASS, the wave split (its splits follow the group count) and a
+  logits hook (every row).
 - **Grammar masks** split a step into its forward and its sampling, each with graphs of its own. Unlike the Qwen
   runner, this one reports a split step's forward end (`forward_pending`, `Capabilities.forward_end`) and profiles a
   lone masked decode step's sampling and launch, for `engine.plan_at_boundary`.
@@ -55,6 +65,8 @@ import torch
 
 from ...config import FP32_KERNELS
 from ...kernels import build as kbuild
+from ...kernels import fp8 as kfp8
+from ...kernels import gemma_ops as gops
 from ...kernels import ops
 from ...models.gemma4.backend import (
     Gemma4Context,
@@ -287,12 +299,13 @@ class _GStaging(_Staging):
 
 
 def attention_staging(slots: int, budget: int, heads: int, full_kv_heads: int, sliding_kv_heads: int, L: int,
-                      window: int, window_split_keys: int, span_tokens: int, mtp: bool) -> int:
+                      window: int, window_split_keys: int, span_tokens: int, mtp: bool, kept: int = 0) -> int:
     """The int32 one step's attention plans stage at most (`_GStaging`'s n32): FlashInfer's plans and the rows;
     attn512's items, orders and groups (`kernels.attn512`); our sliding kernel's tables (`window_split_keys`,
     `kernels.attn_window`; 0: FlashInfer's); the image spans' FlashInfer plan (`span_tokens`: the step's tokens, 0
     without images); the MTP drafter's FlashInfer plan and attn512's rows and items (at most 9/5 of a wave and a
-    margin)."""
+    margin); the last layer's plan of the kept tokens, its rows and their indices (`kept`: the most a step keeps, 0
+    without it)."""
     from ...kernels.attn512 import Attn512
     from ...kernels.attn_window import WindowAttention
 
@@ -305,10 +318,16 @@ def attention_staging(slots: int, budget: int, heads: int, full_kv_heads: int, s
         n32 += 4 * (span_tokens + 2)
     if mtp:
         n32 += 8 * (slots + 1) + 4 * (slots + 4 * 1024)
+    if kept:
+        n32 += Attn512.staging_bound(slots, kept, heads // full_kv_heads, full_kv_heads) + 4 * slots + kept
     return n32
 
 
 class GemmaRunner(CudaRunnerBase):
+    # The last layer on the kept rows (the module docstring) where it keeps every row's bits; False: the full forward
+    # always (tests, set before `configure`)
+    kept_rows = True
+
     def __init__(self, model_dir: str | Path, *, device: str = "cuda", dtype: torch.dtype | None = None,
                  attention: str = "auto", max_num_seqs: int = 64, max_num_batched_tokens: int = 2048,
                  max_model_len: int | None = None, memory_utilization: float = 0.9, memory_gb: float | None = None,
@@ -495,6 +514,7 @@ class GemmaRunner(CudaRunnerBase):
             log.info(self.img.describe(self.use_graphs))
         self.copy_stream = torch.cuda.Stream(self.device) if self.cuda else None
         self.logits_hook: Callable[[LogitsChunk], None] | None = None
+        self.kept_steps = 0  # steps planned with the last layer on the kept rows (`_plan_kept`)
         self._caps: Capabilities | None = None
         self._ready = False
         self._allocated = False
@@ -754,10 +774,13 @@ class GemmaRunner(CudaRunnerBase):
             cap_i += (STOP_W + 2) * slots + 8 * slots
         if self.logprobs:  # the LOGPROBS samples' indices
             cap_i += smax + LP_CHUNK
+        why = self._full_last_layer()
+        kmax = 0 if why else pc.max_num_seqs * L  # the most tokens a step keeps: each row's 1 + k at most
+        self.stats["last_layer"] = why or "kept rows"
         n32 = attention_staging(slots, pc.max_num_batched_tokens, cfg.num_heads, cfg.full_kv_heads,
                                 cfg.sliding_kv_heads, L, self.window,
                                 self.window_split_keys if self.attn_kind == "flashinfer" else 0,
-                                tmax if self.mm else 0, bool(self.k))
+                                tmax if self.mm else 0, bool(self.k), kmax)
         cap_f, cap_b = 3 * slots, 0
         if self.penalties:  # the device tables (`runner.cuda.penalties`), and what a step stages for them
             self.tables.pen = PenaltyTables(slots, cfg.vocab_size, dev)
@@ -770,6 +793,7 @@ class GemmaRunner(CudaRunnerBase):
             if self.logprobs else None
         workspace = None  # FlashInfer's float workspace, shared by its instances and the tower's attention
         self._attn_v: dict[int, tuple[Any, Any]] = {}  # the attention backends of each count below k (`_attn`)
+        self.attn_k: Any = None  # the last layer's plan of the kept tokens (`_forward_kept`)
         if self.attn_kind == "flashinfer":
             from ...kernels.attn512 import Attn512
             from ...kernels.attn_window import WindowAttention
@@ -800,6 +824,13 @@ class GemmaRunner(CudaRunnerBase):
                                        max_rows=pc.max_num_seqs, qo_per_row=L, split_keys=self.attn512_split_keys,
                                        max_kv=self.max_model_len + L, prefill_from=whole, prefill_keys=pkeys)
             self.stats.update(attn512_resident=self.attn_f.resident, attn512_split_keys=self.attn512_split_keys)
+            if kmax:  # the last layer on the kept rows: its own tables, the partials shared; its persistent output
+                self.attn_k = Attn512(self.pools, self.rotary, cfg.num_heads, cfg.full_kv_heads, cfg.full_rope_angles,
+                                      dev, max_tokens=kmax, max_rows=pc.max_num_seqs, qo_per_row=L,
+                                      split_keys=self.attn512_split_keys, max_kv=self.max_model_len + L,
+                                      share=self.attn_f, prefill_from=whole, prefill_keys=pkeys)
+                self._kept_idx = [torch.zeros(kmax, dtype=torch.int32, device=dev) for _ in range(2)]
+                self._kept_out = torch.zeros((tmax, cfg.hidden_size), dtype=dt, device=dev)
             # The other counts' decode graphs (`draft_counts`): their rows' 1 + v queries, each width's own plans
             # (a decode bucket's tables are static), the k-wide instances' split partials shared; graphs only, so no
             # eager tables (eager and break steps plan on the k-wide ones)
@@ -819,8 +850,8 @@ class GemmaRunner(CudaRunnerBase):
                              split_keys=self.attn512_split_keys, max_kv=self.max_model_len + L, share=self.attn_f,
                              prefill_from=whole, prefill_keys=pkeys, graph_only=True)
                 self._attn_v[v] = (aw, af)
-            log.info("attn512: %d CTAs resident at once (%d an SM)", self.attn_f.resident,
-                     self.attn_f.resident // self.attn_f.sms)
+            log.info("attn512: %d CTAs resident at once (%d an SM); the last layer on %s", self.attn_f.resident,
+                     self.attn_f.resident // self.attn_f.sms, self.stats["last_layer"])
             if self.k:  # the drafter's: one query per sample row, over the target's last sliding and full layers
                 self.attn_dw: Any = FlashInferWindowAttention(self.pools, cfg.num_heads, cfg.sliding_kv_heads,
                                                               cfg.sliding_head_dim, dt, dev, self.window,
@@ -865,7 +896,8 @@ class GemmaRunner(CudaRunnerBase):
         self._pool = None
         for name in ("pools", "arena", "tables", "rotary", "_staging", "attn_w", "attn_f", "attn_wb", "attn_dw",
                      "attn_df", "_arange_pages", "_vocab_ids", "_last_end", "static", "_bctx", "_dbctx", "_t_kv",
-                     "_t_named", "_d_kv", "_d_named", "_t_wb", "_d_wb", "_attn_v"):
+                     "_t_named", "_d_kv", "_d_named", "_t_wb", "_d_wb", "_attn_v", "attn_k", "_kept_idx",
+                     "_kept_out"):
             self.__dict__.pop(name, None)
         self.lp = None
         self.gs.release()
@@ -1211,8 +1243,9 @@ class GemmaRunner(CudaRunnerBase):
             sel = s.s_idx[:st]
             if mode == "decode":  # device rows: each samples, and its logits show a NaN
                 hidden = self.model(ids, ctx, select=sel, embeds=embeds)
-            else:  # every token's final hidden state: the logits hook's, and the rows' NaN flags (the module docstring)
-                full = self.model(ids, ctx, embeds=embeds)
+            else:  # the kept tokens' final hidden states (or every token's: the logits hook's), the rows' NaN flags
+                kept = hook is None and ctx.meta.kept is not None and kfp8.activation_quant()
+                full = self._forward_kept(ids, ctx, embeds, t) if kept else self.model(ids, ctx, embeds=embeds)
                 if hook is not None:
                     hook(full)
                 hidden = full.index_select(0, sel)  # what the model's `select` returns, bit for bit
@@ -1241,8 +1274,9 @@ class GemmaRunner(CudaRunnerBase):
             self._draft(hidden, spos, a, st, cr, mode, lay, dctx, uni=heads[1], d=d)
 
     def _check_rows(self, full: torch.Tensor, rp: int) -> None:
-        """Each row's NaN flag (`_Static.out_nf`): 1 when its last token's final hidden state in `full` (every token's)
-        is not finite (padding rows, of no tokens: token 0's, never read); graph-safe."""
+        """Each row's NaN flag (`_Static.out_nf`): 1 when its last token's final hidden state in `full` (each row's
+        last token's at least: `_forward_kept`) is not finite (padding rows, of no tokens: token 0's, never read);
+        graph-safe."""
         s = self.static
         last = (s.r_start[:rp] + s.r_nq[:rp] - 1).clamp(min=0)
         s.out_nf[:rp].copy_(~torch.isfinite(full.index_select(0, last)).all(-1))
@@ -1768,6 +1802,100 @@ class GemmaRunner(CudaRunnerBase):
             dev = (st.put(d_slot), st.put(d_wlo), st.put(npg[:m]), st.put(indptr))
         lay.dst = (o_dwb, rows, kvw, lb, npg, indptr, dev)
 
+    # -- the last layer on the kept rows (the module docstring) -----------------------------------------------------
+
+    def _full_last_layer(self) -> str | None:
+        """Why the last layer runs over every token in every step (None: on the kept rows where a step allows)."""
+        from ...models.fp8 import Fp8Linear
+
+        if not self.kept_rows:
+            return "every row (switched off)"
+        if self.attn_kind != "flashinfer":
+            return "every row (the reference attention)"
+        if not self.attn512_split_keys:
+            return "every row (the wave split)"
+        last = self.model.layers[-1]
+        a = last.self_attn
+        if a.kind != FULL or not a.k_eq_v:
+            return "every row (not a full k_eq_v layer)"
+        if not all(isinstance(m, Fp8Linear) for m in (a.qkv_proj, a.o_proj, last.mlp.gate_up_proj,
+                                                        last.mlp.down_proj)):
+            return "every row (BF16 projections)"
+        if any(backend != "cutlass" for _, _, backend, _ in kfp8.table()):
+            return "every row (FP8 GEMMs off CUTLASS)"
+        return None
+
+    def _plan_kept(self, meta: Gemma4Meta, lay: _Layout, st: _Staging, parity: int, uncertain: bool) -> None:
+        """The kept tokens (each row's suffix: a verify row's window, else its last token) and the last layer's second
+        attn512 plan of them: each row with its kept queries at its own KV length, the same first `n_dev` decode rows,
+        so each query keeps its fixed split; under MTP the true lengths from the target's plan (`_fix_target`). Into
+        `meta.kept`."""
+        n, starts, nq = lay.n, lay.starts, lay.r_nq
+        nk = np.where(lay.r_kind == _VERIFY, nq, np.minimum(nq, 1))
+        k0 = np.cumsum(nk) - nk
+        tk = int(k0[-1] + nk[-1])
+        idx = (np.repeat(starts + nq - nk - k0, nk) + np.arange(tk)).astype(np.int32)
+        rows = lay.full_rows.copy()
+        rows[:, 1], rows[:, 2] = k0, nk
+        km = Gemma4Meta(num_tokens=tk, positions=None, f_page=None, f_off=None, w_page=None, w_off=None, n_rows=n,
+                        row_start_host=k0, row_nq_host=nk, row_kv_len_host=lay.r_kv, row_slot_host=lay.r_slot,
+                        row_wlo_host=lay.wlo, page_table=meta.page_table)
+        self.attn_k.plan(km, parity=parity, rows=rows, stage=st.put32, fixed_rows=lay.n_dev, lb=lay.r_kv_lb)
+        if uncertain:
+            km.full_plan[0][:n, 3].copy_(meta.full_plan[0][:n, 3])
+        dev = self._kept_idx[parity][:tk]
+        dev.copy_(st.put32(idx), non_blocking=True)
+        meta.kept = (km, tk, dev)
+        self.kept_steps += 1
+
+    def _forward_kept(self, ids: torch.Tensor, ctx: Gemma4Context, embeds: torch.Tensor | None,
+                      t: int) -> torch.Tensor:
+        """`self.model(ids, ctx, embeds=embeds)` with the last layer on the kept tokens (`meta.kept`, the module
+        docstring): [t, hidden], the kept rows' final hidden states, the other rows an earlier step's values or zeros
+        (read only as padding). In a breakable graph the kept part is an eager break."""
+        from ...models.common import weak_view
+        from ...models.gemma4.model import project
+
+        model = self.model
+        layer = model.layers[-1]
+        attn, mlp = layer.self_attn, layer.mlp
+        x, residual = model.run_layers(ids, ctx, embeds, stop=len(model.layers) - 1)  # FP8 activations: a QuantAct
+        w, ws = attn.qkv_proj.weight, attn.qkv_proj.weight_scale
+        qs, ks, g = attn.q_size, attn.kv_size, kfp8.GROUP
+        k = kfp8.gemm(x, w[qs:qs + ks], ws[qs // g:(qs + ks) // g])  # every token's k part, its V into the pages
+        m0 = ctx.meta
+        gops.qkv_store(k, heads=0, kv_heads=attn.hkv, head_dim=attn.d, k_eq_v=True, q_w=attn.q_norm.weight,
+                       k_w=attn.k_norm.weight, eps=attn.eps, positions=m0.positions, cos_cache=self.rotary.cos[FULL],
+                       sin_cache=self.rotary.sin[FULL], kv_layer=self.pools.fkv[attn.index], kv_page=m0.f_page,
+                       kv_off=m0.f_off)
+        full = self._kept_out[:t]
+        wv = weak_view if ctx.capture is not None else (lambda z: z)  # a replay's meta has no positions
+        xq, xs, res, pos = wv(x.q), wv(x.s), wv(residual), wv(m0.positions)
+
+        def run() -> None:
+            km, tk, idx = ctx.meta.kept
+            xk = kfp8.QuantAct(xq.index_select(0, idx), xs.index_select(1, idx))
+            q = gops.q_rope(kfp8.gemm(xk, w[:qs], ws[:qs // g]), heads=attn.h, head_dim=attn.d,
+                            q_w=attn.q_norm.weight, eps=attn.eps, positions=pos.index_select(0, idx),
+                            cos_cache=self.rotary.cos[FULL], sin_cache=self.rotary.sin[FULL])
+            o = torch.empty_like(q)
+            self.attn_k.run(km, attn, q, o)
+            o = o.view(tk, -1)
+            if attn.out_fp8 and kfp8.activation_quant():
+                o = ops.quant_fp8(o)
+            sw = gops.sandwich_quant if mlp.in_fp8 and kfp8.activation_quant() else gops.sandwich
+            r, h = sw(project(attn.o_proj, o), res.index_select(0, idx), layer.post_attention_layernorm.weight,
+                      layer.pre_feedforward_layernorm.weight, layer.eps)
+            _, y = gops.sandwich(mlp(h), r, layer.post_feedforward_layernorm.weight, model.norm.weight, layer.eps,
+                                 scalar=layer.layer_scalar)
+            full.index_put_((idx,), y)
+
+        if ctx.capture is not None:
+            ctx.capture.eager(run)
+        else:
+            run()
+        return full
+
     def _row_meta(self, lay: _Layout, st: _Staging, parity: int, kind: str, size: int) -> Gemma4Meta:
         n = lay.n
         tb = self.tables
@@ -1826,6 +1954,11 @@ class GemmaRunner(CudaRunnerBase):
                          lb=lay.r_kv_lb)
         if uncertain:  # eagerly, after the plans' copies (stream order), before the body
             self._fix_target(meta, n, self.static.r_slot[:n])
+        # the last layer on the kept rows: every breakable graph's (captured so), an eager step's unless it holds
+        # PRECISE rows or BF16 activations or a logits hook reads every row (the module docstring)
+        if self.attn_k is not None and (kind == "break" or (
+                self.logits_hook is None and not self.fp8.precise_step(lay.n_precise) and kfp8.activation_quant())):
+            self._plan_kept(meta, lay, st, parity, uncertain)
         if lay.spans is not None and self.attn_wb is not None:  # the span queries' second plan, without the causal mask
             _, a, e, o_q, n_q, o_slot, o_wlo, o_nwp, o_ip, kv_w, n_wp, indptr, _ = lay.spans
             k = len(a)
