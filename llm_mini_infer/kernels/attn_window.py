@@ -17,9 +17,9 @@ of its first query to the largest key end of its queries (the causal end, or an 
 absolute multiples of 16 positions:
 - **decode rows** (device input: a decode or MTP verify row): tiles of 16 query rows, a group the items of one (row,
   tile, KV head), its keys split at absolute multiples of `split_keys`: every group has `per_tile` items, split s =
-  (the tile's first key) // split_keys + j (empty past its last key: the merge skips it), and the merge sums them in
-  split order. A decode row's queries are few, and the split spreads them over the GPU (one row, 16 KV heads, 6
-  splits of 256 keys: 96 CTAs);
+  (the tile's first key) // split_keys + j (empty past its last key: the merge skips it), and the merge (the merge
+  kernel, or the group's last split: below) sums them in split order. A decode row's queries are few, and the split
+  spreads them over the GPU (one row, 16 KV heads, 6 splits of 256 keys: 96 CTAs);
 - **prefill rows** (explicit tokens): tiles of 64 query rows (32 positions), each taking its keys in one item, on
   the prefill kernel (`csrc/attn_window.cu`): their tiles are many, and a tile 4 times as tall reads the window's
   keys a quarter as often. A prompt position is computed by a prefill row and an answer position by a decode row, so
@@ -34,6 +34,13 @@ same items, so a bucket's item and group tables are built once; before each repl
 **Image spans** (prefill rows only: `models.gemma4.backend`, bidirectional image spans): `plan`'s `span_end` gives
 each span query its span's end, and the prefill kernel lets it see the span's later keys in the same pass (keys [p −
 window + 1, span end)), where FlashInfer runs the span queries again without the causal mask.
+
+**The last-arriver merge** (`WindowAttention`'s decode rows; `csrc/attn_window.cu`, `counters`; as
+`kernels.attn512`'s). A decode launch of at least `FOLD_GROUPS` groups merges each group in the split kernel, by its
+last CTA to finish, with the merge kernel's arithmetic (the same bits), and launches no merge kernel; a smaller one
+keeps the merge kernel, which spreads a few groups' merges over more SMs. The choice is one a launch: an eager launch's
+by its group count, a decode graph's by its bucket's, fixed at capture. The counters (one int32 a split item, each 0
+between launches) are shared with the partials. `FullAttention` keeps the merge kernel.
 """
 
 from __future__ import annotations
@@ -67,6 +74,10 @@ SPLIT_KEYS = 256  # a decode row's split, in keys (module docstring)
 # Full attention's prefill split base past attn512.PREFILL_FROM keys (`FullAttention`): a prefill tile is one CTA an SM,
 # so a short chunk over a long history runs on a few dozen CTAs unless split (attn-timing on SM120)
 FULL_PREFILL_KEYS = 2048
+# The last-arriver merge (module docstring, `WindowAttention`): a decode launch of at least this many groups merges in
+# the split kernel. Set by a kernel-level sweep of Gemma 4's sliding decode graphs on SM120: below it the merge kernel,
+# spread over more SMs, is as fast or faster
+FOLD_GROUPS = 192
 
 
 def prefill_items(nq: np.ndarray, group: int, kv_heads: int, first_row: int) -> np.ndarray:
@@ -96,8 +107,9 @@ class WindowAttention:
                  split_keys: int = SPLIT_KEYS, share: WindowAttention | None = None, graph_only: bool = False):
         """`window`: keys a query sees, its own included; `max_rows`: decode rows a step holds at most;
         `qo_per_row`: a decode row's queries (1 + k under MTP); `split_keys`: a decode row's split (module
-        docstring). `share`: an instance whose split partials this one uses when large enough (one step runs one
-        width's sliding backend, and each call merges its splits before the next call's split on the same stream).
+        docstring). `share`: an instance whose split partials and counters this one uses when large enough (one step
+        runs one width's sliding backend, and each call merges its splits before the next call's split on the same
+        stream, its counters 0 again).
         `graph_only`: decode graphs only (`plan_graph`), so no eager tables."""
         if head_dim != D or num_heads % num_kv_heads or ROWS % (num_heads // num_kv_heads):
             raise ValueError(f"attn_window: head dim {D} and query heads per KV head dividing {ROWS} (got head dim "
@@ -118,10 +130,13 @@ class WindowAttention:
         # items)
         self.max_split_items = max(1, max_rows) * tiles(qo_per_row, self.group) * num_kv_heads * self.per_tile
         if share is not None and share.o_part.shape[0] >= self.max_split_items:
-            self.o_part, self.ml_part = share.o_part, share.ml_part
+            self.o_part, self.ml_part, self.counters = share.o_part, share.ml_part, share.counters
         else:
             self.o_part = torch.empty((self.max_split_items, ROWS, D), dtype=torch.float32, device=device)
             self.ml_part = torch.empty((self.max_split_items, ROWS, 2), dtype=torch.float32, device=device)
+            # the last-arriver merge's counters (module docstring): 0 between launches, each indexed by a group's first
+            # item
+            self.counters = torch.zeros(self.max_split_items, dtype=torch.int32, device=device)
         # Eager tables, per parity (a step is planned while the previous one may be queued): the decode rows' items and
         # groups, the prefill rows' items, the span queries' key ends
         self.graph_only = graph_only
@@ -174,7 +189,8 @@ class WindowAttention:
         if span_end is not None:
             kend = self.kend[parity]
             kend[:len(span_end)].copy_(stage(span_end), non_blocking=True)
-        meta.window_plan = (dr, di, n_items, dg, n_groups, pi, len(pre), kend)
+        fold = n_groups >= FOLD_GROUPS  # (module docstring; every group takes per_tile splits, at least 2)
+        meta.window_plan = (dr, di, n_items, dg, n_groups, pi, len(pre), kend, fold)
 
     def graph_tables(self, bucket: int) -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor, int]:
         """A decode bucket's static row table and its item and group tables, built once (every row 1 + k queries and
@@ -193,10 +209,11 @@ class WindowAttention:
         buffer the captured launch reads."""
         dr, it, n_items, gt, n_groups = self.graph_tables(bucket)
         dr.copy_(stage(rows.reshape(-1)).view(-1, 4), non_blocking=True)
-        meta.window_plan = (dr, it, n_items, gt, n_groups, None, 0, None)
+        fold = n_groups >= FOLD_GROUPS  # the bucket's, fixed at capture (module docstring)
+        meta.window_plan = (dr, it, n_items, gt, n_groups, None, 0, None, fold)
 
     def run(self, meta: Any, layer: Any, q: torch.Tensor, out: torch.Tensor) -> None:
-        rows, items, n_items, groups, n_groups, p_items, n_pre, kend = meta.window_plan
+        rows, items, n_items, groups, n_groups, p_items, n_pre, kend, fold = meta.window_plan
         if meta.fix_len:  # the true KV lengths, decided on the device (as attn512's)
             rows[:meta.n_rows, 3].copy_(meta.kv_len_dev[:meta.n_rows])
         kv = self.pools.wkv[layer.index]  # [pages, 2, page_size, Hkv, 256]
@@ -206,7 +223,8 @@ class WindowAttention:
             _check(lib.lmk_attn_window(
                 _p(q), self.h, self.hkv, _p(kv), kv.stride(0), kv.stride(1), kv.shape[2], _p(wpt), wpt.stride(0),
                 self.window_left, self.scale, _p(rows), _p(items), n_items, _p(groups), n_groups, self.split_keys,
-                _p(out), _p(self.o_part), _p(self.ml_part), _stream(q)), "attn_window")
+                _p(out), _p(self.o_part), _p(self.ml_part), _p(self.counters) if fold else _p(None), _stream(q)),
+                "attn_window")
         if n_pre:
             _check(lib.lmk_attn_window_prefill(
                 _p(q), self.h, self.hkv, _p(kv), kv.stride(0), kv.stride(1), kv.shape[2], _p(wpt), wpt.stride(0),
