@@ -170,7 +170,8 @@ def test_the_kept_rows_give_the_stock_bits_in_explicit_eager_steps(precise, fold
     for kept in (False, True):
         got[kept], n, folds = _explicit(fp8_pair[0], kept, monkeypatch, precise)
         assert n == (6 - precise if kept else 0), (kept, n)
-        assert (folds > 0) is (kept and folded), (kept, folds)  # the device rows' groups split: they fold
+        # the device rows' groups split: they fold where every launch with decode rows does (here, or a whole run's)
+        assert (folds > 0) is (kept and am.FOLD_GROUPS == 1), (kept, folds)
     assert len(got[False]) == len(got[True]) == 6
     for i, (x, y) in enumerate(zip(got[False], got[True])):
         for k in ("last", "nf", "hidden", "logits"):
