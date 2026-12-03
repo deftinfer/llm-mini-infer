@@ -191,6 +191,115 @@ def test_a_split_launch_walks_every_groups_first_split_first() -> None:
         assert (np.diff(idx) > 0).all()  # within a split, the items' own order
 
 
+def _fold_attn(monkeypatch, split_keys: int = am.SPLIT_KEYS, qo: int = 6) -> am.Attn512:
+    """Gemma 4's full layers (32 query, 4 KV heads; 64 rows of `qo` queries) at a context of 262,144, on the CPU."""
+    import torch
+
+    from llm_mini_infer.kernels import build
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda d: SimpleNamespace(multi_processor_count=SMS))
+    monkeypatch.setattr(build, "load", lambda: None)
+    rot = SimpleNamespace(cos={"full_attention": None}, sin={"full_attention": None})
+    return am.Attn512(None, rot, G * HKV, HKV, 128, torch.device("cpu"), max_tokens=4096, max_rows=64, qo_per_row=qo,
+                      split_keys=split_keys, max_kv=262_144 + qo)
+
+
+def _verify_rows(n: int, qo: int, kv: int, prefill: tuple[int, int] | None = None) -> np.ndarray:
+    """n verify rows of `qo` queries at KV length `kv` after the step, then optionally a prefill row of (queries, KV
+    length after the step)."""
+    rows = [(i + 1, i * qo, qo, kv) for i in range(n)]
+    if prefill is not None:
+        rows.append((n + 1, n * qo, prefill[0], prefill[1]))
+    return np.asarray(rows, np.int32)
+
+
+@pytest.mark.parametrize(("n", "folds"), [(1, False), (16, False), (19, False), (20, True), (64, True)])
+def test_a_launch_merges_in_the_split_kernel_from_enough_decode_groups(n, folds, monkeypatch) -> None:
+    """The last-arriver merge, under the fixed split: a step's split launch folds at `FOLD_GROUPS` (240) decode-row
+    groups or more (verify rows of 1 + 5 queries: 3 tiles × 4 KV heads a row, so from 20 rows), walking its items in
+    `FOLD_ORDER`; below, it keeps the merge kernel and the split-major order. Under the wave split no launch folds."""
+    rows = _verify_rows(n, 6, 4100)
+    a = _fold_attn(monkeypatch)
+    meta = SimpleNamespace()
+    a.plan(meta, parity=0, rows=rows, stage=_recording_stage()[1], fixed_rows=n)
+    (run,) = meta.full_plan[4]
+    assert run[4] == 1 and run[6] is folds  # split, and folded or not
+    order = meta.full_plan[5][:run[1]].numpy()
+    items = a.items[0][:run[1]].numpy()
+    want = am.fold_order(items, am.FOLD_ORDER) if folds else am.split_major(items)
+    assert np.array_equal(order, want)
+    wave = _fold_attn(monkeypatch, split_keys=0)
+    meta = SimpleNamespace()
+    wave.plan(meta, parity=0, rows=rows, stage=_recording_stage()[1], fixed_rows=n)
+    assert not any(r[6] for r in meta.full_plan[4])
+
+
+@pytest.mark.parametrize("apart", [True, False])
+@pytest.mark.parametrize("history", [6144, 32768])
+def test_a_folding_launchs_prefill_groups_run_apart(apart, history, monkeypatch) -> None:
+    """64 verify rows beside a 2,048-token chunk over a long history (its queries past `PREFILL_FROM` keys split; over
+    32k the step's split items pass the partials together): with `FOLD_PREFILL_APART` the decode rows' groups fold in
+    one launch and the chunk's run in one launch of their own, with the merge kernel (the partials cut each part
+    apart); without, the first launch folds both. Either way the launches hold the step's groups in order, each once."""
+    monkeypatch.setattr(am, "FOLD_PREFILL_APART", apart)
+    a = _fold_attn(monkeypatch)
+    meta = SimpleNamespace()
+    rows = _verify_rows(64, 6, 4100, prefill=(2048, history + 2048))
+    a.plan(meta, parity=0, rows=rows, stage=_recording_stage()[1], fixed_rows=64)
+    runs = meta.full_plan[4]
+    items = a.items[0].numpy()
+    n_dec, n_groups = 64 * 3 * HKV, (64 * 3 + am.tiles(2048, G)) * HKV
+    assert [r[2] for r in runs] == list(np.cumsum([0] + [r[3] for r in runs[:-1]]))
+    assert [r[0] for r in runs] == list(np.cumsum([0] + [r[1] for r in runs[:-1]]))
+    assert sum(r[3] for r in runs) == n_groups
+    first = runs[0]
+    assert first[6] and first[2] == 0
+    if apart:
+        assert len(runs) == 2 and first[3] == n_dec and (items[:first[1], 0] < 64).all()
+        assert all(not r[6] and (items[r[0]:r[0] + r[1], 0] == 64).all() for r in runs[1:])
+    else:
+        assert first[3] > n_dec
+
+
+def test_a_launch_whose_decode_groups_do_not_split_stays_whole(monkeypatch) -> None:
+    """64 short verify rows (one split a group) beside a chunk whose queries split: nothing folds, and the step stays
+    one launch with the merge kernel (the prefill-apart split only cuts a launch that folds)."""
+    a = _fold_attn(monkeypatch)
+    meta = SimpleNamespace()
+    a.plan(meta, parity=0, rows=_verify_rows(64, 6, 100, prefill=(2048, 34816)), stage=_recording_stage()[1],
+           fixed_rows=64)
+    (run,) = meta.full_plan[4]
+    assert run[4] == 1 and not run[6]
+
+
+def test_a_decode_bucket_folds_by_its_own_groups(monkeypatch) -> None:
+    """A decode graph's launch folds by its bucket's group count, fixed at capture whatever its real rows (the 24-row
+    bucket, 288 groups, folds; the 16-row one, 192, does not), under the fixed split only."""
+    for split_keys in (am.SPLIT_KEYS, 0):
+        a = _fold_attn(monkeypatch, split_keys=split_keys)
+        for bucket, real in ((24, 24), (24, 17), (16, 16), (64, 3)):
+            meta = SimpleNamespace()
+            a.plan_graph(meta, bucket=bucket, rows=_graph_rows(bucket, 6, 4100), stage=_recording_stage()[1], real=real)
+            (run,) = meta.full_plan[4]
+            assert run[6] is (bool(split_keys) and bucket * 3 * HKV >= am.FOLD_GROUPS), (split_keys, bucket, real)
+
+
+def test_a_fold_order_walks_unsplit_groups_first_then_row_head_split() -> None:
+    """`FOLD_ORDER`'s order of a launch's items: a permutation, every group of one split first, then the rest by (row,
+    KV head, split, tile)."""
+    items, _ = am.tile_items(np.asarray([6, 6, 1]), G, HKV, [4, 4, 4, 1, 1, 1, 2])
+    order = am.fold_order(items, "unsplit-first-row-head")
+    assert sorted(order.tolist()) == list(range(len(items)))
+    ns = items[order, 3] >> 16
+    one = int((ns <= 1).sum())
+    assert (ns[:one] <= 1).all() and (ns[one:] > 1).all()
+    rest = items[order[one:]]
+    key = list(zip(rest[:, 0], rest[:, 2], rest[:, 3] & 0xFFFF, rest[:, 1]))
+    assert key == sorted(key)
+    assert am.fold_order(items, "group") is None and np.array_equal(am.fold_order(items, "split"),
+                                                                   am.split_major(items))
+
+
 def test_the_window_kernels_splits_cover_a_tile() -> None:
     """The sliding window on our kernel (answer reproducibility): a tile of 8 query positions sees at most window + 7
     keys, which meet at most ceil(that / split_keys) + 1 absolute splits (`kernels.attn_window`)."""
@@ -467,3 +576,37 @@ def test_the_gemma_runners_staging_covers_a_steps_attention_plans(budget, monkey
         assert used[0] <= total, (step[-1].tolist(), fixed, used[0], total)
     assert total - attention_staging(slots, budget, 32, 4, 16, L, window, 0, 0, True) == \
         aw.WindowAttention.staging_bound(slots, budget, 2, 16, L, window, aw.SPLIT_KEYS)
+
+
+@pytest.mark.parametrize("budget", [2048, 8192])
+def test_the_gemma_runners_staging_covers_the_kept_rows_plan(budget, monkeypatch) -> None:
+    """With the last layer on the kept rows (`runner.cuda.gemma`, at most 1 + k tokens a row), `attention_staging`
+    also covers that layer's second plan, its rows and the kept tokens' indices, beside the step's full plan: each
+    verify row keeps its window, a prefill row its last token."""
+    import torch
+
+    from llm_mini_infer.kernels import build
+    from llm_mini_infer.runner.cuda.gemma import attention_staging
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda d: SimpleNamespace(multi_processor_count=SMS))
+    monkeypatch.setattr(build, "load", lambda: None)
+    rot = SimpleNamespace(cos={"full_attention": None}, sin={"full_attention": None})
+    cpu, slots, L, ctx, window = torch.device("cpu"), 64, 6, 262_144, 1024
+    full = am.Attn512(None, rot, 32, 4, 128, cpu, max_tokens=budget, max_rows=slots, qo_per_row=L,
+                      split_keys=am.SPLIT_KEYS, max_kv=ctx + L)
+    kept = am.Attn512(None, rot, 32, 4, 128, cpu, max_tokens=slots * L, max_rows=slots, qo_per_row=L,
+                      split_keys=am.SPLIT_KEYS, max_kv=ctx + L, share=full)
+    with_kept = attention_staging(slots, budget, 32, 4, 16, L, window, 0, 0, False, slots * L)
+    assert with_kept - attention_staging(slots, budget, 32, 4, 16, L, window, 0, 0, False) == \
+        am.Attn512.staging_bound(slots, slots * L, G, HKV) + 4 * slots + slots * L
+    for step, fixed in _steps(budget, slots, L, ctx):
+        used, stage = _counting_stage()
+        full.plan(SimpleNamespace(), parity=0, rows=step, stage=stage, fixed_rows=fixed)
+        base = used[0]
+        nk = np.where(np.arange(len(step)) < fixed, step[:, 2], 1)
+        rows = step.copy()
+        rows[:, 1], rows[:, 2] = np.cumsum(nk) - nk, nk
+        stage(np.zeros(int(nk.sum()), np.int32))  # the runner stages the kept tokens' indices too
+        kept.plan(SimpleNamespace(), parity=0, rows=rows, stage=stage, fixed_rows=fixed)
+        assert 0 < used[0] - base <= with_kept - attention_staging(slots, budget, 32, 4, 16, L, window, 0, 0, False)
+        assert used[0] <= with_kept, (step[-1].tolist(), fixed, used[0], with_kept)
