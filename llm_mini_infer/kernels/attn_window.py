@@ -35,12 +35,17 @@ same items, so a bucket's item and group tables are built once; before each repl
 each span query its span's end, and the prefill kernel lets it see the span's later keys in the same pass (keys [p −
 window + 1, span end)), where FlashInfer runs the span queries again without the causal mask.
 
-**The last-arriver merge** (`WindowAttention`'s decode rows; `csrc/attn_window.cu`, `counters`; as
-`kernels.attn512`'s). A decode launch of at least `FOLD_GROUPS` groups merges each group in the split kernel, by its
-last CTA to finish, with the merge kernel's arithmetic (the same bits), and launches no merge kernel; a smaller one
-keeps the merge kernel, which spreads a few groups' merges over more SMs. The choice is one a launch: an eager launch's
-by its group count, a decode graph's by its bucket's, fixed at capture. The counters (one int32 a split item, each 0
-between launches) are shared with the partials. `FullAttention` keeps the merge kernel.
+**The last-arriver merge** (`WindowAttention`'s decode rows; `csrc/attn_window.cu`, `counters`; as `kernels.attn512`'s).
+A decode launch of at least `FOLD_GROUPS` groups merges each group in the split kernel, by its last CTA to finish, with
+the merge kernel's arithmetic (the same bits), and launches no merge kernel; a smaller one keeps the merge kernel, which
+spreads a few groups' merges over more SMs. The choice is one a launch: an eager launch's by its group count; a decode
+graph's by its bucket's, fixed at capture, from twice `FOLD_GROUPS`. A graph replays its bucket for every count of real
+rows above the next smaller bucket's, the rest padding, and the default buckets at most double
+(`runner.cuda.step.default_decode_buckets`), so its fewest real rows then hold more than `FOLD_GROUPS` groups: from the
+24-row bucket (with other buckets the rule is a guess at speed; the bits are the same either way). A folded 16-row
+bucket was slower than the merge kernel when it replayed 9 to 11 real rows (attn-timing's bucket and graph rows). The
+counters (one int32 a split item, each 0 between launches) are shared with the partials. `FullAttention` keeps the merge
+kernel.
 """
 
 from __future__ import annotations
@@ -74,9 +79,9 @@ SPLIT_KEYS = 256  # a decode row's split, in keys (module docstring)
 # Full attention's prefill split base past attn512.PREFILL_FROM keys (`FullAttention`): a prefill tile is one CTA an SM,
 # so a short chunk over a long history runs on a few dozen CTAs unless split (attn-timing on SM120)
 FULL_PREFILL_KEYS = 2048
-# The last-arriver merge (module docstring, `WindowAttention`): a decode launch of at least this many groups merges in
-# the split kernel. Set by a kernel-level sweep of Gemma 4's sliding decode graphs on SM120: below it the merge kernel,
-# spread over more SMs, is as fast or faster
+# The last-arriver merge (module docstring, `WindowAttention`): an eager decode launch of at least this many groups
+# merges in the split kernel, a decode graph from twice as many in its bucket. Set by a kernel-level sweep of Gemma 4's
+# sliding decode graphs on SM120: below it the merge kernel, spread over more SMs, is as fast or faster
 FOLD_GROUPS = 192
 
 
@@ -209,7 +214,7 @@ class WindowAttention:
         buffer the captured launch reads."""
         dr, it, n_items, gt, n_groups = self.graph_tables(bucket)
         dr.copy_(stage(rows.reshape(-1)).view(-1, 4), non_blocking=True)
-        fold = n_groups >= FOLD_GROUPS  # the bucket's, fixed at capture (module docstring)
+        fold = n_groups >= 2 * FOLD_GROUPS  # the bucket's, fixed at capture (module docstring)
         meta.window_plan = (dr, it, n_items, gt, n_groups, None, 0, None, fold)
 
     def run(self, meta: Any, layer: Any, q: torch.Tensor, out: torch.Tensor) -> None:
