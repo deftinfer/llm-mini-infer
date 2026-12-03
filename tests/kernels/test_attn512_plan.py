@@ -505,6 +505,41 @@ def test_a_graph_only_window_attention_holds_no_eager_tables_and_plans_the_same_
         _same_graph_plan(make, bucket, qo, [None, None], [None, None], "window_plan")
 
 
+@pytest.mark.parametrize("qo", [2, 6, 8])
+def test_a_window_decode_launch_folds_from_enough_groups(qo) -> None:
+    """The sliding layers' last-arriver merge (`kernels.attn_window`): an eager step's decode launch folds at
+    `FOLD_GROUPS` (192) groups or more (16 KV heads, a verify row of up to 8 queries one tile: from 12 rows), with or
+    without a prefill row beside it; a decode graph by its bucket's groups from twice that, whatever lengths its rows
+    hold (the 24-row bucket folds, whose fewest real rows hold 272 groups; the 16-row one, which replays 9 real rows
+    too, does not). An instance built with `share` takes its counters with its partials; one whose partials the shared
+    ones cannot hold has its own, all 0."""
+    import torch
+
+    from llm_mini_infer.kernels import attn_window as aw
+
+    assert aw.FOLD_GROUPS == 192
+    cpu = torch.device("cpu")
+    a = aw.WindowAttention(None, 32, 16, 256, cpu, 1024, max_tokens=8192, max_rows=64, qo_per_row=qo)
+    stage = _recording_stage()[1]
+    for n, folds in ((1, False), (11, False), (12, True), (64, True)):
+        for prefill in (None, (2048, 6000)):
+            meta = SimpleNamespace()
+            a.plan(meta, parity=0, rows=_verify_rows(n, qo, 4100, prefill), stage=stage, fixed_rows=n)
+            assert meta.window_plan[4] == 16 * n and meta.window_plan[-1] is folds, (n, prefill)
+    for bucket, folds in ((8, False), (16, False), (24, True), (64, True)):
+        for kv0 in (7, 4100):
+            meta = SimpleNamespace()
+            a.plan_graph(meta, bucket=bucket, rows=_graph_rows(bucket, qo, kv0), stage=stage)
+            assert meta.window_plan[-1] is folds, (bucket, kv0)
+    b = aw.WindowAttention(None, 32, 16, 256, cpu, 1024, max_tokens=8192, max_rows=64, qo_per_row=qo, share=a,
+                           graph_only=True)
+    assert b.counters is a.counters and b.o_part is a.o_part and b.ml_part is a.ml_part
+    big = aw.WindowAttention(None, 32, 16, 256, cpu, 1024, max_tokens=8192, max_rows=64, qo_per_row=10, share=a)
+    assert big.counters is not a.counters and big.o_part is not a.o_part
+    assert big.counters.shape == (big.max_split_items,) and big.counters.dtype == torch.int32
+    assert not big.counters.any() and not a.counters.any()
+
+
 def _window_steps(budget: int, rows: int, qo: int) -> list[tuple[np.ndarray, int]]:
     """Sliding-layer steps: all decode rows; decode rows and one prefill chunk filling the budget; many small
     prefills; one-token prefills."""

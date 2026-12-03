@@ -158,7 +158,7 @@ RUN find /opt/llm-mini-infer/src "$CUTLASS_HOME" -type f -exec touch -d @0 {} + 
 # /opt/llm-mini-infer/kernels, whose directory is the cache key (sources, `nvcc --version`, flags). The build fails on
 # any other bytes or key, so a kernel change updates these (docs/development.md, "The kernels' recorded bytes").
 ARG KERNELS_SHA256="\
-dbd7a3e621af644cbcf291b19df1f644a8b9aff0e29bcc71a96bd1acdc244330:120-9e852c17d013848c/libllm_mini_infer_kernels.so \
+0390f2ec73d4e3ed1d9d666514e941003bb17c483bad00849bffdefd930d61ee:120-1af78e9440b4198a/libllm_mini_infer_kernels.so \
 f3e7d12493d607e2d8887fd995c753278e450a5d47a450757d958cc7280d8d98:cutlass-120a-da5aebbd96ce381f/libllm_mini_infer_cutlass.so"
 RUN if [ "$ARCHS" = 120 ]; then \
         cd /opt/llm-mini-infer/kernels && for e in $KERNELS_SHA256; do echo "${e%%:*}  ${e#*:}"; done \
