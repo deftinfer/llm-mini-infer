@@ -32,7 +32,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from hypothesis import given
+from hypothesis import assume, given
 from hypothesis import strategies as st
 
 from llm_mini_infer.engine.messages import AddRequest
@@ -561,3 +561,101 @@ def test_random_workloads_define_every_mask(w) -> None:
     for case in ("dead", "terminated", "unread", "past_eos"):
         if seen[case]:
             event(f"fill_masks: {case} masks")
+
+
+# -- draft overrides: the table learns at the masks it reads, and changes nothing else ---------------------------------
+
+
+@st.composite
+def override_workloads(draw):
+    """`workloads` under MTP, about two thirds of their grammars with forced runs (`spec`'s lead and tail: the first
+    positions and the last before `hi` allow one token, as a JSON document's opening key and its closing brace), for the
+    draft overrides' table (`sched.forced_table`) to learn."""
+    w = draw(workloads())
+    assume(w["mtp_k"] > 0)
+    for s in w["specs"]:
+        if s.grammar and draw(st.integers(0, 2)):
+            seed, lo, hi, *rest = (int(x) for x in s.grammar.split(":")[1:])
+            one_in, universe = rest[:2] if rest else (0, 0)
+            s.grammar = spec(seed, lo, hi, one_in, universe, lead=draw(st.integers(1, 6)),
+                             tail=draw(st.integers(0, min(3, hi))))
+    return w
+
+
+def staging_checks(h, seen: Counter) -> None:
+    """With the draft overrides on, every `fill_masks` of `h`'s scheduler: each staged row's context is its reply's last
+    CONTEXT tokens through the pending one (START before the reply; the fake's reply, `Harness.expected`, is known in
+    advance); each classified mask allowed one token exactly where the scheduler says so (its bits counted here); a row
+    that left or whose grammar terminated teaches nothing. Every key the table makes live was seen only at masks of one
+    token, with one token."""
+    from llm_mini_infer.sched import forced_table as ft
+
+    sc = h.sched
+    fill, observe = sc.fill_masks, sc.ftable.observe
+    history: dict[int, set[tuple[int, bool]]] = {}
+
+    def checked(inf: Inflight, buf: np.ndarray, ob=None) -> int:
+        n = fill(inf, buf, ob)
+        k = sc._v(inf) if sc.k else 0
+        off = 0
+        for mi, r in enumerate(inf.masked.tolist()):
+            slot = int(inf.slots[r])
+            width = 1 + k if k and inf.device[r] else 1
+            req = sc.slot_req[slot]
+            alive = req is not None and sc.aid[slot] == inf.aids[r] and req.matcher is not None
+            if not alive:
+                assert inf.ov_gid[mi] == 0 and inf.ov_read[mi] == 0
+            elif ob.ctx[slot, ft.CONTEXT]:
+                exp = h.expected(h.specs[req.rid])
+                q = int(sc.n_out[slot])
+                assert ob.ctx[slot, :ft.CONTEXT].tolist() == ([ft.START] * ft.CONTEXT + exp[:q])[-ft.CONTEXT:]
+                seen["staged"] += 1
+            for j in range(int(inf.ov_read[mi])):
+                one = int(unpack_mask(buf[off + j], h.vocab).sum()) == 1
+                assert bool(inf.ov_single[mi, j]) == one, (inf.step_id, mi, j)
+                seen["forced" if one else "choice"] += 1
+            off += width
+        assert off == n
+        return n
+
+    def recorded(keys: np.ndarray, tok: np.ndarray, forced: np.ndarray) -> None:
+        for kk, t, f in zip(keys.tolist(), tok.tolist(), forced.tolist()):
+            history.setdefault(kk, set()).add((t, f))
+        observe(keys, tok, forced)
+
+    sc.fill_masks, sc.ftable.observe = checked, recorded
+    h.history = history
+
+
+@fuzz_settings(60)
+@given(override_workloads())
+def test_draft_overrides_learn_forced_tokens_and_change_nothing(w) -> None:
+    """With the draft overrides on, a workload's plans and outputs are those with them off (the scheduler learns and
+    stages, and plans nothing differently), every staged context is its reply's last tokens, every classified mask is
+    what its bits say, and every live key's history is forced positions with one token."""
+    from ..support.harness import Harness
+    from ..support.workloads import VOCAB as WVOCAB
+
+    off = Harness(vocab=WVOCAB, **w)
+    off.run(check_every_turn=True)
+    on = Harness(vocab=WVOCAB, **w, draft_overrides=True)
+    seen: Counter = Counter()
+    staging_checks(on, seen)
+    on.run(check_every_turn=True)
+    on.check(failed_ok=True)
+    assert on.plans == off.plans
+    assert {r: (x.tokens, x.finish) for r, x in on.results.items()} == \
+        {r: (x.tokens, x.finish) for r, x in off.results.items()}
+    t = on.sched.ftable
+    for key, (tok, _) in t.live.items():
+        assert on.history[key] == {(tok, True)}, on.history[key]
+    for key, hist in on.history.items():
+        if len({x for x, _ in hist}) > 1 or not all(f for _, f in hist):
+            assert key not in t.live
+    for case in ("staged", "forced", "choice"):
+        if seen[case]:
+            event(f"draft overrides: {case}")
+    if t.live:
+        event("draft overrides: live keys")
+    if t.killed:
+        event("draft overrides: a key killed")

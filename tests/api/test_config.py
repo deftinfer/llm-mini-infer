@@ -243,6 +243,16 @@ def test_the_grammar_heads_switches(tmp_path) -> None:
             derive(model, **{"dev.speculative.draft_query_next": True})
     with pytest.raises(ValueError, match="1-65,536 tokens"):
         derive(target, **{"dev.runner.cuda.sparse_head_rows": 0})
+    # draft overrides at the grammar's forced positions: Gemma 4's assistant, structured output
+    ov = {"dev.speculative.draft_overrides": True}
+    assert derive(target, **so, **ov, **{"speculative.model": str(asst)}).dev.speculative.draft_overrides
+    with pytest.raises(ValueError, match="draft_overrides: needs structured output"):
+        derive(target, **ov, **{"speculative.model": str(asst)})
+    with pytest.raises(ValueError, match="draft_overrides: Gemma 4's assistant only"):
+        derive(qwen, **so, **ov)  # its MTP layer drafts, but the Qwen runner has no overrides
+    for kw in ({}, {"speculative.model": str(asst), "speculative.num_speculative_tokens": 0}):
+        with pytest.raises(ValueError, match="draft_overrides: needs drafts"):
+            derive(target, **so, **ov, **kw)
 
 
 def test_structured_output_backend_settings(tmp_path) -> None:
@@ -1023,7 +1033,7 @@ def test_the_settings_split(tmp_path, monkeypatch, caplog) -> None:
     import yaml
 
     dev = [k.removeprefix("dev.") for k in config.leaves(config.Config) if k.startswith("dev.")]
-    assert len(config.SETTINGS) == 59 < 62 and len(dev) == 63 and not set(dev) & set(config.SETTINGS)
+    assert len(config.SETTINGS) == 59 < 62 and len(dev) == 64 and not set(dev) & set(config.SETTINGS)
     for name, value in (("runner.cuda.fused_ops", False), ("cache.num_pages", 10), ("runner.fake.step_ms", 1.0),
                         ("scheduler.mixed_step_row_tokens", 100)):
         got = config.load(None, {f"dev.{name}": value}).dev

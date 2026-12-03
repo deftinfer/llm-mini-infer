@@ -73,7 +73,8 @@ def build_runner(cfg: Config, arena: Any = None) -> Runner:
                                 encoder_rows=(im.encoder_cache_tokens or 0) if on else 0,
                                 encoder_budget=(im.encoder_budget or 0) if on else 0, logprobs=cfg.server.logprobs,
                                 penalties=cfg.server.penalties, draft_counts=cfg.draft_counts,
-                                kv_cache_dtype=cfg.cache.kv_cache_dtype)
+                                kv_cache_dtype=cfg.cache.kv_cache_dtype,
+                                draft_overrides=bool(cfg.dev.speculative.draft_overrides))
     from ..runner.cuda import make_cuda_runner
 
     return make_cuda_runner(cfg, arena)
@@ -215,6 +216,10 @@ class EngineLoop:
                            grammar_head_union_counts=list(h.union_counts) or [0] * (len(UNION_BUCKETS) + 1),
                            grammar_head_union_sum=h.union_sum, draft_universe_tokens=h.universe,
                            draft_universe_steps=h.universe_steps, draft_universe_rebuilds=h.universe_rebuilds,
+                           draft_overrides_on=s.ftable is not None, draft_overrides=h.overrides,
+                           draft_overrides_changed=h.overrides_changed,
+                           draft_override_keys=len(s.ftable.live) if s.ftable is not None else 0,
+                           draft_override_kills=s.ftable.killed if s.ftable is not None else 0,
                            encoder_images=s.encoder_images, encoder_tokens=s.encoder_tokens,
                            encoder_hits=s.encoder_hits, encoder_ns=c.encoder_ns,
                            step_encoder_ns=c.last_encoder_ns if report else 0,

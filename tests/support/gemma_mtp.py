@@ -48,7 +48,8 @@ class Run:
                                draft_kv=caps.draft_kv, grammars=grammars, forced_prefix=forced_prefix,
                                batch_invariant=caps.batch_invariant, count_schedule=count_schedule,
                                draft_counts=caps.draft_counts if adaptive else (),
-                               mixed_draft_counts=caps.mixed_draft_counts, **mm)
+                               mixed_draft_counts=caps.mixed_draft_counts, draft_overrides=caps.draft_overrides,
+                               **mm)
         self.core = EngineCore(self.sched, self.r)
         self.out: dict[int, list[int]] = {}
         self.finish: dict[int, int] = {}

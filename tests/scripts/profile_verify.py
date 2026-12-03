@@ -824,7 +824,9 @@ class Harness:
     """The engine loop over a runner with the harness's own scheduler (window mode, prefix caching, MTP, the permissive
     grammar or `grammar`'s: `grammar_backend`; not the server's `engine.startup.scheduler_args`: no precise prefix,
     mixed-step bound or forced prefix, which decode steps on a shared prefix do not take), in-process: requests by rid,
-    the tokens delivered to each, and each one's prompt tokens served from the cache."""
+    the tokens delivered to each, and each one's prompt tokens served from the cache. With the runner's draft overrides
+    (`dev.speculative.draft_overrides`) it learns and stages them as the server does: under `subset:<U>` no mask allows
+    one token, so the table stays empty while every row stages its grammar's id, the override's whole cost."""
 
     def __init__(self, runner: Any, pc: Any, eos: tuple[int, ...] = (), grammar: str = "allow-all",
                  boundary: bool = False, prefix_caching: bool = True):
@@ -841,7 +843,8 @@ class Harness:
             mtp_k=caps.mtp_depth, num_live_slots=pc.max_num_seqs if caps.window else None,
             hybrid=caps.state_slot_bytes > 0, prefix_caching=prefix_caching, checkpoint_grid=grid,
             grammars=self.grammars,
-            window=caps.window, window_page_size=pc.window_page_size, draft_kv=caps.draft_kv)
+            window=caps.window, window_page_size=pc.window_page_size, draft_kv=caps.draft_kv,
+            draft_overrides=caps.draft_overrides)
         self.core = EngineCore(self.sched, runner)
         self.got: dict[int, int] = {}
         self.cached: dict[int, int] = {}
@@ -1262,7 +1265,13 @@ def main() -> None:
     ap.add_argument("--boundary", action=argparse.BooleanOptionalAction, default=False,
                     help="each turn first polls until the step in flight's forward ends (engine.plan_at_boundary; "
                          "default off)")
+    ap.add_argument("--override-form", choices=("kernel", "torch"), default="kernel",
+                    help="with dev.speculative.draft_overrides: the override's form on CUDA, one kernel a draft or "
+                         "torch ops (runner.cuda.overrides.FORM; default kernel)")
     args = ap.parse_args()
+    from llm_mini_infer.runner.cuda import overrides
+
+    overrides.FORM = args.override_form
     args.steps = args.steps or (3 if args.mode == "ncu" else 20)
     from llm_mini_infer.config import parse_override
 

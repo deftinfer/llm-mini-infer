@@ -260,6 +260,16 @@ def test_the_engines_window_from_its_metrics() -> None:
     assert (d["requests_failed"], d["grammar_errors"]) == (2, 1)
     assert d["eos_free_finishes"] == {"no": 15, "yes": 2} and d["eos_free_gated"] == 1
     assert hostcheck.engine_delta(a, a, completed=0)["union_tokens"] is None  # no union in the window
+    assert all(d[k] is None for k in ("draft_overrides", "draft_overrides_changed", "draft_override_keys",
+                                      "draft_override_kills"))  # the setting off: no samples
+    ov = ('llm_mini_infer:draft_overrides_total{token="changed"} %d\n'
+          'llm_mini_infer:draft_overrides_total{token="same"} %d\n'
+          "llm_mini_infer:draft_override_keys %d\nllm_mini_infer:draft_override_kills_total %d\n")
+    oa = hostcheck.prometheus(METRICS % _PAGE_BASE + ov % (10, 4, 300, 2))
+    ob = hostcheck.prometheus(METRICS % _PAGE_BASE + ov % (70, 14, 420, 3))
+    do = hostcheck.engine_delta(oa, ob, completed=20)
+    assert (do["draft_overrides"], do["draft_overrides_changed"], do["draft_override_keys"],
+            do["draft_override_kills"]) == (70, 60, 420, 1)
     # with a draft count per step: each position's accepted over the verify steps that held it
     held = "llm_mini_infer:spec_decode_num_verified_per_pos_total{position=\"%s\"} %d\n"
     va = hostcheck.prometheus(METRICS % {**_PAGE_BASE, "drafts": 100, "p0": 50, "p1": 20}

@@ -578,18 +578,19 @@ def test_family_k_runs_our_own_draft_counts_on_a1s_loads_scene_between_and_the_m
     out = capsys.readouterr().out
     assert [ln.split(":")[0] for ln in out.splitlines() if ln.startswith("K ")] == [
         "K ours-k0", "K ours-k1", "K ours-k2", "K ours-k3", "K ours", "K ours-adaptive", "K ours-k7",
-        "K ours-k7-adaptive", "K ours-k7-adaptive-cap"]
+        "K ours-k7-adaptive", "K ours-k7-adaptive-cap", "K ours-overrides", "K ours-k7-overrides"]
     assert "speculative.num_speculative_tokens=0" in out and "speculative.num_speculative_tokens=5" in out
-    assert out.count("speculative.num_speculative_tokens=7") == 3
+    assert out.count("speculative.num_speculative_tokens=7") == 4
+    assert out.count("dev.speculative.draft_overrides=true") == 2
     assert out.count("dev.speculative.adaptive=true") == 3 and out.count("adaptive_counts=[1,2,3,5]") == 2
     assert out.count("dev.speculative.adaptive_cap=[24,5]") == 1
-    assert out.count("load scene-c1: ") == 9 and out.count("load chat-c64: --workload chat") == 9
-    assert out.count("load scene-c8: --workload scene --concurrency 8 --first-index 7000000") == 9
-    assert out.count("load scene-c24: --workload scene --concurrency 24 --first-index 7200000") == 9
-    assert out.count("load scene-c32: --workload scene --concurrency 32 --first-index 7100000") == 9
+    assert out.count("load scene-c1: ") == 11 and out.count("load chat-c64: --workload chat") == 11
+    assert out.count("load scene-c8: --workload scene --concurrency 8 --first-index 7000000") == 11
+    assert out.count("load scene-c24: --workload scene --concurrency 24 --first-index 7200000") == 11
+    assert out.count("load scene-c32: --workload scene --concurrency 32 --first-index 7100000") == 11
     assert out.count("load mixed-c64-chat: --workload chat --input-tokens 1024 --max-tokens 256 --ignore-eos "
-                     "--concurrency 32 --first-index 3000000") == 9
-    assert out.count("load mixed-c64-scene: --workload scene --concurrency 32 --first-index 3000000") == 9
+                     "--concurrency 32 --first-index 3000000") == 11
+    assert out.count("load mixed-c64-scene: --workload scene --concurrency 32 --first-index 3000000") == 11
     k = {a.name: a for a in arms.arms("qwen")["K"]}
     assert sorted(k) == ["ours", "ours-k0", "ours-k1", "ours-k2"]
     assert "OURS_OWN_K" in arms.k_source(k["ours-k1"]) and arms.k_source(k["ours"]) == arms.MODELS["qwen"].k_source

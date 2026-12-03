@@ -632,6 +632,11 @@ class EngineClient:
         m.draft_universe_tokens.set(s.draft_universe_tokens)
         m.draft_universe_steps.set_total(s.draft_universe_steps)
         m.draft_universe_rebuilds.set_total(s.draft_universe_rebuilds)
+        if s.draft_overrides_on:  # the counts by token have samples with the setting on only (hostcheck keys on them)
+            m.draft_overrides.set_total(s.draft_overrides_changed, "changed")
+            m.draft_overrides.set_total(s.draft_overrides - s.draft_overrides_changed, "same")
+            m.draft_override_keys.set(s.draft_override_keys)
+            m.draft_override_kills.set_total(s.draft_override_kills)
         m.preemptions.set_total(s.num_preemptions)
         for reason, n in zip(ABORT_REASONS, s.aborts):
             m.engine_aborts.set_total(n, reason)

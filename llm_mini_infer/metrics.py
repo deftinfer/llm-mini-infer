@@ -291,6 +291,15 @@ class Metrics:
         self.draft_universe_rebuilds = Counter("llm_mini_infer:draft_universe_rebuilds_total",
                                                "Times the drafter's universe head was rebuilt: the draft universe "
                                                "grew.", base)
+        self.draft_overrides = Counter("llm_mini_infer:draft_overrides_total",
+                                       "Drafts the forced-token table overrode (dev.speculative.draft_overrides), by "
+                                       "whether the drafter's token changed.", base, labels=("token",))
+        self.draft_override_keys = Gauge("llm_mini_infer:draft_override_keys",
+                                         "Live keys in the forced-token table: a grammar and its last tokens after "
+                                         "which the grammar allowed one token, every time.", base)
+        self.draft_override_kills = Counter("llm_mini_infer:draft_override_kills_total",
+                                            "Forced-token table keys killed: seen again where the grammar allowed a "
+                                            "choice or another token.", base)
         # llm_mini_infer: overhead accounting (architecture.md, "Observability")
         self.stage = Histogram("llm_mini_infer:request_stage_seconds",
                                "TTFT-path stages: receive (the request body's receipt), render (its JSON decode and "
