@@ -97,7 +97,8 @@ SIGNATURES: dict[str, list] = {
                     _I, _P, _P, _P, _P, _P, _P],
     "lmk_attn512_occupancy": [_I],
     # Gemma 4's sliding layers, batch-invariant: csrc/attn_window.cu
-    "lmk_attn_window": [_P, _I, _I, _P, _I64, _I64, _I, _P, _I64, _I, _F, _P, _P, _I, _P, _I, _I, _P, _P, _P, _P],
+    "lmk_attn_window": [_P, _I, _I, _P, _I64, _I64, _I, _P, _I64, _I, _F, _P, _P, _I, _P, _I, _I, _P, _P, _P, _P,
+                        _P],
     "lmk_attn_window_prefill": [_P, _I, _I, _P, _I64, _I64, _I, _P, _I64, _I, _F, _P, _P, _I, _P, _P, _P],
     # Qwen3.8's full layers on the same kernels, batch-invariant: csrc/attn_window.cu
     "lmk_attn_full": [_P, _I, _I, _P, _I64, _I64, _I, _P, _I64, _F, _P, _P, _I, _P, _I, _I, _P, _P, _P, _P],
