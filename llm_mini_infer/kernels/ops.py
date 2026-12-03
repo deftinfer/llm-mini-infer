@@ -721,3 +721,21 @@ def sample(logits: torch.Tensor, *, row_slot: torch.Tensor, qpos: torch.Tensor, 
                                    _p(top_p), _p(top_k), _p(min_p), _p(seed), _p(out), _p(status), _p(pending),
                                    _p(ids), int(padded), _p(mask), mask.stride(0) if mask is not None else 0,
                                    _p(mask_row), *targs, _stream(logits)), "sample")
+
+
+# -- draft overrides -----------------------------------------------------------------------------------------------
+
+
+def draft_override(drafts: torch.Tensor, j: int, ctx: torch.Tensor, c_row: torch.Tensor, c_slot: torch.Tensor,
+                   r_s0: torch.Tensor, s_mask: torch.Tensor, acc: torch.Tensor, y: torch.Tensor, st: int,
+                   table: torch.Tensor, pw: torch.Tensor, gmul: int, g_const: int, count: torch.Tensor,
+                   cr: int) -> None:
+    """Draft j's override for the `cr` sample rows, in place in `drafts` [k, S] (CUDA only, graph-safe; the definition
+    and the torch form: `runner.cuda.overrides.DraftOverrides.apply_ref`, the keys `sched.forced_table`). `count`
+    int64 [2] counts the drafts overridden and those whose token changed."""
+    from ..sched import forced_table as ft
+
+    _check(build.load().lmk_draft_override(
+        _p(drafts), drafts.stride(0), j, _p(ctx), _p(c_row), _p(c_slot), _p(r_s0), _p(s_mask), _p(acc), _p(y), st,
+        _p(table), table.shape[0], ft.PROBES, ft.SHIFT, _p(pw), gmul, g_const, ctx.shape[1] - 1, _p(count), cr,
+        _stream(drafts)), "draft_override")
