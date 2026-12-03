@@ -160,6 +160,22 @@ def test_attn_timing_grid() -> None:
         assert nk.timing_variants(c, sps, False) == [None]
 
 
+def test_attn_timing_mixed_steps() -> None:
+    """With `--mixed-rows`, a mixed step per decode history and mixed history: the verify rows first (the decode rows
+    of the plan), then one prefill row of the long chunk over the mixed history, exact lengths; none without it."""
+    a = nk.build_parser().parse_args(["attn-timing", "--mixed-rows", "64", "--decode-histories", "4096", "--k", "5"])
+    args = (nfo.parse_ids(a.short_chunks), nfo.parse_ids(a.histories), a.long_chunk, nfo.parse_ids(a.long_histories),
+            nfo.parse_ids(a.decode_rows), nfo.parse_ids(a.decode_histories), a.k)
+    assert not any(c.name.startswith("mixed") for c in nk.timing_cases(*args))
+    mixed = [c for c in nk.timing_cases(*args, a.mixed_rows, nfo.parse_ids(a.mixed_histories))
+             if c.name.startswith("mixed")]
+    assert [c.name for c in mixed] == ["mixed-64-h4096+2048-h6144", "mixed-64-h4096+2048-h32768"]
+    for c, h in zip(mixed, (6144, 32768)):
+        assert c.n_dec == 64 and c.nq.tolist() == [6] * 64 + [2048] and not c.uncertain
+        assert c.ub.tolist() == [4096 + 6] * 64 + [h + 2048] and nk.case_history(c) == 4096
+        assert nk.timing_variants(c, [8192], True) == [None]
+
+
 def test_timing_ratios() -> None:
     def rec(impl: str, mode: str, us: float | None, sp: int | None = None) -> dict:
         return {"case": "c", "impl": impl, "mode": mode, "sp": sp, **({} if us is None else {"median_us": us})}

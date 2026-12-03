@@ -81,6 +81,8 @@ class Gemma4Meta:
     fix_len: bool = False
     kv_named_dev: torch.Tensor | None = None
     drafter: Any = None  # the MTP assistant's meta for this step (its rows: one query each, after the verify)
+    # The last layer on the kept rows (`runner.cuda.gemma`): (its attention's meta, the kept tokens, their indices)
+    kept: Any = None
     # Bidirectional image spans: (row, start, end) in positions, the span queries' token indices in the step (device
     # int64) and the sliding layers' second, non-causal plan over them (FlashInfer)
     span_rows_host: np.ndarray | None = None

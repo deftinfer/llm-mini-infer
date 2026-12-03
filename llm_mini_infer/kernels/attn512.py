@@ -39,6 +39,18 @@ the wave split, its rows' split counts under the fixed split.
 each tile to the BF16 tile it reads otherwise (`csrc/attn512.cu`), so a run over an FP8 pool gives the bits of one over
 a BF16 pool of the same values; the same shared memory, CTAs at once and splits.
 
+**The last-arriver merge** (`csrc/attn512.cu`, `counters`). A split launch of at least `FOLD_GROUPS` decode-row groups
+merges each group in the split kernel, by its last CTA to finish, with the merge kernel's arithmetic (the same bits),
+and launches no merge kernel; a smaller one keeps the merge kernel, which spreads a few groups' merges over more SMs,
+and so does a launch of prefill rows (their groups' few splits merge cheaply, and the kernel with the merge compiled in
+runs their long tiles slower). The choice is one a launch: an eager launch's by its decode rows' group count, a decode
+graph's by its bucket's, fixed at capture; never under the wave split (`split_keys` 0), whose groups split only when
+they are few, so a large bucket's captured split launch would run the merge's instantiation with nothing to merge. A
+folded eager launch walks its items in `FOLD_ORDER` (a group's splits close in time, so their partials are still in the
+L2 when the last one merges), not split-major, and with `FOLD_PREFILL_APART` its prefill rows' groups run in launches of
+their own after it, cut by the partials apart from the decode rows', with the merge kernel (`fold_launches`). The
+counters (one int32 a split item, each 0 between launches) are shared with the partials.
+
 **Lengths on the device (MTP).** The kernel reads each row's KV length from the device row table and computes its
 splits' key ranges from it at run time (an empty split keeps m = −inf and the merge skips it), so a plan made for an
 upper bound runs exactly once the table's lengths are rewritten on the device: `run` does it from `meta.kv_len_dev`
@@ -70,6 +82,15 @@ PREFILL_FROM = 8192
 # positions already fill the GPU from a few hundred queries, so a split pays for a short chunk over a long history
 # only, and a smaller base costs a long chunk more than 3% (attn-timing on SM120)
 PREFILL_KEYS = 16384
+# The last-arriver merge (module docstring): a split launch of at least this many decode-row groups merges in the split
+# kernel; FOLD_ORDER its eager order ("group": the items' own, group-major; "row-head": (row, KV head, split, tile);
+# "split": split-major; a "unsplit-first-" prefix moves the groups of one split ahead). Set from the kernel's timing on
+# SM120 (RTX PRO 6000, 600 W, decode graphs at about 4,096 keys: the fold is slower at 16 decode rows, 192 groups, and
+# faster from 20, 240; group-major and the unsplit-first row-head order are the fastest). FOLD_PREFILL_APART: a folding
+# eager step's prefill groups run in launches of their own, with the merge kernel (`fold_launches`)
+FOLD_GROUPS = 240
+FOLD_ORDER = "unsplit-first-row-head"
+FOLD_PREFILL_APART = True
 
 
 def tiles(n_query: int, group: int) -> int:
@@ -167,12 +188,51 @@ def split_major(items: np.ndarray) -> np.ndarray:
     return np.argsort(items[:, 3] & 0xFFFF, kind="stable").astype(np.int32)
 
 
+def fold_order(items: np.ndarray, kind: str) -> np.ndarray | None:
+    """A folded launch's order of its items (int32, each block's item; None: the items' own, group-major): `kind` as
+    `FOLD_ORDER`."""
+    if kind.startswith("unsplit-first-"):
+        inner = fold_order(items, kind[len("unsplit-first-"):])
+        base = np.arange(len(items), dtype=np.int64) if inner is None else inner.astype(np.int64)
+        one = (items[base, 3] >> 16) <= 1
+        return base[np.argsort(~one, kind="stable")].astype(np.int32)
+    if kind == "group":
+        return None
+    if kind == "split":
+        return split_major(items)
+    if kind == "row-head":  # (row, KV head, split, tile): a row's tiles read the same keys at once
+        return np.lexsort((items[:, 1], items[:, 3] & 0xFFFF, items[:, 2], items[:, 0])).astype(np.int32)
+    raise ValueError(f"attn512: unknown fold order {kind!r}")
+
+
+def fold_launches(items: np.ndarray, groups: np.ndarray, decode_rows: int, split_keys: int,
+                  cap: int) -> list[tuple[int, int, int, int, bool]]:
+    """A step's launches under the fixed split (`split_keys` > 0; `launches`, within `cap` partials) with whether each
+    merges in the split kernel (the last-arriver merge, module docstring): one whose decode rows' groups (rows [0,
+    `decode_rows`), the first ones) number at least `FOLD_GROUPS` and split. With `FOLD_PREFILL_APART`, when the decode
+    rows' groups fold, the prefill rows' groups (after them) keep the merge kernel, in launches of their own: the decode
+    rows' groups and the prefill rows' are each cut by `cap` alone."""
+    n = len(groups)
+    nd = int((items[groups[:, 0], 0] < decode_rows).sum()) if split_keys and n else 0
+
+    def folds(g0: int, ng: int) -> bool:
+        d = min(ng, max(0, nd - g0))  # the launch's decode-row groups
+        return bool(split_keys) and d >= FOLD_GROUPS and bool((groups[g0:g0 + d, 1] > 1).any())
+
+    if FOLD_PREFILL_APART and 0 < nd < n and folds(0, nd):
+        parts = launches(groups[:nd], cap) + [(i, ni, g + nd, ng) for i, ni, g, ng in launches(groups[nd:], cap)]
+    else:
+        parts = launches(groups, cap)
+    return [(*p, folds(p[2], p[3])) for p in parts]
+
+
 def launches(groups: np.ndarray, cap: int) -> list[tuple[int, int, int, int]]:
     """A step's launches under the fixed split: (first item, items, first group, groups) each, consecutive groups whose
     items' indexes in their launch stay within `cap` partials (one launch when every group fits, or none splits)."""
-    n_items = int(groups[-1, 0] + groups[-1, 1]) if len(groups) else 0
+    first = int(groups[0, 0]) if len(groups) else 0  # a step's first group's, or a part's (`fold_launches`)
+    n_items = int(groups[-1, 0] + groups[-1, 1]) - first if len(groups) else 0
     if n_items <= cap or not (groups[:, 1] > 1).any():
-        return [(0, n_items, 0, len(groups))]
+        return [(first, n_items, 0, len(groups))]
     end = groups[:, 0] + groups[:, 1]
     out, g = [], 0
     while g < len(groups):
@@ -240,10 +300,14 @@ class Attn512:
             max_items = max(max_items, per_row * self.max_splits)
         if share is not None and share.max_split_items >= max_items:
             self.max_split_items, self.o_part, self.ml_part = share.max_split_items, share.o_part, share.ml_part
+            self.counters = share.counters
         else:
             self.max_split_items = max_items
             self.o_part = torch.empty((max_items, ROWS, 512), dtype=torch.float32, device=device)
             self.ml_part = torch.empty((max_items, ROWS, 2), dtype=torch.float32, device=device)
+            # the last-arriver merge's counters (module docstring): 0 between launches, each indexed by a group's first
+            # item
+            self.counters = torch.zeros(max_items, dtype=torch.int32, device=device)
         # Eager tables, per parity (module docstring): under the fixed split a prefill group may take up to MAX_SPLITS
         # items
         self.graph_only = graph_only
@@ -295,26 +359,30 @@ class Attn512:
             n_tile = np.concatenate([np.repeat(n_dec, -(-nq[d] * self.group // ROWS)),
                                      range_splits(first, last, self.prefill_keys, self.prefill_from)])
             items, grp = tile_items(nq, self.group, self.hkv, n_tile)
-            parts = launches(grp, self.max_split_items)
+            parts = fold_launches(items, grp, fixed_rows, self.split_keys, self.max_split_items)
         else:
             groups = int(np.sum(-(-nq * self.group // ROWS))) * self.hkv
             splits = self._splits(groups, int(kv_len.max()))
             items, grp = plan_items(nq, self.group, self.hkv, splits)
-            parts = [(0, len(items), 0, len(grp))]
+            parts = [(0, len(items), 0, len(grp), False)]
         dr, di, dg, do = self.rows[parity], self.items[parity], self.groups[parity], self.orders[parity]
         dr[:len(rows)].copy_(stage(rows.reshape(-1)).view(-1, 4), non_blocking=True)
         di[:len(items)].copy_(stage(items.reshape(-1)).view(-1, 4), non_blocking=True)
         runs = []
-        for i0, ni, g0, ng in parts:  # each launch's group table counts its items from its own first one
+        # each launch's group table counts its items from its own first one
+        for i0, ni, g0, ng, fold in parts:
             split = bool((grp[g0:g0 + ng, 1] > 1).any())
-            ordered = split and bool(self.split_keys)
+            order = None
+            if split and self.split_keys:  # split-major (`split_major`), or a folded launch's own (`fold_order`)
+                order = fold_order(items[i0:i0 + ni], FOLD_ORDER) if fold else split_major(items[i0:i0 + ni])
+            ordered = order is not None
             if split:
                 rel = grp[g0:g0 + ng].copy()
                 rel[:, 0] -= i0
                 dg[g0:g0 + ng].copy_(stage(rel.reshape(-1)).view(-1, 2), non_blocking=True)
-            if ordered:  # split-major (`split_major`)
-                do[i0:i0 + ni].copy_(stage(split_major(items[i0:i0 + ni])), non_blocking=True)
-            runs.append((i0, ni, g0, ng, int(split), ordered))
+            if ordered:
+                do[i0:i0 + ni].copy_(stage(order), non_blocking=True)
+            runs.append((i0, ni, g0, ng, int(split), ordered, fold))
         meta.full_plan = (dr, di, dg, fixed_rows, tuple(runs), do)
 
     def _graph_host(self, bucket: int, ns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -378,7 +446,9 @@ class Attn512:
             it.copy_(stage(items.reshape(-1)).view(-1, 4), non_blocking=True)
             gt.copy_(stage(grp.reshape(-1)).view(-1, 2), non_blocking=True)
             self.g_last[bucket] = key
-        meta.full_plan = (dr, it, gt, bucket, ((0, n_items, 0, n_groups, split, False),), None)
+        # the bucket's, fixed at capture, under the fixed split only (module docstring)
+        fold = bool(split) and bool(self.split_keys) and n_groups >= FOLD_GROUPS
+        meta.full_plan = (dr, it, gt, bucket, ((0, n_items, 0, n_groups, split, False, fold),), None)
 
     def run(self, meta: Any, layer: Any, q: torch.Tensor, out: torch.Tensor) -> None:
         rows, items, groups, n_dec, runs, orders = meta.full_plan
@@ -387,11 +457,12 @@ class Attn512:
         kv = self.pools.fkv[layer.index]  # [pages, page_size, Hkv, 512]: BF16, or E4M3 bytes (uint8)
         pt = meta.page_table
         lib = build.load()
-        for i0, n_items, g0, n_groups, split, ordered in runs:  # a step past the partials: its launches in order
+        for i0, n_items, g0, n_groups, split, ordered, fold in runs:  # a step past the partials: its launches in order
             _check(lib.lmk_attn512(
                 _p(q), self.h, self.hkv, _p(kv), kv.stride(0), kv.shape[1], int(kv.dtype == torch.uint8), _p(pt),
                 pt.stride(0),
                 _p(layer.k_norm.weight), _p(self.cos), _p(self.sin), self.rot, self.scale, _p(rows), _p(items[i0:]),
                 n_items, _p(groups[g0:]), n_groups, split, self.split_keys, n_dec, self.prefill_from,
                 self.prefill_keys, _p(orders[i0:]) if ordered else _p(None), _p(out),
-                _p(self.o_part) if split else _p(None), _p(self.ml_part) if split else _p(None), _stream(q)), "attn512")
+                _p(self.o_part) if split else _p(None), _p(self.ml_part) if split else _p(None),
+                _p(self.counters) if fold else _p(None), _stream(q)), "attn512")

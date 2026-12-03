@@ -754,6 +754,8 @@ class Recorder:
         self.kinds = self._kinds()
         self._wrap_steps()
         if self.eager and not (self.hid_out and not taps and not core_layers):  # one host sync a step
+            if getattr(r, "attn_k", None) is not None:  # Gemma 4: every token through the model's own forward, not
+                r.attn_k = None  # its last layer on the kept rows (`runner.cuda.gemma`), whose layers the taps miss
             self._wrap_forward()
         if taps:
             self._wrap_layers()

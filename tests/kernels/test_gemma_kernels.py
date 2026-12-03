@@ -309,7 +309,7 @@ def test_attn512_fp8_never_reads_past_the_keys(splits) -> None:
             ops._p(q), 32, 4, ops._p(pool), pool.stride(0), ps, int(pool.dtype == torch.uint8), ops._p(table),
             table.stride(0), ops._p(kw), ops._p(cos), ops._p(sin), 64, 1.0, ops._p(rr), ops._p(it), len(items),
             ops._p(gt), len(groups), int(splits > 1), 0, 0, 0, 0, ops._p(None), ops._p(got), ops._p(o_part),
-            ops._p(ml), ops._stream(q)), "attn512")
+            ops._p(ml), ops._p(None), ops._stream(q)), "attn512")
         torch.cuda.synchronize()
         outs.append(got)
     assert bool(torch.isfinite(outs[0]).all()) and torch.equal(outs[0].view(torch.int16), outs[1].view(torch.int16))
@@ -449,7 +449,7 @@ def test_attn512_split_counts_agree(qo, kv8) -> None:
                 ops._p(q), 32, 4, ops._p(pool), pool.stride(0), 16, int(pool.dtype == torch.uint8), ops._p(table),
                 table.stride(0), ops._p(kw), ops._p(cos), ops._p(sin), 64, 1.0, ops._p(rr), ops._p(it), len(items),
                 ops._p(gt), len(groups), split, 0, 0, 0, 0, ops._p(None), ops._p(got), ops._p(o_part), ops._p(ml),
-                ops._stream(q)), "attn512")
+                ops._p(None), ops._stream(q)), "attn512")
             torch.cuda.synchronize()
             outs.append(got)
         got = outs[0]
@@ -501,7 +501,7 @@ def test_attn512_staged_tables_change_no_bit(ps, splits, kv8) -> None:
             ops._p(q), 32, 4, ops._p(pool), pool.stride(0), size, int(pool.dtype == torch.uint8), ops._p(pt),
             pt.stride(0), ops._p(kw), ops._p(cos), ops._p(sin), rot, 1.0, ops._p(rr), ops._p(it), len(items),
             ops._p(gt), len(groups), int(splits > 1), 0, 0, 0, 0, ops._p(None), ops._p(got), ops._p(o_part),
-            ops._p(ml), ops._stream(q)), "attn512")
+            ops._p(ml), ops._p(None), ops._stream(q)), "attn512")
         torch.cuda.synchronize()
         outs.append(got)
     assert torch.isfinite(outs[0]).all()
@@ -829,12 +829,12 @@ def _split_attn(case, *, max_rows: int, max_kv: int, qo: int = 6, split_keys: in
 
 
 def _split_run(case, a, rows: list[tuple[int, int, int, int]], *, bucket: int = 0, fixed: int | None = None,
-               graph: bool = False, gap: int = 0, qo: int = 6, unordered: bool = False):
+               graph: bool = False, gap: int = 0, qo: int = 6, unordered: bool = False, whole: bool = False):
     """One step of `rows` (slot, first query position, queries, planned KV length above the true one), the first
     `fixed` (None: all) decode rows and the rest prefill rows, each decode row planned from the lowest KV length `gap`
     below its true one. With `bucket`: the decode bucket's tables (padding rows on the null page after the real ones),
     and with `graph` run in a CUDA graph. Returns slot 1's output by query position (at most one row of the step is
-    slot 1's) and the step's launches."""
+    slot 1's), or with `whole` the step's whole output, and the step's launches."""
     from types import SimpleNamespace
 
     stage = lambda a_: torch.from_numpy(np.ascontiguousarray(a_, np.int32)).pin_memory()  # noqa: E731
@@ -865,7 +865,7 @@ def _split_run(case, a, rows: list[tuple[int, int, int, int]], *, bucket: int = 
         a.plan(meta, parity=0, rows=rows_np, stage=stage, fixed_rows=n if fixed is None else fixed, lb=lb)
     if unordered:  # the split launches in the items' own order, not split-major: the same bits
         dr, di, dg, nd, runs, do = meta.full_plan
-        meta.full_plan = (dr, di, dg, nd, tuple((*r[:5], False) for r in runs), do)
+        meta.full_plan = (dr, di, dg, nd, tuple((*r[:5], False, *r[6:]) for r in runs), do)
     if graph:
         g = _replay_on_a_side_stream(lambda: a.run(meta, _Layer(case.kw), q, out))
         out.fill_(float("nan"))
@@ -873,8 +873,10 @@ def _split_run(case, a, rows: list[tuple[int, int, int, int]], *, bucket: int = 
     else:
         a.run(meta, _Layer(case.kw), q, out)
     torch.cuda.synchronize()
-    start, p0, nq = where
     assert torch.isfinite(out).all()
+    if whole:
+        return out.clone(), meta.full_plan[4]
+    start, p0, nq = where
     return {p0 + j: out[start + j].clone() for j in range(nq)}, meta.full_plan[4]
 
 
@@ -1069,6 +1071,56 @@ def test_attn512_at_the_default_split_sizes() -> None:
     assert not torch.equal(base[cut:], whole[cut:])
     for p in (p0, PREFILL_FROM - 1, PREFILL_FROM, PREFILL_KEYS - 1, PREFILL_KEYS, end - 1):
         ref_close(base[p - p0], p)
+
+
+@pytest.mark.parametrize("apart", [True, False])
+@kv8_twice
+def test_attn512_last_arriver_merge_gives_the_merge_kernels_bits(apart, monkeypatch) -> None:
+    """The last-arriver merge (`kernels.attn512`, `counters`): every step below run with every fixed-split launch that
+    holds decode rows folding (`FOLD_GROUPS` 1) gives the bits of the same step with none folding (the merge kernel),
+    over its whole output: verify rows whose groups take one split to 18 (short and long rows), rows planned above
+    their true lengths (empty splits), one-query rows and prefill rows whose last tile holds rows past its queries,
+    prefill rows whose queries split beside decode rows (`FOLD_PREFILL_APART` on and off), a step cut into several
+    launches by small partials, eagerly and captured in a CUDA graph, and decode buckets' tables with padding rows,
+    eagerly and captured. Every counter is 0 after each step, and the folding runs did fold."""
+    from llm_mini_infer.kernels import attn512 as am
+
+    monkeypatch.setattr(am, "FOLD_PREFILL_APART", apart)
+    qo = 6
+    lens = [2200, 1100, 700, 2100, 300, 1500, 900, 2050, 64, 10, 1200, 400]  # slot 1 the subject's
+    case = _split_case(lens, seed=71)
+    a = _split_attn(case, max_rows=16, max_kv=max(lens) + qo)
+    full = a.max_split_items
+    dec = [(s, lens[s - 1] - qo, qo, 0) for s in range(1, 11)]  # 10 verify rows: 1 to 18 splits a group
+    upper = [(s, lens[s - 1] - qo - 3, qo, 9) for s in (1, 3, 5, 8, 10)]  # planned 9 above: empty splits
+    single = [(s, lens[s - 1] - 1, 1, 0) for s in (2, 4, 9)]  # one query: a tile of 8 rows past its 8 queries' heads
+    pre = [(11, 900, 37, 0), (12, 0, 400, 0)]  # 37 queries over 900 (split, a last tile past the queries), 400 from 0
+    steps = [
+        (dec, {}),
+        (upper, {"gap": 3}),
+        (single, {}),
+        ([*dec[:6], *pre], {"fixed": 6, "gap": 2}),
+        ([*upper[:3], *single, *pre[:1]], {"fixed": 6, "gap": 3}),
+        ([*dec[:8], *pre], {"fixed": 8, "cap": 40}),  # several launches
+        ([*dec[:8], *pre], {"fixed": 8, "cap": 40, "graph": True}),
+        ([*dec[:5], pre[0]], {"fixed": 5, "graph": True}),
+        (dec[:7], {"bucket": 16, "gap": 2}),  # the bucket's tables, padding rows after the real ones
+        (upper[:4], {"bucket": 8, "gap": 3, "graph": True}),
+    ]
+    for i, (rows, kw_run) in enumerate(steps):
+        kw_run = dict(kw_run)
+        a.max_split_items = kw_run.pop("cap", full)
+        got = {}
+        for groups in (1 << 30, 1):
+            monkeypatch.setattr(am, "FOLD_GROUPS", groups)
+            torch.manual_seed(1000 + i)  # the other rows' queries: the same in both runs
+            got[groups], runs = _split_run(case, a, rows, qo=qo, whole=True, **kw_run)
+            assert any(r[6] for r in runs) is (groups == 1), (i, groups, runs)
+            if kw_run.get("cap"):
+                assert len(runs) > 1, (i, runs)
+            assert not a.counters.any(), (i, groups)
+        assert torch.equal(got[1].view(torch.int16), got[1 << 30].view(torch.int16)), (i, rows, kw_run)
+    a.max_split_items = full
 
 
 # -- the sliding window on our kernel (answer reproducibility: kernels/attn_window.py) --------------------------------

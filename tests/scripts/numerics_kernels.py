@@ -237,18 +237,29 @@ def case_history(case: AttnCase) -> int:
 
 
 def timing_cases(short_chunks: list[int], histories: list[int], long_chunk: int, long_histories: list[int],
-                 decode_rows: list[int], decode_histories: list[int], k: int) -> list[AttnCase]:
+                 decode_rows: list[int], decode_histories: list[int], k: int, mixed_rows: int = 0,
+                 mixed_histories: list[int] | None = None) -> list[AttnCase]:
     """attn-timing's steps, their KV lengths exact (lb = ub): one prefill row of each of `short_chunks` queries over
-    each of `histories` positions, one of `long_chunk` over each of `long_histories`, and per `decode_rows` count
-    verify rows of 1 + k queries over each of `decode_histories`. Each row has the shape's one length."""
+    each of `histories` positions, one of `long_chunk` over each of `long_histories`, per `decode_rows` count verify
+    rows of 1 + k queries over each of `decode_histories`, and with `mixed_rows` a mixed step per decode history and
+    each of `mixed_histories`: that many verify rows over the decode history, then one prefill row of `long_chunk`
+    queries over the mixed history. Each row of a single-shape case has the shape's one length."""
 
     def one(name: str, rows: int, nq: int, history: int, n_dec: int) -> AttnCase:
         kv = np.full(rows, history + nq, np.int64)
         return AttnCase(name, np.full(rows, nq, np.int64), kv, kv.copy(), n_dec)
 
+    def mixed(n: int, dh: int, h: int) -> AttnCase:
+        nq = np.r_[np.full(n, 1 + k), long_chunk].astype(np.int64)
+        kv = np.r_[np.full(n, dh + 1 + k), h + long_chunk].astype(np.int64)
+        return AttnCase(f"mixed-{n}-h{dh}+{long_chunk}-h{h}", nq, kv, kv.copy(), n)
+
     out = [one(f"prefill-short-{c}-h{h}", 1, c, h, 0) for c in short_chunks for h in histories]
     out += [one(f"prefill-long-{long_chunk}-h{h}", 1, long_chunk, h, 0) for h in long_histories]
-    return out + [one(f"decode-{n}-h{h}", n, 1 + k, h, n) for n in decode_rows for h in decode_histories]
+    out += [one(f"decode-{n}-h{h}", n, 1 + k, h, n) for n in decode_rows for h in decode_histories]
+    if mixed_rows:
+        out += [mixed(mixed_rows, dh, h) for dh in decode_histories for h in mixed_histories or []]
+    return out
 
 
 def timing_variants(case: AttnCase, prefill_keys: list[int], splits_prefill: bool) -> list[int | None]:
@@ -1939,7 +1950,8 @@ def _time_case(part: _TimedPart, case: AttnCase, args: argparse.Namespace, recs:
     n = len(case.nq)
     base = {"case": case.name, "rows": n, "nq": int(case.nq[0]), "history": case_history(case),
             "kv_len": int(case.ub.max())}
-    modes = ("eager", "bucket", "graph") if case.n_dec else ("eager",)
+    # decode buckets for verify rows alone: a mixed step's prefill row would be padded into one
+    modes = ("eager", "bucket", "graph") if case.n_dec == len(case.nq) else ("eager",)
     errors = 0
 
     def variant(impl: str, sp: int | None, mode: str, split_keys: int | None) -> None:
@@ -1994,9 +2006,11 @@ def cmd_attn_timing(args: argparse.Namespace) -> int:
     for rows of `--max-model-len` + 1 + k keys. Steps (`timing_cases`, exact KV lengths): one prefill row of each of
     `--short-chunks` queries over each of `--histories` positions; one of `--long-chunk` over each of
     `--long-histories`; per `--decode-rows` count, verify rows of 1 + k queries (`--k`) over each of
-    `--decode-histories`. `--kv-dtype fp8`: Gemma 4's full layers over an FP8 pool (`cache.kv_cache_dtype fp8`;
-    time it beside a run at bf16 for the FP8 path's cost or gain). The plan is
-    made once per path, outside the timed region, and only the kernels' launches are timed: eagerly, and for the
+    `--decode-histories`; with `--mixed-rows` n, a mixed step per decode history and each of `--mixed-histories`: n
+    verify rows over the decode history and one prefill row of `--long-chunk` queries over the mixed history, eagerly
+    only (a decode bucket would pad the prefill row). `--kv-dtype fp8`: Gemma 4's full layers over an FP8 pool
+    (`cache.kv_cache_dtype fp8`; time it beside a run at bf16 for the FP8 path's cost or gain). The plan is made once
+    per path, outside the timed region, and only the kernels' launches are timed: eagerly, and for the
     verify rows in their decode bucket (`bucket`: its plan, run eagerly; `graph`: replayed from a CUDA graph, the
     padding rows on the null page). Per step, path and mode: the median, p10 and p90 in microseconds and the ratio of
     on to off. The eager rows of a kernel of a few microseconds count its launch's host time too: read the decode
@@ -2013,12 +2027,13 @@ def cmd_attn_timing(args: argparse.Namespace) -> int:
     k = args.k
     cases = timing_cases(parse_ids(args.short_chunks), parse_ids(args.histories), args.long_chunk,
                          parse_ids(args.long_histories), parse_ids(args.decode_rows),
-                         parse_ids(args.decode_histories), k)
+                         parse_ids(args.decode_histories), k, args.mixed_rows, parse_ids(args.mixed_histories))
     if max(c.n_dec for c in cases) > args.max_num_seqs:
         raise SystemExit(f"--decode-rows past --max-num-seqs {args.max_num_seqs}")
     buckets = default_decode_buckets(args.max_num_seqs)
     sizes = SimpleNamespace(
-        buckets=buckets, max_rows=max([decode_bucket(c.n_dec, buckets) for c in cases if c.n_dec] + [1]),
+        buckets=buckets,
+        max_rows=max([decode_bucket(c.n_dec, buckets) for c in cases if c.n_dec] + [len(c.nq) for c in cases]),
         max_tokens=max(int(c.nq.sum()) for c in cases),
         max_kv=max(args.max_model_len + 1 + k, max(int(c.ub.max()) for c in cases)))
     result: dict[str, Any] = {"device": _device(), "settings": {x: v for x, v in vars(args).items() if x != "func"},
@@ -2133,6 +2148,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--long-histories", default="0,32768", help="the positions before the long prefill row")
     p.add_argument("--decode-rows", default="1,64", help="verify rows a step")
     p.add_argument("--decode-histories", default="1024,8192,32768", help="the positions before the verify rows' keys")
+    p.add_argument("--mixed-rows", type=int, default=0, help="verify rows of a mixed step (0: no mixed steps)")
+    p.add_argument("--mixed-histories", default="6144,32768",
+                   help="the positions before a mixed step's prefill row of --long-chunk queries")
     p.add_argument("--k", type=int, default=3, help="drafts: verify rows of 1 + k queries (all parts)")
     p.add_argument("--max-num-seqs", type=int, default=128, help="decode rows at most (the graph buckets)")
     p.add_argument("--iters", type=int, default=50, help="timed calls a variant")

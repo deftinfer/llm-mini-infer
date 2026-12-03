@@ -18,9 +18,11 @@
 // (kernels/attn512.py, the fixed split).
 //
 // A group of one split writes the tile's output. A group of more splits writes fp32 partials (O unnormalised, m, l),
-// which `attn512_merge` combines. The host builds the item and group tables (kernels/attn512.py). Lengths come from the
-// device row table, so a CUDA graph replays with new lengths. An item or group whose row is −1 is padding, and its CTA
-// exits.
+// which `attn512_merge` combines, or, with `counters` (the last-arriver merge), the group's last CTA to finish: each
+// split CTA counts its arrival on its group's counter, and the one that brings it to n merges the group with the merge
+// kernel's arithmetic while its partials may still be in the L2, then resets the counter. The host builds the item and
+// group tables (kernels/attn512.py). Lengths come from the device row table, so a CUDA graph replays with new lengths.
+// An item or group whose row is −1 is padding, and its CTA exits.
 //
 // **CTA.** 4 warps. Warp w owns the QK dims 16 w + 64 j + [0, 16) for j = 0 to 3, and the same + 256, so each RoPE pair
 // (d, d + 256) stays in one thread and each warp's first k-step holds 16 of the dims Gemma 4 rotates (see ROT_STAGED).
@@ -149,14 +151,100 @@ __device__ __forceinline__ void k_pair(uint32_t u0, uint32_t u1, float w0a, floa
   }
 }
 
-template <bool SPLIT, bool FP8>
+// The last-arriver merge's arrival: a GPU-scope add that releases this CTA's partials (ordered before it by the barrier
+// ahead of it); returns the count before it. The last to arrive then acquires the others' (`acquire_gpu`): a fence
+// after the add, so the CTAs that do not merge skip it (and its L1 invalidation).
+__device__ __forceinline__ int arrive(int* p) {
+  int old;
+  asm volatile("atom.release.gpu.global.add.s32 %0, [%1], 1;\n" : "=r"(old) : "l"(p) : "memory");
+  return old;
+}
+__device__ __forceinline__ void acquire_gpu() { asm volatile("fence.acq_rel.gpu;\n" ::: "memory"); }
+
+// The last arriver's merge of its group (rows [0, n_rows) of the tile): `attn512_merge_kernel`'s arithmetic per
+// element, the same weights from (m, l) (one warp a row: warp max, exp2f, warp_sum of w·l, 1 / L), the same sum over the
+// splits in order with zero weights skipped, one rounding. `wts`: the score buffer, free past the barrier (2,112 B of
+// its 4,096). The partials are read through the L2 (ld.global.cg), never through the non-coherent path, since other
+// CTAs wrote them during this launch; each thread loads its 4 dims of 4 rows × 8 splits before it sums them, so 32
+// loads are in flight (none for a split of weight 0, which the merge kernel skips too). Out of line, so the main loop's
+// code is the kernel's own. Then the counter is reset for the next launch (stream order: its CTAs read it after their
+// PDL wait).
+__device__ __noinline__ void merge_group(float* wts, const float* o_part, const float* ml_part, bf16* out,
+                                         int* counters, int64_t first, int n_splits, int n_rows, int f0, int G, int H,
+                                         int kvh, int qstart) {
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  float* inv_l = wts + ROWS * MAX_SPLITS;
+  for (int r = warp; r < n_rows; r += WARPS) {
+    const int s = lane;
+    float ms = -INFINITY, ls = 0.0f;
+    if (s < n_splits) {
+      const float2 ml = __ldcg(reinterpret_cast<const float2*>(ml_part + ((first + s) * ROWS + r) * 2));
+      ms = ml.x;
+      ls = ml.y;
+    }
+    const bool live = s < n_splits && ls > 0.0f;
+    float mx = live ? ms : -INFINITY;
+#pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, sh));
+    const float w = live ? exp2f(ms - mx) : 0.0f;
+    if (s < n_splits) wts[r * MAX_SPLITS + s] = w;
+    const float L = warp_sum(w * ls);
+    if (s == 0) inv_l[r] = L > 0.0f ? 1.0f / L : 0.0f;
+  }
+  __syncthreads();
+  constexpr int RB = 4, SB = 8;  // rows and splits a batch
+  const int d = tid * 4;
+  for (int r0 = 0; r0 < n_rows; r0 += RB) {
+    float4 acc[RB];
+#pragma unroll
+    for (int j = 0; j < RB; ++j) acc[j] = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int s0 = 0; s0 < n_splits; s0 += SB) {
+      float4 v[RB][SB];
+#pragma unroll
+      for (int j = 0; j < RB; ++j)
+#pragma unroll
+        for (int u = 0; u < SB; ++u)
+          v[j][u] = (r0 + j < n_rows && s0 + u < n_splits && wts[(r0 + j) * MAX_SPLITS + s0 + u] != 0.0f)
+                        ? __ldcg(reinterpret_cast<const float4*>(o_part + ((first + s0 + u) * ROWS + r0 + j) * D + d))
+                        : make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+      for (int j = 0; j < RB; ++j)
+#pragma unroll
+        for (int u = 0; u < SB; ++u) {
+          if (r0 + j >= n_rows || s0 + u >= n_splits) continue;
+          const float w = wts[(r0 + j) * MAX_SPLITS + s0 + u];
+          if (w == 0.0f) continue;
+          acc[j].x += w * v[j][u].x;
+          acc[j].y += w * v[j][u].y;
+          acc[j].z += w * v[j][u].z;
+          acc[j].w += w * v[j][u].w;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < RB; ++j) {
+      const int r = r0 + j;
+      if (r >= n_rows) continue;
+      const int f = f0 + r, p = f / G;
+      const float inv = inv_l[r];
+      const int head = kvh * G + f % G;
+      bf16* dst = out + ((int64_t)(qstart + p) * H + head) * D + d;
+      *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(acc[j].x * inv, acc[j].y * inv);
+      *reinterpret_cast<__nv_bfloat162*>(dst + 2) = __floats2bfloat162_rn(acc[j].z * inv, acc[j].w * inv);
+    }
+  }
+  if (tid == 0) counters[first] = 0;
+}
+
+// FOLD: the last-arriver merge compiled in (a split kernel launched with counters). Without it the kernel is the code
+// of a kernel that has none, so launches that keep the merge kernel run exactly that code.
+template <bool SPLIT, bool FP8, bool FOLD>
 __global__ void __launch_bounds__(THREADS, 2)
     attn512_kernel(const bf16* __restrict__ q, int H, int G, int Hkv, const bf16* __restrict__ kv, int64_t page_stride,
                    int page_size, const int* __restrict__ page_table, int64_t pt_stride, const bf16* __restrict__ kw,
                    const bf16* __restrict__ cos, const bf16* __restrict__ sin, int rot, float scale,
                    const Row* __restrict__ rows, const Item* __restrict__ items, const int* __restrict__ order,
                    int split_keys, int n_dec, int whole, int prefill_keys, bf16* __restrict__ out,
-                   float* __restrict__ o_part, float* __restrict__ ml_part) {
+                   float* __restrict__ o_part, float* __restrict__ ml_part, int* __restrict__ counters) {
   lmk_pdl_wait();  // PDL: read nothing before the predecessor finishes (common.cuh)
   lmk_pdl_trigger();
   extern __shared__ unsigned char smem_raw[];
@@ -474,6 +562,23 @@ __global__ void __launch_bounds__(THREADS, 2)
       }
     }
   }
+
+  // -- the last-arriver merge (`counters`): groups of more than one split --
+  if constexpr (SPLIT && FOLD) {
+    if (counters == nullptr || n_splits <= 1) return;
+    // Arrival, once per CTA, after all of its partial stores (empty splits and rows past the queries included): the
+    // barrier orders every thread's stores before thread 0's release
+    const int64_t first = item - split;  // the group's first item: its counter and its partials' base
+    __syncthreads();
+    int won = 0;
+    if (tid == 0 && arrive(counters + first) == n_splits - 1) {
+      acquire_gpu();
+      won = 1;
+    }
+    if (!__syncthreads_or(won)) return;
+    merge_group(&sm.s[0][0][0], o_part, ml_part, out, counters, first, n_splits, max(0, min(ROWS, rw.nq * G - f0)), f0,
+                G, H, it.kvh, rw.qstart);
+  }
 }
 
 // Combine the splits of each (row, tile, KV head) group: items [first, first + n) from the group table (first, n). One
@@ -554,27 +659,43 @@ __global__ void attn512_merge_kernel(int H, int G, const Row* __restrict__ rows,
 // group's second (the CTAs at once then read the same keys, as an unsplit launch's do); an item's partials stay at its
 // own index.
 //
+// `counters` (with `split` 1; or null): int32 [n_items], all 0, indexed by a group's first item: the split kernel's
+// last CTA of each group merges it (see Work above), with the merge kernel's arithmetic, so the bits are the same, and
+// no merge kernel runs; each counter is 0 again when the launch ends. The order then matters: a group's splits close
+// in time find their partials in the L2.
+//
 // The kernel stages each tile's cos and sin rows in shared memory when rot <= 64, and looks up a tile's page once when
 // the page size is a multiple of 16. Other shapes read both per key and give the same bits.
 namespace {
-template <bool SPLIT, bool FP8>
+template <bool SPLIT, bool FP8, bool FOLD>
 int attn512_launch(const void* q, int H, int G, int Hkv, const void* kv, int64_t page_stride, int page_size,
                    const void* page_table, int64_t pt_stride, const void* k_weight, const void* cos, const void* sin,
                    int rot, float scale, const void* rows, const void* items, int n_items, int split_keys, int n_dec,
                    int whole, int prefill_keys, const void* order, void* out, void* o_part, void* ml_part,
-                   cudaStream_t stream) {
+                   void* counters, cudaStream_t stream) {
   const int smem = (int)sizeof(Smem);
   static bool init = false;
   if (!init) {
-    cudaFuncSetAttribute(attn512_kernel<SPLIT, FP8>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    cudaFuncSetAttribute(attn512_kernel<SPLIT, FP8, FOLD>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     init = true;
   }
-  return lmk_launch(attn512_kernel<SPLIT, FP8>, dim3(n_items), dim3(THREADS), smem, stream, (const bf16*)q, H, G, Hkv,
-                    (const bf16*)kv, page_stride, page_size, (const int*)page_table, pt_stride, (const bf16*)k_weight,
-                    (const bf16*)cos, (const bf16*)sin, rot, scale, (const Row*)rows, (const Item*)items,
-                    (const int*)order, SPLIT ? split_keys : 0, SPLIT ? n_dec : 0, SPLIT ? whole : 0,
-                    SPLIT ? prefill_keys : 0, (bf16*)out, SPLIT ? (float*)o_part : (float*)nullptr,
-                    SPLIT ? (float*)ml_part : (float*)nullptr);
+  return lmk_launch(attn512_kernel<SPLIT, FP8, FOLD>, dim3(n_items), dim3(THREADS), smem, stream, (const bf16*)q, H,
+                    G, Hkv, (const bf16*)kv, page_stride, page_size, (const int*)page_table, pt_stride,
+                    (const bf16*)k_weight, (const bf16*)cos, (const bf16*)sin, rot, scale, (const Row*)rows,
+                    (const Item*)items, (const int*)order, SPLIT ? split_keys : 0, SPLIT ? n_dec : 0,
+                    SPLIT ? whole : 0, SPLIT ? prefill_keys : 0, (bf16*)out, SPLIT ? (float*)o_part : (float*)nullptr,
+                    SPLIT ? (float*)ml_part : (float*)nullptr, SPLIT && FOLD ? (int*)counters : (int*)nullptr);
+}
+
+using Attn512Launch = int (*)(const void*, int, int, int, const void*, int64_t, int, const void*, int64_t, const void*,
+                              const void*, const void*, int, float, const void*, const void*, int, int, int, int, int,
+                              const void*, void*, void*, void*, void*, cudaStream_t);
+
+// The instantiation a launch takes: split or not, the pool, and the last-arriver merge (a split launch with counters)
+Attn512Launch attn512_pick(int split, int kv_fp8, bool fold) {
+  if (!split) return kv_fp8 ? attn512_launch<false, true, false> : attn512_launch<false, false, false>;
+  if (fold) return kv_fp8 ? attn512_launch<true, true, true> : attn512_launch<true, false, true>;
+  return kv_fp8 ? attn512_launch<true, true, false> : attn512_launch<true, false, false>;
 }
 }  // namespace
 
@@ -583,19 +704,18 @@ LMK_API int lmk_attn512(const void* q, int H, int Hkv, const void* kv, int64_t p
                         const void* sin, int rot, float scale, const void* rows, const void* items, int n_items,
                         const void* groups, int n_groups, int split, int split_keys, int n_dec, int whole,
                         int prefill_keys, const void* order, void* out, void* o_part, void* ml_part,
-                        cudaStream_t stream) {
+                        void* counters, cudaStream_t stream) {
   if (n_items <= 0) return 0;
   const int G = H / Hkv;
   if (H % Hkv || ROWS % G || rot > HALF || rot % 2 || split < 0 || split > 1 || (split && n_groups <= 0) ||
       split_keys < 0 || split_keys % KT || (split_keys && (prefill_keys < KT || prefill_keys % KT || whole < 0)) ||
       kv_fp8 < 0 || kv_fp8 > 1)
     return -1;
-  auto launch = !split ? (kv_fp8 ? attn512_launch<false, true> : attn512_launch<false, false>)
-                       : (kv_fp8 ? attn512_launch<true, true> : attn512_launch<true, false>);
+  const Attn512Launch launch = attn512_pick(split, kv_fp8, counters != nullptr);
   const int st = launch(q, H, G, Hkv, kv, page_stride, page_size, page_table, pt_stride, k_weight, cos, sin, rot, scale,
                         rows, items, n_items, split_keys, n_dec, whole, prefill_keys, order, out, o_part, ml_part,
-                        stream);
-  if (st || !split) return st;
+                        counters, stream);
+  if (st || !split || counters) return st;  // with counters the split kernel merged its groups (the last arriver)
   return lmk_launch(attn512_merge_kernel, dim3(n_groups * ROWS), dim3(128), 0, stream, H, G, (const Row*)rows,
                     (const Item*)items, (const int2*)groups, (const float*)o_part, (const float*)ml_part, (bf16*)out);
 }
@@ -603,13 +723,19 @@ LMK_API int lmk_attn512(const void* q, int H, int Hkv, const void* kv, int64_t p
 // Returns the number of split-kernel CTAs (over BF16 pools, or FP8 ones with `kv_fp8` 1) that fit on one SM at once
 // (shared memory and registers allow it), or −1. The wave-aware split fills one wave of them.
 LMK_API int lmk_attn512_occupancy(int kv_fp8) {
-  int n = 0;
   const int smem = (int)sizeof(Smem);
-  auto kernel = kv_fp8 ? attn512_kernel<true, true> : attn512_kernel<true, false>;
-  if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
-      cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, kernel, THREADS, smem) != cudaSuccess) {
-    cudaGetLastError();
-    return -1;
+  int least = 1 << 30;
+  decltype(&attn512_kernel<true, false, false>) kernels[2] = {
+      kv_fp8 ? attn512_kernel<true, true, false> : attn512_kernel<true, false, false>,
+      kv_fp8 ? attn512_kernel<true, true, true> : attn512_kernel<true, false, true>};
+  for (auto kernel : kernels) {
+    int n = 0;  // the split kernel's, with and without the last-arriver merge: the lesser
+    if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, kernel, THREADS, smem) != cudaSuccess) {
+      cudaGetLastError();
+      return -1;
+    }
+    least = n < least ? n : least;
   }
-  return n;
+  return least;
 }
