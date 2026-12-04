@@ -65,6 +65,8 @@ class Matcher(Protocol):
 
     def compute_ff_tokens(self) -> list[int]: ...  # the tokens the grammar forces from here (fast-forward), maybe none
 
+    def deep_copy(self) -> Matcher: ...  # the same state; llguidance's copy keeps the last mask it computed
+
 
 class Backend(Protocol):
     name: str
@@ -357,6 +359,14 @@ class Grammars:
                 break
             out.append(int(ff[0]))
         return tuple(out)
+
+    def copy(self, m: Matcher) -> Matcher:
+        """A copy of a matcher, timed with the masks (`Scheduler.fill_masks` copies a row's matcher before walking its
+        drafts)."""
+        t0 = time.perf_counter_ns()
+        c = m.deep_copy()
+        self.mask_ns += time.perf_counter_ns() - t0
+        return c
 
     def fill(self, singles: list[tuple[Any, int]], drafts: list[tuple[Any, int, list[int]]], buf: np.ndarray,
              n: int) -> None:

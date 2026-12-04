@@ -13,6 +13,15 @@ with its last token but not after it. `fill` follows llguidance's draft rule: a 
 each draft the grammar accepts (an EOS included), stopping at the first one it rejects or once the grammar has stopped,
 and the matcher rolled back.
 
+**llguidance's mask cache, as a check.** llguidance (through 1.9.1) keeps the last full mask a matcher computed in a
+cache that `rollback` leaves and `deep_copy` copies, so a matcher that computed masks along drafts and rolled them back
+can serve a later state of another branch the abandoned one's mask (tests/structured/test_masks_after_drafts.py). The
+fake has no cache; instead each matcher remembers the state it computed a mask at for every token count, across
+rollbacks and into its copies, and `words` raises `StaleMask` when it computes a mask at a token count where it earlier
+computed one in another state: where llguidance's cache could serve the wrong mask (the fake's check is stricter, as if
+every such count collided). So every engine run on the fake grammar checks that no mask is computed on a matcher at a
+token count where it computed one on a branch the request did not take.
+
 **Sparse masks** (for runner tests of the grammar-sparse head and the draft universe on tiny vocabularies):
 `fake:<seed>:<lo>:<hi>:<one_in>:<universe>` (`spec(..., one_in, universe)`; both 0 is the grammar above). With
 `one_in` > 0 a non-EOS token is allowed iff the same hash is 0 modulo `one_in` (about one token in `one_in`: a JSON
@@ -81,17 +90,23 @@ class FakeCompiled:
         return n < self.lead or self.hi - self.tail <= n < self.hi
 
 
+class StaleMask(AssertionError):
+    """A matcher computed a mask at a token count where it had computed one on another branch (`FakeMatcher.words`)."""
+
+
 class FakeMatcher:
-    __slots__ = ("_g", "c", "err", "h", "hist", "n", "term")
+    __slots__ = ("_g", "c", "err", "h", "hist", "masked", "n", "term")
 
     def __init__(self, g: FakeGrammar, c: FakeCompiled):
         self._g, self.c = g, c
         self.n, self.h, self.term, self.err = 0, 0, False, ""
         self.hist: list[tuple[int, int, bool]] = []
+        self.masked: dict[int, tuple[int, bool]] = {}  # the states it computed masks at, by token count (`words`)
 
     def deep_copy(self) -> FakeMatcher:
         m = FakeMatcher(self._g, self.c)
         m.n, m.h, m.term, m.err, m.hist = self.n, self.h, self.term, self.err, list(self.hist)
+        m.masked = dict(self.masked)
         return m
 
     def is_error(self) -> bool:
@@ -156,7 +171,13 @@ class FakeMatcher:
         return out
 
     def words(self) -> np.ndarray:
-        """The mask as int32 words (bit t % 32 of word t // 32)."""
+        """The mask as int32 words (bit t % 32 of word t // 32). As a check, it raises `StaleMask` where llguidance
+        could serve a mask from an abandoned branch (module docstring): where this matcher, or the one it was copied
+        from, computed a mask at the same token count in another state."""
+        was = self.masked.setdefault(self.n, (self.h, self.term))
+        if was != (self.h, self.term):
+            raise StaleMask(f"a mask at {self.n} tokens on a branch other than the one its matcher computed a mask at "
+                            f"before: llguidance (through 1.9.1) could serve that branch's mask here")
         g = self._g
         bits = np.zeros(g.words * 32, bool)
         bits[:g.vocab_size] = self.allowed()
