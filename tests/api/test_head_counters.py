@@ -116,21 +116,19 @@ def test_the_engine_carries_a_runners_head_counters_to_metrics(monkeypatch) -> N
         assert line in after, line
 
 
-def test_the_draft_overrides_counters_reach_metrics_with_the_setting_on(monkeypatch) -> None:
-    """The drafts overridden by whether their token changed (the runner's), the table's live keys and its kills (the
-    scheduler's): with the setting on as one labelled counter, a gauge and a counter; off, the labelled counter has no
-    samples (the host check then reports None for all four)."""
+def test_the_draft_overrides_counts_reach_the_stats_and_never_metrics(monkeypatch) -> None:
+    """The drafts overridden and of them those whose token changed (the runner's), the table's live keys and its kills
+    (the scheduler's) reach the engine's stats (/debug/engine's) with the setting on; /metrics, which needs no API key,
+    exports none of them, on or off: each shows whether a reply's last tokens had occurred in other requests'
+    replies."""
     counters = HeadCounters(overrides=5, overrides_changed=3)
-    stats, _, after = through_the_engine(monkeypatch, counters, mtp_k=3, draft_overrides=True)
+    stats, before, after = through_the_engine(monkeypatch, counters, mtp_k=3, draft_overrides=True)
     assert (stats.draft_overrides_on, stats.draft_overrides, stats.draft_overrides_changed,
             stats.draft_override_keys, stats.draft_override_kills) == (True, 5, 3, 1, 1)
-    for line in (f'llm_mini_infer:draft_overrides_total{{{BASE},token="changed"}} 3.0',
-                 f'llm_mini_infer:draft_overrides_total{{{BASE},token="same"}} 2.0',
-                 f"llm_mini_infer:draft_override_keys{{{BASE}}} 1.0",
-                 f"llm_mini_infer:draft_override_kills_total{{{BASE}}} 1.0"):
-        assert line in after, line
+    assert "llm_mini_infer:draft_universe_steps_total" in after  # the page is there, without the table's series
+    assert "draft_override" not in before + after
     stats, _, after = through_the_engine(monkeypatch, counters, mtp_k=3)
-    assert not stats.draft_overrides_on and "llm_mini_infer:draft_overrides_total{" not in after
+    assert not stats.draft_overrides_on and "draft_override" not in after
 
 
 def test_a_runner_without_the_heads_exports_zeros(monkeypatch) -> None:

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections import OrderedDict
 
 import numpy as np
 
@@ -91,8 +92,11 @@ class ForcedTable:
             raise ValueError(f"capacity {capacity}: a power of two of at least {2 * PROBES}")
         self.capacity, self.max_dead = capacity, max_dead
         self.live: dict[int, tuple[int, int]] = {}  # key -> (token, slot)
-        self.dead: dict[int, None] = {}  # insertion order: the oldest is forgotten first
-        self.refused: dict[int, int] = {}  # key -> its token: live by its sightings, no probe slot free (bounded)
+        # the dead keys, and the live ones refused a probe slot (key -> its token), each up to max_dead in insertion
+        # order, the oldest forgotten first: an OrderedDict pops its first entry in constant time, where a dict finds
+        # it by scanning past the entries deleted since it last resized
+        self.dead: OrderedDict[int, None] = OrderedDict()
+        self.refused: OrderedDict[int, int] = OrderedDict()
         self.keys = np.zeros(capacity, np.int64)  # the slots' keys as the device will hold them (0: empty)
         self.pending: dict[int, tuple[int, int]] = {}  # slot -> (key, token): changes not yet installed
         self.learned = self.killed = self.full = self.forgotten = 0
@@ -136,7 +140,7 @@ class ForcedTable:
         self.full += 1
         self.refused[k] = t
         if len(self.refused) > self.max_dead:
-            del self.refused[next(iter(self.refused))]
+            self.refused.popitem(last=False)
 
     def _kill(self, k: int) -> None:
         _, s = self.live.pop(k)
@@ -148,7 +152,7 @@ class ForcedTable:
     def _bury(self, k: int) -> None:
         self.dead[k] = None
         if len(self.dead) > self.max_dead:
-            del self.dead[next(iter(self.dead))]
+            self.dead.popitem(last=False)
             self.forgotten += 1
 
     def deltas(self, cap: int = MAX_DELTAS) -> np.ndarray:
