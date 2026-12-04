@@ -205,7 +205,8 @@ The supervisor's grace period (`docker stop -t`, `stop_grace_period`, `terminati
 | `llm_mini_infer:client_disconnects_total`, `engine_aborts_total{reason}` | clients that left, and requests that the engine stopped |
 | `llm_mini_infer:page_waits_total`, `prefix_cache_lost_tokens_total{cause}` | waits for KV pages, and cached tokens computed again |
 | `llm_mini_infer:image_stage_seconds{stage}`, `image_pool_restarts_total`, `_hangs_total` | the image path, and the pool's workers |
-| `llm_mini_infer:attention_plans_kept_total` | must stay 0: a decode graph kept a plan, and its rows may attend wrongly |
+| `llm_mini_infer:attention_plans_kept_total` | must stay 0: a decode graph ran a plan whose verify rows could attend wrongly. Such a plan waits instead (the next row) and nothing counts here; the series stays for alerts written on it |
+| `llm_mini_infer:attention_plans_waited_total`, `attention_plans_kept_exact_total` | attention plans that fit no safe KV split, both correct. Waited: a verify step that waited for the step in flight and planned from exact lengths, at the price of that launch's overlap; it rises on Qwen3.8 without batch invariance when many short or near-equal requests decode together. Kept exact: the drafter's one-query plans, which need no wait |
 | `llm_mini_infer:vision_plan_waits_total` | vision plans that waited for a free buffer: a lost overlap with the previous step, never a wrong plan. It rises under batch invariance when the steps in flight encode more than four images |
 | `llm_mini_infer:gc_seconds_total{process,generation}`, `engine_phase_seconds_total{phase}` | time in Python's collector against wall time; a pause of 10 ms or more is also logged. Where the engine loop's time goes |
 
