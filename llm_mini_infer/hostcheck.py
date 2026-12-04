@@ -744,14 +744,17 @@ def open_loop(srv: Server, client: Client, inputs: Inputs, model: str, schema_na
     threads: list[threading.Thread] = []
     gpu = GpuSampler()
     marks: dict[str, dict[str, float]] = {}
+    stats: dict[str, dict[str, Any] | None] = {}  # /debug/engine's at the same marks: the table's counts
 
-    def metrics() -> dict[str, float]:
+    def mark(name: str) -> None:
         c = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=10)
         try:
             c.request("GET", "/metrics")
-            return prometheus(c.getresponse().read().decode())
+            marks[name] = prometheus(c.getresponse().read().decode())
         finally:
             c.close()
+        status, debug = srv.get("/debug/engine")  # the check's server has the debug endpoints on (`Server`)
+        stats[name] = debug["stats"] if status == 200 else None
 
     def one(i: int, at: float, measured: bool) -> None:
         w, h = inputs.shape(offset + i)
@@ -771,10 +774,11 @@ def open_loop(srv: Server, client: Client, inputs: Inputs, model: str, schema_na
         for i, at in enumerate(arrivals):
             if "start" not in marks and at >= warmup:  # the window opens: the counters at its start
                 time.sleep(max(0.0, start + warmup - time.monotonic()))
-                marks["start"] = metrics()
+                mark("start")
             if not ended and at >= end:
                 time.sleep(max(0.0, start + end - time.monotonic()))
-                marks["end"], ended = metrics(), True
+                mark("end")
+                ended = True
             if ended and not state["measured_left"]:
                 break
             time.sleep(max(0.0, start + at - time.monotonic()))
@@ -791,13 +795,15 @@ def open_loop(srv: Server, client: Client, inputs: Inputs, model: str, schema_na
             threads.append(t)
         if not ended:
             time.sleep(max(0.0, start + end - time.monotonic()))
-            marks["end"] = metrics()
+            mark("end")
         for t in threads:
             t.join()
     finally:
         gpu.stop()
     ttft = server_requests(srv.log_path, tag + "-", {r["id"] for r in recs if r.get("status") == 200})
     out = summarize_load(recs, events, marks, start + warmup, start + end, ttft, rate, slots, seconds)
+    if "engine" in out:
+        out["engine"].update(table_delta(stats.get("start"), stats.get("end")))
     out["gpu"] = gpu.window(start + warmup, start + end)
     out["frames_reserved"] = len(arrivals)
     # every answer of the load, warm-up and tail included, by its image's index
@@ -855,11 +861,18 @@ def in_flight(events: list[tuple[float, int]], t0: float, t1: float) -> dict[str
             "max": max(k for k, v in share.items() if v > 0)}
 
 
+# The forced-token table's counts over a window (dev.speculative.draft_overrides): the drafts it overrode, of them those
+# whose token it changed, its live keys at the end and the keys it killed. /metrics does not export them (anyone may
+# read it, and each count shows whether a reply's last tokens had occurred in other requests' replies): /debug/engine
+# has them
+TABLE_COUNTS = ("draft_overrides", "draft_overrides_changed", "draft_override_keys", "draft_override_kills")
+
+
 def engine_delta(a: dict[str, float], b: dict[str, float], completed: int) -> dict[str, Any]:
     """What the server did over the measured window: acceptance per position, GPU idle due to the CPU, the grammar-aware
     heads (the steps by head, the masks' unions: `union_sizes`, the draft universe), the forced prefix, the EOS-free
     finishes, FlashInfer's kept plans, failed requests and grammar errors. A count that `counted` checks is None, not
-    0, when the server does not export its counter."""
+    0, when the server does not export its counter; the forced-token table's (`TABLE_COUNTS`) are always None here."""
     def d(name: str, **match: str) -> float:
         return total(b, name, **match) - total(a, name, **match)
 
@@ -909,17 +922,13 @@ def engine_delta(a: dict[str, float], b: dict[str, float], completed: int) -> di
     out["draft_universe_tokens"] = total(b, "llm_mini_infer:draft_universe_tokens") or None
     for key, name in (("draft_universe_steps", "llm_mini_infer:draft_universe_steps_total"),
                       ("draft_universe_rebuilds", "llm_mini_infer:draft_universe_rebuilds_total"),
-                      ("draft_overrides", "llm_mini_infer:draft_overrides_total"),
                       ("forced_requests", "llm_mini_infer:grammar_forced_requests_total"),
                       ("forced_tokens", "llm_mini_infer:grammar_forced_tokens_total"),
                       ("eos_free_gated", "llm_mini_infer:grammar_eos_free_gated_total"),
                       ("requests_failed", "llm_mini_infer:requests_failed_total"),
                       ("grammar_errors", "llm_mini_infer:grammar_errors_total")):
         out[key] = round(d(name)) if counted(name) else None
-    ov = "llm_mini_infer:draft_overrides_total"  # samples only with the setting on: the others' None follows it
-    out["draft_overrides_changed"] = round(d(ov, token="changed")) if counted(ov) else None
-    out["draft_override_keys"] = round(total(b, "llm_mini_infer:draft_override_keys")) if counted(ov) else None
-    out["draft_override_kills"] = round(d("llm_mini_infer:draft_override_kills_total")) if counted(ov) else None
+    out.update(dict.fromkeys(TABLE_COUNTS))  # not on /metrics: the host check's loads fill them (`table_delta`)
     out["generation_tokens"] = round(gen[1] - total(a, gen[0])) if gen else None
     forced = out["forced_tokens"]
     out["forced_tokens_per_request"] = round(forced / completed, 2) if completed and forced is not None else None
@@ -927,6 +936,17 @@ def engine_delta(a: dict[str, float], b: dict[str, float], completed: int) -> di
     out["plans_kept"] = round(d("llm_mini_infer:attention_plans_kept_total"))
     out["plans_kept_since_start"] = round(total(b, "llm_mini_infer:attention_plans_kept_total"))
     return out
+
+
+def table_delta(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, int | None]:
+    """The forced-token table's counts (`TABLE_COUNTS`) between two of /debug/engine's `stats`; all None with the
+    setting off or without both."""
+    if not (a and b and b.get("draft_overrides_on")):
+        return dict.fromkeys(TABLE_COUNTS)
+    return {"draft_overrides": b["draft_overrides"] - a["draft_overrides"],
+            "draft_overrides_changed": b["draft_overrides_changed"] - a["draft_overrides_changed"],
+            "draft_override_keys": b["draft_override_keys"],
+            "draft_override_kills": b["draft_override_kills"] - a["draft_override_kills"]}
 
 
 def union_sizes(a: dict[str, float], b: dict[str, float]) -> dict[str, Any] | None:
