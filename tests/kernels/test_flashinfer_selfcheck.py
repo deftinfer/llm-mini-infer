@@ -337,7 +337,8 @@ def test_decode_graph_replans_always_find_a_split_that_fits() -> None:
     every bucket with its padding rows, verify rows (lengths known within k) and the drafter's (within 2k), at lengths
     past the window and others: wherever FlashInfer's own plan (`graph_plan`) could lose a chunk to the true lengths,
     `plan_graph` plans again with a chunk count none changes, keeping the captured split and fitting the captured grid;
-    no plan is `kept`. The 12- and 16-row graphs' grids hold two chunks per row (49 work items at 16 rows on 188 SMs,
+    no plan is kept or waits (contexts of a few pages are `test_gemma_short_contexts_wait_or_stay_exact`'s). The 12- and
+    16-row graphs' grids hold two chunks per row (49 work items at 16 rows on 188 SMs,
     `graph_wrapper`); buckets of 24 rows or more exceed FlashInfer's split work items, so its own plans give one chunk
     per row, which no true length changes."""
     rng = np.random.default_rng(8)
@@ -368,6 +369,73 @@ def test_decode_graph_replans_always_find_a_split_that_fits() -> None:
                 replans[rows, mode] += unsafe
             assert attn.kept == attn.kept_exact == attn.waited == 0, (sms, k, drafter, rows)
     assert replans[16, "long"] > 0 and replans[12, "long"] > 0, replans
+
+
+def test_gemma_short_contexts_wait_or_stay_exact() -> None:
+    """The sliding layers' decode graphs on contexts of a few pages (every row between 40 and 130 positions, 8 to 22
+    rows; k = 3, 5 and 7; 188 and 170 SMs), which `test_decode_graph_replans_always_find_a_split_that_fits` does not
+    draw. FlashInfer's own chunk is 8 pages at least, so a re-plan has chunks of 1 to 7 pages to choose from, and rows
+    that end just past several of those boundaries leave none safe. The verify rows' plan is then not run: it is made
+    again for the true lengths (`waited`). The drafter's stays, exact (`kept_exact`). No plan of several queries is
+    left on a split a true length can change."""
+    rng = np.random.default_rng(5)
+    seen: Counter[tuple[bool, str]] = Counter()
+    for sms, k, drafter in itertools.product((188, 170), (3, 5, 7), (False, True)):
+        qo = 1 if drafter else 1 + k
+        for rows in (8, 12, 16, 24):
+            attn = graph_attn(qo, sms)
+            w = plan_bucket(attn, rows, qo, *mtp_bounds(np.full(rows, 3), np.zeros(rows, np.int64), k, drafter))
+            for _ in range(60):
+                n = int(rng.integers(rows // 2 + 1, rows + 1))
+                slack = np.where(rng.random(n) < 0.9, k, 0)
+                lb, ub = (np.concatenate([b, np.full(rows - n, qo)])
+                          for b in mtp_bounds(rng.integers(40, 131, n), slack, k, drafter))
+                if not (lb < ub).any():
+                    continue
+                true = lb + rng.integers(0, 1 << 30, rows) % (ub - lb + 1)
+                before = len(w.plans), attn.waited, attn.kept_exact
+                plan_bucket(attn, rows, qo, lb, ub, true)
+                ctx = (sms, k, "drafter" if drafter else "target", rows, lb[:n].tolist(), ub[:n].tolist())
+                seen[drafter, _check_plan(attn, w, not drafter, lb, ub, true, before, ctx, window_left=W - 1)] += 1
+            assert attn.kept == 0
+    assert seen[False, "waited"] > 20 and seen[False, "fit"] > 20 and seen[False, "exact"] == 0, seen
+    assert seen[True, "exact"] > 0 and seen[True, "waited"] == 0, seen
+
+
+def test_the_real_classes_set_what_the_model_instances_set(monkeypatch) -> None:
+    """`graph_attn` builds its instances without `__init__`. The real constructors, over a stand-in for FlashInfer's
+    wrapper on the CPU and a device of 188 SMs: only an instance with decode graphs and `upper_bounds` counts
+    FlashInfer's split work items, and its wrappers of 48 rows and more get the larger row bound, in the base class
+    and in the window class; the counters start at 0."""
+    import sys
+
+    class Stub:
+        def __init__(self, *args: Any, **kw: Any):
+            self._max_total_num_rows = None
+
+    empty = torch.empty
+    monkeypatch.setitem(sys.modules, "flashinfer", types.SimpleNamespace(BatchPrefillWithPagedKVCacheWrapper=Stub))
+    monkeypatch.setattr(torch, "empty", lambda *a, pin_memory=False, **kw: empty(*a, **kw))  # no CUDA to pin for
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device: types.SimpleNamespace(multi_processor_count=188))
+    monkeypatch.setattr(fl, "WORKSPACE_BYTES", 64)
+    monkeypatch.setattr(fl, "INT_WORKSPACE_BYTES", 64)
+    pools, cpu = types.SimpleNamespace(page_size=PS), torch.device("cpu")
+
+    def qwen(**kw: Any) -> fl.FlashInferAttention:
+        return fl.FlashInferAttention(pools, QWEN_HQ, QWEN_HKV, 256, torch.bfloat16, cpu, **kw)
+
+    target = qwen(max_rows=64, max_pages=8, qo_per_row=4, upper_bounds=True)
+    assert (target.replans, target.kept, target.kept_exact, target.waited, target.unsplit) == (0,) * 5
+    assert target.split_items == 94
+    assert [target.graph_wrapper(rows)._max_total_num_rows for rows in (1, 32, 48, 64)] == [None, None, 1046, 1387]
+    for other in (qwen(max_rows=64, max_pages=8), qwen(qo_per_row=4, upper_bounds=True)):  # the chain's; no graphs
+        assert other.split_items == 0
+    assert qwen(max_rows=64, max_pages=8).graph_wrapper(48)._max_total_num_rows is None
+    window = fl.FlashInferWindowAttention(pools, HQ, HKV, 256, torch.bfloat16, cpu, W, max_rows=64, max_pages=8,
+                                          qo_per_row=4, upper_bounds=True)
+    assert window.split_items == 23 and window.graph_wrapper(16)._max_total_num_rows == 1088
+    assert window.graph_wrapper(24)._max_total_num_rows is None and window.kept_exact == window.waited == 0
 
 
 # -- Qwen3.8's full attention: the base class at 24 query and 4 KV heads, k = 3 ---------------------------------------
@@ -416,27 +484,29 @@ def _same(a: GraphPlan, b: GraphPlan) -> bool:
         np.array_equal(a.counts, b.counts)
 
 
-def _check_qwen_plan(attn: Any, w: GraphWrapper, role: str, lb: np.ndarray, ub: np.ndarray, true: np.ndarray,
-                     before: tuple[int, int, int], ctx: Any) -> str:
+def _check_plan(attn: Any, w: GraphWrapper, several: bool, lb: np.ndarray, ub: np.ndarray, true: np.ndarray,
+                before: tuple[int, int, int], ctx: Any, window_left: int = -1) -> str:
     """One decode plan's outcome, checked: "fit" (FlashInfer's own split or a re-plan's: no true length changes its
-    chunk count), "waited" (several-query rows that fit no safe split: FlashInfer's plan of the true lengths) or
+    chunk count), "waited" (rows of `several` queries that fit no safe split: FlashInfer's plan of the true lengths) or
     "exact" (one-query rows left on a split a true length can change)."""
     n_plans, waited, kept_exact = before
     own, last = w.plans[n_plans], w.plans[-1]
+    win = dict(window_left=window_left, cta_tile_q=last.tile)
     assert own.split and last.split and (last.tile, last.padded) == (own.tile, own.padded), (ctx, own, last)
-    unsafe = fl.unsafe_chunks(lb, ub, PS, last.chunk)
+    unsafe = fl.unsafe_chunks(lb, ub, PS, last.chunk, **win)
     assert attn.kept == 0, ctx
     if attn.waited > waited:  # planned again for the true lengths, without bounds: nothing left to change
-        assert role == "target" and attn.waited == waited + 1 and attn.kept_exact == kept_exact, ctx
-        assert fl.unsafe_chunks(lb, ub, PS, own.chunk), (ctx, own)
+        assert several and attn.waited == waited + 1 and attn.kept_exact == kept_exact, ctx
+        assert fl.unsafe_chunks(lb, ub, PS, own.chunk, **win), (ctx, own)
         assert np.array_equal(w.pages[-1], -(-true // PS)), ctx
-        assert np.array_equal(last.counts, fl.chunk_counts(true, PS, last.chunk)), (ctx, last)
+        assert np.array_equal(last.counts, fl.chunk_counts(true, PS, last.chunk, window_left, last.tile)), (ctx, last)
         return "waited"
     if attn.kept_exact > kept_exact:  # one query a row: its partial lies where the merge reads it at any count
-        assert role == "chain" and unsafe and attn.kept_exact == kept_exact + 1, ctx
+        assert not several and unsafe and attn.kept_exact == kept_exact + 1, ctx
         assert np.array_equal(w.pages[-1], -(-ub // PS)) and _same(last, own), (ctx, own, last)
         return "exact"
-    assert not unsafe and np.array_equal(last.counts, fl.chunk_counts(ub, PS, last.chunk)), (ctx, last)
+    assert not unsafe, (ctx, last)
+    assert np.array_equal(last.counts, fl.chunk_counts(ub, PS, last.chunk, window_left, last.tile)), (ctx, last)
     return "fit"
 
 
@@ -477,7 +547,7 @@ def test_no_qwen_plan_of_several_queries_runs_on_an_unsafe_split(role, sms) -> N
                 plain = graph_plan(np.full(rows, qo), -(-ub // PS), rows * qo, sms, window_left=-1, hq=QWEN_HQ,
                                    hkv=QWEN_HKV)
                 assert (own.chunk, own.tile) == (plain.chunk, plain.tile) and (own.counts == plain.counts).all(), ctx
-                seen[rows, mode, _check_qwen_plan(attn, w, role, lb, ub, true, before, ctx)] += 1
+                seen[rows, mode, _check_plan(attn, w, role == "target", lb, ub, true, before, ctx)] += 1
     waits = Counter({(r, m): n for (r, m, what), n in seen.items() if what == "waited"})
     if role == "chain":
         assert not waits and sum(n for (_, _, what), n in seen.items() if what == "exact") > 0, seen
@@ -567,3 +637,90 @@ def test_an_eager_plan_without_a_safe_chunk_drops_the_split(monkeypatch) -> None
             assert attn.replans == (0 if none_safe else 1)
         else:
             assert calls[-1].get("fixed_split_size") == 9 and (attn.replans, attn.unsplit) == (1, 0), calls
+
+
+# -- the runners' fallback over the model ----------------------------------------------------------------------------
+
+
+def _i32(a: Any) -> torch.Tensor:
+    return torch.as_tensor(np.asarray(a, np.int32))
+
+
+def test_exact_kv_lens_reads_the_device_lengths_and_checks_the_bounds() -> None:
+    from llm_mini_infer.runner.cuda.step import exact_kv_lens
+
+    seq_len = torch.tensor([0, 280, 282, 99, 283, 290])
+    lb, ub = np.asarray([284, 286, 285]), np.asarray([287, 289, 288])
+    assert exact_kv_lens(seq_len, torch.tensor([1, 2, 4]), 4, lb, ub).tolist() == [284, 286, 287]
+    for slots in ([1, 2, 3], [5, 2, 4]):  # below a row's bounds; above them
+        with pytest.raises(RuntimeError, match="outside the host's bounds"):
+            exact_kv_lens(seq_len, torch.tensor(slots), 4, lb, ub)
+
+
+def test_the_qwen_runner_plans_an_unfit_bucket_again_from_the_device_lengths() -> None:
+    """`CudaRunner._plan_decode_graph` over the planner's model: 48 verify rows whose bounds fit no safe split on a
+    grid without room (`test_the_grown_grid_fits_what_flashinfers_own_does_not`) are planned again for the lengths the
+    device holds (its `seq_len` plus the row's 4 queries), padding rows as they were; with the grid's room the bounds'
+    plan stands and nothing is read."""
+    from llm_mini_infer.runner.cuda.runner import CudaRunner
+
+    lb = np.r_[np.full(24, 284), np.full(24, 286)]
+    for rows in (48, 64):  # a full bucket, and one with 16 padding rows
+        attn = qwen_attn("target", 188)
+        attn.split_items = 0
+        w = plan_bucket(attn, rows, 4, *qwen_bounds("target", np.full(rows, 3), np.zeros(rows, np.int64), rows))
+        seq_len = torch.zeros(65, dtype=torch.int64)
+        seq_len[1:49] = torch.as_tensor(lb - 4 + np.arange(48) % 4)  # each row's true length: its lb + 0..3
+        runner = types.SimpleNamespace(ps=PS, L=4, inv=False, attn=attn, tables=types.SimpleNamespace(seq_len=seq_len),
+                                       static=types.SimpleNamespace(r_slot=torch.arange(1, 65)))
+        lay = types.SimpleNamespace(n=48, r_kv=lb + K3, r_kv_lb=lb)
+        st = types.SimpleNamespace(put32=_i32)
+        CudaRunner._plan_decode_graph(runner, None, lay, st, 0, rows)
+        true = np.r_[lb + np.arange(48) % 4, np.full(rows - 48, 4)]
+        assert (attn.waited, attn.kept) == (1, 0) and np.array_equal(w.pages[-1], -(-true // PS))
+        if rows == 48:
+            grown = qwen_attn("target", 188)
+            plan_bucket(grown, 48, 4, *qwen_bounds("target", np.full(48, 3), np.zeros(48, np.int64), 48))
+            runner.attn, runner.tables = grown, None  # nothing reads the device
+            CudaRunner._plan_decode_graph(runner, None, lay, st, 0, 48)
+            assert (grown.waited, grown.replans) == (0, 1)
+
+
+def test_the_gemma_runner_plans_an_unfit_bucket_again_from_the_device_lengths(monkeypatch) -> None:
+    """`GemmaRunner._plan_decode_graph` over the planner's model, on its FlashInfer sliding instance: short verify rows
+    that fit no safe split are planned again for the device's lengths; and, with every plan declared unfit, rows past
+    the window too, whose KV is named from their first window page (`lay.wlo`)."""
+    from llm_mini_infer.runner.cuda.gemma import GemmaRunner
+
+    k, rows = 7, 8
+    qo = 1 + k
+
+    def plan(seq: np.ndarray, adv: np.ndarray) -> tuple[Any, GraphWrapper, np.ndarray]:
+        """The bucket planned through the runner for rows at committed positions `seq` (the host's), each `adv`
+        further on the device. Returns the attention, its wrapper and the rows' true KV lengths from their window
+        pages."""
+        n = len(seq)
+        attn = graph_attn(qo, 188)
+        attn.g_first = torch.zeros(rows, dtype=torch.int64)
+        w = plan_bucket(attn, rows, qo, *mtp_bounds(np.full(rows, 3), np.zeros(rows, np.int64), k, False))
+        wlo = np.maximum(seq - W + 1, 0) // PS  # each row's first window page (`GemmaRunner._layout`)
+        lb, ub = mtp_bounds(seq, np.full(n, k), k, False)
+        seq_len = torch.zeros(rows + 1, dtype=torch.int64)
+        seq_len[1:n + 1] = torch.as_tensor(seq + adv)
+        full = types.SimpleNamespace(plan_graph=lambda *a, **kw: None)
+        runner = types.SimpleNamespace(ps=PS, _attn_v={k: (attn, full)}, window_split_keys=0,
+                                       tables=types.SimpleNamespace(seq_len=seq_len),
+                                       static=types.SimpleNamespace(r_slot=torch.arange(1, rows + 1)))
+        lay = types.SimpleNamespace(n=n, v=k, full_rows=np.zeros((n, 4), np.int32), w=(None,) * 4 + (ub,), wlo=wlo,
+                                    r_kv_lb=lb + wlo * PS, r_kv=ub + wlo * PS, g_first=0)
+        st = types.SimpleNamespace(put32=_i32, i=lambda o, m: torch.zeros(m, dtype=torch.int64))
+        GemmaRunner._plan_decode_graph(runner, types.SimpleNamespace(), lay, st, 0, rows)
+        return attn, w, np.r_[lb + adv, np.full(rows - n, qo)]
+
+    attn, w, true = plan(np.asarray([116, 52, 68, 84, 100]), np.asarray([0, 7, 3, 1, 5]))
+    assert (attn.waited, attn.kept, attn.replans) == (1, 0, 0) and np.array_equal(w.pages[-1], -(-true // PS))
+    monkeypatch.setattr(fl, "unsafe_chunks", lambda *a, **kw: True)
+    monkeypatch.setattr(fl, "safe_chunk_pages", lambda *a, **kw: None)
+    attn, w, true = plan(np.asarray([3000, 1100, 5000, 700, 1023, 2047]), np.asarray([1, 0, 7, 2, 4, 6]))
+    assert (attn.waited, attn.kept) == (1, 0) and np.array_equal(w.pages[-1], -(-true // PS))
+    assert int(w.pages[-1].max()) <= -(-(W + PS + 2 * qo) // PS) + 1  # named from the window's pages, not from 0

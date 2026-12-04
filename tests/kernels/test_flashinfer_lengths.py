@@ -710,7 +710,7 @@ def test_qwen_rows_never_run_on_a_split_their_lengths_change(grown) -> None:
     - Through `plan_graph`, with the grid's room (`upper_bounds`: 146 work items) the plan is made again with chunks
       of 17 pages, two for every row at any true length; without it no chunk size fits, `plan_graph` raises
       `UnfitPlan` and the plan made for the true lengths runs instead. Either way every row equals the fp32 reference
-      within the file's bar (a right row is within 0.65% of its largest output, a wrong one 10% or more off)."""
+      within 1.2% of its largest output, the bar of the window shape's test above."""
     from llm_mini_infer.kernels import flashinfer as fl
 
     rows, qo, ps = 48, 1 + QK, 16

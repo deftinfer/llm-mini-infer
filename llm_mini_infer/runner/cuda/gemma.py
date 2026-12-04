@@ -2025,7 +2025,7 @@ class GemmaRunner(CudaRunnerBase):
 
             try:
                 plan(lb if (lb < kvw).any() else None)
-            except UnfitPlan:  # no safe split for these bounds (none known to reach it): the exact lengths
+            except UnfitPlan:  # no safe split for these bounds (short contexts reach it): the exact lengths
                 kvw[:n] = exact_kv_lens(self.tables.seq_len, self.static.r_slot[:n], L, lay.r_kv_lb,
                                         lay.r_kv) - lay.wlo * ps
                 plan(None, waited=True)

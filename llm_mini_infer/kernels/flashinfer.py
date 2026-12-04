@@ -42,12 +42,12 @@ Where the rows fit only with large chunks, a wrapper for rows of uncertain lengt
 (`graph_wrapper`), which grows the grid to two chunks per row.
 
 **When no chunk size fits** (rows a few pages long or of near-equal lengths, whatever the grid: FlashInfer's own chunk
-is at least 128 positions), the first plan is exact for rows of one query, whose single partial lies where the merge
-reads it at any true count: it stays (`kept_exact`). For rows of several queries it must not run: `plan_graph` raises
-`UnfitPlan`, and the runner waits for the step in flight, reads the rows' exact lengths from the device and plans
-again without bounds (`waited`), which FlashInfer's own plan always fits. That step's launch no longer overlaps the
-step before it; nothing else changes. No plan of several-query rows runs on a split its true lengths could change
-(`kept` stays 0).
+is at least 128 positions; Qwen3.8's full layers and Gemma 4's sliding layers both reach it on short contexts), the
+first plan is exact for rows of one query, whose single partial lies where the merge reads it at any true count: it
+stays (`kept_exact`). For rows of several queries it must not run: `plan_graph` raises `UnfitPlan`, and the runner
+waits for the step in flight, reads the rows' exact lengths from the device and plans again without bounds (`waited`),
+which FlashInfer's own plan always fits. That step's launch no longer overlaps the step before it; nothing else
+changes. No plan of several-query rows runs on a split its true lengths could change (`kept` stays 0).
 
 **The self-check** (`self_check`, a runner with MTP, once at startup) tests what this reads beyond FlashInfer's public
 API: four entries of `PrefillPlanInfo::ToVector()` and the wrappers' private fields (`_plan_info`,
@@ -199,6 +199,10 @@ class FlashInferAttention:
             self.g_last = torch.ones(max_rows, dtype=torch.int32, device=device)
             self.g_cols = torch.arange(max_pages, dtype=torch.int64, device=device)
         self.g_wrappers: dict[int, Any] = {}
+        # FlashInfer's split work items without colocated CTAs (`PrefillPlan`: 2 per SM, over the KV heads)
+        self.split_items = 2 * torch.cuda.get_device_properties(device).multi_processor_count // num_kv_heads \
+            if max_rows and upper_bounds else 0
+
     def _plan_safely(self, w: Any, parity: int, lb: np.ndarray | None, ub: np.ndarray, *args: Any,
                      graph: bool = False, **kw: Any) -> None:
         """`w.plan(*args, **kw)` (args from qo_indptr on); when rows' true KV lengths are only known within [lb, ub]
@@ -303,7 +307,9 @@ class FlashInferAttention:
         """A decode bucket's wrapper. With `upper_bounds`, where the bucket's rows exceed half of FlashInfer's split
         work items but not all of them, its row bound grows the captured grid to two chunks per row (module
         docstring): its query tiles, ceil(bound × group / tile) + rows − 1, then reach 2 × rows for any tile up to
-        128. FlashInfer's own plans do not change with it (its chunk search reads the split work items)."""
+        128. FlashInfer's own plan of Qwen3.8's verify rows does not change with it (its chunk search reads the split
+        work items, and their query tile is 64 either way); a bucket of a few one- or two-query rows can move from
+        the 16-query tile to the 64-query one."""
         w = self.g_wrappers.get(rows)
         if w is None:
             w = self._share(self._cls(self.workspace, "NHD", use_cuda_graph=True, qo_indptr_buf=self.g_qo[:rows + 1],
@@ -371,6 +377,7 @@ class FlashInferWindowAttention(FlashInferAttention):
         self.causal = causal
         if max_rows:
             self.g_first = torch.zeros(max_rows, dtype=torch.int64, device=device)  # each row's first window page
+
     def _extra(self) -> dict[str, Any]:
         return dict(window_left=self.window - 1, sm_scale=self.scale)
 
