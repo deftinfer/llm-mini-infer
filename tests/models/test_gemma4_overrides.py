@@ -283,6 +283,26 @@ def test_the_table_learns_kills_coalesces_and_forgets() -> None:
     assert not t0.live and not t0.pending and not t0.dead
 
 
+def test_the_oldest_dead_and_refused_keys_are_forgotten_first_at_the_bound() -> None:
+    """The dead keys and the live keys refused a probe slot are each remembered up to `max_dead`, in the order they
+    came: one more forgets the oldest (counted in `forgotten` for the dead), which may then be learned again; the others
+    keep their order."""
+    t = ft.ForcedTable(capacity=16, max_dead=3)
+    keys = [x << 41 for x in range(1, 7)]
+    for k in keys:  # each seen at a choice: dead
+        t.observe(np.array([k], np.int64), np.array([1]), np.array([False]))
+    assert list(t.dead) == keys[3:] and t.forgotten == 3
+    t.observe(np.array(keys[:2], np.int64), np.array([5, 5]), np.array([True, True]))  # forgotten: learned again
+    t.observe(np.array(keys[3:], np.int64), np.array([5, 5, 5]), np.array([True, True, True]))  # remembered: dead
+    assert t.lookup(np.array(keys, np.int64)).tolist() == [5, 5, -1, -1, -1, -1] and list(t.dead) == keys[3:]
+    full = ft.ForcedTable(capacity=8, max_dead=2)
+    same = [(x << 3) | (1 << 40) for x in range(1, 8)]  # one base slot: the first PROBES are learned, then refused
+    for k in same:
+        full.observe(np.array([k], np.int64), np.array([2]), np.array([True]))
+    assert list(full.live) == same[:ft.PROBES] and full.full == len(same) - ft.PROBES
+    assert list(full.refused.items()) == [(k, 2) for k in same[-2:]] and not full.dead
+
+
 def test_the_override_is_the_host_tables_answer() -> None:
     """The device's torch form against the host: the worked example (a verify row that accepted 2 drafts, its staged
     context the 4 tokens through its pending one), a SAMPLE row (a = 0), and rows gated by an unmasked first sample
