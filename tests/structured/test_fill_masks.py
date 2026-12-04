@@ -3,7 +3,9 @@
 The grammar-sparse head samples a split step over the union of its mask rows [0, n_masks), so no row may hold what an
 earlier step left in the buffer, and the rows nobody reads should allow as little as they can. Each check fills the
 buffer with a sentinel before every call and compares each row returned with an oracle computed apart from the
-scheduler's code, from a deep copy of the row's matcher advanced along its drafts (`expected`):
+scheduler's code, from a matcher at the row's state advanced along its drafts (`expected`): on llguidance a fresh one
+fed the same tokens, never a copy of the row's (which would carry its mask cache: test_masks_after_drafts.py); on the
+fake grammar, which keeps no cache, a deep copy:
 - `mask`: the grammar's mask at the matcher's state, or after the drafts before it while each is one the grammar
   takes (and not an EOS);
 - `unread`: after a draft the grammar rejects, an EOS (without ignore_eos) or the grammar's end, which verification
@@ -73,9 +75,11 @@ def mask_at(backend: Any, m: Any, words: int) -> np.ndarray:
     return out[0]
 
 
-def expected(sched: Scheduler, inf: Inflight, words: int) -> tuple[list[tuple[str, np.ndarray]], np.ndarray | None]:
+def expected(sched: Scheduler, inf: Inflight, words: int,
+             fresh: Any = None) -> tuple[list[tuple[str, np.ndarray]], np.ndarray | None]:
     """The masks `fill_masks` must return for a plan, in order, each with its case (module docstring), and
-    `Inflight.invalid`: from the scheduler's state between the plan and its masks, without its code."""
+    `Inflight.invalid`: from the scheduler's state between the plan and its masks, without its code. `fresh`: a
+    matcher's fresh equivalent (a new matcher fed the same tokens); without, a deep copy (the fake grammar's)."""
     k, backend, eos = sched.k, sched.grammars.backend, sched.grammars.eos
     vocab = backend.vocab_size
     only, ones = bits(words, [min(eos)]), np.full(words, -1, np.int32)
@@ -91,7 +95,7 @@ def expected(sched: Scheduler, inf: Inflight, words: int) -> tuple[list[tuple[st
         if req.matcher is None:
             rows += [("terminated", ones)] * n
             continue
-        m = req.matcher.deep_copy()
+        m = fresh(req.matcher) if fresh else req.matcher.deep_copy()
         mask = mask_at(backend, m, words)
         rows.append(("mask", mask))
         if n == 1:
@@ -114,11 +118,11 @@ def expected(sched: Scheduler, inf: Inflight, words: int) -> tuple[list[tuple[st
 
 
 def check_fill(sched: Scheduler, inf: Inflight, buf: np.ndarray, fill: Any = None,
-               seen: Counter | None = None, universe: int = 0) -> tuple[int, list[str]]:
+               seen: Counter | None = None, universe: int = 0, fresh: Any = None) -> tuple[int, list[str]]:
     """`fill_masks` (or `fill`, the method itself) into `buf`, prefilled with the sentinel; every mask it returns is the
     oracle's, and none past them is written. `universe`: no mask but an all-ones one allows a token at or above it
-    other than an EOS id (sparse fake grammars). Returns the masks' count and cases."""
-    rows, invalid = expected(sched, inf, buf.shape[1])
+    other than an EOS id (sparse fake grammars); `fresh` as `expected`'s. Returns the masks' count and cases."""
+    rows, invalid = expected(sched, inf, buf.shape[1], fresh)
     buf[:] = SENTINEL
     n = (fill or Scheduler.fill_masks)(sched, inf, buf)
     assert n == len(rows)
@@ -156,11 +160,11 @@ class Rig:
     """`fill_masks` over hand-set slots: what it reads of the scheduler (each slot's request, admission and drafts)
     as `process` leaves it between a plan and its masks, and the plan's rows."""
 
-    def __init__(self, grammars: Grammars, k: int = K, slots: int = 48):
+    def __init__(self, grammars: Grammars, k: int = K, slots: int = 48, fresh: Any = None):
         self.sched = Scheduler(max_num_seqs=slots, max_num_batched_tokens=1024, max_model_len=1024, page_size=16,
                                num_pages=64, num_state_slots=slots + 1, eos_token_ids=tuple(sorted(grammars.eos)),
                                mtp_k=k, grammars=grammars)
-        self.k = k
+        self.k, self.fresh = k, fresh  # `fresh`: the oracle's matchers (`expected`)
         self.rows: list[tuple[int, int, bool, bool]] = []  # (slot, aid, device, masked)
         self.cases: list[str] = []  # each row's masks, by hand: m(ask), u(nread), p(ast_eos), d(ead), t(erminated)
 
@@ -195,7 +199,7 @@ class Rig:
                        masked=np.flatnonzero(masked))
         backend = self.sched.grammars.backend
         buf = np.zeros((len(slots) * (1 + self.k) + 3, (backend.vocab_size + 31) // 32), np.int32)
-        _, cases = check_fill(self.sched, inf, buf)
+        _, cases = check_fill(self.sched, inf, buf, fresh=self.fresh)
         letters = "".join(c[0] for c in cases)
         want = "".join(c for c, mk in zip(self.cases, masked, strict=True) if mk)
         assert letters == want, (letters, want)
@@ -432,10 +436,12 @@ def test_every_case_on_llguidance(gemma) -> None:
     g, compiled, ids = gemma
     words = (262144 + 31) // 32
     rng = np.random.default_rng(11)
+    made: dict[int, int] = {}  # each matcher `at` made: its tokens, for the oracle's fresh one
 
     def at(n: int) -> Any:
         m = g.matcher(compiled)
         assert m.consume_tokens(ids[:n])
+        made[id(m)] = n
         return m
 
     def no(m: Any) -> int:  # a token the state rejects (not the EOS)
@@ -450,7 +456,7 @@ def test_every_case_on_llguidance(gemma) -> None:
         return [*d[:j], no(at(n + j)), *d[j + 1:]]
 
     end = len(ids)
-    rig = Rig(g)
+    rig = Rig(g, fresh=lambda m: at(made[id(m)]))
     for n in (0, 1, 2, 10, 33, end - K):
         rig.row("mmmmmm", at(n), ids[n:n + K])
     for j in range(K):
