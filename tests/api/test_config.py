@@ -508,6 +508,7 @@ DELETED = [  # (group, key, a value it took): every deleted setting, refused wha
     ("runner.cuda", "attn512_split", "waves"), ("runner.cuda", "vision_glue", "fused"),
     ("speculative", "method", "mtp"),  # one value, mtp, the only method there is
     ("dev.runner.cuda", "fp8_small_m", 0),  # the small-M FP8 GEMM's switch; 0 its last default
+    ("dev.runner.cuda", "prefill_split_from", 8192),  # added and removed between two releases: unknown, as any
 ]
 
 
@@ -534,7 +535,6 @@ def test_deleted_settings_are_refused(tmp_path, monkeypatch, caplog, group, key,
 
 REMOVED = [  # (dotted name, a value it took, the value refused or None for any): removed after 0.8.0
     ("dev.speculative.draft_head_dtype", "fp8", None),
-    ("dev.runner.cuda.prefill_split_from", 8192, None),
     ("dev.runner.cuda.fp8_gemm", "flashinfer", "flashinfer"),  # the value alone
     ("dev.runner.cuda.always_split", False, None),  # true too (tests/sched/test_boundary.py)
     ("dev.server.cpus", [3], None),  # one frontend: dev.server.cpu

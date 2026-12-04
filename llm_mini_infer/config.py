@@ -520,8 +520,6 @@ def _moved(data: dict[str, Any], prefix: str = "") -> list[str]:
 RETIRED: dict[tuple[str, str | None], str] = {
     ("dev.speculative.draft_head_dtype", None): "the drafter's head is in the model dtype, dev.runner.cuda.dtype's: on "
                                                 "Gemma 4 the assistant's own head, on Qwen3.8 the target's",
-    ("dev.runner.cuda.prefill_split_from", None): "the full layers' prefill split starts at the kernels' threshold, "
-                                                  "kernels.attn512.PREFILL_FROM",
     ("dev.runner.cuda.fp8_gemm", "flashinfer"): "the FP8 GEMMs take auto, cutlass, sglang or torch",
     ("dev.runner.cuda.always_split", None): "the split follows structured output: on, every step runs as a forward "
                                             "graph and a sampling graph; off, every step is fused",
