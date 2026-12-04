@@ -323,9 +323,9 @@ class DevSpeculativeConfig(_Group):
     # Drafts at the grammar's forced positions (architecture.md, "Speculative decoding"): the host learns, per grammar,
     # the token a mask allowed alone after the last 4 reply tokens, and the device writes it over the assistant's draft
     # wherever those 4 tokens recur under the same grammar (`sched.forced_table`, `runner.cuda.overrides`); outputs
-    # unchanged. Gemma 4's assistant with structured output. The table is shared by every request with the same
-    # grammar; its counts are /debug/engine's, not /metrics', but the acceptance counters and response times still
-    # reflect it, so a server whose clients must not learn of each other's replies keeps it off
+    # unchanged. Gemma 4's assistant with structured output and a grammar-aware head. The table is shared by every
+    # request with the same grammar; its counts are /debug/engine's, not /metrics', but the acceptance counters and
+    # response times still reflect it, so a server whose clients must not learn of each other's replies keeps it off
     draft_overrides: bool = False
 
 
@@ -1072,6 +1072,9 @@ def _derive_heads(cfg: Config, hf: dict[str, Any], assistant: bool, reasons: dic
             raise ValueError("dev.speculative.draft_overrides: Gemma 4's assistant only (speculative.model)")
         if not so.enabled:
             raise ValueError("dev.speculative.draft_overrides: needs structured output (structured_output.enabled)")
+        if not (o.sparse_head or dsp.draft_universe):  # the device overrides on the steps a grammar head serves only
+            raise ValueError("dev.speculative.draft_overrides: needs a grammar-aware head, dev.runner.cuda.sparse_head "
+                             "or dev.speculative.draft_universe (both on by default with structured output)")
 
 
 def _derive_grammar_tokens(cfg: Config, reasons: dict[str, str]) -> None:

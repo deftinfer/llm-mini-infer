@@ -253,6 +253,14 @@ def test_the_grammar_heads_switches(tmp_path) -> None:
     for kw in ({}, {"speculative.model": str(asst), "speculative.num_speculative_tokens": 0}):
         with pytest.raises(ValueError, match="draft_overrides: needs drafts"):
             derive(target, **so, **ov, **kw)
+    # and a grammar-aware head: the device overrides only on the steps one serves; either alone will do
+    heads = {"dev.runner.cuda.sparse_head": False, "dev.speculative.draft_universe": False}
+    with pytest.raises(ValueError, match=r"draft_overrides: needs a grammar-aware head, dev\.runner\.cuda\.sparse_head "
+                                         r"or dev\.speculative\.draft_universe"):
+        derive(target, **so, **ov, **heads, **{"speculative.model": str(asst)})
+    for on in heads:
+        cfg = derive(target, **so, **ov, **{**heads, on: True}, **{"speculative.model": str(asst)})
+        assert cfg.dev.speculative.draft_overrides
 
 
 def test_structured_output_backend_settings(tmp_path) -> None:
