@@ -436,12 +436,12 @@ def test_every_case_on_llguidance(gemma) -> None:
     g, compiled, ids = gemma
     words = (262144 + 31) // 32
     rng = np.random.default_rng(11)
-    made: dict[int, int] = {}  # each matcher `at` made: its tokens, for the oracle's fresh one
+    made: dict[int, tuple[int, Any]] = {}  # each matcher `at` made (kept alive, so ids stay unique): its tokens
 
     def at(n: int) -> Any:
         m = g.matcher(compiled)
         assert m.consume_tokens(ids[:n])
-        made[id(m)] = n
+        made[id(m)] = (n, m)
         return m
 
     def no(m: Any) -> int:  # a token the state rejects (not the EOS)
@@ -456,7 +456,7 @@ def test_every_case_on_llguidance(gemma) -> None:
         return [*d[:j], no(at(n + j)), *d[j + 1:]]
 
     end = len(ids)
-    rig = Rig(g, fresh=lambda m: at(made[id(m)]))
+    rig = Rig(g, fresh=lambda m: at(made[id(m)][0]))
     for n in (0, 1, 2, 10, 33, end - K):
         rig.row("mmmmmm", at(n), ids[n:n + K])
     for j in range(K):

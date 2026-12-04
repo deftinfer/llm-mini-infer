@@ -17,9 +17,10 @@ and the matcher rolled back.
 cache that `rollback` leaves and `deep_copy` copies, so a matcher that computed masks along drafts and rolled them back
 can serve a later state of another branch the abandoned one's mask (tests/structured/test_masks_after_drafts.py). The
 fake has no cache; instead each matcher remembers the state it computed a mask at for every token count, across
-rollbacks and into its copies, and `words` raises `StaleMask` at a count it computed a mask at in another state: a
-mask llguidance could have served stale, made as likely as it can be. So every engine run on the fake grammar checks
-that the scheduler never computes a mask on a matcher that walked a branch the request did not take.
+rollbacks and into its copies, and `words` raises `StaleMask` when it computes a mask at a token count where it earlier
+computed one in another state: where llguidance's cache could serve the wrong mask (the fake's check is stricter, as if
+every such count collided). So every engine run on the fake grammar checks that no mask is computed on a matcher at a
+token count where it computed one on a branch the request did not take.
 
 **Sparse masks** (for runner tests of the grammar-sparse head and the draft universe on tiny vocabularies):
 `fake:<seed>:<lo>:<hi>:<one_in>:<universe>` (`spec(..., one_in, universe)`; both 0 is the grammar above). With

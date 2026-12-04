@@ -199,7 +199,7 @@ def qwen() -> Backend:
 # -- two cases by hand -------------------------------------------------------------------------------------------------
 
 
-CASES = {  # (schema, compact, the tokens before, the first drafts, the tokens the target gave, the next drafts, the row)
+CASES = {  # (schema, compact, the tokens before, the first drafts, the target's tokens, the next drafts, the row)
     # after `{"` the drafts `d"` (an enum's key), the target's `e` (an integer's): the mask at `{"e"` allowed `:"` and
     # refused `:-`
     "optional keys, any whitespace": (

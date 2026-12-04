@@ -2099,16 +2099,16 @@ class Scheduler:
           once it has stopped), e, the index of the first EOS among them (k: none). Verification never reads the masks
           after those (a draft the grammar rejects is never a masked sample; an EOS ends the row, or the grammar under
           ignore_eos). They allow the EOS alone too, written after the fill. v comes from the whole draft list, which
-          gives the same w as the list cut at a drafted EOS (nothing before e is an EOS): one walk a row. A row with
-          w = 0 gets the mask at the state alone;
+          gives the same w as the list cut at a drafted EOS (nothing before e is an EOS): one walk a row. A row whose
+          w is 0 needs only the mask at its state: the backend gets no drafts for it;
         - **the drafts never leave a mask behind.** The backend walks the first w drafts on the request's matcher and
           rolls them back, and llguidance (through 1.9.1) keeps the last mask a matcher computed across a rollback: had
           the target rejected one of those drafts, a later state of the other branch with the same lexer state and
-          row index would get the abandoned branch's mask. So the request's matcher is a copy taken before the walk
-          until the step's tokens come back, and the matcher that walked comes back only if the request took every
-          draft it walked (`_advance_grammars`). The walk stays on the matcher that grew with the request: a fresh
-          copy is slower to walk. A llguidance release with its fix (#390, "invalidate token mask cache after
-          rollback") makes the copy unneeded.
+          row index would get the abandoned branch's mask. So the matcher that walks is set aside, a copy taken before
+          the walk stands in as the request's matcher until the step's tokens come back, and the matcher that walked
+          comes back only if the request took every draft it walked (`_advance_grammars`): then the masks its walk
+          cached lie on the request's path, and the next step's first mask can reuse them. A llguidance release with
+          its fix (#390, "invalidate token mask cache after rollback") makes the copy unneeded.
         Under MTP it also counts the drafts each row's grammar refuses (`Inflight.invalid`; all of them once the
         grammar has stopped): `vllm:spec_decode_num_draft_tokens` counts the drafts the grammar takes (and under
         ignore_eos the accepted ones past a drafted EOS: `_count_verify`), so these are not counted as drafted, here
