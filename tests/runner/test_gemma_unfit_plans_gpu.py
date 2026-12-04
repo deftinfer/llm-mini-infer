@@ -32,9 +32,9 @@ ANSWERS = {r: tokens(60, 100 + r) for r in range(SEQS)}
 
 
 def run(pair, graphs: bool, check: bool = True) -> Outcome:
-    out = forced_run(ForcedRun, pair, PROMPTS, ANSWERS, graphs=graphs, check=check, k=K, window=W, wps=16,
-                     max_num_seqs=SEQS, budget=256, num_pages=1024, max_model_len=512)
-    assert type(out.runner.attn_w).__name__ == "FlashInferWindowAttention" and out.runner.attn_w.kept == 0
+    out = forced_run(ForcedRun, pair, PROMPTS, ANSWERS, graphs=graphs, attns=("attn_w", "attn_dw"), check=check, k=K,
+                     window=W, wps=16, max_num_seqs=SEQS, budget=256, num_pages=1024, max_model_len=512)
+    assert out.attn["attn_w"].cls == "FlashInferWindowAttention" and out.attn["attn_w"].kept == 0
     return out
 
 
@@ -42,11 +42,11 @@ def test_every_plan_declared_unfit_waits_and_equals_a_run_without_graphs(pair, m
     from llm_mini_infer.kernels import flashinfer as fl
 
     eager = run(pair, graphs=False)
-    assert set(eager.kinds) == {"eager"} and eager.runner.attn_w.waited == 0
+    assert set(eager.kinds) == {"eager"} and eager.attn["attn_w"].waited == 0
     monkeypatch.setattr(fl, "unsafe_chunks", lambda *a, **kw: True)
     monkeypatch.setattr(fl, "safe_chunk_pages", lambda *a, **kw: None)
     out = run(pair, graphs=True, check=False)
-    target, drafter = out.runner.attn_w, out.runner.attn_dw
+    target, drafter = out.attn["attn_w"], out.attn["attn_dw"]
     assert out.sync is not None and out.sync.mode == "error"
     decodes = sum(kind.startswith("decode") for kind in out.kinds)
     assert decodes >= 20 and target.waited >= decodes // 2, (target.waited, decodes, out.kinds)

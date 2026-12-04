@@ -686,7 +686,7 @@ def _qwen_graph(rows: int, qo: int, max_pages: int, upper_bounds: bool):
         with no_gc(), torch.cuda.graph(g, stream=s):
             body()
 
-    def run(true: np.ndarray) -> np.ndarray:
+    def run(true: np.ndarray, _held: tuple = (slots,)) -> np.ndarray:  # the graph reads `slots` at every replay
         lens.copy_(torch.as_tensor(true))
         g.replay()
         torch.cuda.synchronize()

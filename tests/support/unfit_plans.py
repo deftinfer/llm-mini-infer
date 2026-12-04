@@ -7,6 +7,7 @@ the upper bound loses a chunk."""
 
 from __future__ import annotations
 
+import types
 from pathlib import Path
 from typing import Any
 
@@ -16,19 +17,20 @@ import torch
 
 class Outcome:
     """A run's captures: `hidden` ((request, position) -> a sample token's final hidden state's bits), `kinds` (each
-    launched step's body: decode<bucket>, break or eager), the runner (shut down; its attention objects keep their
-    counters) and its sync check."""
+    launched step's body: decode<bucket>, break or eager), `attn` (each named attention object's class name, plan
+    counters and `split_items`, read before the runner shut down) and the runner's sync check."""
 
     hidden: dict[tuple[int, int], np.ndarray]
     kinds: list[str]
-    runner: Any
+    attn: dict[str, Any]
     sync: Any
 
 
 def forced_run(cls: type, model: Any, prompts: dict[int, list], answers: dict[int, list[int]], *, graphs: bool,
-               check: bool = True, **kw: Any) -> Outcome:
+               attns: tuple[str, ...], check: bool = True, **kw: Any) -> Outcome:
     """Every request added at once and run to the end on a runner without batch invariance (`cls`: `ForcedRun` or
-    `QwenForcedRun`; `kw`: its arguments). `check` off arms the sync check (`dev.runner.cuda.check` syncs every step,
+    `QwenForcedRun`; `kw`: its arguments; `attns`: the runner's attention objects to report). `check` off arms the
+    sync check (`dev.runner.cuda.check` syncs every step,
     so a runner with it is never armed): the runner is rebuilt without it before `configure`."""
     from llm_mini_infer.runner.cuda import sync_check
 
@@ -57,7 +59,10 @@ def forced_run(cls: type, model: Any, prompts: dict[int, list], answers: dict[in
     assert all(f.run.out[q][:len(a)] == a for q, a in answers.items())  # every answer the forced one
     out.hidden = {}
     f.cap.drain(out.hidden)
-    out.runner, out.sync = r, r._sync
+    fields = ("replans", "kept", "kept_exact", "waited", "unsplit", "split_items")
+    out.attn = {name: types.SimpleNamespace(cls=type(getattr(r, name)).__name__,
+                                            **{f: getattr(getattr(r, name), f) for f in fields}) for name in attns}
+    out.sync = r._sync
     r.shutdown()
     return out
 

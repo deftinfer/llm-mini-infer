@@ -29,9 +29,10 @@ pytestmark = pytest.mark.gpu(reason="needs a CUDA GPU and the kernel library")
 
 SEQS, K = 64, 3
 ATTN = (24, 4, 256)  # Qwen3.8 27B's full attention: FlashInfer plans its rows as the real model's
-# The bars on the largest difference between two runs' hidden states, relative to the state's largest entry: BF16's
-# noise between a decode graph's shapes and an eager step's on the same tokens stays under NOISE; a row that attended
-# wrongly, and every later position of its request, is past WRONG
+# The bars on the largest difference between two runs' hidden states, relative to the state's largest entry. Measured
+# on an RTX PRO 6000 (188 SMs) over 5,824 states: BF16's noise between a decode graph's shapes and an eager step's on
+# the same tokens reaches 0.020, with 33 plans waiting; with the first plan run as it was on those 33 steps the
+# largest difference is 0.89, and 116 states are past 0.1
 NOISE, WRONG = 0.1, 0.5
 
 
@@ -39,9 +40,10 @@ def tokens(n: int, seed: int) -> list[int]:
     return np.random.default_rng(seed).integers(3, 490, n).tolist()
 
 
-# Contexts of 20 to 140 positions while the 64 rows decode together: a few pages each, where FlashInfer's chunk of at
-# least 8 pages leaves many steps without a safe split (the planner's model at 64 rows on 188 SMs: about 4 plans in 10)
-PROMPTS = {r: [tokens(20 + (r * 37) % 31, r)] for r in range(SEQS)}
+# Prompts of 20 to 140 tokens drawn at random: the 64 rows then decode together a token a step, a few pages each,
+# where FlashInfer's chunk of at least 8 pages leaves many steps without a safe split (on 188 SMs: of the 87 steps of
+# 64 rows, 33 wait and 36 are planned again and fit)
+PROMPTS = {r: [tokens(n, r)] for r, n in enumerate(np.random.default_rng(0).integers(20, 141, SEQS).tolist())}
 ANSWERS = {r: tokens(90, 100 + r) for r in range(SEQS)}
 
 
@@ -53,25 +55,25 @@ def model(tmp_path_factory) -> Path:
 def run(model: Path, graphs: bool, check: bool = True) -> Outcome:
     """A few steps of prefill beside the first decode rows, then steps of all 64 rows decoding (a decode graph of 64
     rows with `graphs`)."""
-    out = forced_run(QwenForcedRun, model, PROMPTS, ANSWERS, graphs=graphs, check=check, k=K, max_num_seqs=SEQS,
-                     budget=1024, num_pages=2048, page_size=16)
-    r = out.runner
+    out = forced_run(QwenForcedRun, model, PROMPTS, ANSWERS, graphs=graphs, attns=("attn", "chain_attn"), check=check,
+                     k=K, max_num_seqs=SEQS, budget=1024, num_pages=2048, page_size=16)
+    target, chain = out.attn["attn"], out.attn["chain_attn"]
     sms = torch.cuda.get_device_properties(0).multi_processor_count
-    assert type(r.attn).__name__ == "FlashInferAttention" and r.attn.kept == r.chain_attn.kept == 0
-    assert (r.attn.split_items, r.chain_attn.split_items) == (2 * sms // ATTN[1] if graphs else 0, 0)
+    assert target.cls == "FlashInferAttention" and target.kept == chain.kept == 0
+    assert (target.split_items, chain.split_items) == (2 * sms // ATTN[1] if graphs else 0, 0)
     return out
 
 
 @pytest.fixture(scope="module")
 def eager(model) -> Outcome:
     out = run(model, graphs=False)
-    assert set(out.kinds) == {"eager"} and (out.runner.attn.waited, out.runner.attn.kept_exact) == (0, 0)
+    assert set(out.kinds) == {"eager"} and (out.attn["attn"].waited, out.attn["attn"].kept_exact) == (0, 0)
     return out
 
 
 def test_unfit_plans_wait_and_the_run_equals_one_without_graphs(model, eager) -> None:
     out = run(model, graphs=True)
-    target, chain = out.runner.attn, out.runner.chain_attn
+    target, chain = out.attn["attn"], out.attn["chain_attn"]
     known = torch.cuda.get_device_properties(0).multi_processor_count in (170, 188)
     decodes = sum(kind.startswith("decode") for kind in out.kinds)
     assert out.kinds.count("decode64") >= 10, out.kinds
@@ -90,7 +92,7 @@ def test_every_plan_declared_unfit_waits_under_the_sync_check(model, eager, monk
     monkeypatch.setattr(fl, "unsafe_chunks", lambda *a, **kw: True)
     monkeypatch.setattr(fl, "safe_chunk_pages", lambda *a, **kw: None)
     out = run(model, graphs=True, check=False)
-    target, chain = out.runner.attn, out.runner.chain_attn
+    target, chain = out.attn["attn"], out.attn["chain_attn"]
     assert out.sync is not None and out.sync.mode == "error"
     decodes = sum(kind.startswith("decode") for kind in out.kinds)
     assert decodes >= 20 and target.waited >= decodes // 2, (target.waited, decodes)  # a step in flight each
@@ -118,6 +120,6 @@ def test_the_comparison_sees_a_plan_run_unfit(model, eager, monkeypatch) -> None
     out = run(model, graphs=True)
     if torch.cuda.get_device_properties(0).multi_processor_count not in (170, 188):
         pytest.skip("the unfit steps were located with the planner's model for 170 and 188 SMs")
-    assert len(unfit) >= 3 and out.runner.attn.waited == 0, (unfit, out.kinds)
+    assert len(unfit) >= 3 and out.attn["attn"].waited == 0, (unfit, out.kinds)
     diff, _ = worst(out, eager)
     assert diff > WRONG, (diff, unfit)
