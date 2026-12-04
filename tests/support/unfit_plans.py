@@ -1,9 +1,9 @@
 """Forced runs for the tests of attention plans that fit no safe KV split (`kernels.flashinfer.UnfitPlan`;
 tests/runner/test_qwen_unfit_plans_gpu.py, tests/runner/test_gemma_unfit_plans_gpu.py): every answer forced by its
 grammar (`forced.ForcedRun`), so two runs feed the same tokens and each sample token's final hidden state can be
-compared between them; the drafts from an oracle that gets a random number of them right, so verify rows accept some
-drafts (their true lengths then lie anywhere in the host's bounds, and the accepted positions' states are valid ones to
-compare)."""
+compared between them. The drafter drafts freely and a forced grammar takes almost none of its drafts, so a verify row
+advances by one token a step: its true length is the lowest the host allows for, the case in which a split planned for
+the upper bound loses a chunk."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ class Outcome:
 
 
 def forced_run(cls: type, model: Any, prompts: dict[int, list], answers: dict[int, list[int]], *, graphs: bool,
-               check: bool = True, seed: int = 0, **kw: Any) -> Outcome:
+               check: bool = True, **kw: Any) -> Outcome:
     """Every request added at once and run to the end on a runner without batch invariance (`cls`: `ForcedRun` or
     `QwenForcedRun`; `kw`: its arguments). `check` off arms the sync check (`dev.runner.cuda.check` syncs every step,
     so a runner with it is never armed): the runner is rebuilt without it before `configure`."""
@@ -52,7 +52,7 @@ def forced_run(cls: type, model: Any, prompts: dict[int, list], answers: dict[in
     r._mode = spy
     for rid in prompts:
         f.add(rid)
-    f.run.run(oracle=answers, rng=np.random.default_rng(seed))
+    f.run.run()
     assert f.run.sched.grammars.errors == 0
     assert all(f.run.out[q][:len(a)] == a for q, a in answers.items())  # every answer the forced one
     out.hidden = {}
