@@ -8,7 +8,7 @@ Three engines serve each model in turn on one GPU, on the loopback interface, wi
 - `sglang`: SGLang v0.5.23, from its CUDA 13 wheels in a venv of its own.
 
 **Held equal** on every arm: the context (`CONTEXT` unless the run sets one: llm-mini-infer's batch invariance is on by
-its own default on Gemma 4 at any context, on Qwen3.8 up to `OURS_INVARIANT_MAX_LEN`), the sequences in flight (`SEQS`;
+its own default on both models' block-FP8 checkpoints at any context), the sequences in flight (`SEQS`;
 SGLang on Qwen3.8 `SGLANG_QWEN_SEQS`, a named deviation), the KV cache in the model's dtype, each model's default image
 budget, prefix caching on, structured output with llguidance and compact JSON, the same drafter and draft count (`k`),
 seed 0, no reasoning parser on vLLM or SGLang (every request turns thinking off). **Not held equal**, recorded per arm:
@@ -28,10 +28,7 @@ import json
 import os
 from dataclasses import dataclass, field
 
-CONTEXT = 8184  # the default context of every arm (batch invariance is on by default at it on both models)
-# The longest context llm-mini-infer's batch invariance is on at by default, per model (llm_mini_infer/config.py:
-# `QWEN_INVARIANT_MAX_LEN`, pinned by a test; None: any context)
-OURS_INVARIANT_MAX_LEN = {"gemma": None, "qwen": 32768}
+CONTEXT = 8184  # the default context of every arm
 SEQS = 64  # sequences in flight
 HOST, PORT = "127.0.0.1", 8000
 ENGINES = ("ours", "vllm", "sglang")
@@ -144,10 +141,9 @@ class Arm:
 
 def default_batch_invariant(engine: str, context: int, model: str) -> bool:
     """Each engine's own mode for `model` at `context`: llm-mini-infer's batch invariance is on by default on these
-    block-FP8 checkpoints at any context on Gemma 4, up to `OURS_INVARIANT_MAX_LEN` on Qwen3.8; vLLM's and SGLang's
-    are off unless asked for."""
-    limit = OURS_INVARIANT_MAX_LEN[model]
-    return engine == "ours" and (limit is None or context <= limit)
+    block-FP8 checkpoints at any context (llm_mini_infer/config.py: `_derive_batch_invariance`; a test holds the two
+    together); vLLM's and SGLang's are off unless asked for."""
+    return engine == "ours"
 
 
 def batch_invariant(arm: Arm) -> bool:

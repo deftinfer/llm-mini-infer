@@ -12,7 +12,7 @@ from typing import Any
 import msgspec
 
 from ..cache.pools import size_arena, size_pools
-from ..config import Config, capped_invariance_note
+from ..config import Config
 from ..runner.base import PoolConfig, Runner
 from ..sched.plan import reserve_positions
 from ..sched.scheduler import (
@@ -98,7 +98,7 @@ def size(caps: Any, *, page_size: int, max_num_seqs: int, max_model_len: int, ma
 
 def size_from(cfg: Config, caps: Any) -> Sizing:
     """`size` at the configuration's settings, which it then takes (max_model_len, the pools, prefix caching and their
-    reasons); warns when batch invariance's default was decided on a max_model_len the pools then capped."""
+    reasons)."""
     sc, cc = cfg.scheduler, cfg.dev.cache
     derived = "model.max_model_len" in cfg.reasons  # not set by the user: the pool check may cap it
     s = size(caps, page_size=cc.page_size, max_num_seqs=sc.max_num_seqs, max_model_len=cfg.model.max_model_len,
@@ -110,8 +110,6 @@ def size_from(cfg: Config, caps: Any) -> Sizing:
     cfg.cache.enable_prefix_caching = s.prefix_caching
     cc.num_pages, cc.num_state_slots, cc.checkpoint_slots = s.pool.num_pages, s.pool.num_state_slots, s.checkpoint_slots
     cfg.reasons.update(s.reasons)
-    if note := capped_invariance_note(cfg, derived):
-        log.warning(note)
     return s
 
 
