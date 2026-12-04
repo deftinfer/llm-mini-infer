@@ -178,6 +178,7 @@ class Req:
 
     __slots__ = (
         "arrival",
+        "aside",
         "base_precise",
         "bias",
         "cached",
@@ -365,11 +366,13 @@ class Req:
         self.rope: np.ndarray | None = None
         self.rope_off = 0
         # Structured output: the grammar text, its compiled form, while COMPILING the build's future
-        # (`Grammars.submit`) and, while admitted, the matcher
+        # (`Grammars.submit`) and, while admitted, the matcher; from a step's masks to its tokens, the matcher that
+        # walked its drafts, set aside (`fill_masks`)
         self.grammar = msg.grammar
         self.compiled = None
         self.future: Any = None
         self.matcher = None
+        self.aside: tuple[Any, Any, list[int]] | None = None
         # The forced prefix (architecture.md, "Grammar-aware heads"): the tokens its grammar forces at its start (cut
         # before a stop token), and the output tokens it was given that its frontend has not received yet (forced ones,
         # while the chunk that computes them is in flight, or after a preemption dropped their result)
@@ -2060,11 +2063,14 @@ class Scheduler:
         eos = self.grammars.eos
         off = np.cumsum(n_new) - n_new if n_new is not None else None
         for i in rows.tolist():
-            if finish[i]:
-                continue
             slot = int(s[i])
             req = self.slot_req[slot]
+            aside, req.aside = req.aside, None
+            if finish[i]:
+                continue
             toks = tok[off[i]:off[i] + n_new[i]].tolist() if off is not None else [int(tok[i])]
+            if aside is not None and aside[0] is req.matcher and toks[:len(aside[2])] == aside[2]:
+                req.matcher = aside[1]  # it walked only drafts the request took: every mask it computed is on this path
             ok, ended = advance_matcher(req.matcher, toks, eos)
             if not ok:
                 self._grammar_failed(req, req.matcher, f"at output {int(self.n_out[slot])}")
@@ -2093,7 +2099,16 @@ class Scheduler:
           once it has stopped), e, the index of the first EOS among them (k: none). Verification never reads the masks
           after those (a draft the grammar rejects is never a masked sample; an EOS ends the row, or the grammar under
           ignore_eos). They allow the EOS alone too, written after the fill. v comes from the whole draft list, which
-          gives the same w as the list cut at a drafted EOS (nothing before e is an EOS): one walk a row.
+          gives the same w as the list cut at a drafted EOS (nothing before e is an EOS): one walk a row. A row with
+          w = 0 gets the mask at the state alone;
+        - **the drafts never leave a mask behind.** The backend walks the first w drafts on the request's matcher and
+          rolls them back, and llguidance (through 1.9.1) keeps the last mask a matcher computed across a rollback: had
+          the target rejected one of those drafts, a later state of the other branch with the same lexer state and
+          row index would get the abandoned branch's mask. So the request's matcher is a copy taken before the walk
+          until the step's tokens come back, and the matcher that walked comes back only if the request took every
+          draft it walked (`_advance_grammars`). The walk stays on the matcher that grew with the request: a fresh
+          copy is slower to walk. A llguidance release with its fix (#390, "invalidate token mask cache after
+          rollback") makes the copy unneeded.
         Under MTP it also counts the drafts each row's grammar refuses (`Inflight.invalid`; all of them once the
         grammar has stopped): `vllm:spec_decode_num_draft_tokens` counts the drafts the grammar takes (and under
         ignore_eos the accepted ones past a drafted EOS: `_count_verify`), so these are not counted as drafted, here
@@ -2136,13 +2151,16 @@ class Scheduler:
                 if e < k and req.ignore_eos:  # past a drafted EOS the grammar has terminated: unconstrained
                     buf[off + e + 1:off + n] = -1
                     d = d[:e]
-                if d:
-                    drafts.append((m, off, d))
-                else:
-                    singles.append((m, off))
                 w = min(v, e)
                 if w < len(d):
                     unread.append((off + 1 + w, off + 1 + len(d)))
+                if w:  # the walk, on the matcher set aside (docstring)
+                    walk = d[:w]
+                    req.matcher = g.copy(m)
+                    req.aside = (req.matcher, m, walk)
+                    drafts.append((m, off, walk))
+                else:
+                    singles.append((m, off))
                 if ov:
                     o_read[mi], o_gid[mi] = 1 + w, self._gid(req)
                     o_stage[mi] = 0 if m.is_stopped() else o_gid[mi]
@@ -3425,7 +3443,7 @@ class Scheduler:
                 self.pending_wclear = [c for c in self.pending_wclear if c[0] != slot]
         if req.images:
             self._drop_images(req)
-        req.matcher = None
+        req.matcher = req.aside = None
         if self.masked[slot]:
             self._unmask(slot)
         if self.lp[slot] >= 0:

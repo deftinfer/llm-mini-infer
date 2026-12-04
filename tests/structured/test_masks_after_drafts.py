@@ -9,15 +9,15 @@ fails its request when sampled (`_advance_grammars`), and a wrongly refused one 
 
 The oracle is always a matcher of the same grammar fed the same tokens from the start, never a copy of the matcher
 under test (which would carry its cache). Both checks drive the scheduler as a step does: `fill_masks` over a plan of
-verify rows, `advance_matcher` over the tokens verification accepted and the target's own, then `end_drafts` over
-the next step's drafts:
-- two cases by hand on Gemma 4's tokenizer, each a mask that differed from the fresh one on llguidance 1.9.1 before
-  the backend's drafts walked a copy (`test_two_cases_by_hand`);
+verify rows, then `_advance_grammars` over the tokens each row delivered (the drafts verification accepted and the
+target's own), with the next step's drafts in place for its `end_drafts`:
+- two cases by hand on Gemma 4's tokenizer, each a mask that differed from the fresh one before the fix
+  (`test_two_cases_by_hand`);
 - random walks (`test_random_walks`): requests on JSON schemas, compact and with any whitespace, and on two Lark
   grammars, over Gemma 4's and Qwen3.8's tokenizers; each step's draft count from 1 to 7; the target's tokens a random
   walk along fresh masks, its drafts following it for a while and then wandering, sometimes onto tokens the grammar
-  refuses or an EOS. At these seeds, before the fix, 7 masks of about 110,000 differed from the fresh ones: on Gemma 4's
-  tokenizer with any whitespace, on Qwen3.8's both compact and with it.
+  refuses or an EOS. At these seeds, before the fix, 8 masks of 84,500 differed from the fresh ones, in each
+  tokenizer and either whitespace.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from llm_mini_infer.engine.messages import AddRequest
 from llm_mini_infer.grammar.engine import Grammars, words
 from llm_mini_infer.grammar.spec import json_schema_grammar
 from llm_mini_infer.runner.fake import unpack_mask
-from llm_mini_infer.sched.scheduler import Inflight, Req, Scheduler, advance_matcher, end_drafts
+from llm_mini_infer.sched.scheduler import Inflight, Req, Scheduler
 
 from ..support.catalog_schema import PATH as CATALOG_SCHEMA
 from ..support.fixtures import QWEN
@@ -117,9 +117,9 @@ def fresh_masks(be: Backend, compiled: Any, hist: list[int], d: list[int]) -> li
 
 
 class Plan:
-    """`fill_masks` over hand-set rows, one step after another (`test_fill_masks.Rig`'s set-up): each slot holds a
-    request whose matcher the engine's calls advance. A row verifies drafts (MTP), or has none (a prefill's final
-    chunk: one mask)."""
+    """`fill_masks` and `_advance_grammars` over hand-set rows, one step after another (`test_fill_masks.Rig`'s
+    set-up): each slot holds a request whose matcher the scheduler advances. A row verifies drafts (MTP), or has none
+    (a prefill's final chunk: one mask)."""
 
     def __init__(self, be: Backend, slots: int):
         self.be = be
@@ -149,6 +149,33 @@ class Plan:
         assert self.sched.fill_masks(inf, buf) == len(buf)
         off = np.cumsum([0, *width])
         return {s: buf[off[i]:off[i + 1]] for i, s in enumerate(rows)}
+
+    def deliver(self, toks: dict[int, list[int]], drafts: dict[int, list[int]]) -> Counter:
+        """A step's tokens, each slot's, through `_advance_grammars` as `process` passes them, with the drafts the step
+        made (the next step's: its `end_drafts` reads them) in place. Where `fill_masks` set the matcher that walked a
+        row's drafts aside, the request gets it back exactly when it took every draft that matcher walked, and keeps the
+        copy otherwise; returns how many of each."""
+        aside = {s: self.sched.slot_req[s].aside for s in toks}
+        for s, d in drafts.items():
+            self.sched.drafts[s] = -1
+            self.sched.drafts[s, :len(d)] = d
+        s = np.asarray(list(toks), np.int64)
+        n_new = np.asarray([len(t) for t in toks.values()], np.int64)
+        tok = np.asarray([x for t in toks.values() for x in t], np.int32)
+        finish = np.zeros(len(s), np.uint8)
+        self.sched._advance_grammars(s, np.arange(len(s)), tok, n_new, finish)
+        assert not finish.any(), "a grammar refused a token a fresh matcher took"
+        out: Counter = Counter()
+        for slot, a in aside.items():
+            if a is not None:
+                copy, walked, d = a
+                took = toks[slot][:len(d)] == d
+                assert self.matcher(slot) is (walked if took else copy), (took, d, toks[slot])
+                out["walked back" if took else "copy kept"] += 1
+        return out
+
+    def matcher(self, slot: int) -> Any:
+        return self.sched.slot_req[slot].matcher
 
 
 @pytest.fixture(scope="module")
@@ -202,13 +229,11 @@ def test_two_cases_by_hand(gemma, case) -> None:
     plan.admit(1, m)
     d1 = [be.ids(s) for s in drafts1]
     assert m.validate_tokens(d1) == len(d1)  # the grammar takes every draft: a mask after each, then a rollback
-    end_drafts(m, d1)
     plan.fill({1: d1}, len(d1))
     t = [be.ids(s) for s in took]
-    assert advance_matcher(m, t, be.eos) == (True, False)  # the target rejected the first draft and gave its own
-    hist += t
     d2 = [be.ids(s) for s in drafts2]
-    end_drafts(m, d2)
+    plan.deliver({1: t}, {1: d2})  # the target rejected the first draft and gave its own
+    hist += t
     got = plan.fill({1: d2}, len(d2))[1]
     want = fresh_masks(be, compiled, hist, d2)
     assert len(want) > row
@@ -222,12 +247,14 @@ def test_two_cases_by_hand(gemma, case) -> None:
 
 
 class Walk:
-    """One request: its grammar, the tokens its matcher took, how often its drafts follow the target."""
+    """One request: its grammar, the tokens its matcher took, how often its drafts follow the target, and its next
+    step's target tokens and drafts."""
 
-    def __init__(self, name: str, compiled: Any, matcher: Any, follow: float):
-        self.name, self.compiled, self.m, self.follow = name, compiled, matcher, follow
+    def __init__(self, name: str, compiled: Any, follow: float):
+        self.name, self.compiled, self.follow = name, compiled, follow
         self.hist: list[int] = []
         self.steps = 0
+        self.next: tuple[list[int], list[int]] = ([], [])
 
 
 def pick(be: Backend, rng: np.random.Generator, mask: np.ndarray, eos_p: float) -> int | None:
@@ -287,27 +314,23 @@ def run_walks(be: Backend, names: list[str], texts: dict[str, str], seed: int, m
     walks: dict[int, Walk] = {}
     n, stats, bad, shown = 0, Counter(), Counter(), []
 
-    def admit(slot: int) -> None:
+    def admit(slot: int) -> None:  # a new request: its first mask is its prefill's (one mask, no drafts)
         nonlocal n
         name = names[n % len(names)]
         n += 1
         c = be.g.compile(texts[name])
-        walks[slot] = Walk(name, c, be.g.matcher(c), float(rng.choice([0.3, 0.6, 0.85])))
-        plan.admit(slot, walks[slot].m)
+        walks[slot] = w = Walk(name, c, float(rng.choice([0.3, 0.6, 0.85])))
+        plan.admit(slot, be.g.matcher(c))
+        w.next = walk_step(be, rng, w, 0)
 
     for s in range(1, slots + 1):
         admit(s)
+    k = 0
     while stats["masks"] < masks:
-        k = int(rng.integers(1, KMAX + 1))
-        rows, step = {}, {}
-        for s, w in walks.items():  # a new request's first mask is its prefill's: one mask, no drafts
-            tgt, d = walk_step(be, rng, w, k if w.steps else 0)
-            rows[s] = d if w.steps else None
-            step[s] = tgt, d
-            end_drafts(w.m, d)  # as `_advance_grammars` does with the step's drafts, before the next plan's masks
-        got = plan.fill(rows, k)
-        for s, w in list(walks.items()):
-            tgt, d = step[s]
+        got = plan.fill({s: w.next[1] if w.steps else None for s, w in walks.items()}, k)
+        toks = {}
+        for s, w in walks.items():
+            tgt, d = w.next
             want = fresh_masks(be, w.compiled, w.hist, d)
             for i, row in enumerate(want):
                 stats["masks"] += 1
@@ -317,26 +340,33 @@ def run_walks(be: Backend, names: list[str], texts: dict[str, str], seed: int, m
                         diff = np.flatnonzero(unpack_mask(got[s][i] ^ row, be.vocab))
                         shown.append(f"{w.name} at {be.text(w.hist + d[:i])!r} (row {i} of {1 + len(d)}): "
                                      f"{[be.text([x]) for x in diff[:8].tolist()]} differ")
-            a = 0
+            a = 0  # verification: the drafts equal to the target's tokens, then the target's next
             while a < len(d) and a < len(tgt) - 1 and d[a] == tgt[a]:
                 a += 1
-            toks = d[:a] + tgt[a:a + 1]
+            toks[s] = d[:a] + tgt[a:a + 1]
             stats["rejected"] += len(want) - 1 > a  # the target rejected a draft the grammar took
-            ok, ended = advance_matcher(w.m, toks, be.eos)
-            assert ok, (w.name, be.text(w.hist), be.text(toks))
-            w.hist += [t for t in toks if t not in be.eos]
+        k = int(rng.integers(1, KMAX + 1))  # the next step's draft count, and its drafts, made with these tokens
+        done = []
+        for s, w in walks.items():
+            w.hist += [t for t in toks[s] if t not in be.eos]
             w.steps += 1
             stats["steps"] += 1
-            if ended or not toks or w.steps >= 60:
-                admit(s)
+            if not toks[s] or set(toks[s]) & be.eos or w.steps >= 60:
+                done.append(s)
+            else:
+                w.next = walk_step(be, rng, w, k)
+        live = [s for s in walks if s not in done]
+        stats.update(plan.deliver({s: toks[s] for s in live}, {s: walks[s].next[1] for s in live}))
+        for s in done:
+            admit(s)
     return stats, bad, shown
 
 
-WALKS = {  # (tokenizer, compact): seed, masks. Before the fix: 0, 4, 1 and 2 of them stale
-    ("gemma", True): (1, 20000),
-    ("gemma", False): (2, 30000),
-    ("qwen", True): (3, 30000),
-    ("qwen", False): (5, 30000),
+WALKS = {  # (tokenizer, compact): seed, masks. Before the fix: 1, 4, 2 and 1 of them stale
+    ("gemma", True): (12, 13000),
+    ("gemma", False): (13, 29000),
+    ("qwen", True): (14, 28000),
+    ("qwen", False): (9, 14500),
 }
 
 
@@ -349,3 +379,24 @@ def test_random_walks(request, tokenizer, compact) -> None:
     print(f"{tokenizer} {'compact' if compact else 'any whitespace'}: {dict(stats)}; stale: {dict(bad)}")
     assert stats["rejected"] > masks // 20, stats  # the walks reach the case: masks after drafts the target rejected
     assert not bad, f"{sum(bad.values())} stale masks of {stats['masks']}: {dict(bad)}\n" + "\n".join(shown)
+    assert stats["walked back"] > masks // 50 and stats["copy kept"] > masks // 50, stats  # both outcomes, often
+
+
+def test_llguidance_keeps_a_mask_across_rollback(gemma) -> None:
+    """Why `fill_masks` sets the walking matcher aside, as the pinned llguidance behaves: after a walk along drafts and
+    its rollback, the same matcher serves a later state of another branch the abandoned one's mask (the first case by
+    hand, on the backend alone). When this fails, llguidance clears the cache on rollback (#390, after 1.9.1): the
+    copy in `fill_masks` and `Req.aside` can go, and this test with them."""
+    be = gemma
+    schema, compact, before, drafts1, took, drafts2, row = CASES["optional keys, any whitespace"]
+    compiled = be.g.compile(json_schema_grammar(schema, "guidance", compact))
+    m = be.g.matcher(compiled)
+    hist = [be.ids(x) for x in before]
+    assert m.consume_tokens(hist)
+    d1 = [be.ids(x) for x in drafts1]
+    be.g.fill([], [(m, 0, d1)], np.zeros((1 + len(d1), be.words), np.int32), 1 + len(d1))  # masks, then a rollback
+    t = [be.ids(x) for x in took]
+    assert m.consume_tokens(t + [be.ids(x) for x in drafts2[:row]])
+    fresh = be.fresh(compiled, hist + t + [be.ids(x) for x in drafts2[:row]])
+    assert not np.array_equal(be.mask(m), be.mask(fresh)), \
+        f"llguidance {be.g.backend.version} no longer serves a rolled-back branch's mask: drop fill_masks's copy"
