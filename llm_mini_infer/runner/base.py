@@ -211,7 +211,13 @@ class AttentionCounters(msgspec.Struct, frozen=True, kw_only=True):
     # plans made again with chunks whose count no true length can change (`FlashInferAttention._plan_safely`); a
     # decode graph's re-plan that FlashInfer reports unsplit is undone and counts in `kept` too
     replans: int = 0
-    kept: int = 0  # decode-graph plans kept although no safe split fit their grid: those rows may attend wrongly
+    # decode-graph plans of several-query rows run although no safe split fit their grid, whose rows could attend
+    # wrongly: none, such a plan is made again from exact lengths (`waited`)
+    kept: int = 0
+    kept_exact: int = 0  # decode-graph plans of one-query rows kept where no safe split fit: exact at any true length
+    # decode-graph plans of several-query rows that fit no safe split, made again from the rows' exact lengths after a
+    # wait for the step in flight (`kernels.flashinfer.UnfitPlan`): correct, that launch overlaps no step
+    waited: int = 0
     unsplit: int = 0  # plans made without a split instead (the self-check's fallback: correct, slower)
     # the vision tower's plans that waited for their page-locked buffer's last copy (`FlashInferVisionAttention.waits`:
     # more encoder calls in flight than its buffers), a host wait in the step's launch
@@ -219,12 +225,12 @@ class AttentionCounters(msgspec.Struct, frozen=True, kw_only=True):
 
 
 def sum_attention_counters(attns: Iterable[Any]) -> AttentionCounters:
-    """The counters of FlashInfer attention instances (`FlashInferAttention.replans`, `kept`, `unsplit`: host ints its
-    planning keeps, so no device sync), summed: each instance once (defensive: no runner holds one under two names),
-    none of those without them (None, the torch references)."""
+    """The counters of FlashInfer attention instances (`FlashInferAttention.replans`, `kept`, `kept_exact`, `waited`,
+    `unsplit`: host ints its planning keeps, so no device sync), summed: each instance once (defensive: no runner holds
+    one under two names), none of those without them (None, the torch references)."""
     seen = {id(a): a for a in attns if hasattr(a, "replans")}.values()
-    return AttentionCounters(replans=sum(a.replans for a in seen), kept=sum(a.kept for a in seen),
-                             unsplit=sum(a.unsplit for a in seen))
+    return AttentionCounters(**{f: sum(getattr(a, f) for a in seen)
+                                for f in ("replans", "kept", "kept_exact", "waited", "unsplit")})
 
 
 def vision_waits(counters: AttentionCounters, img: Any) -> AttentionCounters:

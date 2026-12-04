@@ -935,6 +935,10 @@ def engine_delta(a: dict[str, float], b: dict[str, float], completed: int) -> di
     out["eos_free_finishes"] = delta_by("llm_mini_infer:grammar_eos_free_finishes_total", "in_flight")  # no, yes
     out["plans_kept"] = round(d("llm_mini_infer:attention_plans_kept_total"))
     out["plans_kept_since_start"] = round(total(b, "llm_mini_infer:attention_plans_kept_total"))
+    # correct plans where no safe KV split fit (`kernels.flashinfer`): made again after a wait, or one-query rows'
+    for key, name in (("plans_waited", "llm_mini_infer:attention_plans_waited_total"),
+                      ("plans_kept_exact", "llm_mini_infer:attention_plans_kept_exact_total")):
+        out[key] = round(d(name)) if counted(name) else None
     return out
 
 
