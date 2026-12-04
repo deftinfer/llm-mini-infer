@@ -172,15 +172,16 @@ def test_the_configuration_passes_the_checks(facts) -> None:
 
 def test_the_entrypoint_refuses_a_setting_with_exit_2_before_reading_a_model() -> None:
     """The image's ENTRYPOINT with its `serve` and a setting the load refuses (no model is mounted): the build's line,
-    then one refusal, in every process's format as the launcher's, and exit 2."""
+    then one refusal that names the command line, which gave the setting, in every process's format as the launcher's,
+    and exit 2."""
     config = "/etc/llm-mini-infer/config.yaml"
     p = subprocess.run(["docker", "run", "--rm", "--network", "none", IMAGE, "serve", "--set", "server.nope=1"],
                        capture_output=True, text=True, timeout=300)
     lines = [ln for ln in p.stderr.splitlines() if re.match(r"[A-Z]+ \d\d-\d\d \d\d:\d\d:\d\d\.\d{3} \[", ln)]
     assert p.returncode == 2 and len(lines) == 2, p.stderr[-3000:]
     assert re.fullmatch(rf"INFO \S+ \S+ \[launcher\] llm-mini-infer \S+, configuration {config}", lines[0])
-    assert re.fullmatch(rf"ERROR \S+ \S+ \[launcher\] configuration {config}: invalid configuration: Object contains "
-                        r"unknown field `nope` - at `\$\.server`", lines[1])
+    assert re.fullmatch(r"ERROR \S+ \S+ \[launcher\] configuration from the command line \(server\.nope\): invalid "
+                        r"configuration: Object contains unknown field `nope` - at `\$\.server`", lines[1])
 
 
 def test_it_runs_as_its_user_and_names_its_build(facts) -> None:
