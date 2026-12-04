@@ -447,9 +447,10 @@ def test_the_url_allow_lists_are_validated(tmp_path) -> None:
             config.derive(config.load(None, {"model.path": path, "images.allowed_domains": [bad]}))
 
 
-def refused_on_both_routes(caplog, monkeypatch, path, extra: list[str], text: str) -> None:
+def refused_on_both_routes(caplog, monkeypatch, path, extra: list[str], text: str, start: str = "") -> None:
     """`llm-mini-infer serve --config <path> <extra>` and the container's entrypoint (`LLM_MINI_INFER_CONFIG=<path>`,
-    `serve <extra>`) each exit 2 with one ERROR line that holds `text`, before anything starts."""
+    `serve <extra>`) each exit 2 with one ERROR line that starts with `start` and holds `text`, before anything
+    starts."""
     from llm_mini_infer import cli, entrypoint
 
     monkeypatch.setenv("LLM_MINI_INFER_CONFIG", str(path))
@@ -460,6 +461,43 @@ def refused_on_both_routes(caplog, monkeypatch, path, extra: list[str], text: st
             route()
         errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
         assert exc.value.code == 2 and len(errors) == 1 and text in errors[0], errors
+        assert errors[0].startswith(start), errors
+
+
+def test_a_refusal_names_the_file_only_for_its_own_values(tmp_path, monkeypatch, caplog) -> None:
+    """A refused start's line names where the refused value came from, on the cli and the container's entrypoint alike:
+    the file when the command line gave nothing; the command line and the key when the refusal is about a key that
+    `--set` or a flag gave, or its group (it wins over the file's), whatever the schema's message; the file and the
+    command line when it is about none of theirs, though its text suggests one of them; a malformed `--set` is the
+    command line's."""
+    good, bad = tmp_path / "good.yaml", tmp_path / "bad.yaml"
+    good.write_text("server:\n  port: 8001\n")
+    bad.write_text("dev:\n  runner:\n    cuda:\n      fp8_small_m: 0\n")
+    (tmp_path / "retired.yaml").write_text("dev:\n  server:\n    cpus: [3]\n")  # refused: dev.server.cpu pins it
+    refused_on_both_routes(caplog, monkeypatch, tmp_path / "retired.yaml", ["--set", "dev.server.cpu=3"],
+                           "dev.server.cpus: removed after 0.8.0", f"configuration {tmp_path / 'retired.yaml'} and the "
+                           "command line: ")
+    refused_on_both_routes(caplog, monkeypatch, good, ["--set", "schedular.policy=fcfs"], "unknown field `schedular`",
+                           "configuration from the command line (schedular.policy): ")
+    for key, text in (("cache.page_size", "dev settings"), ("pool_dir", "the server's own state")):  # moved, state
+        refused_on_both_routes(caplog, monkeypatch, good, ["--set", f"{key}=8"], text,
+                               f"configuration from the command line ({key}): ")
+    (tmp_path / "scalar.yaml").write_text("server: 8001\n")  # the override cannot go in: the file's and its
+    refused_on_both_routes(caplog, monkeypatch, tmp_path / "scalar.yaml", ["--port", "9000"], "server is not a group",
+                           f"configuration {tmp_path / 'scalar.yaml'} and the command line: ")
+    retired = "server.num_frontends 4: retired after 0.8.0"
+    for extra in (["--set", "server.num_frontends=4"], ["--frontends", "4"]):
+        refused_on_both_routes(caplog, monkeypatch, good, extra, retired,
+                               "configuration from the command line (server.num_frontends): ")
+    for extra, key, text in ((["--set", "server.port=x"], "server.port", "Expected `int`, got `str`"),
+                             (["--set", "dev.runner.cuda.nope=1"], "dev.runner.cuda.nope", "unknown field `nope`")):
+        refused_on_both_routes(caplog, monkeypatch, good, extra, text, f"configuration from the command line ({key}): ")
+    unknown = "unknown field `fp8_small_m` - at `$.dev.runner.cuda`"
+    refused_on_both_routes(caplog, monkeypatch, bad, [], unknown, f"configuration {bad}: ")
+    refused_on_both_routes(caplog, monkeypatch, bad, ["--set", "server.port=8002"], unknown,
+                           f"configuration {bad} and the command line: ")
+    refused_on_both_routes(caplog, monkeypatch, bad, ["--set", "server.port"], "expected key=value",
+                           "configuration from the command line: ")
 
 
 DELETED = [  # (group, key, a value it took): every deleted setting, refused whatever the value, its old default too

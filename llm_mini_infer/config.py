@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Literal
@@ -528,8 +529,29 @@ RETIRED: dict[tuple[str, str | None], str] = {
 }
 
 
-def _retired(data: dict[str, Any]) -> list[str]:
-    """The removed dev settings and values (`RETIRED`) a file or override sets, each with what holds now."""
+class Refused(ValueError):
+    """A configuration `load` refuses, and the settings the refusal is about (`keys`: dotted names as the file or the
+    overrides gave them; an unknown group's own name), so that the CLI can tell whether the command line gave them."""
+
+    def __init__(self, message: str, keys: tuple[str, ...] | list[str] = ()) -> None:
+        super().__init__(message)
+        self.keys = tuple(keys)
+
+
+def _schema_keys(error: str) -> tuple[str, ...]:
+    """The setting a schema error is about: its path (`- at `$.group.key``, list indices and mapping keys dropped),
+    with an unknown field's own name (`unknown field `key``) after it."""
+    at = re.search(r"- at `\$\.([^`]*)`", error)
+    path = re.sub(r"\[[^\]]*\]", "", at[1]) if at else ""
+    field = re.search(r"unknown field `([^`]+)`", error)
+    if field:
+        return (f"{path}.{field[1]}" if path else field[1],)
+    return (path,) if path else ()
+
+
+def _retired(data: dict[str, Any]) -> list[tuple[str, str]]:
+    """The removed dev settings and values (`RETIRED`) a file or override sets: each as given, and its refusal with
+    what holds now."""
     out = []
     for (name, value), now in RETIRED.items():
         for given in (name, name.removeprefix("dev.")):
@@ -538,7 +560,7 @@ def _retired(data: dict[str, Any]) -> list[str]:
             for p in parents:
                 node = node.get(p) if isinstance(node, dict) else None
             if isinstance(node, dict) and leaf in node and value in (None, node[leaf]):
-                out.append(f"{given}{'' if value is None else ' ' + value}: removed after 0.8.0 ({now})")
+                out.append((given, f"{given}{'' if value is None else ' ' + value}: removed after 0.8.0 ({now})"))
     return out
 
 
@@ -553,8 +575,8 @@ RETIRED_OPERATOR: dict[str, tuple[tuple[Any, ...], str]] = {
 
 def _retired_operator(data: dict[str, Any]) -> None:
     """The retired operator settings (`RETIRED_OPERATOR`) a file or override sets: each at its old default is taken out
-    of `data` with a warning; any other value is a ValueError that names the release."""
-    warned, refused = [], []
+    of `data` with a warning; any other value is refused (`Refused`) naming the release."""
+    warned, refused, names = [], [], []
     for name, (olds, now) in RETIRED_OPERATOR.items():
         *parents, leaf = name.split(".")
         node: Any = data
@@ -567,12 +589,13 @@ def _retired_operator(data: dict[str, Any]) -> None:
             del node[leaf]
             warned.append(f"{name}: retired after 0.8.0 ({now}): ignored at its old default; remove it")
         else:
+            names.append(name)
             refused.append(f"{name} {json.dumps(value, default=str)}: retired after 0.8.0 ({now}): only its old "
                            f"default, {json.dumps(olds[-1])}, is still accepted; remove it")
     for warning in warned:  # also beside a refusal: both are to fix
         log.warning("%s", warning)
     if refused:
-        raise ValueError(f"invalid configuration: {'; '.join(refused)}")
+        raise Refused(f"invalid configuration: {'; '.join(refused)}", names)
 
 
 def load(path: str | None, overrides: dict[str, Any]) -> Config:
@@ -580,7 +603,8 @@ def load(path: str | None, overrides: dict[str, Any]) -> Config:
     setting retired after 0.8.0 is dropped with a warning at its old default and refused at any other value, first.
     The state fields are refused (a value there would be used as given, or overwritten), and so are dev settings given
     outside the dev group, naming where they go, and dev settings or values removed after 0.8.0, naming what holds
-    now."""
+    now. A refusal of the settings themselves is a `Refused` that names them; a file that is not a YAML mapping, a
+    plain ValueError."""
     data: dict[str, Any] = {}
     if path:
         try:
@@ -595,25 +619,25 @@ def load(path: str | None, overrides: dict[str, Any]) -> Config:
         for p in parents:
             node = node.setdefault(p, {})
             if not isinstance(node, dict):
-                raise ValueError(f"override {dotted}: {p} is not a group")
+                raise Refused(f"override {dotted}: {p} is not a group")  # the file's value and the override's
         node[leaf] = value
     _retired_operator(data)
     state = sorted(k for k in data if k in STATE_FIELDS)
     if state:
-        raise ValueError(f"invalid configuration: {', '.join(state)}: the server's own state (derived from the model "
-                         "and the host, or filled by the launcher and the engine; /server_info shows it), not a "
-                         "setting")
+        raise Refused(f"invalid configuration: {', '.join(state)}: the server's own state (derived from the model "
+                      "and the host, or filled by the launcher and the engine; /server_info shows it), not a setting",
+                      state)
     moved = _moved(data)
     if moved:
-        raise ValueError(f"invalid configuration: {', '.join(moved)}: dev settings (tests, benchmarks, A/B runs; a "
-                         f"deployment takes their defaults): set {', '.join('dev.' + k for k in moved)}")
+        raise Refused(f"invalid configuration: {', '.join(moved)}: dev settings (tests, benchmarks, A/B runs; a "
+                      f"deployment takes their defaults): set {', '.join('dev.' + k for k in moved)}", moved)
     retired = _retired(data)
     if retired:
-        raise ValueError(f"invalid configuration: {'; '.join(retired)}")
+        raise Refused(f"invalid configuration: {'; '.join(r for _, r in retired)}", [k for k, _ in retired])
     try:
         return msgspec.convert(data, Config)
     except msgspec.ValidationError as exc:
-        raise ValueError(f"invalid configuration: {exc}") from exc
+        raise Refused(f"invalid configuration: {exc}", _schema_keys(str(exc))) from exc
 
 
 def parse_override(text: str) -> tuple[str, Any]:

@@ -111,6 +111,19 @@ def overrides(args: argparse.Namespace) -> dict[str, Any]:
     return out
 
 
+def refused_from(path: str | None, given: dict[str, Any], keys: tuple[str, ...]) -> str:
+    """Where the settings `config.load` refused (`config.Refused.keys`) came from, for its ERROR line: the file (or
+    nothing, without one) when the command line gave none; the command line and the key when it gave one of them, or a
+    group of one or a key inside one (its value wins over the file's); else the file and the command line."""
+    if not given:
+        return f" {path}" if path else ""
+    key = next((k for k in given if any(k == r or k.startswith(r + ".") or r.startswith(k + ".") for r in keys)),
+               None)
+    if key is not None:
+        return f" from the command line ({key})"
+    return f" {path} and the command line" if path else " from the command line"
+
+
 def serve_config(argv: list[str], config_path: str | None = None) -> config.Config:
     """The configuration that `llm-mini-infer serve <argv>` loads, `config_path` its file unless `argv` names one with
     `--config` (the container's: `LLM_MINI_INFER_CONFIG`); flags `serve` does not know are left out. Raises OSError
@@ -136,8 +149,16 @@ def main(argv: list[str] | None = None) -> None:
 
     start_logging("launcher")  # before the load: a retired setting's warning (`config.RETIRED_OPERATOR`)
     try:
-        cfg = config.load(args.config, overrides(args))
-    except (OSError, ValueError) as exc:  # a missing or unreadable file, or a setting refused
+        given = overrides(args)
+    except ValueError as exc:  # a malformed --set
+        log.error("configuration from the command line: %s", exc)
+        sys.exit(2)
+    try:
+        cfg = config.load(args.config, given)
+    except config.Refused as exc:  # a setting refused
+        log.error("configuration%s: %s", refused_from(args.config, given, exc.keys), exc)
+        sys.exit(2)
+    except (OSError, ValueError) as exc:  # a missing or unreadable file, or one that is not a YAML mapping
         log.error("configuration%s: %s", f" {args.config}" if args.config else "", exc)
         sys.exit(2)
     if not cfg.model.path:
