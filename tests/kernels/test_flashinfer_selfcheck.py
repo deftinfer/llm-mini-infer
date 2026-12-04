@@ -20,7 +20,19 @@ import torch
 
 from llm_mini_infer.kernels import flashinfer as fl
 
-from ..support.flashinfer_plan import BUCKETS, DEFAULT_BUCKETS, HKV, HQ, PS, GraphPlan, W, graph_plan
+from ..support.flashinfer_plan import (
+    BUCKETS,
+    DEFAULT_BUCKETS,
+    HKV,
+    HQ,
+    PS,
+    QWEN_BUCKETS,
+    QWEN_HKV,
+    QWEN_HQ,
+    GraphPlan,
+    W,
+    graph_plan,
+)
 
 
 class Wrapper:
@@ -232,6 +244,7 @@ class GraphWrapper:
         self._pin_memory_int_workspace_buffer = None
         self._plan_info: list[int] | None = None
         self.plans: list[GraphPlan] = []
+        self.pages: list[np.ndarray] = []  # each plan's pages per row
 
     def plan(self, qo_indptr, kv_indptr, kv_indices, last_page_len, hq, hkv, d, page_size, *, window_left=-1,
              fixed_split_size=None, disable_split_kv=False, **kw):
@@ -250,20 +263,24 @@ class GraphWrapper:
         info[fl._PLAN_CHUNK_SIZE_OFFSET], info[fl._PLAN_SPLIT_KV] = off, int(p.split)
         self._plan_info = info
         self.plans.append(p)
+        self.pages.append(pages)
 
 
-def graph_attn(qo: int, sms: int) -> fl.FlashInferWindowAttention:
+def graph_attn(qo: int, sms: int, cls: type = fl.FlashInferWindowAttention, hq: int = HQ, hkv: int = HKV,
+               upper_bounds: bool = True) -> Any:
     """The sliding layers' attention of decode rows of `qo` queries under MTP (`upper_bounds`) without CUDA or
     FlashInfer: what `graph_wrapper`, `plan_graph` and `_plan_safely` read, set as `__init__` sets it on a GPU of `sms`
-    SMs, with decode-graph wrappers that plan as FlashInfer does (`GraphWrapper`)."""
-    a = object.__new__(fl.FlashInferWindowAttention)
-    a.pools, a.hq, a.hkv, a.d, a.dtype = types.SimpleNamespace(page_size=PS), HQ, HKV, 256, torch.bfloat16
+    SMs, with decode-graph wrappers that plan as FlashInfer does (`GraphWrapper`). `cls`, `hq`, `hkv`: another class
+    and heads (Qwen3.8's full attention: `qwen_attn`)."""
+    a = object.__new__(cls)
+    a.pools, a.hq, a.hkv, a.d, a.dtype = types.SimpleNamespace(page_size=PS), hq, hkv, 256, torch.bfloat16
     a.window, a.scale, a.qo_per_row = W, 1.0, qo
     a.workspace, a.int_workspace = None, torch.zeros(8, dtype=torch.uint8)
     a.pinned = [torch.zeros(64, dtype=torch.uint8) for _ in range(2)]
-    a.replans = a.kept = a.unsplit = 0
-    a.g_qo = a.g_kv_indptr = a.g_last = a.g_kv_indices = torch.zeros(BUCKETS[-1] + 1, dtype=torch.int32)
-    a.g_wrappers, a.split_items, a._cls = {}, 2 * sms // HKV, functools.partial(GraphWrapper, sms)
+    a.replans = a.kept = a.kept_exact = a.waited = a.unsplit = 0
+    a.g_qo = a.g_kv_indptr = a.g_last = a.g_kv_indices = torch.zeros(QWEN_BUCKETS[-1] + 1, dtype=torch.int32)
+    a.g_wrappers, a.split_items = {}, 2 * sms // hkv if upper_bounds else 0
+    a._cls = functools.partial(GraphWrapper, sms)
     return a
 
 
@@ -278,14 +295,26 @@ def mtp_bounds(seq: np.ndarray, slack: np.ndarray, k: int, drafter: bool) -> tup
     return lb, lb + slack + (k if drafter else 0)
 
 
-def plan_bucket(attn: fl.FlashInferWindowAttention, rows: int, qo: int, lb: np.ndarray, ub: np.ndarray) -> Any:
-    """`attn.plan_graph` of a decode bucket's rows as the runner makes it (`GemmaRunner._plan_decode_graph`,
-    `_drafter_meta`): lb only when some row is uncertain. Returns the bucket's wrapper."""
-    npg = -(-ub // PS)
+def plan_bucket(attn: Any, rows: int, qo: int, lb: np.ndarray, ub: np.ndarray, true: np.ndarray | None = None) -> Any:
+    """`attn.plan_graph` of a decode bucket's rows as the runners make it (`GemmaRunner._plan_decode_graph`,
+    `_drafter_meta`; `CudaRunner._plan_decode_graph`, `_chain_meta`): lb only when some row is uncertain; a plan of
+    several-query rows that fits no safe split (`UnfitPlan`) made again for the rows' `true` lengths, without bounds
+    (None: raised on). Returns the bucket's wrapper."""
     i32 = lambda a: torch.as_tensor(np.asarray(a, np.int32))  # noqa: E731 (host tensors; nothing is copied)
-    attn.plan_graph(None, rows=rows, parity=0, qo_indptr=i32(np.arange(rows + 1) * qo),
-                    kv_indptr=i32(np.concatenate([[0], np.cumsum(npg)])), last_page_len=i32(ub - (npg - 1) * PS),
-                    kv_lens=i32(ub), max_q=qo, lb=lb if (lb < ub).any() else None)
+
+    def plan(kv: np.ndarray, lb: np.ndarray | None, waited: bool = False) -> None:
+        npg = -(-kv // PS)
+        attn.plan_graph(None, rows=rows, parity=0, qo_indptr=i32(np.arange(rows + 1) * qo),
+                        kv_indptr=i32(np.concatenate([[0], np.cumsum(npg)])), last_page_len=i32(kv - (npg - 1) * PS),
+                        kv_lens=i32(kv), max_q=qo, lb=lb, waited=waited)
+
+    try:
+        plan(ub, lb if (lb < ub).any() else None)
+    except fl.UnfitPlan:
+        if true is None:
+            raise
+        assert (lb <= true).all() and (true <= ub).all()
+        plan(true, None, waited=True)
     return attn.g_wrappers[rows]
 
 
@@ -337,5 +366,204 @@ def test_decode_graph_replans_always_find_a_split_that_fits() -> None:
                 assert np.array_equal(last.counts, fl.chunk_counts(ub, PS, last.chunk, W - 1, last.tile)), (ctx, last)
                 assert rows < 24 or own.counts.max() == 1, ctx
                 replans[rows, mode] += unsafe
-            assert attn.kept == 0, (sms, k, drafter, rows)
+            assert attn.kept == attn.kept_exact == attn.waited == 0, (sms, k, drafter, rows)
     assert replans[16, "long"] > 0 and replans[12, "long"] > 0, replans
+
+
+# -- Qwen3.8's full attention: the base class at 24 query and 4 KV heads, k = 3 ---------------------------------------
+
+K3 = 3
+
+
+def qwen_attn(role: str, sms: int) -> fl.FlashInferAttention:
+    """`CudaRunner`'s FlashInfer instances without batch invariance, as `graph_attn` builds them: the target's (verify
+    rows of 1 + k queries, grids with room: `upper_bounds`) or the drafter's chain's (one query a row)."""
+    target = role == "target"
+    return graph_attn(1 + K3 if target else 1, sms, fl.FlashInferAttention, QWEN_HQ, QWEN_HKV, upper_bounds=target)
+
+
+def qwen_bounds(role: str, seq: np.ndarray, slack: np.ndarray, rows: int) -> tuple[np.ndarray, np.ndarray]:
+    """A decode bucket's lowest and highest KV lengths as `CudaRunner._layout` makes them from each real row's
+    committed positions `seq` on the host and its `slack` (k while the step before is in flight): a verify row of 1 + k
+    queries holds [seq + 1 + k, seq + slack + 1 + k], the chain's row, planned for its last step, [seq + 2,
+    seq + slack + 2k]; then the padding rows (their own queries on the null page)."""
+    lb = seq + (1 + K3 if role == "target" else 2)
+    ub = seq + slack + (1 + K3 if role == "target" else 2 * K3)
+    pad = np.full(rows - len(seq), 1 + K3 if role == "target" else 1)
+    return np.concatenate([lb, pad]), np.concatenate([ub, pad])
+
+
+def _qwen_draws(rng: np.random.Generator, rows: int, prev: int, n_each: int):
+    """(the lengths' kind, committed positions per real row, slack) of a bucket's decode steps: rows that started
+    together and stay within a few tokens ("wave": near 256 to 512 positions, and near 4,096 to 8,192), rows anywhere
+    in a reply ("chat"), short contexts (every row between 5 and 250 positions: across a range of 100 drawn there, in
+    20 to 140 and in 100 to 200), and rows that each end just under a page boundary drawn from the first 24 pages
+    ("straddle")."""
+    for _ in range(n_each):
+        n = rows if rng.random() < 0.5 else int(rng.integers(prev + 1, rows + 1))
+        slack = np.where(rng.random(n) < 0.9, K3, 0)
+        yield "wave", 256 + int(rng.integers(0, 256)) + rng.integers(0, 8, n), slack
+        yield "wave", 4096 + int(rng.integers(0, 4096)) + rng.integers(0, 8, n), slack
+        yield "chat", rng.integers(1036, 1548, n), slack
+        lo = int(rng.integers(5, 151))
+        for a, b in ((lo, lo + 101), (20, 141), (100, 201)):
+            yield "short", rng.integers(a, b, n), slack
+        yield "straddle", rng.integers(1, 25, n) * PS - (1 + K3) - rng.integers(0, 3, n), np.full(n, K3)
+
+
+def _same(a: GraphPlan, b: GraphPlan) -> bool:
+    return (a.split, a.padded, a.tile, a.chunk, a.work) == (b.split, b.padded, b.tile, b.chunk, b.work) and \
+        np.array_equal(a.counts, b.counts)
+
+
+def _check_qwen_plan(attn: Any, w: GraphWrapper, role: str, lb: np.ndarray, ub: np.ndarray, true: np.ndarray,
+                     before: tuple[int, int, int], ctx: Any) -> str:
+    """One decode plan's outcome, checked: "fit" (FlashInfer's own split or a re-plan's: no true length changes its
+    chunk count), "waited" (several-query rows that fit no safe split: FlashInfer's plan of the true lengths) or
+    "exact" (one-query rows left on a split a true length can change)."""
+    n_plans, waited, kept_exact = before
+    own, last = w.plans[n_plans], w.plans[-1]
+    assert own.split and last.split and (last.tile, last.padded) == (own.tile, own.padded), (ctx, own, last)
+    unsafe = fl.unsafe_chunks(lb, ub, PS, last.chunk)
+    assert attn.kept == 0, ctx
+    if attn.waited > waited:  # planned again for the true lengths, without bounds: nothing left to change
+        assert role == "target" and attn.waited == waited + 1 and attn.kept_exact == kept_exact, ctx
+        assert fl.unsafe_chunks(lb, ub, PS, own.chunk), (ctx, own)
+        assert np.array_equal(w.pages[-1], -(-true // PS)), ctx
+        assert np.array_equal(last.counts, fl.chunk_counts(true, PS, last.chunk)), (ctx, last)
+        return "waited"
+    if attn.kept_exact > kept_exact:  # one query a row: its partial lies where the merge reads it at any count
+        assert role == "chain" and unsafe and attn.kept_exact == kept_exact + 1, ctx
+        assert np.array_equal(w.pages[-1], -(-ub // PS)) and _same(last, own), (ctx, own, last)
+        return "exact"
+    assert not unsafe and np.array_equal(last.counts, fl.chunk_counts(ub, PS, last.chunk)), (ctx, last)
+    return "fit"
+
+
+@pytest.mark.parametrize("sms", [188, 170])
+@pytest.mark.parametrize("role", ["target", "chain"])
+def test_no_qwen_plan_of_several_queries_runs_on_an_unsafe_split(role, sms) -> None:
+    """Qwen3.8's decode graphs without batch invariance under MTP (k = 3), on 188 SMs (an RTX PRO 6000) and 170 (an RTX
+    5090), every decode bucket up to 64 rows and 80 with its padding rows, against the model of FlashInfer's planner:
+    the target's verify rows (4 queries, each length known within 3 positions) and the chain's (one query, within 6).
+
+    FlashInfer's own chunk is at least 128 positions, so rows a few pages long, or of near-equal lengths in a bucket
+    its work items hold only once, can leave no chunk size whose count every true length keeps. No target plan then
+    runs: it is planned again for the true lengths (`waited`); the chain's is exact and stays (`kept_exact`); `kept`
+    never counts. The target's grids at 48 rows and more hold two chunks per row, which fits every wave and chat draw
+    and every bucket of equal rows that straddle a page boundary, on both SM counts; FlashInfer's own plan does not
+    change with the grid. Short contexts and rows that all straddle some page boundary still find no safe split in
+    some draws, whatever the grid: those wait."""
+    rng = np.random.default_rng(sms + (role == "target"))
+    qo = 1 + K3 if role == "target" else 1
+    seen: Counter[tuple[int, str, str]] = Counter()
+    for rows in QWEN_BUCKETS:
+        prev = max((b for b in QWEN_BUCKETS if b < rows), default=0)
+        attn = qwen_attn(role, sms)
+        w = plan_bucket(attn, rows, qo, *qwen_bounds(role, np.full(rows, 3), np.zeros(rows, np.int64), rows))
+        grown = role == "target" and rows < 2 * sms // QWEN_HKV < 2 * rows
+        assert grown == (role == "target" and rows >= 48) and (w.plans[0].padded >= 2 * rows) >= grown, w.plans[0]
+        assert rows > 1 or w._max_total_num_rows == qo  # a row alone: the grid FlashInfer gives it
+        equal = ((np.full(rows, p * PS - 1 - qo), np.full(rows, K3)) for p in (*range(1, 130), *range(130, 1025, 5)))
+        draws = itertools.chain((("equal", s, k) for s, k in equal), _qwen_draws(rng, rows, prev, 40))
+        for mode, seq, slack in draws:
+            lb, ub = qwen_bounds(role, seq, slack, rows)
+            true = lb + rng.integers(0, 1 << 30, rows) % (ub - lb + 1)
+            before = len(w.plans), attn.waited, attn.kept_exact
+            plan_bucket(attn, rows, qo, lb, ub, true)
+            ctx = (sms, role, rows, mode, lb[:len(seq)].tolist(), ub[:len(seq)].tolist())
+            own = w.plans[before[0]]
+            if (lb < ub).any():  # the grid's room changes no plan of FlashInfer's own
+                plain = graph_plan(np.full(rows, qo), -(-ub // PS), rows * qo, sms, window_left=-1, hq=QWEN_HQ,
+                                   hkv=QWEN_HKV)
+                assert (own.chunk, own.tile) == (plain.chunk, plain.tile) and (own.counts == plain.counts).all(), ctx
+                seen[rows, mode, _check_qwen_plan(attn, w, role, lb, ub, true, before, ctx)] += 1
+    waits = Counter({(r, m): n for (r, m, what), n in seen.items() if what == "waited"})
+    if role == "chain":
+        assert not waits and sum(n for (_, _, what), n in seen.items() if what == "exact") > 0, seen
+        return
+    assert not any(n for (r, m), n in waits.items() if m in ("equal", "wave", "chat")), waits
+    assert not any(n for (r, m), n in waits.items() if r <= 8), waits  # few rows: two chunks each always fit
+    assert waits[64, "short"] > 0 and waits[64, "straddle"] > 0, waits
+    assert any(n for (r, m), n in waits.items() if r < 48), waits  # below the grown grids too
+
+
+def test_the_grown_grid_fits_what_flashinfers_own_does_not() -> None:
+    """48 verify rows that end within a page of each other, half of them across the boundary of FlashInfer's own
+    chunk (18 pages, 72 work items of its 94 on 188 SMs): two chunks for every row need 96. The target's grid has
+    room (146) and plans chunks of 17 pages; a grid without it finds no safe split, and the plan is not run."""
+    lb = np.r_[np.full(24, 284), np.full(24, 286)]
+    ub = lb + K3
+    true = np.full(48, 286)
+    for sms in (188, 170):
+        grown, plain = qwen_attn("target", sms), qwen_attn("target", sms)
+        plain.split_items = 0  # as a wrapper without `upper_bounds`
+        for attn in (grown, plain):
+            plan_bucket(attn, 48, 4, *qwen_bounds("target", np.full(48, 3), np.zeros(48, np.int64), 48))
+        w = plan_bucket(grown, 48, 4, lb, ub, true)
+        assert (w.plans[1].chunk, w.plans[1].work) == (18, 72) and w.plans[1].padded == 146, w.plans[1]
+        assert (w.plans[-1].chunk, w.plans[-1].work) == (17, 96) and (grown.replans, grown.waited) == (1, 0)
+        with pytest.raises(fl.UnfitPlan, match="no safe KV split"):
+            plan_bucket(plain, 48, 4, lb, ub)
+        assert (plain.replans, plain.waited, plain.kept) == (0, 0, 0)
+        w = plan_bucket(plain, 48, 4, lb, ub, true)
+        assert w.plans[1].padded == 2 * sms // QWEN_HKV and (plain.replans, plain.waited, plain.kept) == (0, 1, 0)
+        assert w.plans[-1].counts.tolist() == [1] * 48  # the true lengths: 18 pages each, FlashInfer's own chunk
+
+
+class _OtherChunk(GraphWrapper):
+    """A planner that does not take the chunk size it is asked for: one page more."""
+
+    def plan(self, *args: Any, fixed_split_size: int | None = None, **kw: Any) -> None:
+        super().plan(*args, fixed_split_size=fixed_split_size + 1 if fixed_split_size else None, **kw)
+
+
+def test_a_replan_that_did_not_take_its_chunk_is_not_run() -> None:
+    """`_plan_safely` reads a re-plan's chunk size back. A planner that reports another one leaves a split nobody
+    checked: a graph's rows of several queries are not run on it (`UnfitPlan`), rows of one query keep the first
+    plan."""
+    lb = np.full(16, 255)  # FlashInfer's own chunk of 8 pages ends at 256; chunks of 9 pages are safe
+    ub = lb + K3
+    for role, qo in (("target", 4), ("chain", 1)):
+        attn = qwen_attn(role, 188)
+        w = plan_bucket(attn, 16, qo, lb, ub)
+        assert [p.chunk for p in w.plans] == [8, 9] and attn.replans == 1  # a planner that takes it
+        attn = qwen_attn(role, 188)
+        attn._cls = functools.partial(_OtherChunk, 188)
+        w = plan_bucket(attn, 16, qo, lb, ub, ub)
+        if role == "target":
+            assert (attn.waited, attn.kept, attn.kept_exact) == (1, 0, 0) and np.array_equal(w.pages[-1], -(-ub // PS))
+            assert [p.chunk for p in w.plans] == [8, 10, 8]
+        else:
+            assert (attn.waited, attn.kept, attn.kept_exact) == (0, 0, 1) and _same(w.plans[-1], w.plans[0])
+
+
+def test_an_eager_plan_without_a_safe_chunk_drops_the_split(monkeypatch) -> None:
+    """An eager plan always has a safe chunk (one a row). Were none found, or the re-plan's chunk not the one asked
+    for, the plan is made without a split, whose rows have no chunk count to change."""
+    calls: list[dict[str, Any]] = []
+
+    class Eager(Wrapper):
+        def plan(self, *args: Any, **kw: Any) -> None:
+            calls.append(dict(kw))
+            fixed = kw.pop("fixed_split_size", None)  # FlashInfer's own chunk: 8 pages
+            super().plan(*args, **kw, fixed_split_size=fixed + moved if fixed else 8)
+
+    attn = graph_attn(4, 188, fl.FlashInferAttention, QWEN_HQ, QWEN_HKV)
+    attn.pinned = [torch.zeros(4096, dtype=torch.uint8) for _ in range(2)]
+    w = Eager()
+    w._pin_memory_int_workspace_buffer = attn.pinned[0]
+    i32 = lambda a: torch.as_tensor(np.asarray(a, np.int32))  # noqa: E731
+    lb, ub = np.asarray([126, 300]), np.asarray([129, 303])
+    args = (i32([0, 4, 8]), i32([0, 9, 28]), None, i32([1, 15]), QWEN_HQ, QWEN_HKV, 256, PS)
+    for moved, none_safe in ((0, False), (1, False), (0, True)):
+        calls.clear()
+        attn.replans = attn.unsplit = 0
+        if none_safe:
+            monkeypatch.setattr(fl, "safe_chunk_pages", lambda *a, **kw: None)
+        attn._plan_safely(w, 0, lb, ub, *args, causal=True)
+        if moved or none_safe:
+            assert calls[-1].get("disable_split_kv") and attn.unsplit == 1, (moved, none_safe, calls)
+            assert attn.replans == (0 if none_safe else 1)
+        else:
+            assert calls[-1].get("fixed_split_size") == 9 and (attn.replans, attn.unsplit) == (1, 0), calls

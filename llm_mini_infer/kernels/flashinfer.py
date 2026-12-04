@@ -37,10 +37,17 @@ empty chunk at a planned count merges harmlessly (its log-sum-exp is −inf, a z
 
 **Decode graphs keep the captured split.** A CUDA-graph wrapper's kernel is fixed at capture, and FlashInfer's graph
 schedule always splits; a re-plan without a split would make the captured merge read the plan's valid-block mask as its
-indices. So a graph's re-plan keeps some row at two chunks or more and fits the captured grid (`safe_chunk_pages`);
-when no chunk size does, the first plan stays (`kept`, logged once: its uncertain rows may attend wrongly). Where the
-rows fit only with large chunks, the sliding layers' graph wrappers plan under MTP for a larger row bound
+indices. So a graph's re-plan keeps some row at two chunks or more and fits the captured grid (`safe_chunk_pages`).
+Where the rows fit only with large chunks, a wrapper for rows of uncertain lengths plans for a larger row bound
 (`graph_wrapper`), which grows the grid to two chunks per row.
+
+**When no chunk size fits** (rows a few pages long or of near-equal lengths, whatever the grid: FlashInfer's own chunk
+is at least 128 positions), the first plan is exact for rows of one query, whose single partial lies where the merge
+reads it at any true count: it stays (`kept_exact`). For rows of several queries it must not run: `plan_graph` raises
+`UnfitPlan`, and the runner waits for the step in flight, reads the rows' exact lengths from the device and plans
+again without bounds (`waited`), which FlashInfer's own plan always fits. That step's launch no longer overlaps the
+step before it; nothing else changes. No plan of several-query rows runs on a split its true lengths could change
+(`kept` stays 0).
 
 **The self-check** (`self_check`, a runner with MTP, once at startup) tests what this reads beyond FlashInfer's public
 API: four entries of `PrefillPlanInfo::ToVector()` and the wrappers' private fields (`_plan_info`,
@@ -149,15 +156,22 @@ def safe_chunk_pages(lb: np.ndarray, ub: np.ndarray, page_size: int, chunk_pages
     return None
 
 
+class UnfitPlan(RuntimeError):
+    """A decode graph's plan for rows of several queries whose chunk count the true lengths could change, where no
+    safe split fits the captured grid (module docstring, "When no chunk size fits"): it must not run. The caller plans
+    again from the rows' exact lengths (`plan_graph` without `lb`, `waited`)."""
+
+
 class FlashInferAttention:
     name = "flashinfer"
 
     def __init__(self, pools: Pools, num_qo_heads: int, num_kv_heads: int, head_dim: int, dtype: torch.dtype,
                  device: torch.device, max_rows: int = 0, max_pages: int = 0, qo_per_row: int = 1,
-                 workspace: torch.Tensor | None = None):
+                 workspace: torch.Tensor | None = None, upper_bounds: bool = False):
         """max_rows, max_pages: the largest decode bucket and pages per row, for the CUDA-graph buffers; qo_per_row: a
         decode row's query tokens (1 + k under MTP). `workspace`: the float workspace to share (a runner's FlashInfer
-        instances share one: their kernels run one after the other)."""
+        instances share one: their kernels run one after the other). `upper_bounds`: decode graphs planned for
+        uncertain lengths (MTP) whose grids get room for a second chunk per row (`graph_wrapper`)."""
         os.environ.setdefault("FLASHINFER_DISABLE_VERSION_CHECK", "1")
         from flashinfer import BatchPrefillWithPagedKVCacheWrapper
 
@@ -172,7 +186,9 @@ class FlashInferAttention:
         self.wrappers = [self._share(self._cls(self.workspace, "NHD")) for _ in range(2)]
         # What the chunk-count hazard did: host ints, summed over a runner's instances (`runner.base.AttentionCounters`)
         self.replans = 0  # plans made again for a split whose chunk count the true lengths could change
-        self.kept = 0  # graph plans kept although no safe split fit (`_plan_safely`)
+        self.kept = 0  # graph plans of several-query rows run although no safe split fit: none (`UnfitPlan`)
+        self.kept_exact = 0  # graph plans of one-query rows kept where no safe split fit: exact (`_plan_safely`)
+        self.waited = 0  # graph plans made again from exact lengths, after a wait for the step in flight
         self.unsplit = 0  # plans made without a split instead (the self-check's fallback)
         # CUDA-graph decode: fixed buffers shared by every bucket's wrapper
         self.max_rows, self.max_pages, self.qo_per_row = max_rows, max_pages, qo_per_row
@@ -183,14 +199,14 @@ class FlashInferAttention:
             self.g_last = torch.ones(max_rows, dtype=torch.int32, device=device)
             self.g_cols = torch.arange(max_pages, dtype=torch.int64, device=device)
         self.g_wrappers: dict[int, Any] = {}
-
     def _plan_safely(self, w: Any, parity: int, lb: np.ndarray | None, ub: np.ndarray, *args: Any,
                      graph: bool = False, **kw: Any) -> None:
         """`w.plan(*args, **kw)` (args from qo_indptr on); when rows' true KV lengths are only known within [lb, ub]
         and the plan's chunk count could change with them (`unsafe_chunks`), plan again with chunks whose count
         cannot, or, when the self-check found the plan info unreadable, without a split. `graph`: a CUDA-graph
-        wrapper, whose captured split kernel needs a split that fits its grid (`safe_chunk_pages`); when none is safe,
-        or FlashInfer reports none, its first plan stays (`kept`; module docstring)."""
+        wrapper, whose captured split kernel needs a split that fits its grid (`safe_chunk_pages`). When none is safe,
+        or FlashInfer does not report the one asked for, the first plan stays for rows of one query (`kept_exact`),
+        and for rows of several queries this raises `UnfitPlan` (module docstring, "When no chunk size fits")."""
         if lb is None or not bool((lb < ub).any()):
             w.plan(*args, **kw)
             return
@@ -205,28 +221,38 @@ class FlashInferAttention:
         if not int(info[_PLAN_SPLIT_KV]):
             return
         ps = self.pools.page_size
-        off = int(info[_PLAN_CHUNK_SIZE_OFFSET])
-        chunk = int(self.pinned[parity][off:off + 4].view(torch.int32)[0]) // ps
+        chunk = self._planned_chunk(w, parity)
         tile = int(info[_PLAN_CTA_TILE_Q])
         layout = dict(window_left=kw.get("window_left", -1), cta_tile_q=tile)
         if not unsafe_chunks(lb, ub, ps, chunk, **layout):
             return
-        tiles = np.maximum(-(-np.diff(args[0].numpy()) * (self.hq // self.hkv) // tile), 1) if graph and tile else 1
+        qo = np.diff(args[0].numpy())
+        tiles = np.maximum(-(-qo * (self.hq // self.hkv) // tile), 1) if graph and tile else 1
         c = safe_chunk_pages(lb, ub, ps, chunk, keep_split=graph, max_work=int(info[_PLAN_PADDED]), tiles=tiles,
                              **layout)
         if c is not None:
             self.replans += 1
             w.plan(*args, **kw, fixed_split_size=c)
-            if not graph or int(w._plan_info[_PLAN_SPLIT_KV]):
+            split = int(w._plan_info[_PLAN_SPLIT_KV])
+            if not graph and not split:  # one chunk a row
                 return
+            if split and self._planned_chunk(w, parity) == c:
+                return
+        if not graph:  # no chunk size safe, or not the one asked for: without a split no count can change
+            self.unsplit += 1
+            w.plan(*args, **dict(kw, disable_split_kv=True))
+            return
+        if (qo > 1).any():
+            raise UnfitPlan(f"no safe KV split fits a decode graph's grid ({len(ub)} rows, chunk {chunk} pages)")
+        if c is not None:
             w.plan(*args, **kw)  # never replay the split kernel over an unsplit plan
-        self.kept += 1
-        if self.kept == 1:
-            import logging
+        self.kept_exact += 1
 
-            logging.getLogger(__name__).warning(
-                "FlashInfer: a decode graph's attention plan kept chunks whose count the true KV lengths may change "
-                "(no safe split fits its grid; rows %s, chunk %d pages): those rows may attend wrongly", len(ub), chunk)
+    def _planned_chunk(self, w: Any, parity: int) -> int:
+        """The chunk size, in pages, of w's last plan (a split one), read from the page-locked buffer it planned
+        into."""
+        off = int(w._plan_info[_PLAN_CHUNK_SIZE_OFFSET])
+        return int(self.pinned[parity][off:off + 4].view(torch.int32)[0]) // self.pools.page_size
 
     def _share(self, w: Any) -> Any:
         w._int_workspace_buffer = self.int_workspace
@@ -274,20 +300,28 @@ class FlashInferAttention:
     # -- decode CUDA graphs -------------------------------------------------------------------------------------
 
     def graph_wrapper(self, rows: int) -> Any:
+        """A decode bucket's wrapper. With `upper_bounds`, where the bucket's rows exceed half of FlashInfer's split
+        work items but not all of them, its row bound grows the captured grid to two chunks per row (module
+        docstring): its query tiles, ceil(bound × group / tile) + rows − 1, then reach 2 × rows for any tile up to
+        128. FlashInfer's own plans do not change with it (its chunk search reads the split work items)."""
         w = self.g_wrappers.get(rows)
         if w is None:
             w = self._share(self._cls(self.workspace, "NHD", use_cuda_graph=True, qo_indptr_buf=self.g_qo[:rows + 1],
                                       paged_kv_indptr_buf=self.g_kv_indptr[:rows + 1],
                                       paged_kv_indices_buf=self.g_kv_indices,
                                       paged_kv_last_page_len_buf=self.g_last[:rows]))
+            if rows < self.split_items < 2 * rows:
+                w._max_total_num_rows = max(rows * self.qo_per_row, -(-(rows + 1) * 128 // (self.hq // self.hkv)))
             self.g_wrappers[rows] = w
         return w
 
     def plan_graph(self, meta: StepMeta | None, *, rows: int, parity: int, qo_indptr: torch.Tensor,
                    kv_indptr: torch.Tensor, last_page_len: torch.Tensor, kv_lens: torch.Tensor, max_q: int,
-                   lb: np.ndarray | None = None) -> Any:
+                   lb: np.ndarray | None = None, waited: bool = False) -> Any:
         """Plan a decode bucket of `rows` rows (padding included) from pinned host arrays; the page indices are built
-        inside the graph (`graph_page_indices`). `lb` as in `plan`."""
+        inside the graph (`graph_page_indices`). `lb` as in `plan`; raises `UnfitPlan` when rows of several queries
+        fit no safe split. `waited`: the plan made again after one, from exact lengths (no `lb`)."""
+        self.waited += waited
         w = self.graph_wrapper(rows)
         w._pin_memory_int_workspace_buffer = self.pinned[parity]
         self._plan_safely(w, parity, lb, kv_lens.numpy(), qo_indptr, kv_indptr,
@@ -330,32 +364,15 @@ class FlashInferWindowAttention(FlashInferAttention):
                  device: torch.device, window: int, max_rows: int = 0, max_pages: int = 0, scale: float = 1.0,
                  workspace: torch.Tensor | None = None, causal: bool = True, qo_per_row: int = 1,
                  upper_bounds: bool = False):
-        """`upper_bounds`: decode graphs planned for uncertain lengths (MTP), whose grids may need room
-        (`graph_wrapper`)."""
         super().__init__(pools, num_qo_heads, num_kv_heads, head_dim, dtype, device, max_rows=max_rows,
-                         max_pages=max_pages, workspace=workspace, qo_per_row=qo_per_row)
+                         max_pages=max_pages, workspace=workspace, qo_per_row=qo_per_row, upper_bounds=upper_bounds)
         self.window = window
         self.scale = scale
         self.causal = causal
         if max_rows:
             self.g_first = torch.zeros(max_rows, dtype=torch.int64, device=device)  # each row's first window page
-        # FlashInfer's split work items without colocated CTAs (`PrefillPlan`: 2 per SM, over the KV heads)
-        self.split_items = 2 * torch.cuda.get_device_properties(device).multi_processor_count // num_kv_heads \
-            if max_rows and upper_bounds else 0
-
     def _extra(self) -> dict[str, Any]:
         return dict(window_left=self.window - 1, sm_scale=self.scale)
-
-    def graph_wrapper(self, rows: int) -> Any:
-        """A decode bucket's wrapper; under MTP, where the bucket's rows exceed half of FlashInfer's split work items
-        but not all of them, with a row bound that grows the captured grid to two chunks per row (module docstring):
-        its query tiles, ceil(bound × group / tile) + rows − 1, then reach 2 × rows for any tile up to 128."""
-        w = self.g_wrappers.get(rows)
-        if w is None:
-            w = super().graph_wrapper(rows)
-            if rows < self.split_items < 2 * rows:
-                w._max_total_num_rows = max(rows * self.qo_per_row, -(-(rows + 1) * 128 // (self.hq // self.hkv)))
-        return w
 
     def plan(self, meta: Any, *, parity: int, qo_indptr: torch.Tensor, kv_indptr: torch.Tensor,
              kv_indices: torch.Tensor, last_page_len: torch.Tensor, kv_lens: torch.Tensor, max_q: int,
@@ -375,7 +392,8 @@ class FlashInferWindowAttention(FlashInferAttention):
 
     def plan_graph(self, meta: Any, *, rows: int, parity: int, qo_indptr: torch.Tensor, kv_indptr: torch.Tensor,
                    last_page_len: torch.Tensor, kv_lens: torch.Tensor, max_q: int,
-                   lb: np.ndarray | None = None) -> Any:
+                   lb: np.ndarray | None = None, waited: bool = False) -> Any:
+        self.waited += waited
         w = self.graph_wrapper(rows)
         w._pin_memory_int_workspace_buffer = self.pinned[parity]
         self._plan_safely(w, parity, lb, kv_lens.numpy(), qo_indptr, kv_indptr,
