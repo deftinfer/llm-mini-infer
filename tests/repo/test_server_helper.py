@@ -1,5 +1,6 @@
 """The test servers' helper (tests/support/api_util.py) leaves nothing running: its process handling, driven with a
-stand-in launcher that starts a child as a launcher starts its engine. No model, no server; any OS."""
+stand-in launcher that starts a child as a launcher starts its engine. And its wait for a log line that a frontend's
+writer thread has yet to write (`wait_for_log`). No model, no server; any OS."""
 
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -348,3 +350,72 @@ def test_a_killed_sessions_root_goes_at_the_next_start(tmp_path) -> None:
         assert not os.path.lexists(dead) and os.path.isdir(live) and os.path.isdir(new)
     finally:
         os.close(fd)
+
+
+# -- the wait for a log line ----------------------------------------------------------------------------------------
+
+def _later(path: Path, text: str, after: float, go: threading.Event) -> threading.Thread:
+    """`text` appended to the log at `path` by a thread, `after` seconds after `go` is set."""
+    def append() -> None:
+        go.wait(30)
+        time.sleep(after)
+        with path.open("a") as f:
+            f.write(text)
+
+    thread = threading.Thread(target=append)
+    thread.start()
+    return thread
+
+
+def test_a_line_written_after_the_read_began_is_waited_for(tmp_path) -> None:
+    """A frontend's line reaches the log some time after its response (its writer thread): `Server.wait_log` returns the
+    log once the line is there, where a read at once finds none."""
+    srv = StandIn(tmp_path, "serve")  # never started: its log is this test's to write
+    srv.log_path.write_text("INFO [launcher] ready\n")
+    line = "INFO [frontend-0] request id=late status=400 error=BadRequestError"
+    go = threading.Event()
+    writer = _later(srv.log_path, line + "\n", 0.2, go)
+    try:
+        assert line not in srv.log_path.read_text()  # the read the tests made
+        t0 = time.monotonic()
+        go.set()
+        log = srv.wait_log(line)
+        assert log.splitlines() == ["INFO [launcher] ready", line] and time.monotonic() - t0 < 5
+    finally:
+        go.set()
+        writer.join()
+
+
+def test_a_line_that_never_comes_fails_at_the_deadline_and_names_it(tmp_path) -> None:
+    """The failure comes at the deadline, not before and not much after, and says which text it waited for and how the
+    log ends."""
+    log = tmp_path / "server.log"
+    log.write_text("INFO [frontend-0] request id=other status=200\n")
+    t0 = time.monotonic()
+    with pytest.raises(AssertionError) as failure:
+        api_util.wait_for_log(log, "request id=never status=400", timeout=0.3)
+    took = time.monotonic() - t0
+    assert 0.3 <= took < 5, took
+    message = str(failure.value)
+    assert "not in the log after 0.3 s: ['request id=never status=400']" in message
+    assert message.endswith("the log's end:\nINFO [frontend-0] request id=other status=200\n"), message
+
+
+def test_every_text_is_waited_for(tmp_path) -> None:
+    """Several texts: the wait ends when the last of them is there, whatever their order in the log; a failure names
+    only those still missing."""
+    log = tmp_path / "server.log"
+    log.write_text("")
+    go = threading.Event()
+    writers = [_later(log, "second line\n", 0.1, go), _later(log, "first line\n", 0.3, go)]
+    try:
+        go.set()
+        text = api_util.wait_for_log(log, "first line", "second line")
+        assert sorted(text.splitlines()) == ["first line", "second line"]
+    finally:
+        go.set()
+        for writer in writers:
+            writer.join()
+    with pytest.raises(AssertionError, match=r"not in the log after 0\.2 s: \['third line'\]"):
+        api_util.wait_for_log(log, "first line", "third line", "second line", timeout=0.2)
+    assert api_util.wait_for_log(log, timeout=0) == text  # nothing to wait for: the log as it is

@@ -94,9 +94,9 @@ def test_request_ids_are_echoed_and_name_the_completion(server) -> None:
     c.request("GET", "/health", headers={"X-Request-Id": "probe-1"})
     assert c.getresponse().getheader("x-request-id") == "probe-1"
     c.close()
-    log = server.log_path.read_text()
-    assert f"request id={rid} status=200 finish=length stream=0 prompt=" in log
-    assert f"request id={rid} status=400 error=BadRequestError param=messages" in log
+    # the frontend's lines reach the log through its writer thread, some time after their responses
+    server.wait_log(f"request id={rid} status=200 finish=length stream=0 prompt=",
+                    f"request id={rid} status=400 error=BadRequestError param=messages")
 
 
 def test_an_unexpected_error_logs_the_500_uvicorn_answers(caplog) -> None:
