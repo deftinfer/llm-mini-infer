@@ -718,10 +718,10 @@ def test_a_longer_context_is_in_every_engines_flags_and_the_unit_name():
     assert qwen[qwen.index("--max-model-len") + 1] == "65536"
 
 
-def test_ours_is_invariant_by_default_on_both_models_at_any_context_and_family_i_and_l_pair_it_with_the_other():
+def test_ours_is_invariant_by_default_on_gemma_and_on_qwen_up_to_its_limit_and_family_i_and_l_pair_it_with_the_other():
     default = arms.default_batch_invariant
     assert default("ours", 8184, "gemma") and default("ours", 262144, "gemma")
-    assert default("ours", 32768, "qwen") and default("ours", 262144, "qwen")
+    assert default("ours", 32768, "qwen") and not default("ours", 32769, "qwen")
     assert not default("vllm", 8184, "gemma") and not default("sglang", 32768, "gemma")
     for family in ("I", "L"):
         ours = [a for a in arms.arms("gemma", 32768)[family] if a.engine == "ours" and not a.sets]
@@ -731,10 +731,10 @@ def test_ours_is_invariant_by_default_on_both_models_at_any_context_and_family_i
         assert not any("batch_invariant" in x for x in arms.argv(ours[0], "/x/bin"))
         assert [a.name for a in arms.arms("gemma", 32768)[family] if a.engine == "vllm"] == [
             "vllm-ctx32768", "vllm-ctx32768-bi-nodg"]
-    for context in (32768, 65536, 262144):  # Qwen3.8's default mode is on at any context
-        ours = [a for a in arms.arms("qwen", context)["I"] if a.engine == "ours"]
-        assert [a.name for a in ours] == [f"ours-ctx{context}", f"ours-ctx{context}-nobi"]
-        assert [arms.batch_invariant(a) for a in ours] == [True, False]
+    for context, names in ((32768, ["ours-ctx32768", "ours-ctx32768-nobi"]),
+                           (65536, ["ours-ctx65536", "ours-ctx65536-bi"])):
+        ours = [a for a in arms.arms("qwen", context)["I"] if a.engine == "ours"]  # on at 32,768, off past it
+        assert [a.name for a in ours] == names
 
 
 def test_family_l_has_the_fp8_kv_arm_on_gemma_only_after_the_two_ours_arms_in_the_engines_default_mode():
@@ -752,22 +752,10 @@ def test_family_l_has_the_fp8_kv_arm_on_gemma_only_after_the_two_ours_arms_in_th
     assert not any(a.sets for fam in ("I", "L") for a in arms.arms("qwen", 32768)[fam])
 
 
-def test_the_default_mode_is_the_packages(tmp_path):
-    """The bench names an arm by the engine's own mode: llm-mini-infer derives batch invariance on for a block-FP8
-    Qwen3.8 at its default context, as `default_batch_invariant` says."""
+def test_the_invariance_limit_is_the_packages():
     from llm_mini_infer import config
 
-    from ..support.config_cases import _model
-
-    (tmp_path / "q").mkdir()
-    q = _model(tmp_path / "q", 248_320, 1)
-    conf = json.loads((q / "config.json").read_text())
-    conf["quantization_config"] = {"quant_method": "fp8", "weight_block_size": [128, 128]}
-    conf["text_config"]["max_position_embeddings"] = 262_144
-    (q / "config.json").write_text(json.dumps(conf))
-    cfg = config.derive(config.load(None, {"model.path": str(q), "runner.cuda.fp8_cold_prefill": "fp8"}))
-    assert cfg.model.max_model_len == 262_144
-    assert cfg.dev.runner.cuda.batch_invariant is arms.default_batch_invariant("ours", 262_144, "qwen") is True
+    assert arms.OURS_INVARIANT_MAX_LEN == {"gemma": None, "qwen": config.QWEN_INVARIANT_MAX_LEN}
 
 
 def test_family_l_keeps_the_loads_that_fit_the_context():

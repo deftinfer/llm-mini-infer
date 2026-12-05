@@ -412,8 +412,8 @@ class DevCudaConfig(_Group):
     memory_history: str | None = None
     # Batch invariance (answer reproducibility; architecture.md, "Batch invariance"): a row's bits do not depend on the
     # rows beside it, its MTP verify window's offset or the step's kind. Default: on for Gemma 4, and for Qwen3.8 with a
-    # block-FP8 checkpoint, at any context, when the token budget, the chunk cap and dev.cache.page_size allow it
-    # (`_invariance_blocked`). On Qwen3.8 a cold long prompt prefills faster with it off (`_derive_batch_invariance`)
+    # block-FP8 checkpoint while model.max_model_len is at most 32,768 (QWEN_INVARIANT_MAX_LEN), when the token
+    # budget, the chunk cap and dev.cache.page_size allow it (`_invariance_blocked`)
     batch_invariant: bool | None = None
 
 
@@ -1127,6 +1127,14 @@ def _derive_grammar_tokens(cfg: Config, reasons: dict[str, str]) -> None:
                          f"ids ({ids}), so the sample decides which: use backend guidance")
 
 
+# dev.runner.cuda.batch_invariant's longest default context on Qwen3.8 (Gemma 4: any): past it a long prompt's prefill
+# on our full-attention kernel (`kernels.attn_window.FullAttention`, 64-row tiles) is behind FlashInfer's (measured on
+# one RTX PRO 6000 Server Edition: a cold 32k prompt's prefill about 7% behind, a cold 128k one 12%; 65,536 not
+# measured), so the default leaves the switch to be set
+QWEN_INVARIANT_MAX_LEN = 32_768
+LONG_REASON = "off: model.max_model_len "  # the start of the reason for a length past it (`capped_invariance_note`)
+
+
 # Our kernels read and write BF16 (the Qwen runner's take any tensor they are given): fp32 on CUDA takes their torch
 # references. Refused at load, and by both runners for a caller that builds one itself
 FP32_KERNELS = "dev.runner.cuda.dtype float32 on CUDA needs dev.runner.cuda.fused_ops false (our kernels are BF16)"
@@ -1183,14 +1191,12 @@ def _derive_kv_cache_dtype(cfg: Config, text: dict[str, Any], gemma: bool, reaso
 
 def _derive_batch_invariance(cfg: Config, hf: dict[str, Any], gemma: bool, reasons: dict[str, str]) -> None:
     """The default of `dev.runner.cuda.batch_invariant` (architecture.md, "Batch invariance"; the rule: its comment in
-    `DevCudaConfig`). Raises when it is set on and `_invariance_blocked` gives a reason.
-
-    Qwen3.8 has it on at any context. With it the verify rows' attention runs our kernel
-    (`kernels.attn_window.FullAttention`), which plans for the lengths as they are; without it they run FlashInfer's,
-    whose planner needs lengths the host knows only within bounds under MTP and sometimes has to wait for them
-    (`kernels.flashinfer`, "When no chunk size fits"). The price is a cold long prompt's prefill, where our kernel's
-    64-row tiles trail FlashInfer's (architecture.md has the measurement): the switch is there for a server of those."""
+    `DevCudaConfig`). Raises when it is set on and `_invariance_blocked` gives a reason."""
     o = cfg.dev.runner.cuda
+    short = (cfg.model.max_model_len or 0) <= QWEN_INVARIANT_MAX_LEN
+    long = (f"{LONG_REASON}{cfg.model.max_model_len} is past {QWEN_INVARIANT_MAX_LEN:,}, where a long prompt's "
+            "prefill on our full-attention kernel trails FlashInfer's (12% on a cold 128k prompt, 7% on a 32k one); "
+            "forced on, a query's bits still depend on its position and keys alone; set it to take that")
     from .sched.plan import CKPT_GRID
 
     # The Qwen runner cuts its prompts on the GDN prefill's 64-token grid too; its MTP layer writes KV of its own, so
@@ -1207,17 +1213,33 @@ def _derive_batch_invariance(cfg: Config, hf: dict[str, Any], gemma: bool, reaso
         return
     fp8 = bool(hf.get("quantization_config"))
     if o.batch_invariant is None:
-        o.batch_invariant = fp8 and not cant
+        o.batch_invariant = short and fp8 and not cant
         reasons["dev.runner.cuda.batch_invariant"] = (
             "on: Qwen3.8 with a block-FP8 checkpoint; a row's attention, GDN prefill, in_proj_ba, sparse head and "
             "image bits do not depend on the rows beside it, and a prompt's chunks are cut on the GDN prefill's "
-            "64-token grid (nor its FP8 projections': CUTLASS at every M); attention is planned for each row's "
-            "length as it is, at any context (a cold long prompt prefills faster with it off)"
-            if o.batch_invariant else
+            "64-token grid (nor its FP8 projections': CUTLASS at every M)" if o.batch_invariant else
             "off: a BF16 checkpoint, whose projections run at the step's M (cuBLAS picks its kernel by M); set it for "
-            "the rest" if not fp8 else f"off: {cant}")
+            "the rest" if not fp8 else long if not short else f"off: {cant}")
     elif o.batch_invariant and cant:
         raise ValueError(f"dev.runner.cuda.batch_invariant: {cant}")
+
+
+def capped_invariance_note(cfg: Config, len_derived: bool) -> str:
+    """A warning, or "", for a Qwen3.8 whose derived model.max_model_len was capped (the runner's positions, the KV
+    pool: `engine.startup.size_from`) to QWEN_INVARIANT_MAX_LEN or less: batch invariance's default was decided on the
+    length before the cap."""
+    why = cfg.reasons.get("dev.runner.cuda.batch_invariant", "")
+    if (not len_derived or cfg.dev.runner.cuda.batch_invariant or not why.startswith(LONG_REASON)
+            or cfg.model.max_model_len > QWEN_INVARIANT_MAX_LEN):
+        return ""
+    from .sched.plan import CKPT_GRID
+
+    if _invariance_blocked(cfg, CKPT_GRID, draft_kv=True):
+        return ""
+    n = cfg.model.max_model_len
+    return (f"dev.runner.cuda.batch_invariant is off: its default was decided on the derived model.max_model_len, past "
+            f"{QWEN_INVARIANT_MAX_LEN:,}, before it was capped to {n:,}; setting model.max_model_len to {n:,} or "
+            "dev.runner.cuda.batch_invariant on turns it on")
 
 
 def _invariance_blocked(cfg: Config, grid: int, draft_kv: bool) -> str:

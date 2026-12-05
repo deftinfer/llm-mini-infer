@@ -832,23 +832,20 @@ def test_the_kv_cache_dtype(tmp_path) -> None:
 
 
 def test_qwen_batch_invariance(tmp_path) -> None:
-    """The Qwen runner's batch invariance defaults on for a block-FP8 checkpoint, at any context (Qwen3.8's default
-    of 262,144 too), while a step can always cut a prefill on the 64-token grid (max_num_batched_tokens past a grid, a
-    final chunk's forced prefix and max_num_seqs − 1 decode rows of 1 + k tokens; no chunk cap below the grid), its
-    reason naming what it covers; off for a BF16 checkpoint at any context (its projections run at the step's M), or
-    where a prefill could starve, which a set value refuses; a set value wins otherwise, and has no derived reason."""
-    for d in ("q", "b", "long", "longb"):
+    """The Qwen runner's batch invariance defaults on for a block-FP8 checkpoint up to QWEN_INVARIANT_MAX_LEN while a
+    step can always cut a prefill on the 64-token grid (max_num_batched_tokens past a grid, a final chunk's forced
+    prefix and max_num_seqs − 1 decode rows of 1 + k tokens; no chunk cap below the grid), its reason naming what it
+    covers; off for a BF16 checkpoint (its projections run at the step's M), past it (a long prompt's prefill falls
+    behind FlashInfer's), or where a prefill could starve, which a set value refuses; a set value wins otherwise."""
+    for d in ("q", "b", "edge", "long"):
         (tmp_path / d).mkdir()
     q = _model(tmp_path / "q", 248_320, 1)
     conf = json.loads((q / "config.json").read_text())
-    conf["text_config"]["max_position_embeddings"] = 262_144
-    (tmp_path / "longb" / "config.json").write_text(json.dumps(conf))  # BF16 at Qwen3.8's context
     conf["quantization_config"] = {"quant_method": "fp8", "weight_block_size": [128, 128]}
-    (tmp_path / "long" / "config.json").write_text(json.dumps(conf))
-    conf["text_config"]["max_position_embeddings"] = json.loads((q / "config.json").read_text())["text_config"][
-        "max_position_embeddings"]
     (q / "config.json").write_text(json.dumps(conf))
-    key = "dev.runner.cuda.batch_invariant"
+    for d, n in (("edge", config.QWEN_INVARIANT_MAX_LEN), ("long", 2 * config.QWEN_INVARIANT_MAX_LEN)):
+        conf["text_config"]["max_position_embeddings"] = n
+        (tmp_path / d / "config.json").write_text(json.dumps(conf))
 
     def derive(**kw) -> config.Config:  # no refine piece to fit next to the decode rows (tight budgets below)
         return config.derive(config.load(None, {"model.path": str(q), "structured_output.enabled": True,
@@ -861,19 +858,12 @@ def test_qwen_batch_invariance(tmp_path) -> None:
     bf16 = derive(**{"model.path": str(_model(tmp_path / "b", 248_320, 1))})
     assert bf16.dev.runner.cuda.batch_invariant is False
     assert bf16.reasons["dev.runner.cuda.batch_invariant"].startswith("off: a BF16 checkpoint")
-    long = derive(**{"model.path": str(tmp_path / "long")})  # its position limit, 262,144
-    assert long.model.max_model_len == 262_144 and long.dev.runner.cuda.batch_invariant is True
-    why = long.reasons[key]
-    assert why.startswith("on: Qwen3.8 with a block-FP8 checkpoint") and "at any context" in why
-    assert "planned for each row's length as it is" in why and "a cold long prompt prefills faster with it off" in why
-    longb = derive(**{"model.path": str(tmp_path / "longb")})
-    assert longb.dev.runner.cuda.batch_invariant is False and longb.reasons[key].startswith("off: a BF16 checkpoint")
-    for path in ("long", "q"):  # set off: honoured, with no reason of the default's
-        off = derive(**{"model.path": str(tmp_path / path), key: False})
-        assert off.dev.runner.cuda.batch_invariant is False and key not in off.reasons
-    tight = derive(**{"model.path": str(tmp_path / "long"), "scheduler.max_num_batched_tokens": 323})
-    assert tight.dev.runner.cuda.batch_invariant is False and tight.reasons[key].startswith(
-        "off: scheduler.max_num_batched_tokens 323 is below 324")  # blocked at the long context as at the short
+    assert derive(**{"model.path": str(tmp_path / "edge")}).dev.runner.cuda.batch_invariant is True  # 32,768: on
+    long = derive(**{"model.path": str(tmp_path / "long")})  # its position limit, 65,536
+    assert long.dev.runner.cuda.batch_invariant is False
+    why = long.reasons["dev.runner.cuda.batch_invariant"]
+    assert why.startswith(f"off: model.max_model_len 65536 is past {config.QWEN_INVARIANT_MAX_LEN:,}")
+    assert "FlashInfer" in why
     # k = 3 (the MTP layer): 64 + 2 x 4 + 63 x 4 = 324 tokens a step at 64 sequences
     assert derive(**{"scheduler.max_num_batched_tokens": 324}).dev.runner.cuda.batch_invariant is True
     tight = derive(**{"scheduler.max_num_batched_tokens": 323})
@@ -894,6 +884,47 @@ def test_qwen_batch_invariance(tmp_path) -> None:
     assert bf16.dev.runner.cuda.batch_invariant is False
     assert config.derive(config.load(None, {"model.path": str(tmp_path / "b"), "dev.runner.cuda.batch_invariant":
                                             True})).dev.runner.cuda.batch_invariant is True
+
+
+def test_a_pool_capped_length_names_the_invariance_default_it_missed(tmp_path) -> None:
+    """A Qwen3.8 block-FP8 checkpoint whose derived model.max_model_len is past QWEN_INVARIANT_MAX_LEN gets batch
+    invariance off; once the KV pool caps that length to the limit or below, `capped_invariance_note` says so, and
+    stays empty where the length was set, is still long, the switch was set, the checkpoint is BF16 or it is Gemma 4."""
+    for d in ("q", "b", "g"):
+        (tmp_path / d).mkdir()
+    q = _model(tmp_path / "q", 248_320, 1)
+    conf = json.loads((q / "config.json").read_text())
+    conf["text_config"]["max_position_embeddings"] = 2 * config.QWEN_INVARIANT_MAX_LEN
+    (_model(tmp_path / "b", 248_320, 1) / "config.json").write_text(json.dumps(conf))
+    conf["quantization_config"] = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+    (q / "config.json").write_text(json.dumps(conf))
+    key = "dev.runner.cuda.batch_invariant"
+
+    def derive(path, **kw) -> config.Config:
+        return config.derive(config.load(None, {"model.path": str(path), "structured_output.enabled": True,
+                                                "runner.cuda.fp8_cold_prefill": "fp8", **kw}))
+
+    cfg = derive(q)
+    assert cfg.model.max_model_len > config.QWEN_INVARIANT_MAX_LEN and "model.max_model_len" in cfg.reasons
+    assert cfg.reasons[key].startswith(config.LONG_REASON)
+    assert config.capped_invariance_note(cfg, True) == ""  # not capped yet
+    cfg.model.max_model_len = config.QWEN_INVARIANT_MAX_LEN
+    note = config.capped_invariance_note(cfg, True)
+    assert "32,768" in note and "model.max_model_len" in note and key in note
+    assert config.capped_invariance_note(cfg, False) == ""
+    cfg.model.max_model_len = config.QWEN_INVARIANT_MAX_LEN + 1
+    assert config.capped_invariance_note(cfg, True) == ""
+    for kw in ({key: True}, {key: False}):
+        forced = derive(q, **kw)
+        forced.model.max_model_len = config.QWEN_INVARIANT_MAX_LEN
+        assert config.capped_invariance_note(forced, True) == ""
+    bf16 = derive(tmp_path / "b")  # a long derived length: the BF16 reason wins
+    assert bf16.reasons[key].startswith("off: a BF16 checkpoint")
+    bf16.model.max_model_len = config.QWEN_INVARIANT_MAX_LEN
+    assert config.capped_invariance_note(bf16, True) == ""
+    gemma = config.derive(config.load(None, {"model.path": str(_gemma(tmp_path / "g"))}))
+    gemma.model.max_model_len = config.QWEN_INVARIANT_MAX_LEN
+    assert config.capped_invariance_note(gemma, True) == ""
 
 
 def test_the_budget_for_batch_invariance_is_the_schedulers(tmp_path) -> None:
