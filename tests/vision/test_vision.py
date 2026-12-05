@@ -109,6 +109,23 @@ def test_a_png_text_chunk_past_pillows_cap_passes_the_probe_and_fails_in_the_poo
             decode_rgb(bomb, probe(bomb))
 
 
+def test_an_unidentifiable_image_gets_the_same_error_text_from_every_decode() -> None:
+    """Pillow's UnidentifiedImageError names the BytesIO it was given, address included; the pool's 400 text
+    must not change with the worker that decoded it."""
+    from PIL import UnidentifiedImageError
+
+    from llm_mini_infer.vision.family import decode_rgb
+    from llm_mini_infer.vision.pool import client_error
+
+    texts = []
+    for _ in range(2):
+        with pytest.raises(UnidentifiedImageError) as caught:
+            decode_rgb(b"not a png", Header("PNG", 8, 6))
+        texts.append(client_error(caught.value))
+    assert texts == ["UnidentifiedImageError: cannot identify image file"] * 2
+    assert "0x" not in texts[0]
+
+
 def test_a_png_reads_ihdr_only_whatever_follows() -> None:
     """The chunks after IHDR are never read: junk, a text chunk with a compressed body that is not zlib, and a huge
     compressed one (about 64 KiB for 64 MiB) all pass with IHDR's size."""
