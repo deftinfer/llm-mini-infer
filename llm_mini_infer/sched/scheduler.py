@@ -3904,6 +3904,7 @@ class Scheduler:
                     r.lock is None and all(e is None for e in r.enc), f"request {r.label}: compiling, but admitted"
         assert self._n_stop_reqs == sum(r is not None and len(r.stop_ids) > 0 for r in self.slot_req), \
             "stop-table count out of sync"
+        assert self._held_fault.keys() <= self._held.keys(), "a grammar fault kept for no held sample"
         # The flags' counts, and each slot's phase: a free slot (aid 0) neither decodes nor holds flags; samples and
         # device-input rows in flight only once the final chunk was scheduled, after which nothing is left to prefill
         assert self.n_masked == int(self.masked.sum()), "masked-slot count out of sync"

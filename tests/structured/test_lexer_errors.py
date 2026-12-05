@@ -272,12 +272,44 @@ def test_an_abort_after_a_failed_mask_still_drops_the_compile() -> None:
     assert crossed, "no abort crossed the failed mask"
 
 
-def test_under_ignore_eos_a_failed_lexer_fails_the_request_instead_of_unmasking_it() -> None:
+@pytest.mark.parametrize(("mtp_k", "fail"), [(0, F), (3, -F)])
+def test_under_ignore_eos_a_failed_lexer_fails_the_request_instead_of_unmasking_it(mtp_k: int, fail: int) -> None:
     """Under ignore_eos the EOS its failed mask allows would end its grammar (a failed matcher reads as stopped) and
-    the request would go on unconstrained: it fails."""
-    r = Run([Spec(rid=0, prompt_len=10, max_tokens=30, seed=1, grammar=T, ignore_eos=True)])
+    the request would go on unconstrained: it fails. At the state limit under MTP, with no lookahead walk under
+    ignore_eos, the walk that fails the lexer is the one counting a row's drafts the grammar takes (`validate_tokens`,
+    before the masks): the matcher that walks then fails, and its copy with it."""
+    r = Run([Spec(rid=0, prompt_len=10, max_tokens=30, seed=1, grammar=spec(21, 2, 40, fail=fail), ignore_eos=True)],
+            mtp_k=mtp_k, accept_p=0.95)
     r.h.run()
     r.check({0})
+
+
+def test_a_held_sample_from_before_the_failed_mask_leaves_its_request_waiting() -> None:
+    """A request preempted while a verify row is in flight whose walk failed the lexer past the tokens the target took:
+    that sample came from masks before the failure, so it is delivered and the request waits for its readmission (which
+    fails it there, on the failed compile). Searched over a few runs; at least one must be such a sample."""
+    went_on = 0
+    for accept_p in (0.5, 0.7):
+        for seed in range(1, 7):
+            for at in range(4, 10):
+                r = Run([Spec(rid=0, prompt_len=10, max_tokens=30, seed=seed, grammar=T, preempt_at=at),
+                         Spec(rid=1, prompt_len=6, max_tokens=30, seed=seed + 50, grammar=T)], mtp_k=3,
+                        accept_p=accept_p)
+                s = r.h.sched
+
+                def watch(inf: Any, *a: Any, s: Scheduler = s, deliver: Any = s._deliver_held) -> int:
+                    nonlocal went_on
+                    faults = dict(getattr(s, "_held_fault", {}))
+                    held = {aid: q for aid, q in s._held.items() if aid in faults}
+                    errors = s.grammars.errors
+                    n = deliver(inf, *a)
+                    went_on += any(q.status == sched_mod.WAITING for q in held.values()) and s.grammars.errors == errors
+                    return n
+
+                s._deliver_held = watch
+                r.h.run()
+                r.check({0, 1})
+    assert went_on, "no held sample from before a failed mask"
 
 
 @pytest.mark.parametrize("mtp_k", [0, 3])
