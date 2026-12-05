@@ -156,6 +156,13 @@ def test_manifest_unknown_top_level_key(tmp_path):
     assert [(f.rule, f.where) for f in check.check_file(p, tmp_path)] == [("manifest-key", "$.hostname")]
 
 
+def test_manifest_load_client_keys(tmp_path):
+    client = {"seed": 0, "warmup_s": 10.0, "requests": 9, "first_index": 150, "stagger_s": None, "records": True}
+    p = _manifest(tmp_path, {"schema": 1, "loads": [{"name": "a", "client": client},
+                                                    {"name": "b", "client": {**client, "argv": "x"}}, "odd"]})
+    assert [(f.rule, f.where) for f in check.check_file(p, tmp_path)] == [("manifest-key", "$.loads[1].client.argv")]
+
+
 def test_manifest_unknown_nested_key(tmp_path):
     p = _manifest(tmp_path, {"schema": 1, "resolved": {"kv_tokens": 5, "secret_sauce": 1}})
     assert [(f.rule, f.where) for f in check.check_file(p, tmp_path)] == [("manifest-key", "$.resolved.secret_sauce")]
