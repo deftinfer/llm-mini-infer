@@ -244,6 +244,20 @@ def test_gemma_writes_keys_in_the_templates_order(backend) -> None:
     assert s.accepts(s.grammar(tools=tools, backend=backend), ids, backend)
 
 
+@pytest.mark.parametrize(("additional", "extra"), [(True, {"nested": [1]}), ({"type": "integer"}, 1)])
+def test_gemma_takes_additional_properties_at_each_key_gap(additional, extra) -> None:
+    """Gemma sorts named and extra keys together. An extra can precede or separate the schema's named keys."""
+    s = get_setup(GEMMA4)
+    tools = [tool("f", obj({"m": {"type": "string"}, "z": {"type": "boolean"}}, ["m"],
+                            additionalProperties=additional))]
+    grammar = s.grammar(tools=tools)
+    for args in ({"a": extra, "m": "x"}, {"m": "x", "n": extra, "z": True},
+                 {"m": "x", "z": True, "zz": extra}):
+        assert s.accepts(grammar, s.rendered_call("f", args, tools)), args
+    if additional is not True:
+        assert not s.accepts(grammar, s.rendered_call("f", {"a": "wrong", "m": "x"}, tools))
+
+
 def test_qwen_copies_only_the_definitions_a_parameter_reaches() -> None:
     """Qwen's `%json` items carry the definitions their schema reaches, no others, and parameters with one schema share
     one item: 100 parameters into 100 definitions take about their schema's size. When 100 each reach a chain of 14,
