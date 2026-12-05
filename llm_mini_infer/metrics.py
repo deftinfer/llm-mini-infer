@@ -253,7 +253,7 @@ class Metrics:
                              "Windows the prefix cache holds (sliding-window models' checkpoints).", base)
         self.failed = Counter("llm_mini_infer:requests_failed_total",
                               "Requests failed by a non-finite result (their own, or a rolled-back write their hit "
-                              "used), an empty grammar mask or a token their grammar rejected.", base)
+                              "used), an empty grammar mask, or their grammar (grammar_errors_total).", base)
         # llm_mini_infer: FlashInfer's attention plans for MTP rows of uncertain KV length (`kernels.flashinfer`)
         self.attention_replans = Counter("llm_mini_infer:attention_replans_total",
                                          "FlashInfer attention plans made again with another KV split: the first "
@@ -393,7 +393,8 @@ class Metrics:
         self.grammar_mask_time = Counter("llm_mini_infer:grammar_mask_seconds_total",
                                          "Engine time filling grammar masks (hidden behind the forward).", base)
         self.grammar_errors = Counter("llm_mini_infer:grammar_errors_total",
-                                      "Requests failed by a token their grammar rejected (never expected).", base)
+                                      "Requests failed by their grammar: a token it rejected (never expected), or "
+                                      "its lexer at llguidance's limits, which a schema can reach.", base)
         self.grammar_end_waits = Counter("llm_mini_infer:grammar_end_waits_total",
                                          "Decode rows not planned because the request's row in flight could end its "
                                          "grammar (the device kept free for the next request).", base)
