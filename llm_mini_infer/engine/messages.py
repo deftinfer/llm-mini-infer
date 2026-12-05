@@ -168,6 +168,8 @@ class EngineStats(_Msg):
     # FlashInfer's attention-plan counters (`runner.base.AttentionCounters`)
     attention_replans: int = 0
     attention_plans_kept: int = 0
+    attention_plans_kept_exact: int = 0
+    attention_plans_waited: int = 0
     attention_plans_unsplit: int = 0
     vision_plan_waits: int = 0  # the vision tower's plans that waited for their buffer (`AttentionCounters`)
     # the grammar-aware heads' counters (`runner.base.HeadCounters`; cumulative but draft_universe_tokens, a gauge),

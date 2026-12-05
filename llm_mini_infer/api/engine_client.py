@@ -620,6 +620,8 @@ class EngineClient:
         m.failed.set_total(s.num_failed)
         m.attention_replans.set_total(s.attention_replans)
         m.attention_plans_kept.set_total(s.attention_plans_kept)
+        m.attention_plans_kept_exact.set_total(s.attention_plans_kept_exact)
+        m.attention_plans_waited.set_total(s.attention_plans_waited)
         m.attention_plans_unsplit.set_total(s.attention_plans_unsplit)
         m.vision_plan_waits.set_total(s.vision_plan_waits)
         head_steps = m.grammar_head_steps  # the grammar-aware heads: zeros from a runner without them

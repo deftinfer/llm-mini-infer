@@ -1,13 +1,14 @@
-"""The CUDA sync check (`dev.runner.cuda.sync_check`: off, warn or error; docs/architecture.md, "The step loop": the
-step path never waits for the device). Armed, a runner's `launch_forward` and `launch_sample` run under
-`torch.cuda.set_sync_debug_mode`, saved, set and restored around each call, exceptions included: a synchronizing call
-inside them warns or raises at its line. The GPU suite runs it at error (tests/conftest.py); a deployment leaves it
-off, or at warn, since an exception in a launch ends the engine loop. One torch thread drives the GPU, so the mode,
-which is process-wide, polices that thread alone.
+"""The CUDA sync check (`dev.runner.cuda.sync_check`: off, warn or error; docs/architecture.md, "The CUDA runner": the
+step path waits for the device only in a few rare cases, each on purpose). Armed, a runner's `launch_forward` and
+`launch_sample` run under `torch.cuda.set_sync_debug_mode`, saved, set and restored around each call, exceptions
+included: a synchronizing call inside them warns or raises at its line. The GPU suite runs it at error
+(tests/conftest.py); a deployment leaves it off, or at warn, since an exception in a launch ends the engine loop. One
+torch thread drives the GPU, so the mode, which is process-wide, polices that thread alone.
 
 **Never armed** (`make`): the runner's warm-up and capture calls (`_internal`), `dev.runner.cuda.check` and the torch
 reference configurations (a CPU device, `fused_ops` off, torch attention or GDN, the torch FP8 GEMM), all of which sync
-on purpose; nor inside `allowed()` (a test's logits hook).
+on purpose; nor inside `allowed()`: the read of the rows' exact KV lengths after an attention plan that fits no safe
+split (`step.exact_kv_lens`), and a test's logits hook.
 
 **What torch's mode misses**, reported here while armed (`blocked`, `host_wait`, the copy check):
 - a host wait on a CUDA event (`Event.synchronize`): the step path's on purpose, reported only when the event has not
@@ -88,7 +89,9 @@ def armed() -> str | None:
 
 @contextlib.contextmanager
 def allowed() -> Iterator[None]:
-    """Inside a launch, a part that syncs on purpose (a test's logits hook): the check disarmed there."""
+    """Inside a launch, a part that syncs on purpose: the check disarmed there. The step path has one, the read of the
+    rows' exact KV lengths after an attention plan that fits no safe split (`step.exact_kv_lens`); a test's logits hook
+    is the other."""
     global _armed
     if _armed is None:
         yield

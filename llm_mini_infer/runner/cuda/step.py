@@ -23,6 +23,7 @@ import torch
 
 from ...sched.plan import StepPlan
 from ..base import PlanError
+from . import sync_check
 from .penalties import PenaltyTables, commit_mtp, stage_admit
 
 PROFILE_MARGIN_BYTES = 512 << 20  # left unused on top of the measured peak (fragmentation, lazy allocations)
@@ -311,6 +312,18 @@ def mtp_verify(s: _Static, tb: Any, r_slot: torch.Tensor, rp: int, cr: int, st: 
     if tb.pen is not None:  # the committed samples count for penalised slots (`runner.cuda.penalties`)
         commit_mtp(tb.pen, r_slot, yw, n_out, nw, ar)
     return a, ver, sampled
+
+
+def exact_kv_lens(seq_len: torch.Tensor, r_slot: torch.Tensor, nq: int, lb: np.ndarray, ub: np.ndarray) -> np.ndarray:
+    """Decode rows' true KV lengths under MTP, read on the host: their slots' device `seq_len` plus their `nq` queries,
+    which the host otherwise knows only within [lb, ub]. The read waits for everything queued, the step in flight
+    included, so the launch it is part of overlaps no step: for a decode graph's attention plan that fits no safe split
+    (`kernels.flashinfer.UnfitPlan`), nowhere else on the step path."""
+    with sync_check.allowed():
+        kv = seq_len.index_select(0, r_slot).cpu().numpy().astype(np.int64) + nq
+    if ((kv < lb) | (kv > ub)).any():
+        raise RuntimeError(f"device KV lengths {kv.tolist()} outside the host's bounds {lb.tolist()} to {ub.tolist()}")
+    return kv
 
 
 def split_step(n_masks: int, n_rows: int, grammar: bool) -> bool:
