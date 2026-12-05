@@ -4,7 +4,9 @@
 **Paged attention** uses `BatchPrefillWithPagedKVCacheWrapper` for every row, decode rows included (qo_len 1, or the
 1 + k of an MTP verify row), with a causal mask aligned to the end of each row's KV. `plan()` needs host-side
 `qo_indptr`, `kv_indptr`, `last_page_len` and the KV lengths: the runner passes pinned host tensors built from its host
-mirror of `seq_len` (exact without MTP, each row's upper bound under it), so planning never reads device memory.
+mirror of `seq_len` (exact without MTP, each row's upper bound under it), so planning reads no device memory. The one
+exception, under MTP: a decode graph's plan for rows of several queries that fits no safe split is made again from the
+rows' exact lengths, which the runner reads from the device ("When no chunk size fits").
 - **Eager steps and the eager breaks of breakable graphs** use two dynamic wrappers, alternating with the runner's
   staging parity, with page indices built on the device from the page table (`page_indices`).
 - **Decode CUDA graphs** use one CUDA-graph wrapper per batch-size bucket (`graph_wrapper`): FlashInfer then fixes
@@ -186,10 +188,13 @@ class FlashInferAttention:
         self.wrappers = [self._share(self._cls(self.workspace, "NHD")) for _ in range(2)]
         # What the chunk-count hazard did: host ints, summed over a runner's instances (`runner.base.AttentionCounters`)
         self.replans = 0  # plans made again for a split whose chunk count the true lengths could change
-        self.kept = 0  # graph plans of several-query rows run although no safe split fit: none (`UnfitPlan`)
+        # graph plans of several-query rows run although no safe split fit: 0 by construction (`UnfitPlan`), nothing
+        # counts here; it stays for the alerts written on its series
+        self.kept = 0
         self.kept_exact = 0  # graph plans of one-query rows kept where no safe split fit: exact (`_plan_safely`)
         self.waited = 0  # graph plans made again from exact lengths, after a wait for the step in flight
-        self.unsplit = 0  # plans made without a split instead (the self-check's fallback)
+        # eager plans made without a split instead: the self-check's fallback, or no safe chunk size found or taken
+        self.unsplit = 0
         # CUDA-graph decode: fixed buffers shared by every bucket's wrapper
         self.max_rows, self.max_pages, self.qo_per_row = max_rows, max_pages, qo_per_row
         if max_rows:
@@ -208,9 +213,13 @@ class FlashInferAttention:
         """`w.plan(*args, **kw)` (args from qo_indptr on); when rows' true KV lengths are only known within [lb, ub]
         and the plan's chunk count could change with them (`unsafe_chunks`), plan again with chunks whose count
         cannot, or, when the self-check found the plan info unreadable, without a split. `graph`: a CUDA-graph
-        wrapper, whose captured split kernel needs a split that fits its grid (`safe_chunk_pages`). When none is safe,
-        or FlashInfer does not report the one asked for, the first plan stays for rows of one query (`kept_exact`),
-        and for rows of several queries this raises `UnfitPlan` (module docstring, "When no chunk size fits")."""
+        wrapper, whose captured split kernel needs a split that fits its grid (`safe_chunk_pages`). When no chunk size
+        is safe, or the plan made again does not come out as asked (a split of another chunk size; for a graph, also
+        no split), an eager plan is made without a split (`unsplit`); a graph's first plan stays for rows of one query
+        (`kept_exact`), and for rows of several queries this raises `UnfitPlan` (module docstring, "When no chunk size
+        fits"). The comparison with the chunk size asked for is a guard for another FlashInfer: 0.7.2 takes a
+        `fixed_split_size` exactly (`PrefillSplitQOKVIndptr`), so there it always holds; and an eager plan always has
+        a safe chunk size, one chunk per row, so with 0.7.2 only the self-check's fallback counts in `unsplit`."""
         if lb is None or not bool((lb < ub).any()):
             w.plan(*args, **kw)
             return
@@ -240,6 +249,7 @@ class FlashInferAttention:
             split = int(w._plan_info[_PLAN_SPLIT_KV])
             if not graph and not split:  # one chunk a row
                 return
+            # FlashInfer 0.7.2 takes a fixed split size exactly, so this holds there: a guard for another version
             if split and self._planned_chunk(w, parity) == c:
                 return
         if not graph:  # no chunk size safe, or not the one asked for: without a split no count can change
@@ -308,8 +318,10 @@ class FlashInferAttention:
         work items but not all of them, its row bound grows the captured grid to two chunks per row (module
         docstring): its query tiles, ceil(bound × group / tile) + rows − 1, then reach 2 × rows for any tile up to
         128. FlashInfer's own plan of Qwen3.8's verify rows does not change with it (its chunk search reads the split
-        work items, and their query tile is 64 either way); a bucket of a few one- or two-query rows can move from
-        the 16-query tile to the 64-query one."""
+        work items, and their query tile is 64 either way). Only rows of one query (the drafter's) can move from the
+        16-query tile to the 64-query one: FlashInfer picks a graph plan's tile from (bound − rows + 1) × group
+        queries, which rows of two or more queries put past 16 without the larger bound in any bucket of 16 / group
+        rows or more."""
         w = self.g_wrappers.get(rows)
         if w is None:
             w = self._share(self._cls(self.workspace, "NHD", use_cuda_graph=True, qo_indptr_buf=self.g_qo[:rows + 1],
@@ -612,7 +624,7 @@ def check_lengths(attn: FlashInferAttention, kv_dtype: torch.dtype) -> str | Non
             buf = getattr(wg, name, None)
             if not isinstance(buf, torch.Tensor) or buf.data_ptr() != mine.data_ptr():
                 return f"the CUDA-graph wrapper's {name} is not the buffer it was given"
-        if not hasattr(wg, "_max_total_num_rows"):  # the sliding layers' larger grids (`graph_wrapper`)
+        if not hasattr(wg, "_max_total_num_rows"):  # the larger grids of upper-bound plans (`graph_wrapper`)
             return "the CUDA-graph wrapper has no _max_total_num_rows"
     return None
 

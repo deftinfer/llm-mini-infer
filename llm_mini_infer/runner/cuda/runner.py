@@ -37,8 +37,10 @@ into its copy).
 **The host mirror** (`_Mirror`) of `seq_len` is exact without MTP; under it a range [lo, lo + slack], widened by k at
 each launch and closed at `wait`, so a row is planned at most k above its true length with one step in flight. Attention
 is planned for the upper bound and the kernels read the true lengths on the device (`kernels.flashinfer`). The step path
-syncs with the device only in two rare waits for a page-locked buffer: the vision tower's attention planning, and a
-draft head's rebuild.
+syncs with the device only in three rare waits: two for a page-locked buffer (the vision tower's attention planning, and
+a draft head's rebuild), and, under MTP, a decode graph's attention plan for rows of several queries (the verify rows)
+that fits no safe split, whose launch waits for the step in flight and reads the rows' exact lengths
+(`step.exact_kv_lens`).
 
 Block-FP8 checkpoints and PRECISE rows: `runner.cuda.fp8.Fp8Runtime`, shared with Gemma 4's runner (a step with
 PRECISE rows runs eagerly, those rows last). Images: `runner.cuda.images`. Logprobs: `runner.cuda.logprobs`, shared

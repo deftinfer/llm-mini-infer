@@ -273,8 +273,10 @@ class Metrics:
                                               "after a wait for the step in flight (correct; that step's launch "
                                               "overlaps no step).", base)
         self.attention_plans_unsplit = Counter("llm_mini_infer:attention_plans_unsplit_total",
-                                               "Attention plans made without a KV split because the startup self-check "
-                                               "could not read FlashInfer's plan info (correct, slower).", base)
+                                               "Eager attention plans made without a KV split (correct, slower): the "
+                                               "startup self-check could not read FlashInfer's plan info, or no safe "
+                                               "KV chunk size was found for a plan, or the plan made again reported "
+                                               "another chunk size (a guard: not reached with FlashInfer 0.7.2).", base)
         self.vision_plan_waits = Counter("llm_mini_infer:vision_plan_waits_total",
                                          "Vision-tower attention plans that waited on the host for their page-locked "
                                          "buffer's last copy to run: more encoder calls in flight than the tower's "

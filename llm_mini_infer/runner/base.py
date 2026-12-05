@@ -208,17 +208,22 @@ class AttentionCounters(msgspec.Struct, frozen=True, kw_only=True):
     them, its warm-up and captures included (`Runner.attention_counters`; llm_mini_infer:attention_*_total on /metrics:
     a plan that attends wrongly shows otherwise only as falling acceptance)."""
 
-    # plans made again with chunks whose count no true length can change (`FlashInferAttention._plan_safely`); a
-    # decode graph's re-plan that FlashInfer reports unsplit is undone and counts in `kept` too
+    # plans made again with chunks whose count no true length can change (`FlashInferAttention._plan_safely`). A
+    # decode graph's re-plan that FlashInfer reports unsplit, or with another chunk size than the one asked for, counts
+    # here and is not run: the plan then counts in `kept_exact` (rows of one query) or `waited` (rows of several)
     replans: int = 0
     # decode-graph plans of several-query rows run although no safe split fit their grid, whose rows could attend
-    # wrongly: none, such a plan is made again from exact lengths (`waited`)
+    # wrongly. 0 by construction: nothing counts here, such a plan is made again from exact lengths (`waited`). The
+    # field and its series stay for the alerts written on them
     kept: int = 0
     kept_exact: int = 0  # decode-graph plans of one-query rows kept where no safe split fit: exact at any true length
     # decode-graph plans of several-query rows that fit no safe split, made again from the rows' exact lengths after a
     # wait for the step in flight (`kernels.flashinfer.UnfitPlan`): correct, that launch overlaps no step
     waited: int = 0
-    unsplit: int = 0  # plans made without a split instead (the self-check's fallback: correct, slower)
+    # eager plans made without a split instead (correct, slower): every plan of uncertain lengths when the self-check
+    # could not read the plan info; and a plan for which no safe chunk size was found, or whose re-plan reported a
+    # split of another chunk size, a guard that FlashInfer 0.7.2 does not reach (`FlashInferAttention._plan_safely`)
+    unsplit: int = 0
     # the vision tower's plans that waited for their page-locked buffer's last copy (`FlashInferVisionAttention.waits`:
     # more encoder calls in flight than its buffers), a host wait in the step's launch
     vision_waits: int = 0

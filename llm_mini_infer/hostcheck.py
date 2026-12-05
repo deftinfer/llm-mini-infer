@@ -871,8 +871,10 @@ TABLE_COUNTS = ("draft_overrides", "draft_overrides_changed", "draft_override_ke
 def engine_delta(a: dict[str, float], b: dict[str, float], completed: int) -> dict[str, Any]:
     """What the server did over the measured window: acceptance per position, GPU idle due to the CPU, the grammar-aware
     heads (the steps by head, the masks' unions: `union_sizes`, the draft universe), the forced prefix, the EOS-free
-    finishes, FlashInfer's kept plans, failed requests and grammar errors. A count that `counted` checks is None, not
-    0, when the server does not export its counter; the forced-token table's (`TABLE_COUNTS`) are always None here."""
+    finishes, FlashInfer's kept plans (`plans_kept`, which must stay 0, and the two correct kinds beside it, which no
+    verdict reads: `plans_waited`, plans made again from exact lengths after a wait, and `plans_kept_exact`, one-query
+    plans kept), failed requests and grammar errors. A count that `counted` checks is None, not 0, when the server
+    does not export its counter; the forced-token table's (`TABLE_COUNTS`) are always None here."""
     def d(name: str, **match: str) -> float:
         return total(b, name, **match) - total(a, name, **match)
 
