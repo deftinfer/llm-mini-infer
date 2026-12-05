@@ -54,7 +54,9 @@ class Matcher(Protocol):
 
     def consume_tokens(self, tokens: list[int]) -> bool: ...
 
-    def try_consume_tokens(self, tokens: list[int]) -> int: ...  # up to the first rejected token, no error state
+    # up to the first token it refuses: a rejected one sets no error state; on a lexer that failed, a forced position's
+    # token does (`sched.scheduler.grammar_fault`)
+    def try_consume_tokens(self, tokens: list[int]) -> int: ...
 
     def validate_tokens(self, tokens: list[int]) -> int: ...  # how many it would take in a row (to an EOS), unmoved
 

@@ -50,12 +50,17 @@ fuel limit). So each compile here has one `FakeLexer`, which fails at `|fail|` t
 there when `fail` > 0, as one mask's fuel runs out; at any use there when `fail` < 0 (`try_consume_tokens`,
 `validate_tokens` and `compute_ff_tokens` too), as the state limit can be reached. The matcher whose call fails it
 enters its error state (its mask then the EOS alone, `is_stopped` true), but for `compute_ff_tokens`, which walks a
-copy. After that, as llguidance's error flag is a
-matcher's own, another matcher enters it only at its own next mask or consume, one that has stopped never does, and
-`try_consume_tokens`, `validate_tokens` and `compute_ff_tokens` stop there without it; the compiled grammar reads no
-error, and a rollback in the error state does nothing. A fresh compile of the text has a lexer of its own. The error's
-first line is the library's ("lexer error: ..."); the lines after it name the matcher's tokens, as llguidance's quote
-them. (llguidance also keeps serving a clone whose next masks need no new lexer state; the fake fails them all.)
+copy. After that, as llguidance's error flag is a matcher's own, another matcher enters it only at its own call that
+needs the failed lexer, and one that has stopped never does; what a call needs depends on the position, as llguidance's:
+- at a forced position after the start (n > 0), the mask is the forced token, unflagged (llguidance's forced bytes
+  return before its error check), `validate_tokens` and `compute_ff_tokens` take the forced tokens as they would, and
+  `try_consume_tokens` and `consume_tokens` enter the error state;
+- anywhere else, the start included, a mask or `consume_tokens` enters it, and `try_consume_tokens`,
+  `validate_tokens` and `compute_ff_tokens` stop there without it.
+The compiled grammar reads no error, and a rollback in the error state does nothing. A fresh compile of the text has a
+lexer of its own. The error's first line is the library's ("lexer error: ..."); the lines after it name the matcher's
+tokens, as llguidance's quote them. (llguidance also keeps serving a clone whose next masks need no new lexer state; the
+fake fails them all.)
 """
 
 from __future__ import annotations
@@ -147,26 +152,30 @@ class FakeMatcher:
     def is_stopped(self) -> bool:
         return bool(self.err) or self.term or self.n >= self.c.hi
 
-    def _lexes(self, own: bool) -> bool:
-        """Whether the compile's lexer serves this state (module docstring, a lexer that fails). `own`: a mask or a
-        consume, which fails the lexer at `fail` tokens or more and, on a failed one, puts this matcher in its error
-        state; without, it only reads it. A stopped matcher needs no lexer."""
+    def _lexes(self, use: str) -> bool:
+        """Whether the compile's lexer serves this state for `use` (module docstring, a lexer that fails): "mask",
+        "consume", "try" (`try_consume_tokens`) or "read" (`validate_tokens`, `compute_ff_tokens`). A mask or a consume
+        (any use when `fail` < 0) fails a healthy lexer at |fail| tokens or more, and the call that fails it fails its
+        matcher; on a failed lexer, the position and the use decide. A stopped matcher needs no lexer."""
         lx, fail = self.c.lexer, self.c.fail
         if lx is None or self.is_stopped():
             return True
         if not lx.error:
-            if self.n < abs(fail) or not (own or fail < 0):
+            if self.n < abs(fail) or not (use in ("mask", "consume") or fail < 0):
                 return True
             lx.error = "lexer error: too many expressions constructed" if fail > 0 else \
                 f"lexer error: too many states: {-fail} >= {-fail}"
-            own = True  # the call that fails it fails its matcher
-        if own:
-            self.err = f"{lx.error}\n<state>\nTokens: [{self.n} tokens, {self.h:016x}]"
+        elif self.n and self.c.forced_at(self.n):  # the forced bytes: served, but a consume needs the lexer
+            if use in ("mask", "read"):
+                return True
+        elif use not in ("mask", "consume"):
+            return False  # refused, without the error state
+        self.err = f"{lx.error}\n<state>\nTokens: [{self.n} tokens, {self.h:016x}]"
         return False
 
     def allowed(self) -> np.ndarray:
         """bool [vocab]: the tokens this state allows: its mask (on a failed lexer, the EOS alone and the error)."""
-        self._lexes(True)
+        self._lexes("mask")
         return self._allowed()
 
     def _allowed(self) -> np.ndarray:
@@ -214,7 +223,7 @@ class FakeMatcher:
         """llguidance's fast-forward tokens: the run of forced positions from this state (module docstring)."""
         out: list[int] = []
         m = self.deep_copy()
-        while not m.is_stopped() and m.c.forced_at(m.n) and m._lexes(False):
+        while not m.is_stopped() and m.c.forced_at(m.n) and m._lexes("read"):
             t = m.forced_token()
             m._step(t)
             out.append(t)
@@ -237,7 +246,7 @@ class FakeMatcher:
         if tokens and self.is_stopped() and not self.err:  # llguidance's: nothing after the end, an EOS included
             self.err = f"token {tokens[0]} after the end ({self.n} tokens)"
         for t in tokens:
-            if self.err or not self._lexes(True):
+            if self.err or not self._lexes("consume"):
                 return False
             if not (0 <= t < self._g.vocab_size) or not self._allowed()[t]:
                 self.err = f"token {t} rejected after {self.n} tokens"
@@ -258,7 +267,7 @@ class FakeMatcher:
         state); their count."""
         n = 0
         for t in tokens:
-            if self.is_stopped() or not self._lexes(False) or not (0 <= t < self._g.vocab_size) or \
+            if self.is_stopped() or not self._lexes("try") or not (0 <= t < self._g.vocab_size) or \
                     not self._allowed()[t]:
                 break
             self._step(t)
@@ -272,7 +281,7 @@ class FakeMatcher:
             return 0
         n = taken = 0
         for t in tokens:
-            if not self._lexes(False) or not (0 <= t < self._g.vocab_size) or not self._allowed()[t]:
+            if not self._lexes("read") or not (0 <= t < self._g.vocab_size) or not self._allowed()[t]:
                 break
             taken += 1
             if t in self._g.eos:

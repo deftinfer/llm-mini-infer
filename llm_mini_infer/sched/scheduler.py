@@ -567,8 +567,9 @@ def end_drafts(m: Any, drafts: list[int]) -> int:
     the grammar's EOS (architecture.md, "Structured output"): 0 when the grammar allows nothing else now, j when it
     does after the first j drafts, NEVER_ENDS when no prefix of them gets there. The target accepts a draft only if it
     is its own masked sample, so only drafts the grammar allows can lead there: llguidance's `try_consume_tokens`
-    consumes those, stopping at the first it rejects (never entering its error state) or after the one that stops the
-    grammar, so a grammar it leaves stopped stopped at the last draft it took; they are rolled back."""
+    consumes those, stopping at the first it rejects (no error state for that) or after the one that stops the
+    grammar, so a grammar it leaves stopped stopped at the last draft it took; they are rolled back. A lexer that
+    fails, or failed, can put `m` in its error state here (`_advance_grammars` reads it after)."""
     if m.is_stopped():
         return 0
     if not drafts:
@@ -593,8 +594,9 @@ def grammar_fault(req: Req) -> tuple[Any, int]:
     sticky, but each matcher's flag rises only at its own next mask or token that needs the lexer: so the matchers read
     are those that computed the step's masks (`fill_masks`). The request's own: none came before (its one mask, or the
     first, failed). The one set aside after walking its drafts, while the copy standing in for it computed nothing: the
-    drafts it walked before the failed mask (`Req.aside`'s walk, cut there). A failed mask allows the EOS alone and a
-    failed matcher reads as stopped, so a row that sampled there got an EOS that ends no document."""
+    rows of its walk taken to come before the failure (`Req.aside`'s walk, cut there by `fill_masks`: none or one). A
+    failed mask allows the EOS alone and a failed matcher reads as stopped, so a row that sampled there got an EOS that
+    ends no document."""
     m = req.matcher
     if m is not None and m.is_error():
         return m, 0
@@ -604,14 +606,13 @@ def grammar_fault(req: Req) -> tuple[Any, int]:
     return None, 0
 
 
-def failed_row(rows: np.ndarray, eos: frozenset[int]) -> int:
-    """The first of a failed walk's mask rows (`fill_masks`) that allows nothing but EOS ids: where its lexer failed
-    (the rows before are its masks, the rows after it llguidance left as they were); 0 if none does."""
-    w = rows.view(np.uint32).copy()
+def eos_only_row(row: np.ndarray, eos: frozenset[int]) -> bool:
+    """Whether a mask row allows nothing but EOS ids, as a failed lexer's mask does (`fill_masks`): all of them, or
+    none for a grammar without one."""
+    w = row.view(np.uint32).copy()
     for t in eos:
-        w[:, t >> 5] &= ~np.uint32(1 << (t & 31))
-    empty = ~w.any(axis=1)
-    return int(np.argmax(empty)) if empty.any() else 0
+        w[t >> 5] &= ~np.uint32(1 << (t & 31))
+    return not w.any()
 
 
 def advance_matcher(m: Any, toks: list[int], eos: frozenset[int]) -> tuple[bool, bool]:
@@ -2042,12 +2043,13 @@ class Scheduler:
     def _force(self, req: Req, slot: int, n: int) -> np.ndarray | None:
         """The chunk was planned with n forced tokens: its matcher takes them, and they are the request's first output
         tokens from now on (its output ring, `n_out`), unreported until the chunk's result arrives (`unrep`). None if
-        the matcher refuses them (never expected but on a failed lexer, which its first mask then shows: they were
-        computed along a fresh matcher of the same grammar): it is
-        left as it was and the chunk samples them (`_commit_tails`), so a grammar that rejects the sample too fails
-        that request alone (`_advance_grammars`), not the engine."""
+        the matcher refuses them (never expected but on a failed lexer: they were computed along a fresh matcher of the
+        same grammar): it is left as it was, or in its error state when its lexer failed (llguidance's
+        `try_consume_tokens` enters it at a forced position on a failed lexer, and quietly refuses at the document's
+        start, where the first mask then fails), and the chunk samples them (`_commit_tails`), so a grammar that
+        rejects the sample too fails that request alone (`_advance_grammars`), not the engine."""
         toks = list(req.forced[:n])
-        took = req.matcher.try_consume_tokens(toks)  # up to the first refused token, without llguidance's error state
+        took = req.matcher.try_consume_tokens(toks)  # up to the first refused token
         if took < n:
             if took:
                 req.matcher.rollback(took)
@@ -2105,12 +2107,12 @@ class Scheduler:
                           finish: np.ndarray) -> None:
         """Advance the matchers of masked slots over the tokens their rows delivered (`rows`: indices into `s`).
         A row that sampled where its grammar failed (`grammar_fault`) finishes its request with an error, whatever
-        finish it had (its EOS ends no document); one whose tokens all came before the failure goes on with the copy,
-        and the failed compile leaves the caches. Then a finishing row needs nothing; an EOS under ignore_eos terminates
-        the grammar (`advance_matcher`; unmasked after); a token the grammar rejects finishes the request with an error
-        (`finish`, in place). Otherwise, without ignore_eos, `end_at` is computed for the slot's next sample row
-        (`end_drafts`; `self.drafts` already holds its window's drafts; `_end_wait` compares it with the count that row
-        verifies)."""
+        finish it had (its EOS ends no document); one whose tokens all came before the failure goes on with the copy
+        (`fill_masks` dropped the failed compile already). Then a finishing row needs nothing; an EOS under
+        ignore_eos terminates the grammar (`advance_matcher`; unmasked after); a token the grammar rejects finishes
+        the request with an error (`finish`, in place). Otherwise, without ignore_eos, `end_at` is computed for the
+        slot's next sample row (`end_drafts`; `self.drafts` already holds its window's drafts; `_end_wait` compares
+        it with the count that row verifies)."""
         eos = self.grammars.eos
         off = np.cumsum(n_new) - n_new if n_new is not None else None
         for i in rows.tolist():
@@ -2125,8 +2127,7 @@ class Scheduler:
                     finish[i] = FinishReason.ERROR
                     self.num_failed += 1
                     continue
-                self.grammars.drop(req.grammar, req.compiled)  # the walk failed past its tokens: never adopted
-                aside = None
+                aside = None  # the walk failed past its tokens (dropped at the fill): never adopted
             if finish[i]:
                 continue
             if aside is not None and aside[0] is req.matcher and toks[:len(aside[2])] == aside[2]:
@@ -2174,8 +2175,21 @@ class Scheduler:
           cached lie on the request's path, and the next step's first mask can reuse them. A llguidance release with
           its fix (#390, "invalidate token mask cache after rollback") makes the copy unneeded;
         - **a lexer that fails** (`grammar_fault`): a walk whose lexer fails at one of its masks writes that one (the
-          EOS alone) and leaves the rows after it as the buffer held them: they allow the EOS alone too, written after
-          the fill, and the walk set aside is cut there, so that the request fails only if it sampled there.
+          EOS alone) and leaves the rows after it as the buffer held them; one whose lexer fails in a consume leaves
+          every row after the last mask it wrote (at a forced position on a lexer another request failed, llguidance
+          serves the forced token as the mask, unflagged, and the consume of the first draft fails). A row left as it
+          was cannot be told from one written, so the failure is taken at row 1, or at row 0 when that row allows the
+          EOS alone: the rows from 1 allow the EOS alone too, written after the fill, and the walk set aside is cut
+          there, so that the request fails if it sampled past it. That gives up the exact row (a row that would have
+          ended on its masks before a later failure fails), and no row the walk left is read. With more than one
+          mask thread (`dev.structured_output.threads`), another thread can fail the lexer between a walk's mask and
+          its next draft, which llguidance then refuses without a flag (away from a forced position): that walk stops
+          short, unflagged, its rows after left as they were; and a forced position's mask can fail the lexer with no
+          flag at all. So with several threads each compile among the walks is tried once a fill (a copy of a walker
+          consumes its first draft: on a failed lexer a consume always raises the flag), and every walk on a compile
+          that failed is taken as failed, its walker made to read the failure the same way. The compile of a matcher
+          in its error state, walked or not, leaves the caches at once (`Grammars.drop`), before the next turn's
+          arrivals and admissions take it.
         Under MTP it also counts the drafts each row's grammar refuses (`Inflight.invalid`; all of them once the
         grammar has stopped): `vllm:spec_decode_num_draft_tokens` counts the drafts the grammar takes (and under
         ignore_eos the accepted ones past a drafted EOS: `_count_verify`), so these are not counted as drafted, here
@@ -2189,6 +2203,7 @@ class Scheduler:
         drafts: list[tuple[Any, int, list[int]]] = []
         unread: list[tuple[int, int]] = []  # masks along drafts that verification never reads: [start, end) in `buf`
         walked: list[tuple[Req, int]] = []  # the requests whose matcher walks drafts, and their first row in `buf`
+        single: list[Req] = []  # the requests that get one mask
         invalid = np.zeros(len(inf.slots), np.int64) if k else None
         ov = ob is not None and self.ftable is not None
         if ov:  # per MASKED row: its first mask, the masks it may teach from, its grammar's id there and as staged
@@ -2208,6 +2223,7 @@ class Scheduler:
                 buf[off:off + n] = -1  # its grammar terminated (ignore_eos): unconstrained
             elif n == 1:
                 singles.append((req.matcher, off))
+                single.append(req)
                 if ov:
                     o_read[mi], o_gid[mi] = 1, self._gid(req)
                     o_stage[mi] = 0 if req.matcher.is_stopped() else o_gid[mi]
@@ -2230,6 +2246,7 @@ class Scheduler:
                     walked.append((req, off))
                 else:
                     singles.append((m, off))
+                    single.append(req)
                 if ov:
                     o_read[mi], o_gid[mi] = 1 + w, self._gid(req)
                     o_stage[mi] = 0 if m.is_stopped() else o_gid[mi]
@@ -2237,12 +2254,29 @@ class Scheduler:
         g.fill(singles, drafts, buf, off)
         for start, end in unread:  # after the fill, so they never depend on what the backend wrote past w
             buf[start:end] = only
-        for req, o in walked:
-            copy, m, walk = req.aside
-            if m.is_error():  # its lexer failed in the walk: the rows after the failed one are as they were (docstring)
-                f = failed_row(buf[o:o + 1 + len(walk)], eos)
-                buf[o + f + 1:o + 1 + len(walk)] = only
-                req.aside = (copy, m, walk[:f])
+        failed = [q for q in single if q.matcher.is_error()] + [q for q, _ in walked if q.aside[1].is_error()]
+        bad = {id(q.compiled) for q in failed}
+        many = getattr(g.backend, "threads", 1) > 1
+        if many:  # a parallel fill: each compile among the walks is tried once (docstring, a lexer that fails)
+            for q, _ in walked:
+                if id(q.compiled) not in bad and not q.aside[1].is_error():
+                    p = q.aside[1].deep_copy()
+                    p.consume_tokens(q.aside[2][:1])
+                    if p.is_error():
+                        bad.add(id(q.compiled))
+                        failed.append(q)
+        if failed:  # a lexer failed in this fill (docstring, a lexer that fails)
+            for req, o in walked:
+                copy, m, walk = req.aside
+                if many and not m.is_error() and id(req.compiled) in bad:
+                    m.consume_tokens(walk[:1])  # it may have stopped short, unflagged: a consume raises the flag
+                    if not m.is_error():
+                        m.rollback(1)
+                if m.is_error():  # rows after the failure are as they were (docstring)
+                    buf[o + 1:o + 1 + len(walk)] = only
+                    req.aside = (copy, m, walk[:0 if eos_only_row(buf[o], eos) else 1])
+            for q in failed:
+                g.drop(q.grammar, q.compiled)
         inf.invalid = invalid
         if ov:
             self._stage_overrides(inf, buf, ob, o_off, o_read, o_gid, o_stage)
@@ -3523,8 +3557,6 @@ class Scheduler:
                 self.pending_wclear = [c for c in self.pending_wclear if c[0] != slot]
         if req.images:
             self._drop_images(req)
-        if req.matcher is not None and grammar_fault(req)[0] is not None:  # it leaves on a failed lexer (an abort, say)
-            self.grammars.drop(req.grammar, req.compiled)
         req.matcher = req.aside = None
         if self.masked[slot]:
             self._unmask(slot)

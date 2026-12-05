@@ -36,10 +36,10 @@ from llm_mini_infer.grammar.engine import Grammars, words
 from llm_mini_infer.grammar.spec import json_schema_grammar
 from llm_mini_infer.runner.fake import unpack_mask
 from llm_mini_infer.sched import scheduler as sched_mod
-from llm_mini_infer.sched.scheduler import Inflight, Req, Scheduler
+from llm_mini_infer.sched.scheduler import Inflight, Req, Scheduler, eos_only
 
 from ..support.compile_jobs import manual
-from ..support.fake_grammar import spec
+from ..support.fake_grammar import FakeGrammar, spec
 from ..support.harness import EOS, Harness, Spec
 from ..support.paths import MODELS_DIR
 from ..support.sched_cases import VOCAB
@@ -206,11 +206,152 @@ def test_a_lexer_failing_inside_a_walk_fails_the_request_that_keeps_the_copy() -
     r.check(set(range(12)))
 
 
+def test_a_walk_on_a_lexer_failed_earlier_in_its_fill_fails_its_request() -> None:
+    """A request a few tokens into its grammar's forced opening when another request fails their shared lexer: as
+    llguidance's, the fake then serves the forced token as its row-0 mask, unflagged, and the walk of its drafts (the
+    forced tokens, as a drafter drafts them: scripted samples) fails in the consume of the first, leaving its other rows
+    as the buffer held them. Here they hold what an earlier step could have left: a row that allows the EOS among
+    others, then the EOS alone. After the fill those rows allow the EOS alone and the walk is cut to its first draft at
+    most, so no row the walk left is read; the request fails."""
+    t = spec(26, 2, 40, lead=6, fail=F)  # positions 0 to 5 forced
+    m = FakeGrammar(VOCAB, (EOS,)).instance(FakeGrammar(VOCAB, (EOS,)).compile(t))
+    opening = []
+    for _ in range(6):
+        opening.append(m.forced_token())
+        m._step(opening[-1])
+    shapes = 0
+    for arrive in range(1, 16):
+        r = Run([Spec(rid=0, prompt_len=10, max_tokens=40, seed=3, grammar=t),
+                 Spec(rid=1, prompt_len=6, max_tokens=40, seed=4, grammar=t, arrive=arrive)], mtp_k=3, accept_p=0.95)
+        r.h.runner.scripts[4] = (6, opening)
+        sched, be = r.h.sched, r.g.backend
+        walks: list[tuple[int, int, Any]] = []  # each walk failed in a consume: its first row, its rows, its matcher
+
+        def stale(singles: Any, drafts: Any, buf: np.ndarray, fill: Any = be.fill, walks: list = walks) -> None:
+            for _, i, ds in drafts:
+                buf[i + 1] = -1
+                buf[i + 2:i + 1 + len(ds)] = eos_only(buf.shape[1], EOS)
+            fill(singles, drafts, buf)
+            walks.extend((i, 1 + len(ds), w) for w, i, ds in drafts if w.is_error() and w.n and w.c.forced_at(w.n))
+
+        def watch(inf: Any, buf: np.ndarray, ob: Any = None, fill_masks: Any = sched.fill_masks, walks: list = walks,
+                  sched: Scheduler = sched) -> int:
+            nonlocal shapes
+            n = fill_masks(inf, buf, ob)
+            for i, rows, w in walks:
+                assert all(np.flatnonzero(unpack_mask(buf[i + j], VOCAB)).tolist() == [EOS] for j in range(1, rows)), \
+                    "a row the walk left is read"
+                q = next(x for x in sched.slot_req if x is not None and x.aside is not None and x.aside[1] is w)
+                assert len(q.aside[2]) <= 1
+                shapes += 1
+            walks.clear()
+            return n
+
+        be.fill, sched.fill_masks = stale, watch
+        r.h.run()
+        res = r.h.results
+        assert res[0].finish == ERROR, arrive
+        r.check({rid for rid, x in res.items() if x.finish == ERROR})
+    assert shapes, "no walk failed in a consume"
+
+
+def test_a_request_arriving_in_the_turn_after_the_failing_fill_compiles_afresh() -> None:
+    """The compile whose lexer a fill fails leaves the cache at that fill, not when the step's tokens come back: a
+    request that arrives in the next turn compiles afresh and completes."""
+    r = Run()
+    r.add(Spec(rid=0, prompt_len=10, max_tokens=30, seed=1, grammar=T))
+    x = r.h.sched.reqs[0].compiled
+    be, failed = r.g.backend, []
+
+    def watch(singles: Any, drafts: Any, buf: np.ndarray, fill: Any = be.fill) -> None:
+        fill(singles, drafts, buf)
+        failed.extend(m for m, *_ in (*singles, *drafts) if m.is_error())
+
+    be.fill = watch
+    for _ in range(100):
+        r.step()
+        if failed:
+            break
+    assert failed and not r.h.results[0].finish
+    r.add(Spec(rid=1, prompt_len=11, max_tokens=30, seed=2, grammar=T, eos_after=5))
+    assert r.h.sched.reqs[1].compiled is not x
+    r.finish()
+    assert r.h.results[1].finish == STOP and r.g.compiles == 2
+    r.check({0})
+
+
+def test_a_failed_row_is_told_by_every_eos_id() -> None:
+    """A failed mask allows every EOS id of the grammar: with several (one at bit 31 of a word), a walk whose first
+    mask failed is read as failed there, and its request fails at the EOS it sampled."""
+    eos_only_row = sched_mod.eos_only_row
+    words_ = np.zeros(4, np.int32)
+    for t in (31, 63, 100):
+        words_.view(np.uint32)[t >> 5] |= np.uint32(1 << (t & 31))
+    assert eos_only_row(words_, frozenset({31, 63, 100})) and not eos_only_row(words_, frozenset({31}))
+    more = words_.copy()
+    more.view(np.uint32)[0] |= np.uint32(1 << 5)
+    assert not eos_only_row(more, frozenset({31, 63, 100})) and eos_only_row(np.zeros(4, np.int32), frozenset())
+    ids = (31, 63, 999)
+    rig = Rig(Grammars(FakeGrammar(VOCAB, ids)), k=3, text=spec(27, 2, 40, fail=F))
+    req = rig.admit(0)
+    m = req.matcher
+    for _ in range(F):  # to the state whose mask fails the lexer
+        assert m.consume_tokens([next(t for t in np.flatnonzero(m._allowed()).tolist() if t not in ids)])
+    c, drafts = m.deep_copy(), []
+    for _ in range(3):
+        drafts.append(next(t for t in np.flatnonzero(c._allowed()).tolist() if t not in ids))
+        c._step(drafts[-1])
+    rows = rig.fill(0, drafts)
+    assert rig.allowed(rows[0]) == list(ids) and req.aside[1].is_error() and req.aside[2] == []
+    assert rig.deliver(0, [31]) == ERROR and rig.g.errors == 1
+
+
+@pytest.mark.parametrize("silent", [False, True])
+def test_with_several_mask_threads_a_walk_another_thread_cut_short_fails(silent: bool) -> None:
+    """With more than one mask thread (`dev.structured_output.threads`) llguidance fills a step's walks in parallel:
+    another thread can fail the shared lexer between a walk's mask and its next draft, which is then refused without a
+    flag (away from a forced position), so the walk stops short, unflagged, and leaves its other rows as the buffer held
+    them. The fill below replays that order on the fake: the other thread's mask fails the lexer and flags its own
+    request, or (`silent`) fails it with no flag anywhere, as a forced position's mask can. Each compile among the walks
+    is tried once and every walk on one that failed is taken as failed: its rows after the first allow the EOS alone,
+    and the request that takes its draft and samples the EOS there fails."""
+    g = Grammars(FakeGrammar(VOCAB, (EOS,)))
+    rig = Rig(g, k=3, text=spec(28, 2, 40, fail=F))
+    a, b = rig.admit(0), rig.admit(1)
+    for m, n in ((a.matcher, F), (b.matcher, 3)):
+        for _ in range(n):
+            assert m.consume_tokens([next(t for t in np.flatnonzero(m._allowed()).tolist() if t != EOS)])
+    c, d = b.matcher.deep_copy(), []
+    for _ in range(3):
+        d.append(next(t for t in np.flatnonzero(c._allowed()).tolist() if t != EOS))
+        c._step(d[-1])
+
+    def racing(singles: Any, drafts: Any, buf: np.ndarray) -> None:
+        ((mb, ib, db),) = drafts
+        buf[ib] = mb.words()  # B's first mask; then another thread fails the lexer; then B's next draft
+        if silent:
+            mb.c.lexer.error = "lexer error: too many expressions constructed"
+        else:
+            ((ma, ia),) = singles
+            buf[ia] = ma.words()
+            assert ma.is_error()
+        assert mb.try_consume_tokens(db[:1]) == 0 and not mb.is_error()
+
+    g.backend.fill, g.backend.threads = racing, 2
+    stale = np.stack([np.zeros(rig.words, np.int32), np.full(rig.words, -1, np.int32), eos_only(rig.words, EOS),
+                      eos_only(rig.words, EOS)])
+    rows = rig.fill_rows({1: d} if silent else {0: None, 1: d}, {1: stale})[1]
+    assert rig.allowed(rows[0]) and all(rig.allowed(r) == [EOS] for r in rows[1:]), "a row the walk left is read"
+    toks = {1: [d[0], EOS]} if silent else {0: [EOS], 1: [d[0], EOS]}
+    assert set(rig.deliver_rows(toks).values()) == {ERROR} and g.errors == len(toks) and rig.text not in g._cache
+
+
 @pytest.mark.parametrize("mtp_k", [0, 3])
-def test_a_request_fails_exactly_when_it_samples_past_the_failure(mtp_k: int) -> None:
-    """The lexer fails at the mask after F tokens. A request whose max_tokens stops it before that mask ends LENGTH
-    with its document, though a verify row's walk went past the end and failed the lexer; one that samples there fails.
-    """
+def test_a_request_fails_when_it_samples_past_the_failure(mtp_k: int) -> None:
+    """The lexer fails at the mask after F tokens. A request that samples there fails. One whose max_tokens stops it
+    before ends LENGTH with its document, though a verify row's walk went past the end and failed the lexer, unless
+    that row took more than its first token: a failed walk's rows after its first are not trusted (`fill_masks`), so
+    that request fails too. Without drafts no mask looks past a request's tokens."""
     past = 0  # runs whose request ended LENGTH after a walk failed the lexer past its tokens
     for seed in range(1, 9):
         for max_tokens in range(F - 3, F + 3):
@@ -218,10 +359,13 @@ def test_a_request_fails_exactly_when_it_samples_past_the_failure(mtp_k: int) ->
                     accept_p=0.95)
             lexer = r.g.compile(T).lexer
             r.h.run()
-            r.check({0} if max_tokens > F else set())
+            res = r.h.results[0]
             failed = lexer.error != ""
-            assert failed == (max_tokens > F) or mtp_k, max_tokens  # one mask a step never looks past its tokens
-            past += failed and max_tokens <= F
+            assert res.finish == (ERROR if max_tokens > F else LENGTH) or (mtp_k and failed and res.finish == ERROR), \
+                (seed, max_tokens, res.finish)
+            r.check({0} if res.finish == ERROR else set())
+            assert failed == (max_tokens > F) or mtp_k, max_tokens
+            past += failed and res.finish == LENGTH
             assert not failed or T not in r.g._cache, "a failed compile left cached"
     assert past or not mtp_k, "no walk went past a request's last token"
 
@@ -245,6 +389,7 @@ def test_a_lexer_failing_in_the_lookahead_walk_fails_the_request_before_the_eos_
     r.h.run()
     assert any(walked), "no lookahead walk failed the lexer"
     r.check(set(range(6)))
+    assert not any(s.grammar in r.g._cache for s in specs), "a compile whose lexer failed left cached"
 
 
 def test_an_abort_after_a_failed_mask_still_drops_the_compile() -> None:
@@ -434,13 +579,13 @@ def gemma() -> Grammars:
 
 
 class Rig:
-    """A scheduler whose slots hold hand-set requests on the schema's grammar, driven as a step drives them (as
-    `test_masks_after_drafts.Plan`): `fill_masks` over one row, then `_advance_grammars` over the tokens it delivered,
-    with the finish `process` set (a sampled EOS: STOP)."""
+    """A scheduler whose slots hold hand-set requests on one grammar (the schema's, or `text`), driven as a step drives
+    them (as `test_masks_after_drafts.Plan`): `fill_masks` over a plan of rows, then `_advance_grammars` over the
+    tokens each delivered, with the finish `process` set (a sampled EOS: STOP)."""
 
-    def __init__(self, g: Grammars, k: int = 0):
+    def __init__(self, g: Grammars, k: int = 0, schema: dict | None = None, text: str = ""):
         self.g, self.k = g, k
-        self.text = json_schema_grammar(SCHEMA, "guidance", True)
+        self.text = text or json_schema_grammar(schema or SCHEMA, "guidance", True)
         g._cache.pop(self.text, None)  # a compile of its own: another test's may have failed
         self.eos = min(g.eos)
         self.vocab = g.backend.vocab_size
@@ -463,24 +608,44 @@ class Rig:
         return req
 
     def fill(self, slot: int, drafts: list[int] | None = None) -> np.ndarray:
-        """One row's masks: one at its state, or one more after each of `drafts`. The buffer starts as rows no mask
-        is, so a row the fill leaves as it was shows."""
-        k = len(drafts) if drafts else 0
-        if drafts:
-            self.sched.drafts[slot, :k] = drafts
-        inf = Inflight(step_id=1, slots=np.asarray([slot]), aids=np.asarray([1000 + slot]), sample=np.ones(1, bool),
-                       device=np.asarray([bool(drafts)]), n_tokens=0, masked=np.arange(1), v=k)
-        buf = np.full((1 + k, self.words), 0x55555555, np.int32)
-        assert self.sched.fill_masks(inf, buf) == 1 + k
-        return buf
+        """One row's masks: one at its state, or one more after each of `drafts` (k)."""
+        return self.fill_rows({slot: drafts})[slot]
+
+    def fill_rows(self, rows: dict[int, list[int] | None], stale: dict[int, np.ndarray] | None = None
+                  ) -> dict[int, np.ndarray]:
+        """One plan's masks, each slot's row in order (`rows`: its drafts, or None for one mask). The buffer starts as
+        rows no mask is, or as `stale` gives a slot's rows (what an earlier step left there), so a row the fill leaves
+        as it was shows."""
+        slots, k = list(rows), self.k
+        device = [d is not None for d in rows.values()]
+        for s, d in rows.items():
+            if d is not None:
+                assert len(d) == k
+                self.sched.drafts[s, :k] = d
+        n = len(slots)
+        inf = Inflight(step_id=1, slots=np.asarray(slots), aids=1000 + np.asarray(slots), sample=np.ones(n, bool),
+                       device=np.asarray(device), n_tokens=0, masked=np.arange(n), v=k)
+        off = np.cumsum([0, *(1 + k if dv else 1 for dv in device)])
+        buf = np.full((int(off[-1]), self.words), 0x55555555, np.int32)
+        for i, s in enumerate(slots):
+            if stale is not None and s in stale:
+                buf[off[i]:off[i + 1]] = stale[s]
+        assert self.sched.fill_masks(inf, buf) == len(buf)
+        return {s: buf[off[i]:off[i + 1]] for i, s in enumerate(slots)}
 
     def deliver(self, slot: int, toks: list[int], finish: int = 0) -> int:
-        """A row's tokens through `_advance_grammars`, finished STOP when they end with the EOS (`process`, `_cut`) or
+        """A row's tokens through `_advance_grammars`, finished STOP when they end with an EOS (`process`, `_cut`) or
         as given; returns the finish it leaves."""
-        f = np.asarray([STOP if toks[-1] == self.eos else finish], np.uint8)
-        self.sched._advance_grammars(np.asarray([slot]), np.arange(1), np.asarray(toks, np.int32),
-                                     np.asarray([len(toks)]) if self.k else None, f)
-        return int(f[0])
+        return self.deliver_rows({slot: toks}, finish)[slot]
+
+    def deliver_rows(self, toks: dict[int, list[int]], finish: int = 0) -> dict[int, int]:
+        """A step's tokens, each slot's (`deliver`), in one call."""
+        slots = list(toks)
+        f = np.asarray([STOP if t[-1] in self.g.eos else finish for t in toks.values()], np.uint8)
+        self.sched._advance_grammars(np.asarray(slots), np.arange(len(slots)),
+                                     np.asarray([x for t in toks.values() for x in t], np.int32),
+                                     np.asarray([len(t) for t in toks.values()]) if self.k else None, f)
+        return {s: int(f[i]) for i, s in enumerate(slots)}
 
     def walk(self, slot: int, s: str) -> None:
         """The row's tokens of `s` one a step, each under its mask."""
@@ -562,3 +727,49 @@ def test_llguidance_a_lexer_failing_inside_a_walk_fails_the_request_that_samples
         assert e.compiled is not x
         rig.walk(1, '{"s":0}')
         assert e.matcher.is_stopped() and not e.matcher.is_error()
+
+
+# A schema with keys before the one whose value fails: a request at a key's start sits at a forced position
+KEYS = {"type": "object", "required": ["a", "b", "c", "t", "s"], "additionalProperties": False, "properties": {
+    "a": {"type": "integer"}, "b": {"type": "boolean"}, "c": {"enum": ["red", "green", "blue"]},
+    "t": {"type": "string", "maxLength": 6}, "s": SCHEMA["properties"]["s"]}}
+
+
+def test_llguidance_a_walk_failing_in_a_consume_fails_its_request(gemma: Grammars) -> None:
+    """Two requests on one compile in one fill. A's single mask fails the lexer (singles fill first). B, at a key's
+    start (`{"a":5,"b":false,"`), gets the key's forced token as its row-0 mask, unflagged, and its walk fails in the
+    consume of that draft, leaving its other rows as the buffer held them two steps before: here a row that allows the
+    EOS among others (all ones, or no mask at all) or the EOS alone, then the EOS alone. The target takes the draft and
+    samples the EOS at row 1: B fails, for every layout, and each failure is counted once."""
+    for stale in ("ones", "sentinel", "eosonly"):
+        rig = Rig(gemma, k=3, schema=KEYS)
+        errors = gemma.errors
+        a, b = rig.admit(0), rig.admit(1)
+        rig.walk(0, '{"a":1,"b":true,"c":"red","t":"x","s":1')
+        rig.walk(1, '{"a":5,"b":false,"')
+        d = rig.ids('c":"blue')[:3]
+        row1 = {"ones": np.full(rig.words, -1, np.int32), "sentinel": np.full(rig.words, 0x55555555, np.int32),
+                "eosonly": eos_only(rig.words, rig.eos)}[stale]
+        layout = np.stack([np.full(rig.words, 0x55555555, np.int32), row1, eos_only(rig.words, rig.eos),
+                           np.full(rig.words, 0x55555555, np.int32)])
+        masks = rig.fill_rows({0: None, 1: d}, {1: layout})
+        assert a.matcher.is_error() and b.aside[1].is_error() and not b.matcher.is_error()
+        assert rig.allowed(masks[1][0]) == [d[0]], "row 0: the key's token, from the failed lexer"
+        assert all(rig.allowed(row) == [rig.eos] for row in masks[1][1:]), (stale, "a row the walk left")
+        assert rig.deliver_rows({0: [rig.eos], 1: [d[0], rig.eos]}) == {0: ERROR, 1: ERROR}, stale
+        assert gemma.errors == errors + 2 and rig.sched.num_failed == 2 and rig.text not in gemma._cache
+
+
+def test_llguidance_a_rejected_token_leaves_no_output_in_the_log(gemma: Grammars, caplog) -> None:
+    """llguidance's message for a token its grammar rejects quotes the token, and the tokens it parsed: the log line
+    names the request and where, and keeps the message out (only a lexer error's reason is logged)."""
+    rig = Rig(gemma, schema={"type": "object", "required": ["secret"], "additionalProperties": False,
+                             "properties": {"secret": {"type": "integer"}}})
+    rig.admit(0)
+    rig.walk(0, '{"secret":')
+    (bad,) = rig.ids("hunter")
+    with caplog.at_level(logging.ERROR, logger="llm_mini_infer.sched.scheduler"):
+        assert rig.deliver(0, [bad]) == ERROR
+    assert "request 0: its grammar rejected a token at output" in caplog.text
+    assert "hunter" not in caplog.text and "secret" not in caplog.text and "Parser" not in caplog.text
+
