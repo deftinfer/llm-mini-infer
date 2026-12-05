@@ -39,7 +39,7 @@ from llm_mini_infer.sched import scheduler as sched_mod
 from llm_mini_infer.sched.scheduler import Inflight, Req, Scheduler, eos_only
 
 from ..support.compile_jobs import manual
-from ..support.fake_grammar import FakeGrammar, spec
+from ..support.fake_grammar import FakeGrammar, FakeMatcher, spec
 from ..support.harness import EOS, Harness, Spec
 from ..support.paths import MODELS_DIR
 from ..support.sched_cases import VOCAB
@@ -344,6 +344,50 @@ def test_with_several_mask_threads_a_walk_another_thread_cut_short_fails(silent:
     assert rig.allowed(rows[0]) and all(rig.allowed(r) == [EOS] for r in rows[1:]), "a row the walk left is read"
     toks = {1: [d[0], EOS]} if silent else {0: [EOS], 1: [d[0], EOS]}
     assert set(rig.deliver_rows(toks).values()) == {ERROR} and g.errors == len(toks) and rig.text not in g._cache
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+def test_with_several_mask_threads_each_compile_is_tried_once_a_fill(threads: int, monkeypatch) -> None:
+    """The try of the several-threads branch costs one copy and one consume per compile a fill, never one per walked
+    row, and nothing with one thread: four walked rows on one healthy compile make the four copies their walks need,
+    and with two threads one copy and one consume more (counted outside the backend's own fill)."""
+    g = Grammars(FakeGrammar(VOCAB, (EOS,)))
+    g.backend.threads = threads
+    rig = Rig(g, k=3, text=spec(29, 2, 40, fail=F))
+    reqs = [rig.admit(s) for s in range(4)]
+    drafts = {}
+    for s, q in enumerate(reqs):
+        m = q.matcher
+        for _ in range(2):
+            assert m.consume_tokens([next(t for t in np.flatnonzero(m._allowed()).tolist() if t != EOS)])
+        c, drafts[s] = q.matcher.deep_copy(), []
+        for _ in range(3):
+            drafts[s].append(next(t for t in np.flatnonzero(c._allowed()).tolist() if t != EOS))
+            c._step(drafts[s][-1])
+    n, inside = {"copy": 0, "consume": 0}, [False]
+    deep_copy, consume = FakeMatcher.deep_copy, FakeMatcher.consume_tokens
+
+    def counted_copy(self: FakeMatcher) -> FakeMatcher:
+        n["copy"] += not inside[0]
+        return deep_copy(self)
+
+    def counted_consume(self: FakeMatcher, tokens: list[int]) -> bool:
+        n["consume"] += not inside[0]
+        return consume(self, tokens)
+
+    def walled(singles: Any, walks: Any, buf: np.ndarray, fill: Any = g.backend.fill) -> None:
+        inside[0] = True
+        try:
+            fill(singles, walks, buf)
+        finally:
+            inside[0] = False
+
+    monkeypatch.setattr(FakeMatcher, "deep_copy", counted_copy)
+    monkeypatch.setattr(FakeMatcher, "consume_tokens", counted_consume)
+    g.backend.fill = walled
+    rig.fill_rows(drafts)
+    assert all(q.aside is not None and len(q.aside[2]) == 3 for q in reqs), "four walks"
+    assert (n["copy"], n["consume"]) == ((5, 1) if threads > 1 else (4, 0)), n
 
 
 @pytest.mark.parametrize("mtp_k", [0, 3])

@@ -2258,8 +2258,10 @@ class Scheduler:
         bad = {id(q.compiled) for q in failed}
         many = getattr(g.backend, "threads", 1) > 1
         if many:  # a parallel fill: each compile among the walks is tried once (docstring, a lexer that fails)
+            tried = set(bad)
             for q, _ in walked:
-                if id(q.compiled) not in bad and not q.aside[1].is_error():
+                if id(q.compiled) not in tried:
+                    tried.add(id(q.compiled))
                     p = q.aside[1].deep_copy()
                     p.consume_tokens(q.aside[2][:1])
                     if p.is_error():
