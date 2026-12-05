@@ -122,6 +122,7 @@ from .plan_checks import (
     check_masked,
     check_no_logprobs,
     check_once,
+    check_pages_once,
     check_positions,
     check_precise,
     check_vocab,
@@ -1394,6 +1395,7 @@ class CudaRunner(CudaRunnerBase):
             if (pslot < 1).any() or (pslot > s_max).any() or not m.admitted[pslot].all() or (pidx < 0).any() or \
                     (pidx >= self.max_pages).any() or (pid < 1).any() or (pid >= self.pc.num_pages).any():
                 raise PlanError(f"step {plan.step_id}: PAGES out of range or for a slot that is not admitted")
+            check_pages_once(plan.step_id, pslot, pidx)
             fx.o_pslot, fx.o_pidx, fx.o_pid = st.put(pslot), st.put(pidx), st.put(pid)
         fx.n_kvc, fx.n_sc = len(plan.kv_copy_src), len(plan.state_copy_src)
         if fx.n_kvc:

@@ -96,6 +96,14 @@ def check_admit_logprobs(step: int, logprobs: bool, lp: np.ndarray, adm: np.ndar
         raise PlanError(f"step {step}: ADMIT_LOGPROBS, but this runner was built without logprobs")
 
 
+def check_pages_once(step: int, slots: np.ndarray, indices: np.ndarray, pool: str | None = None) -> None:
+    """One PAGES entry for each (slot, page index) pair in the pool (`pool`, or the runner's only pool)."""
+    pairs = np.column_stack((slots, indices))
+    if len(pairs) > 1 and len(np.unique(pairs, axis=0)) != len(pairs):
+        what = f"{pool} PAGES" if pool else "PAGES"
+        raise PlanError(f"step {step}: a (slot, page index) pair appears twice in {what}: {pairs.tolist()}")
+
+
 def check_kv_copy(step: int, pages: np.ndarray, num_pages: int) -> None:
     """KV_COPY between pages of the pool (`pages`: the sources and destinations), never the null page 0."""
     if (pages < 1).any() or (pages >= num_pages).any():

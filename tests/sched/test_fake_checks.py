@@ -538,6 +538,28 @@ def test_a_slot_twice_in_sched_raises() -> None:
         r.launch_forward(b.finish(1))
 
 
+@pytest.mark.parametrize("window", [False, True], ids=["pages", "window-pages"])
+def test_a_page_entry_twice_raises(window: bool) -> None:
+    """Two entries for one slot and page index in either table fail the plan before either value is applied."""
+    w = 8 if window else 0
+    r = FakeRunner(vocab_size=1000, max_positions=256, window=w)
+    pc = PoolConfig(page_size=4, num_pages=16, num_state_slots=4, max_num_seqs=2, max_num_batched_tokens=64,
+                    max_model_len=256, eos_token_ids=(999,), window_page_size=4 if window else 0)
+    r.configure(pc)
+    b = PlanBuilder(pc.max_num_seqs, pc.max_num_batched_tokens, pc.page_size, pc.max_model_len, 0, w, 4)
+    b.begin()
+    b.add_admit(1, 1, 0, 0.0, 1.0, 0, 0.0, 1)
+    b.add_pages(1, 0, [1, 2])
+    if window:
+        b.add_wpages(1, 0, [3])
+        b.add_wpages(1, 0, [4])
+    else:
+        b.add_pages(1, 0, [3])
+    pool = "window " if window else ""
+    with pytest.raises(PlanError, match=rf"a \(slot, page index\) pair appears twice in {pool}PAGES"):
+        r.launch_forward(b.finish(1))
+
+
 @pytest.mark.parametrize("slot", [-1, 3])
 @pytest.mark.parametrize(("where", "full", "match"), [
     pytest.param("PAGES", False, r"^step \d+: PAGES for slot -?\d, which is not admitted", id="pages"),

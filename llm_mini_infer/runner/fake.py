@@ -570,6 +570,7 @@ class FakeRunner(FakeChecks, Runner):
             if self.strict:
                 self.history[slot] = []
                 self.img_hist[slot] = []
+        self._check_pages_once(plan, plan.page_slot, plan.page_index)
         for slot, idx, page in zip(plan.page_slot.tolist(), plan.page_index.tolist(), plan.page_id.tolist()):
             if not 1 <= slot <= nseq or not self.admitted[slot]:  # the range first: a Python index wraps
                 self._fail(plan, f"PAGES for slot {slot}, which is not admitted")
@@ -583,6 +584,7 @@ class FakeRunner(FakeChecks, Runner):
         if len(plan.wpage_id) and not self.window:
             self._fail(plan, "window PAGES, but this model has no sliding window")
         freed = set(plan.free_slot.tolist())
+        self._check_pages_once(plan, plan.wpage_slot, plan.wpage_index, "window")
         for slot, idx, page in zip(plan.wpage_slot.tolist(), plan.wpage_index.tolist(), plan.wpage_id.tolist()):
             if not 1 <= slot <= nseq or not self.admitted[slot]:
                 if page == 0 and slot in freed:
