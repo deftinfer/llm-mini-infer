@@ -105,7 +105,8 @@ class WindowAttention:
     `kernels.flashinfer.FlashInferWindowAttention`'s causal instance."""
 
     name = "attn_window"
-    replans = kept = unsplit = 0  # FlashInfer's chunk-count hazard (`runner.base.sum_attention_counters`): none here
+    # FlashInfer's chunk-count hazard (`runner.base.sum_attention_counters`): none here
+    replans = kept = kept_exact = waited = unsplit = 0
 
     def __init__(self, pools: Any, num_heads: int, num_kv_heads: int, head_dim: int, device: torch.device,
                  window: int, max_tokens: int, max_rows: int, scale: float = 1.0, qo_per_row: int = 1,
@@ -255,7 +256,7 @@ class FullAttention:
     splits or more and every tile holding it splits. A step's split items past the partials run in more launches."""
 
     name = "attn_window"
-    replans = kept = unsplit = 0  # as `WindowAttention`'s
+    replans = kept = kept_exact = waited = unsplit = 0  # as `WindowAttention`'s
 
     def __init__(self, pools: Any, num_heads: int, num_kv_heads: int, head_dim: int, device: torch.device,
                  max_tokens: int, max_rows: int, max_kv: int, scale: float, qo_per_row: int = 1,

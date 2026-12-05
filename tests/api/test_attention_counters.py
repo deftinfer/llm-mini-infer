@@ -1,10 +1,13 @@
 """FlashInfer's attention-plan counters on /metrics (a split plan that a true KV length breaks gives rows wrong but
 finite, which would show otherwise only as falling draft acceptance). `kernels.flashinfer.FlashInferAttention` counts
 the plans it made again for a split whose chunk count an MTP row's true KV length could change (`replans`), the
-decode-graph plans it kept although no safe split fit (`kept`) and those it made without a split (`unsplit`); a runner
-sums them over its instances (`Runner.attention_counters`), the engine's stats carry them to every frontend's /metrics
-(llm_mini_infer:attention_replans_total, llm_mini_infer:attention_plans_kept_total,
-llm_mini_infer:attention_plans_unsplit_total), with the vision tower's plan waits
+decode-graph plans where no safe split fit (of one-query rows, kept and exact: `kept_exact`; of several-query rows, made
+again from exact lengths after a wait: `waited`; run all the same: `kept`, which nothing counts any more) and those it
+made without a split (`unsplit`); a runner sums them over its instances (`Runner.attention_counters`), the engine's
+stats carry them to every frontend's /metrics (llm_mini_infer:attention_replans_total,
+llm_mini_infer:attention_plans_kept_total, llm_mini_infer:attention_plans_kept_exact_total,
+llm_mini_infer:attention_plans_waited_total, llm_mini_infer:attention_plans_unsplit_total), with the vision tower's
+plan waits
 (llm_mini_infer:vision_plan_waits_total, `kernels.flashinfer.FlashInferVisionAttention.waits`). No CUDA: stand-ins hold
 the counters of FlashInfer's instances; the fake-runner server's zeros are checked in tests/api/test_api.py."""
 
@@ -31,15 +34,17 @@ from llm_mini_infer.runner.fake import FakeRunner
 from ..support.harness import Harness
 
 
-def plans(replans: int, kept: int, unsplit: int) -> SimpleNamespace:
+def plans(replans: int, kept: int, unsplit: int, kept_exact: int = 0, waited: int = 0) -> SimpleNamespace:
     """A FlashInfer attention instance's counters, as `FlashInferAttention` keeps them."""
-    return SimpleNamespace(replans=replans, kept=kept, unsplit=unsplit)
+    return SimpleNamespace(replans=replans, kept=kept, unsplit=unsplit, kept_exact=kept_exact, waited=waited)
 
 
 def test_the_sum_counts_each_flashinfer_instance_once() -> None:
-    a, b = plans(3, 1, 0), plans(4, 0, 2)
+    a, b = plans(3, 1, 0, kept_exact=5), plans(4, 0, 2, kept_exact=1, waited=6)
     torch_ref = SimpleNamespace(pools=None)  # a torch reference or attn512: no counters
-    assert sum_attention_counters([a, None, b, a, torch_ref]) == AttentionCounters(replans=7, kept=1, unsplit=2)
+    assert sum_attention_counters([a, None, b, a, torch_ref]) == \
+        AttentionCounters(replans=7, kept=1, unsplit=2, kept_exact=6, waited=6)
+    b.kept_exact = b.waited = 0
     assert sum_attention_counters(iter([b])) == AttentionCounters(replans=4, unsplit=2)  # a runner passes a generator
     assert sum_attention_counters([]) == sum_attention_counters([None, torch_ref]) == AttentionCounters()
 
@@ -56,9 +61,10 @@ def test_the_cuda_runners_sum_the_instances_they_own() -> None:
     assert GemmaRunner.attention_counters(SimpleNamespace(attn_w=ref, attn_dw=ref, attn_wb=None)) == \
         AttentionCounters()
     assert GemmaRunner.attention_counters(SimpleNamespace()) == AttentionCounters()
-    attn, chain = plans(1, 0, 3), plans(4, 2, 0)
+    attn, chain = plans(1, 0, 3, waited=7), plans(4, 2, 0, kept_exact=9)
     assert CudaRunner.attention_counters(SimpleNamespace(attn=attn, chain_attn=chain)) == \
-        AttentionCounters(replans=5, kept=2, unsplit=3)
+        AttentionCounters(replans=5, kept=2, unsplit=3, kept_exact=9, waited=7)
+    attn.waited = 0
     assert CudaRunner.attention_counters(SimpleNamespace(attn=attn, chain_attn=None)) == \
         AttentionCounters(replans=1, unsplit=3)  # MTP off
     assert CudaRunner.attention_counters(SimpleNamespace()) == AttentionCounters()
@@ -76,12 +82,21 @@ def test_the_fake_runner_has_none() -> None:
     assert FakeRunner(vocab_size=1000, max_positions=256, mtp_k=3).attention_counters() == AttentionCounters()
 
 
+def test_our_attention_kernels_count_none() -> None:
+    """The runners sum every attention object that has `replans`: our kernels, which plan for lengths as they are
+    (Gemma 4's layers and Qwen3.8's under batch invariance), hold every counter at 0."""
+    from llm_mini_infer.kernels.attn_window import FullAttention, WindowAttention
+
+    assert sum_attention_counters([WindowAttention, FullAttention]) == AttentionCounters()
+
+
 def test_the_engine_carries_a_runners_counters_to_metrics(monkeypatch) -> None:
     """The engine reads the runner's counters into a step's stats (`EngineLoop._stats`), which cross the IPC encoding
     to a frontend; its /metrics exports them as cumulative counters."""
     h = Harness(specs=[])
     monkeypatch.setattr(h.runner, "attention_counters",
-                        lambda: AttentionCounters(replans=5, kept=1, unsplit=2, vision_waits=4))
+                        lambda: AttentionCounters(replans=5, kept=1, unsplit=2, vision_waits=4, kept_exact=6,
+                                                  waited=3))
     path = ipc.ipc_dir()
     loop = EngineLoop(Config(), EngineCore(h.sched, h.runner), path)
     try:
@@ -91,7 +106,8 @@ def test_the_engine_carries_a_runners_counters_to_metrics(monkeypatch) -> None:
                           t_sent_ns=0, stats=loop._stats(None))
         stats = ipc.Decoder().decode(ipc.Encoder().encode(msg)).stats
         assert (stats.attention_replans, stats.attention_plans_kept, stats.attention_plans_unsplit,
-                stats.vision_plan_waits) == (5, 1, 2, 4)
+                stats.vision_plan_waits, stats.attention_plans_kept_exact, stats.attention_plans_waited) == \
+            (5, 1, 2, 4, 6, 3)
         metrics = Metrics("m", 4096)
         client = EngineClient(path, metrics)
         try:
@@ -104,7 +120,7 @@ def test_the_engine_carries_a_runners_counters_to_metrics(monkeypatch) -> None:
         loop.close()
         shutil.rmtree(path, ignore_errors=True)
     for name, n in (("attention_replans", 5), ("attention_plans_kept", 1), ("attention_plans_unsplit", 2),
-                    ("vision_plan_waits", 4)):
+                    ("vision_plan_waits", 4), ("attention_plans_kept_exact", 6), ("attention_plans_waited", 3)):
         assert f"# TYPE llm_mini_infer:{name}_total counter" in after
         assert f'llm_mini_infer:{name}_total{{model_name="m",engine="0"}} 0.0' in before
         assert f'llm_mini_infer:{name}_total{{model_name="m",engine="0"}} {float(n)}' in after

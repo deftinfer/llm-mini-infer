@@ -142,6 +142,7 @@ from .step import (
     check_free_memory,
     default_decode_buckets,
     default_token_buckets,
+    exact_kv_lens,
     forward_running,
     mtp_verify,
     require_cuda_device,
@@ -2011,11 +2012,23 @@ class GemmaRunner(CudaRunnerBase):
             kvw[:n] = kv_w
             lb = kvw.copy()
             lb[:n] = lay.r_kv_lb - lay.wlo * ps
-            npg = (kvw + ps - 1) // ps
-            indptr = np.concatenate([[0], np.cumsum(npg)])
-            attn_w.plan_graph(meta, rows=rows, parity=parity, qo_indptr=st.put32(np.arange(rows + 1) * L),
-                              kv_indptr=st.put32(indptr), last_page_len=st.put32(kvw - (npg - 1) * ps),
-                              kv_lens=st.put32(kvw), max_q=L, lb=lb if (lb < kvw).any() else None)
+            qo_indptr = st.put32(np.arange(rows + 1) * L)
+
+            def plan(lb: np.ndarray | None, waited: bool = False) -> None:
+                npg = (kvw + ps - 1) // ps
+                indptr = np.concatenate([[0], np.cumsum(npg)])
+                attn_w.plan_graph(meta, rows=rows, parity=parity, qo_indptr=qo_indptr, kv_indptr=st.put32(indptr),
+                                  last_page_len=st.put32(kvw - (npg - 1) * ps), kv_lens=st.put32(kvw), max_q=L, lb=lb,
+                                  waited=waited)
+
+            from ...kernels.flashinfer import UnfitPlan
+
+            try:
+                plan(lb if (lb < kvw).any() else None)
+            except UnfitPlan:  # no safe split for these bounds (short contexts reach it): the exact lengths
+                kvw[:n] = exact_kv_lens(self.tables.seq_len, self.static.r_slot[:n], L, lay.r_kv_lb,
+                                        lay.r_kv) - lay.wlo * ps
+                plan(None, waited=True)
             attn_w.g_first[:rows].copy_(st.i(lay.g_first, rows))
         attn_f.plan_graph(meta, bucket=rows, rows=full, stage=st.put32, real=n, lb=lay.r_kv_lb)
 

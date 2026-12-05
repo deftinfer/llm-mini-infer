@@ -37,8 +37,10 @@ into its copy).
 **The host mirror** (`_Mirror`) of `seq_len` is exact without MTP; under it a range [lo, lo + slack], widened by k at
 each launch and closed at `wait`, so a row is planned at most k above its true length with one step in flight. Attention
 is planned for the upper bound and the kernels read the true lengths on the device (`kernels.flashinfer`). The step path
-syncs with the device only in two rare waits for a page-locked buffer: the vision tower's attention planning, and a
-draft head's rebuild.
+syncs with the device only in three rare waits: two for a page-locked buffer (the vision tower's attention planning, and
+a draft head's rebuild), and, under MTP, a decode graph's attention plan for rows of several queries (the verify rows)
+that fits no safe split, whose launch waits for the step in flight and reads the rows' exact lengths
+(`step.exact_kv_lens`).
 
 Block-FP8 checkpoints and PRECISE rows: `runner.cuda.fp8.Fp8Runtime`, shared with Gemma 4's runner (a step with
 PRECISE rows runs eagerly, those rows last). Images: `runner.cuda.images`. Logprobs: `runner.cuda.logprobs`, shared
@@ -142,6 +144,7 @@ from .step import (
     check_free_memory,
     default_decode_buckets,
     default_token_buckets,
+    exact_kv_lens,
     mtp_verify,
     require_cuda_device,
     stage_terms,
@@ -711,7 +714,8 @@ class CudaRunner(CudaRunnerBase):
                 workspace = torch.zeros(WORKSPACE_BYTES, dtype=torch.uint8, device=dev)
             else:
                 self.attn = FlashInferAttention(self.pools, cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, dt, dev,
-                                                max_rows=max_rows, max_pages=self.max_pages, qo_per_row=self.L)
+                                                max_rows=max_rows, max_pages=self.max_pages, qo_per_row=self.L,
+                                                upper_bounds=bool(self.k))
                 workspace = self.attn.workspace
             if self.k:  # the drafter's chain: one query per sample row, planned in the same steps as the target
                 self.chain_attn = FlashInferAttention(self.pools, cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, dt,
@@ -1835,11 +1839,22 @@ class CudaRunner(CudaRunnerBase):
         kv[:n] = lay.r_kv
         lb = kv.copy()
         lb[:n] = lay.r_kv_lb
-        n_pages = (kv + ps - 1) // ps
-        indptr = np.concatenate([[0], np.cumsum(n_pages)])
-        self.attn.plan_graph(meta, rows=rows, parity=parity, qo_indptr=st.put32(np.arange(rows + 1) * L),
-                             kv_indptr=st.put32(indptr), last_page_len=st.put32(kv - (n_pages - 1) * ps),
-                             kv_lens=st.put32(kv), max_q=L, lb=lb if (lb < kv).any() else None)
+        qo_indptr = st.put32(np.arange(rows + 1) * L)
+
+        def plan(lb: np.ndarray | None, waited: bool = False) -> None:
+            n_pages = (kv + ps - 1) // ps
+            indptr = np.concatenate([[0], np.cumsum(n_pages)])
+            self.attn.plan_graph(meta, rows=rows, parity=parity, qo_indptr=qo_indptr, kv_indptr=st.put32(indptr),
+                                 last_page_len=st.put32(kv - (n_pages - 1) * ps), kv_lens=st.put32(kv), max_q=L, lb=lb,
+                                 waited=waited)
+
+        from ...kernels.flashinfer import UnfitPlan
+
+        try:
+            plan(lb if (lb < kv).any() else None)
+        except UnfitPlan:  # no safe split for these bounds: the exact lengths, after the step in flight
+            kv[:n] = exact_kv_lens(self.tables.seq_len, self.static.r_slot[:n], L, lb[:n], kv[:n])
+            plan(None, waited=True)
 
     def _layout_ckpts(self, plan: StepPlan, st: _Staging, lay: _Layout, slots: np.ndarray, nq: np.ndarray,
                       order: np.ndarray, r_nq: np.ndarray, n_first: int, dev: np.ndarray) -> None:

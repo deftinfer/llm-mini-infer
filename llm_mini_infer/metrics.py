@@ -259,12 +259,24 @@ class Metrics:
                                          "FlashInfer attention plans made again with another KV split: the first "
                                          "split's chunk count could change with an MTP row's true KV length.", base)
         self.attention_plans_kept = Counter("llm_mini_infer:attention_plans_kept_total",
-                                            "Decode-graph attention plans kept although the true KV lengths could "
-                                            "change their chunk count (no safe split fit the captured grid): those "
-                                            "rows may attend wrongly.", base)
+                                            "Decode-graph attention plans for rows of several queries run although the "
+                                            "true KV lengths could change their chunk count (those rows could attend "
+                                            "wrongly). Stays 0: such a plan waits instead "
+                                            "(llm_mini_infer:attention_plans_waited_total).", base)
+        self.attention_plans_kept_exact = Counter("llm_mini_infer:attention_plans_kept_exact_total",
+                                                  "Decode-graph attention plans for rows of one query kept where no "
+                                                  "safe KV split fit the captured grid: exact at any true KV length "
+                                                  "(the drafter's rows).", base)
+        self.attention_plans_waited = Counter("llm_mini_infer:attention_plans_waited_total",
+                                              "Decode-graph attention plans for rows of several queries that fit no "
+                                              "safe KV split and were made again from the rows' exact KV lengths, "
+                                              "after a wait for the step in flight (correct; that step's launch "
+                                              "overlaps no step).", base)
         self.attention_plans_unsplit = Counter("llm_mini_infer:attention_plans_unsplit_total",
-                                               "Attention plans made without a KV split because the startup self-check "
-                                               "could not read FlashInfer's plan info (correct, slower).", base)
+                                               "Eager attention plans made without a KV split (correct, slower): the "
+                                               "startup self-check could not read FlashInfer's plan info, or no safe "
+                                               "KV chunk size was found for a plan, or the plan made again reported "
+                                               "another chunk size (a guard: not reached with FlashInfer 0.7.2).", base)
         self.vision_plan_waits = Counter("llm_mini_infer:vision_plan_waits_total",
                                          "Vision-tower attention plans that waited on the host for their page-locked "
                                          "buffer's last copy to run: more encoder calls in flight than the tower's "

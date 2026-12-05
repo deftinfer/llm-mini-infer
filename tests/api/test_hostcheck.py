@@ -213,6 +213,8 @@ llm_mini_infer:grammar_head_steps_total{model_name="m",engine="0",path="dense",r
 llm_mini_infer:draft_universe_tokens{model_name="m",engine="0"} 351
 llm_mini_infer:grammar_forced_tokens_total{model_name="m",engine="0"} %(forced)s
 llm_mini_infer:attention_plans_kept_total{model_name="m",engine="0"} %(kept)s
+llm_mini_infer:attention_plans_waited_total{model_name="m",engine="0"} %(waited)s
+llm_mini_infer:attention_plans_kept_exact_total{model_name="m",engine="0"} %(exact)s
 llm_mini_infer:requests_failed_total{model_name="m",engine="0"} %(failed)s
 llm_mini_infer:grammar_errors_total{model_name="m",engine="0"} %(gerr)s
 llm_mini_infer:grammar_head_union_tokens_bucket{model_name="m",engine="0",le="16"} %(u16)s
@@ -232,6 +234,7 @@ vllm:generation_tokens_total{model_name="m",engine="0"} %(gen)s
 
 
 _PAGE_BASE = {"drafts": 0, "p0": 0, "p1": 0, "busy": 0, "idle": 0, "sparse": 0, "dense": 0, "forced": 0, "kept": 0,
+              "waited": 0, "exact": 0,
               "u16": 0, "u32": 0, "u64": 0, "usum": 0, "usteps": 0, "rebuilds": 0, "freq": 0, "eos_no": 0,
               "eos_yes": 0, "gated": 0, "gen": 0, "failed": 0, "gerr": 0}
 
@@ -245,8 +248,9 @@ def test_the_engines_window_from_its_metrics() -> None:
              usum=2000, usteps=80, rebuilds=2, freq=20, eos_no=5, eos_yes=1, gated=1, gen=900)
     b = page(drafts=300, p0=230, p1=180, busy=30, idle=0.02, sparse=290, dense=10, forced=80, u16=40, u32=150, u64=290,
              usum=7400, usteps=270, rebuilds=3, freq=40, eos_no=20, eos_yes=3, gated=2, gen=1500,
-             failed=2, gerr=1)
+             failed=2, gerr=1, waited=7, exact=30)
     d = hostcheck.engine_delta(a, b, completed=20)
+    assert (d["plans_waited"], d["plans_kept_exact"]) == (7, 30)
     assert d["accept"] == {"drafts": 200, "per_pos": [0.9, 0.8], "tokens_per_verify": 2.7,
                            "verify_steps_per_request": 10.0}
     assert d["gpu_idle_pct"] == round(100 * 0.01 / 20.01, 4)
