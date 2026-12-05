@@ -199,7 +199,7 @@ The supervisor's grace period (`docker stop -t`, `stop_grace_period`, `terminati
 |---|---|
 | `llm_mini_infer:ttft_overhead_seconds` | the host's time to a stream's first byte, without device time. A slow host shows here first |
 | `llm_mini_infer:gpu_idle_seconds_total`, `gpu_busy_seconds_total` | the GPU idle time caused by the CPU: idle over busy plus idle must stay at a few percent |
-| `llm_mini_infer:requests_failed_total`, `grammar_errors_total`, `grammar_rejects_total` | failed requests (never expected), and schemas that did not compile, or not within the engine's compile time limit |
+| `llm_mini_infer:requests_failed_total`, `grammar_errors_total`, `grammar_rejects_total` | failed requests, and those of them failed by their grammar: a token it rejected, or a schema whose grammar llguidance cannot lex within its limits (the log line names the request and the library's reason). A client's schema can cause the second; nothing else is expected. And schemas that did not compile, or not within the engine's compile time limit |
 | `llm_mini_infer:chat_requests_inflight` | chat requests from the drain gate to the end of their response, those still being prepared included (the queue caps count them only once sent to the engine) |
 | `llm_mini_infer:http_responses_total{handler,method,status}` | exact codes, probe paths aside: 499 if the client left before the status line |
 | `llm_mini_infer:client_disconnects_total`, `engine_aborts_total{reason}` | clients that left, and requests that the engine stopped |
