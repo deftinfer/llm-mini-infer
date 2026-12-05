@@ -155,7 +155,7 @@ class Plan:
         made (the next step's: its `end_drafts` reads them) in place. Where `fill_masks` set the matcher that walked a
         row's drafts aside, the request gets it back exactly when it took every draft that matcher walked, and keeps the
         copy otherwise; returns how many of each."""
-        aside = {s: self.sched.slot_req[s].aside for s in toks}
+        aside = {s: getattr(self.sched.slot_req[s], "aside", None) for s in toks}  # (none before the fix)
         for s, d in drafts.items():
             self.sched.drafts[s] = -1
             self.sched.drafts[s, :len(d)] = d
