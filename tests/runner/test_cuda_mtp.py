@@ -17,12 +17,26 @@ import torch
 
 from llm_mini_infer.engine.messages import FinishReason
 from llm_mini_infer.grammar.engine import Grammars
-from llm_mini_infer.sched.plan import SAMPLE, reserve_positions
+from llm_mini_infer.runner.base import PlanError
+from llm_mini_infer.sched.plan import FOLD_ALL, SAMPLE, PlanBuilder, reserve_positions
 
+from ..support import tiny_qwen
 from ..support.fake_grammar import FakeGrammar
 from ..support.mtp_common import EOS, draft_positions_spy, seq
 from ..support.qwen_mtp import Run
 from ..support.qwen_mtp import model as model  # the fixture
+
+
+def test_a_slot_twice_in_fold_raises(model) -> None:
+    """Two FOLDs of one slot fail before either can mutate its pending records."""
+    pc = tiny_qwen.pools(max_num_seqs=2, budget=64, mtp_k=1)
+    r = tiny_qwen.cpu_runner(model, pc)
+    b = PlanBuilder(pc.max_num_seqs, pc.max_num_batched_tokens, pc.page_size, mtp_k=pc.mtp_k)
+    b.begin()
+    b.add_fold(1, FOLD_ALL)
+    b.add_fold(1, FOLD_ALL)
+    with pytest.raises(PlanError, match=r"^step \d+: a slot appears twice in FOLD: \[1, 1\]$"):
+        r.launch_forward(b.finish(1))
 
 
 @pytest.mark.parametrize("k", [1, 2, 3])

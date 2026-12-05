@@ -1443,7 +1443,7 @@ class GemmaRunner(CudaRunnerBase):
 
     # -- host-side staging -------------------------------------------------------------------------------------
 
-    def _stage_effects(self, plan: StepPlan, st: _Staging) -> _Effects:
+    def _stage_effects(self, plan: StepPlan, st: _Staging, _internal: bool) -> _Effects:
         m, s_max = self.mirror, self.pc.max_num_seqs
         fx = _Effects()
         fx.terms = None

@@ -1335,7 +1335,7 @@ class CudaRunner(CudaRunnerBase):
 
     # -- host-side staging -------------------------------------------------------------------------------------
 
-    def _stage_effects(self, plan: StepPlan, st: _Staging) -> _Effects:
+    def _stage_effects(self, plan: StepPlan, st: _Staging, _internal: bool) -> _Effects:
         """FOLD, FREE, ADMIT, PAGES, KV_COPY and STATE_COPY: validate against the mirrors, update them, stage the
         device writes."""
         m, s_max = self.mirror, self.pc.max_num_seqs
@@ -1347,10 +1347,12 @@ class CudaRunner(CudaRunnerBase):
             check_once(plan.step_id, what, a)
         if len(plan.state_copy_dst) > 1 and len(set(plan.state_copy_dst.tolist())) != len(plan.state_copy_dst):
             raise PlanError(f"step {plan.step_id}: two STATE_COPYs into one slot: {plan.state_copy_dst.tolist()}")
-        if len(plan.fold_slot):
+        fold = plan.fold_slot.astype(np.int64)
+        if len(fold):
             if not self.k:
                 raise PlanError(f"step {plan.step_id}: FOLD without MTP")
-            fs, fn = plan.fold_slot.astype(np.int64), plan.fold_n.astype(np.int64)
+            check_once(plan.step_id, "FOLD", fold)
+            fs, fn = fold, plan.fold_n.astype(np.int64)
             if (fs < 1).any() or (fs > s_max).any() or not m.admitted[fs].all() or not np.isin(fs, free).all() or \
                     (fn < FOLD_ALL).any() or (fn > self.L).any():
                 raise PlanError(f"step {plan.step_id}: FOLD {fs.tolist()} {fn.tolist()}: slots must be admitted and "
@@ -1370,6 +1372,8 @@ class CudaRunner(CudaRunnerBase):
             check_admit(plan.step_id, adm, m.admitted, s_max)
             if (ss < 1).any() or (ss >= n_states).any():
                 raise PlanError(f"step {plan.step_id}: ADMIT with an invalid state slot: {ss.tolist()}")
+            if not _internal and (len(np.unique(ss)) != len(ss) or np.isin(ss, m.state_slot[m.admitted]).any()):
+                raise PlanError(f"step {plan.step_id}: ADMIT with a state slot in use: {ss.tolist()}")
             check_admit_seq_len(plan.step_id, seq, self.pc.max_model_len)
             m.admitted[adm], m.sampled[adm], m.seq_len[adm], m.state_slot[adm] = True, False, seq, ss
             m.slack[adm] = 0

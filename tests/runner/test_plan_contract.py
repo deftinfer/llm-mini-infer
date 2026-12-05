@@ -105,9 +105,9 @@ def then(**fields) -> Callable:
     return fix
 
 
-def launch(f: Family, builds: list[Callable], masks: int = 0) -> None:
+def launch(f: Family, builds: list[Callable], masks: int = 0, internal: bool = False) -> None:
     """One plan per function in `builds`, in the engine's call order (launch N+1, wait N, sample N+1); the last step
-    samples with `masks` grammar masks."""
+    samples with `masks` grammar masks. `internal`: the runner's own profile, warm-up or capture plan."""
     r, b = f.reset(), f.builder()
     prev = None
     for step, build in enumerate(builds, 1):
@@ -116,7 +116,7 @@ def launch(f: Family, builds: list[Callable], masks: int = 0) -> None:
         plan = b.finish(step)
         if callable(fix):
             fix(plan)
-        h = r.launch_forward(plan)
+        h = r.launch_forward(plan, _internal=internal)
         if prev is not None:
             r.wait(prev)
         r.launch_sample(h, masks if step == len(builds) else 0)
@@ -188,6 +188,12 @@ RAISE = [
          "PAGES out of range or for a slot that is not admitted"),
     only("qwen", "pages-slot-past-max", lambda f: [lambda b: (f.admit(b, 1, 1), b.add_pages(5, 0, [5]))],
          "PAGES out of range or for a slot that is not admitted"),
+    only("qwen", "admit-state-slot-in-use",
+         lambda f: [lambda b: (f.admit(b, 1, 1), row(b, 1)), lambda b: b.add_admit(2, 1, 0, *GREEDY)],
+         r"^step \d+: ADMIT with a state slot in use: \[1\]$"),
+    only("qwen", "admit-state-slot-twice",
+         lambda f: [lambda b: (b.add_admit(1, 1, 0, *GREEDY), b.add_admit(2, 1, 0, *GREEDY))],
+         r"^step \d+: ADMIT with a state slot in use: \[1, 1\]$"),
     only("qwen", "state-copy-destination-twice", lambda f: [lambda b: (b.add_state_copy(1, 3), b.add_state_copy(2, 3))],
          r"two STATE_COPYs into one slot: \[3, 3\]"),
     only("gemma", "full-pages-slot-minus-1",
@@ -237,6 +243,9 @@ PASS = [
                     lambda b: (b.add_free(1), b.add_admit(2, 1, 0, *GREEDY), b.add_pages(2, 0, [3, 4]),
                                b.add_state_copy(3, 1), row(b, 2))],
          None),
+    only("qwen", "internal-admits-sharing-a-state-slot",
+         lambda f: [lambda b: (b.add_admit(1, 1, 0, *GREEDY), b.add_admit(2, 1, 0, *GREEDY))],
+         None, internal=True),
     only("gemma", "free-and-admit-one-slot",
          lambda f: [lambda b: (f.admit(b, 1, 1), row(b, 1)), lambda b: (b.add_free(1), f.admit(b, 1, 4), row(b, 1))],
          None),
@@ -251,7 +260,7 @@ def test_plans_that_reuse_a_slot_pass(family, builds, match, kw) -> None:
     """The checks are within one list: a FREE and an ADMIT of one slot in one plan pass; on Qwen a STATE_COPY into the
     state slot an ADMIT takes, and one into a state slot freed and admitted again in the same plan; on Gemma 4 window
     PAGES of page id 0 (a release) for a slot the same plan FREEs."""
-    launch(family, builds(family))
+    launch(family, builds(family), **kw)
 
 
 @pytest.mark.parametrize(("family", "build", "match"), [

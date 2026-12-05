@@ -44,7 +44,16 @@ from hypothesis import strategies as st
 from llm_mini_infer.engine.messages import FinishReason
 from llm_mini_infer.runner.base import MASK_EMPTY, PlanError, PoolConfig
 from llm_mini_infer.runner.fake import FakeRunner
-from llm_mini_infer.sched.plan import ADMIT_CONSTRAINED, MASKED, PRECISE, SAMPLE, STATE_ZERO, PlanBuilder, StepPlan
+from llm_mini_infer.sched.plan import (
+    ADMIT_CONSTRAINED,
+    FOLD_ALL,
+    MASKED,
+    PRECISE,
+    SAMPLE,
+    STATE_ZERO,
+    PlanBuilder,
+    StepPlan,
+)
 
 from ..support import harness
 from ..support.fuzzing import run_example
@@ -536,6 +545,60 @@ def test_a_slot_twice_in_sched_raises() -> None:
         b.add_explicit_row(1, np.arange(5, dtype=np.int32), 0, STATE_ZERO)
     with pytest.raises(PlanError, match="a slot appears twice in SCHED"):
         r.launch_forward(b.finish(1))
+
+
+def test_a_slot_twice_in_fold_raises() -> None:
+    """Two FOLDs of one slot fail before either can mutate its pending records."""
+    r = FakeRunner(vocab_size=1000, max_positions=256, mtp_k=1)
+    pc = PoolConfig(page_size=4, num_pages=16, num_state_slots=4, max_num_seqs=2, max_num_batched_tokens=64,
+                    max_model_len=256, eos_token_ids=(999,), mtp_k=1)
+    r.configure(pc)
+    b = PlanBuilder(pc.max_num_seqs, pc.max_num_batched_tokens, pc.page_size, mtp_k=pc.mtp_k)
+    b.begin()
+    b.add_fold(1, FOLD_ALL)
+    b.add_fold(1, FOLD_ALL)
+    with pytest.raises(PlanError, match=r"^step \d+: a slot appears twice in FOLD: \[1, 1\]"):
+        r.launch_forward(b.finish(1))
+
+
+def _state_owner_case() -> tuple[FakeRunner, PlanBuilder]:
+    r = FakeRunner(vocab_size=1000, max_positions=256)
+    pc = PoolConfig(page_size=4, num_pages=16, num_state_slots=4, max_num_seqs=2, max_num_batched_tokens=64,
+                    max_model_len=256, eos_token_ids=(999,))
+    r.configure(pc)
+    return r, PlanBuilder(pc.max_num_seqs, pc.max_num_batched_tokens, pc.page_size)
+
+
+def test_fake_refuses_an_admit_into_a_held_state_slot() -> None:
+    r, b = _state_owner_case()
+    b.begin()
+    b.add_admit(1, 1, 0, 0.0, 1.0, 0, 0.0, 1)
+    r.launch_forward(b.finish(1))
+    b.begin()
+    b.add_admit(2, 1, 0, 0.0, 1.0, 0, 0.0, 2)
+    with pytest.raises(PlanError, match="ADMIT with state slot 1, which is invalid or in use"):
+        r.launch_forward(b.finish(2))
+
+
+def test_fake_refuses_two_admits_to_one_state_slot() -> None:
+    r, b = _state_owner_case()
+    b.begin()
+    b.add_admit(1, 1, 0, 0.0, 1.0, 0, 0.0, 1)
+    b.add_admit(2, 1, 0, 0.0, 1.0, 0, 0.0, 2)
+    with pytest.raises(PlanError, match="ADMIT with state slot 1, which is invalid or in use"):
+        r.launch_forward(b.finish(1))
+
+
+def test_fake_reuses_a_state_slot_freed_in_the_same_plan() -> None:
+    r, b = _state_owner_case()
+    b.begin()
+    b.add_admit(1, 1, 0, 0.0, 1.0, 0, 0.0, 1)
+    r.launch_forward(b.finish(1))
+    b.begin()
+    b.add_free(1)
+    b.add_admit(2, 1, 0, 0.0, 1.0, 0, 0.0, 2)
+    r.launch_forward(b.finish(2))
+    assert not r.admitted[1] and r.admitted[2] and r.state_owner[1] == 2
 
 
 @pytest.mark.parametrize("slot", [-1, 3])
