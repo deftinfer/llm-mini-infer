@@ -984,7 +984,9 @@ class CudaRunner(CudaRunnerBase):
     # -- the step path -----------------------------------------------------------------------------------------
 
     def _refuse(self, plan: StepPlan) -> None:
-        """A plan this runner cannot run, refused before any staging: ENCODE without a vision tower."""
+        """A plan this runner cannot run, refused before any staging."""
+        if len(plan.span_sched):
+            raise PlanError(f"step {plan.step_id}: SPANS, but this model's image spans are causal")
         if len(plan.enc_key) and not self.mm:
             raise PlanError(f"step {plan.step_id}: ENCODE, but this runner has no vision tower")
 
