@@ -9,7 +9,7 @@ import torch
 
 from llm_mini_infer.engine.core import EngineCore
 from llm_mini_infer.engine.messages import AddRequest
-from llm_mini_infer.sched.scheduler import Scheduler
+from llm_mini_infer.sched.scheduler import REFINE_MIN, Scheduler
 
 from .fake_grammar import spec
 from .mtp_common import EOS, seq
@@ -25,12 +25,15 @@ class Run:
     """The scheduler and engine loop over a CudaRunner (`make`: CPU by default), with an optional oracle drafter;
     `grammars`: the scheduler's (structured output), with its grammar switches (`forced_prefix`, `eos_free_finish`). A
     runner with images (its `vision` option) gets the scheduler's encoder cache and M-RoPE positions, and one with batch
-    invariance its scheduler's (`Capabilities`)."""
+    invariance its scheduler's (`Capabilities`). `precise`: `runner.cuda.fp8_cold_prefill` (the runner's and the
+    scheduler's), with the scheduler's `refine_min` and `refine_chunk_tokens` (0: derived)."""
 
     def __init__(self, model, k: int, *, caching: bool = False, max_num_seqs: int = 4, budget: int = 128,
                  num_pages: int = 512, ckpt_slots: int = 0, interval: int = 256, page_size: int = 4, grammars=None,
                  forced_prefix: bool = False, eos_free_finish: bool = False, make=cpu_runner, max_model_len: int = 1024,
-                 **runner_kw):
+                 precise: str = "fp8", refine_min: int = REFINE_MIN, refine_chunk_tokens: int = 0, **runner_kw):
+        if precise != "fp8":  # the precise prefix: the runner computes PRECISE rows, the scheduler places them
+            runner_kw["fp8_cold_prefill"] = precise
         pc = pools(max_num_seqs=max_num_seqs, budget=budget, mtp_k=k, num_pages=num_pages, page_size=page_size,
                    state_slots=max_num_seqs + 1 + ckpt_slots, max_model_len=max_model_len)
         self.r = make(model, pc, **runner_kw)
@@ -47,7 +50,8 @@ class Run:
                                num_state_slots=pc.num_state_slots, eos_token_ids=(EOS,), mtp_k=k,
                                prefix_caching=caching, decode_checkpoint_interval=interval, grammars=grammars,
                                forced_prefix=forced_prefix, eos_free_finish=eos_free_finish,
-                               batch_invariant=caps.batch_invariant, **mm)
+                               batch_invariant=caps.batch_invariant, precise=precise, refine_min=refine_min,
+                               refine_chunk_tokens=refine_chunk_tokens, **mm)
         self.core = EngineCore(self.sched, self.r)
         self.out: dict[int, list[int]] = {}
         self.finish: dict[int, int] = {}
@@ -56,13 +60,13 @@ class Run:
 
     def add(self, rid: int, prompt: list[int], max_tokens: int = 12, temperature: float = 0.0, seed: int = 0,
             stop: list[int] = (), ignore_eos: bool = True, top_p: float = 1.0, top_k: int = 0,
-            grammar: str = "", images: list = ()) -> None:
+            grammar: str = "", images: list = (), hints: list[int] = ()) -> None:
         self.prompts[rid] = list(prompt)
         self.out[rid] = []
         self.core.handle(AddRequest(rid=rid, prompt=np.asarray(prompt, np.int32), max_tokens=max_tokens,
                                     temperature=temperature, top_p=top_p, top_k=top_k, min_p=0.0,
                                     seed=seed or 100 + rid, stop_token_ids=list(stop), ignore_eos=ignore_eos,
-                                    grammar=grammar, images=list(images)))
+                                    grammar=grammar, images=list(images), cache_hints=list(hints)))
 
     def run(self, oracle: dict[int, list[int]] | None = None, rng: np.random.Generator | None = None) -> Run:
         """Until idle. `oracle`: rid -> the true continuation; after each step every running slot's drafts become the

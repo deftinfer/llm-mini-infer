@@ -18,6 +18,8 @@ serves them, and their in_proj_ba is BF16 as the real checkpoints'.
   with and without the prefix cache.
 - **A prefix hit on a checkpoint its prefill wrote:** a request that resumes at 64 from an earlier request's
   checkpoint against the same request computed from position 0.
+- **A hit on another request's off-grid hint** (a documented limit): a request without a hint that resumes from the
+  exact checkpoint another request's hint left at 100 gets other bits than alone.
 - **The forced prefix** (an answer's first tokens forced): taken whole by the final chunk, alone and beside.
 - **The dense head** (the sparse head off): its GEMM runs at each step's M; an expected failure that records whether
   its logits' bits move.
@@ -52,6 +54,7 @@ def tokens(n: int, seed: int) -> list[int]:
 
 
 SHARED = tokens(72, 99)  # a shared prefix: an earlier request's prefill leaves a checkpoint at 64 in it
+HINTED = tokens(200, 98)
 CASES = {  # each request's prompt (its parts) and forced answer
     "text": ({0: [tokens(300, 1)], 1: [tokens(120, 2)], 2: [tokens(35, 3)], 3: [tokens(90, 4)]},
              {r: tokens(30 + 7 * r, 10 + r) for r in range(4)}),
@@ -64,7 +67,11 @@ CASES = {  # each request's prompt (its parts) and forced answer
              {r: tokens(20 + 3 * r, 50 + r) for r in range(4)}),
     "hit": ({0: [SHARED + tokens(40, 9)], 1: [tokens(30, 10)], 2: [tokens(50, 11)], 3: [SHARED + tokens(9, 12)]},
             {r: tokens(25, 60 + r) for r in range(4)}),
+    # request 0 marks 100 (off the grid) with a cache hint in the 200 tokens it shares with request 3, which has none
+    "hint": ({0: [HINTED + tokens(30, 13)], 1: [tokens(30, 14)], 2: [tokens(40, 15)], 3: [HINTED + tokens(25, 16)]},
+             {r: tokens(25, 70 + r) for r in range(4)}),
 }
+HINT = 100
 
 
 @pytest.fixture(scope="module")
@@ -91,11 +98,16 @@ def run(model, case: str, arm: str, forced: int = 0, cap: int = 0, caching: bool
         assert (a.split_keys, (a.prefill_from, a.prefill_keys)) == (switches["attn_split_keys"],
                                                                      switches["attn_prefill"])
     f.run.sched.chunk_cap = cap
-    subject = 3 if case == "hit" else 0
+    subject = 3 if case in ("hit", "hint") else 0
     if case == "hit":  # request 0 writes the shared prefix's checkpoint at 64 first; then 3 resumes there (or not)
         if arm == "hit":
             f.add(0)
             f.steps(40)
+        f.add(3)
+    elif case == "hint":  # request 0 runs first with its hint (or not at all); then 3, with none
+        if arm == "hit":
+            f.add(0, hints=[HINT])
+            f.finish(0)
         f.add(3)
     elif arm == "alone":
         f.add(0)
@@ -123,8 +135,8 @@ def run(model, case: str, arm: str, forced: int = 0, cap: int = 0, caching: bool
         f.steps(4)
         f.add(3)
     bits = f.bits(subject)
-    if case == "hit":
-        assert f.run.cached[3] == (64 if arm == "hit" else 0), f.run.cached
+    if case in ("hit", "hint"):
+        assert f.run.cached[3] == ((64 if case == "hit" else HINT) if arm == "hit" else 0), f.run.cached
     return bits
 
 
@@ -190,6 +202,19 @@ def test_a_hit_on_a_checkpoint_its_prefill_wrote_gives_the_cold_bits(runs) -> No
     """Request 3 shares 72 tokens with request 0, which ran before it: it resumes at 64 (0's prefill checkpoint, on the
     grid), and its bits are those it gets computing its prompt from position 0."""
     same_bits(runs("hit", "cold"), runs("hit", "hit"), len(CASES["hit"][1][3]))
+
+
+def test_a_hit_on_another_requests_off_grid_hint_moves_the_bits(runs) -> None:
+    """A documented limit (architecture.md, "Batch invariance"): request 0 carries a cache hint at 100, off the
+    64-token grid, in the 200 tokens it shares with request 3, which carries none; 3 resumes from the exact checkpoint
+    0's hint left, so its GDN chunks count from 100, not from the grid, and its bits are not those it gets alone. A
+    fix (a resume from the last on-grid checkpoint below such a hint) makes this test fail: it then asserts the cold
+    bits."""
+    cold, hit = runs("hint", "cold"), runs("hint", "hit")
+    common = sorted(set(cold.hidden) & set(hit.hidden))
+    assert len(common) >= len(CASES["hint"][1][3])
+    assert any(not np.array_equal(cold.hidden[p], hit.hidden[p]) for p in common), \
+        "request 3 kept its cold bits after resuming from another request's off-grid hint"
 
 
 def test_the_forced_prefix_is_taken_whole(runs) -> None:
