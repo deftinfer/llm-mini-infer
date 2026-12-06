@@ -85,7 +85,11 @@ its markdown tables):
   `--ratio A:B`, rho = 1 − ΣKL(A) / ΣKL(B), the share of B's distance to fp32 that A removes, with a cluster bootstrap
   by prefix (95%, `--boot` draws, seed 0) and the discordant argmax counts; `--project M,...`: rho's 95% half-width
   were M prefixes drawn from these with replacement (a pilot's projection); H_fp32's top probability at the decision.
-  `--min-item N` scores each prefix's requests from item N (the earlier ones warm the cache).
+  `--min-item N` scores each prefix's requests from item N (the earlier ones warm the cache). Beside the decision, a
+  powered secondary: KL over every token at the prompt's tail, the positions every arm computed (with eager arms, all
+  past the deepest cached prefix), each predicting the prompt's next token; and `--stratify N` resamples within the
+  strata prefix % N. Reported with rho: the requests both arms have, rho left one prefix out, and the share of B's
+  ΣKL in its 5 largest decisions.
 - `all`: `layers` and `chain` in one pass over the layers, then `drafter`, `target` and `report`.
 - `report DIR`: one markdown summary of the results in DIR (`report.md`).
 `drafter`, `target` and `kl` run the chain first unless `--chain` names a chain's results; `pairs` runs no chain.
@@ -1403,19 +1407,21 @@ def grammar_masks(model_dir: Path, text: str, answer: list[int]) -> list[np.ndar
 
 def masked_logprobs(h: torch.Tensor, w: torch.Tensor, ids: np.ndarray | None, cap: float | None,
                     chunk: int = HEAD_CHUNK) -> torch.Tensor:
-    """log softmax of the head w [V, D] on h [D] (fp32), over the token ids `ids` (None: every token), with Gemma's
-    final softcap `cap` on the logits first; in the order of `ids`."""
+    """log softmax of the head w [V, D] on h ([D], or rows [M, D]; fp32), over the token ids `ids` (None: every token),
+    with Gemma's final softcap `cap` on the logits first; in the order of `ids` ([n], or [M, n])."""
     import torch
 
+    hh = h[None] if h.dim() == 1 else h
     rows = range(w.shape[0]) if ids is None else ids
     parts = []
     for c0 in range(0, len(rows), chunk):
         sel = torch.as_tensor(np.asarray(rows[c0:c0 + chunk]), device=w.device)
-        parts.append(w.index_select(0, sel).to(h.dtype) @ h)
-    lg = torch.cat(parts)
+        parts.append(hh @ w.index_select(0, sel).to(hh.dtype).T)
+    lg = torch.cat(parts, -1)
     if cap:
         lg = torch.tanh(lg / cap) * cap
-    return torch.log_softmax(lg, -1)
+    out = torch.log_softmax(lg, -1)
+    return out[0] if h.dim() == 1 else out
 
 
 def kl_request(ref: QwenRef | GemmaRef, req: Request, chain: Chain, masks: list[np.ndarray] | None,
@@ -1424,7 +1430,9 @@ def kl_request(ref: QwenRef | GemmaRef, req: Request, chain: Chain, masks: list[
     prefix, where the grammar allows more than one token; `masks`: each answer position's allowed ids, None: no
     grammar, every token), the fp32 head with the softcap on H_fp32 and on each arm's hidden state, both renormalised
     over the allowed tokens; at the first free position also H_fp32's top token, its probability, each arm's
-    probability of it less H_fp32's (the shift) and whether the arm's argmax is it."""
+    probability of it less H_fp32's (the shift) and whether the arm's argmax is it. `tail`: the summed KL over every
+    token at the prompt positions every arm computed (`from` the first of them), predicting the prompt's next token."""
+    import torch
 
     with reference_numerics():
         dev, dt = ref.dev, ref.dtype
@@ -1452,22 +1460,37 @@ def kl_request(ref: QwenRef | GemmaRef, req: Request, chain: Chain, masks: list[
                 tok = int(ids[top]) if ids is not None else top
                 res["first"] = {"j": j, "pos": p, "allowed": len(lp), "top": tok, "p_top": float(lp[top].exp()),
                                 "arms": arms}
+        # the prompt's tail: the positions every arm computed (past any arm's cached prefix: eager runs keep every
+        # computed position), each predicting the prompt's next token, over every token (no grammar there)
+        common = torch.ones(req.prompt_len - 1, dtype=torch.bool)
+        for arm in req.caps:
+            common &= req.hvalid(arm)[:req.prompt_len - 1]
+        tp = torch.nonzero(common).flatten()
+        res["tail"] = {"n": len(tp), "from": int(tp[0]) if len(tp) else None, "arms": {}}
+        if len(tp):
+            lp = masked_logprobs(chain.hidden[tp].to(dev, dt), ref.head, None, ref.softcap)
+            for arm, c in req.caps.items():
+                lq = masked_logprobs(c["hidden"][tp].to(dev, dt), ref.head, None, ref.softcap)
+                res["tail"]["arms"][arm] = float((lp.exp() * (lp - lq)).sum())
         return res
 
 
 def kl_summary(results: list[dict[str, Any]], ratios: list[tuple[str, str]], draws: int = BOOT,
-               project: tuple[int, ...] = ()) -> dict[str, Any]:
+               project: tuple[int, ...] = (), stratify: int = 0) -> dict[str, Any]:
     """The `kl` results pooled: per arm, the mean KL at the first free position and over every free one, the argmax =
     fp32 share, and the per-prefix lean (the mean shift of H_fp32's top token's probability at the first free position
     over a prefix's requests; its mean and spread across prefixes); per ratio A:B, rho = 1 − ΣKL(A) / ΣKL(B) at the
-    first free position and over every free one, with a cluster bootstrap's 95% interval (prefixes resampled,
-    `draws` draws, seed 0), the discordant argmax counts (b: only A agrees with fp32; c: only B), and, per M in
-    `project`, rho's 95% half-width were M prefixes drawn from these with replacement (a pilot's projection); and the
-    distribution of H_fp32's top probability at the decision."""
+    first free position, over every free one and over the prompt's tail (`kl_request`), each over the requests both
+    arms have, with a cluster bootstrap's 95% interval (prefixes resampled, `draws` draws, seed 0; with `stratify` N,
+    within each stratum prefix % N, the prompt lengths' cycle), the discordant argmax counts (b: only A agrees with
+    fp32; c: only B), the share of ΣKL(B) at the first free position in its 5 largest requests, rho left one prefix out
+    (its range), and, per M in `project`, rho's 95% half-width were M prefixes drawn from these with replacement (a
+    pilot's projection); and the distribution of H_fp32's top probability at the decision."""
     rs = [r for r in results if r["first"] is not None]
     arms = list(dict.fromkeys(a for r in rs for a in r["first"]["arms"]))
     prefixes = list(dict.fromkeys(r["prefix"] for r in rs))
     pidx = np.array([prefixes.index(r["prefix"]) for r in rs])
+    strata = np.array([p % stratify if stratify else 0 for p in prefixes])
 
     def per_prefix(col: np.ndarray) -> np.ndarray:
         return np.bincount(pidx, weights=col, minlength=len(prefixes))
@@ -1476,9 +1499,19 @@ def kl_summary(results: list[dict[str, Any]], ratios: list[tuple[str, str]], dra
         if where == "first":
             return np.array([float(r["first"]["arms"][arm][key]) if arm in r["first"]["arms"] else np.nan
                              for r in rs])
+        if where == "tail":
+            return np.array([float(r.get("tail", {}).get("arms", {}).get(arm, np.nan)) for r in rs])
         return np.array([float(r["every"][arm][key]) for r in rs])
 
-    out: dict[str, Any] = {"requests": len(rs), "prefixes": len(prefixes), "arms": {}, "ratios": [],
+    def draw(rng: np.random.Generator, m: int | None = None) -> np.ndarray:
+        """Prefix indexes [draws, m] (m: as many as there are), resampled within each stratum in proportion."""
+        groups = [np.flatnonzero(strata == s) for s in sorted(set(strata.tolist()))]
+        total = len(prefixes)
+        out = [g[rng.integers(0, len(g), size=(draws, max(1, round((m or total) * len(g) / total))))] for g in groups]
+        return np.concatenate(out, 1)
+
+    out: dict[str, Any] = {"requests": len(rs), "prefixes": len(prefixes), "stratify": stratify, "arms": {},
+                           "ratios": [],
                            "p_top": [float(np.quantile([r["first"]["p_top"] for r in rs], q))
                                      for q in (0.1, 0.25, 0.5, 0.75, 0.9)] if rs else [],
                            "p_top_below": {str(x): int(sum(r["first"]["p_top"] < x for r in rs))
@@ -1486,9 +1519,13 @@ def kl_summary(results: list[dict[str, Any]], ratios: list[tuple[str, str]], dra
     for a in arms:
         k1, sh, am = col(a, "kl"), col(a, "shift"), col(a, "argmax")
         ke, ne, ae = col(a, "kl", "every"), col(a, "n", "every"), col(a, "argmax", "every")
-        lean = per_prefix(sh) / np.maximum(per_prefix(np.ones_like(sh)), 1)
+        kt = col(a, "kl", "tail")
+        nt = np.array([float(r.get("tail", {}).get("n", 0)) for r in rs])
+        lean = per_prefix(np.nan_to_num(sh)) / np.maximum(per_prefix(np.isfinite(sh).astype(float)), 1)
         out["arms"][a] = {"n": int(np.isfinite(k1).sum()), "kl_first": float(np.nanmean(k1)),
                           "kl_every": float(ke.sum() / max(ne.sum(), 1)), "n_every": int(ne.sum()),
+                          "kl_tail": float(np.nansum(kt) / max(nt[np.isfinite(kt)].sum(), 1)),
+                          "n_tail": int(nt[np.isfinite(kt)].sum()),
                           "argmax_first": int(np.nansum(am)), "argmax_every": int(ae.sum()),
                           "lean": lean.tolist(), "lean_mean": float(lean.mean()),
                           "lean_sd": float(lean.std(ddof=1)) if len(lean) > 1 else None}
@@ -1497,23 +1534,34 @@ def kl_summary(results: list[dict[str, Any]], ratios: list[tuple[str, str]], dra
         if a not in arms or b not in arms:
             continue
         e: dict[str, Any] = {"ratio": [a, b]}
-        keep = np.isfinite(col(a, "kl")) & np.isfinite(col(b, "kl"))  # requests both arms have the position of
-        for where in ("first", "every"):
-            ka, kb = (per_prefix(np.where(keep, col(x, "kl", where), 0.0)) for x in (a, b))
-            rho = 1 - ka.sum() / kb.sum() if kb.sum() else None
-            idx = rng.integers(0, len(prefixes), size=(draws, len(prefixes)))
+        for where in ("first", "every", "tail"):
+            ca, cb = col(a, "kl", where), col(b, "kl", where)
+            keep = np.isfinite(ca) & np.isfinite(cb)  # the requests both arms have the positions of
+            if where == "every":
+                keep &= np.isfinite(col(a, "kl")) & np.isfinite(col(b, "kl"))
+            ka, kb = (per_prefix(np.where(keep, x, 0.0)) for x in (ca, cb))
+            if not keep.any() or not kb.sum():
+                e[where] = None
+                continue
+            idx = draw(rng)
             d = 1 - ka[idx].sum(1) / np.maximum(kb[idx].sum(1), 1e-30)
             lo, hi = np.quantile(d, [0.025, 0.975]).tolist()
-            e[where] = {"rho": rho, "lo": lo, "hi": hi}
-            if where == "first" and project:
-                e["project"] = {}
-                for m in project:
-                    jdx = rng.integers(0, len(prefixes), size=(draws, m))
-                    dm = 1 - ka[jdx].sum(1) / np.maximum(kb[jdx].sum(1), 1e-30)
-                    q = np.quantile(dm, [0.025, 0.975])
-                    e["project"][str(m)] = float((q[1] - q[0]) / 2)
-        both = np.isfinite(col(a, "argmax")) & np.isfinite(col(b, "argmax"))
-        ok_a, ok_b = col(a, "argmax")[both].astype(bool), col(b, "argmax")[both].astype(bool)
+            loo = [1 - (ka.sum() - ka[i]) / (kb.sum() - kb[i]) for i in range(len(prefixes)) if kb.sum() > kb[i]]
+            e[where] = {"rho": float(1 - ka.sum() / kb.sum()), "lo": lo, "hi": hi, "requests": int(keep.sum()),
+                        "loo": [float(min(loo)), float(max(loo))] if loo else None}
+            if where == "first":
+                top5 = np.sort(np.where(keep, cb, 0.0))[::-1][:5].sum()
+                e[where]["top5_share"] = float(top5 / kb.sum())
+                if project:
+                    e["project"] = {}
+                    for m in project:
+                        jdx = draw(rng, m)
+                        dm = 1 - ka[jdx].sum(1) / np.maximum(kb[jdx].sum(1), 1e-30)
+                        q = np.quantile(dm, [0.025, 0.975])
+                        e["project"][str(m)] = float((q[1] - q[0]) / 2)
+        fa, fb = col(a, "argmax"), col(b, "argmax")
+        both = np.isfinite(fa) & np.isfinite(fb)
+        ok_a, ok_b = fa[both].astype(bool), fb[both].astype(bool)
         e["b"], e["c"], e["dropped"] = int((ok_a & ~ok_b).sum()), int((~ok_a & ok_b).sum()), int((~both).sum())
         out["ratios"].append(e)
     return out
@@ -1522,24 +1570,34 @@ def kl_summary(results: list[dict[str, Any]], ratios: list[tuple[str, str]], dra
 def kl_tables(res: dict[str, Any]) -> str:
     meta = res.get("meta", {})
     s = kl_summary(res["requests"], [tuple(x) for x in meta.get("ratios", [])], int(meta.get("boot", BOOT)),
-                   tuple(meta.get("project", ())))
+                   tuple(meta.get("project", ())), int(meta.get("stratify", 0)))
     rows = [[a, e["n"], f"{1000 * e['kl_first']:.3f}", f"{1000 * e['kl_every']:.3f}", e["n_every"],
-             _pct(e["argmax_first"], e["n"]), _pct(e["argmax_every"], e["n_every"]), f"{100 * e['lean_mean']:+.3f}",
+             f"{1000 * e['kl_tail']:.3f}", e["n_tail"], _pct(e["argmax_first"], e["n"]),
+             _pct(e["argmax_every"], e["n_every"]), f"{100 * e['lean_mean']:+.3f}",
              f"{100 * e['lean_sd']:.3f}" if e["lean_sd"] is not None else "-"] for a, e in s["arms"].items()]
     out = [f"### KL(fp32 ‖ arm) over the grammar's allowed tokens: {s['requests']} requests, {s['prefixes']} prefixes"
            f"{', items from ' + str(meta['min_item']) if meta.get('min_item') else ''}", "",
-           md(["arm", "requests", "KL first (mnats)", "KL every (mnats)", "free positions", "argmax = fp32 first",
-               "argmax = fp32 every", "lean mean (points)", "lean sd across prefixes"], rows)]
+           md(["arm", "requests", "KL first (mnats)", "KL every (mnats)", "free positions", "KL tail (mnats)",
+               "tail positions", "argmax = fp32 first", "argmax = fp32 every", "lean mean (points)",
+               "lean sd across prefixes"], rows)]
+
+    def cell(x: dict[str, Any] | None) -> str:
+        if x is None:
+            return "-"
+        loo = f"; left one out {x['loo'][0]:+.3f} to {x['loo'][1]:+.3f}" if x.get("loo") else ""
+        return f"{x['rho']:+.3f} [{x['lo']:+.3f}, {x['hi']:+.3f}] ({x['requests']}{loo})"
+
     if s["ratios"]:
         rr = []
         for e in s["ratios"]:
-            f, v = e["first"], e["every"]
             proj = " ".join(f"M={m}: ±{h:.3f}" for m, h in e.get("project", {}).items())
-            rr.append([" : ".join(e["ratio"]), f"{f['rho']:+.3f} [{f['lo']:+.3f}, {f['hi']:+.3f}]",
-                       f"{v['rho']:+.3f} [{v['lo']:+.3f}, {v['hi']:+.3f}]", e["b"], e["c"], proj or "-"])
-        out += ["", "### rho = 1 − ΣKL(A) / ΣKL(B), 95% cluster bootstrap by prefix", "",
-                md(["A : B", "rho first free [95%]", "rho every free [95%]", "b (A only = fp32)",
-                    "c (B only = fp32)", "projected half-width"], rr)]
+            top5 = e["first"]["top5_share"] if e["first"] else None
+            rr.append([" : ".join(e["ratio"]), cell(e["first"]), cell(e["every"]), cell(e["tail"]), e["b"], e["c"],
+                       e["dropped"], f"{top5:.2f}" if top5 is not None else "-", proj or "-"])
+        strat = f", stratified by prefix % {s['stratify']}" if s["stratify"] else ""
+        out += ["", f"### rho = 1 − ΣKL(A) / ΣKL(B), 95% cluster bootstrap by prefix{strat} (requests)", "",
+                md(["A : B", "rho first free [95%]", "rho every free [95%]", "rho tail [95%]", "b (A only = fp32)",
+                    "c (B only = fp32)", "dropped", "B's top-5 share", "projected half-width"], rr)]
     q = s["p_top"]
     if q:
         out += ["", f"H_fp32's top probability at the first free position: p10 {q[0]:.3f}, p25 {q[1]:.3f}, p50 "
@@ -1819,6 +1877,8 @@ def main(argv: list[str] | None = None) -> None:
                            help="score a prefix's requests from this item on (the ones before it warm the cache)")
             p.add_argument("--project", default="", help="rho's 95%% half-width were M prefixes drawn from these, "
                            "e.g. 16,24,32 (a pilot's projection)")
+            p.add_argument("--stratify", type=int, default=0,
+                           help="resample prefixes within each stratum prefix %% N (the lengths' cycle; 0: none)")
             p.add_argument("--boot", type=int, default=BOOT, help="cluster-bootstrap draws")
         if name == "pairs":
             p.add_argument("--pair", action="append", default=[], metavar="FIRST:SECOND",
@@ -1935,7 +1995,8 @@ def main(argv: list[str] | None = None) -> None:
                                       {"workload": m.get("workload"), "prefix": m.get("prefix", 0),
                                        "item": m.get("item", 0)}))
         meta.update(boot=args.boot, ratios=[list(p) for p in ratios], min_item=args.min_item,
-                    project=parse_ids(args.project) if args.project else [], refs=str(refs_path))
+                    project=parse_ids(args.project) if args.project else [], stratify=args.stratify,
+                    refs=str(refs_path))
         write("kl", results)
     if args.cmd == "all":
         report(out)

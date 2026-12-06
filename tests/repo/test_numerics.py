@@ -877,9 +877,18 @@ def test_classify_requests_share_their_system_prompts() -> None:
     assert len(ids[4]) > 3000 and all(len(x) == 1 for x in (q["parts"] for q in reqs))
     assert {q["forced"] for q in reqs} == {3} and {q["grammar"] for q in reqs} == {"classify"}
     assert nfo.build_requests(d, ["classify"], idx, per_prefix=12) == (reqs, g)  # deterministic
-    msgs = [nfo.classify_message(0, i) for i in range(64)]
-    assert len(set(msgs)) > 50 and sum(any(j in m for j in ("Also", "also", "mostly", "By the way", "Two things"))
-                                       for m in msgs) > 40  # mostly two issues
+    # every request of a prompt leaves every other at its mark, so a later one shares all a branch checkpoint holds
+    one, _ = nfo.build_requests(d, ["classify"], list(range(12)), per_prefix=12)
+    ids = [q["parts"][0] for q in one]
+    assert len({lcp(ids[a], ids[b]) for a in range(12) for b in range(a + 1, 12)}) == 1
+    msgs = [nfo.classify_message(0, i) for i in range(len(nfo.MARKS))]
+    assert len(set(msgs)) == len(msgs) and [m[0] for m in msgs] == list(nfo.MARKS)
+    assert sum(any(j in m for j in ("Also", "also", "mostly", "By the way", "Two things")) for m in msgs) > 15
+    examples = {nfo._classify_example(0, i)[0].split(", ")[-1].split(": ")[-1].rstrip(".").lower() for i in range(200)}
+    issues = {x.lower() for v in nfo.ISSUES.values() for x in v[1::2]}  # the messages' half: never an example
+    assert examples and not examples & issues
+    with pytest.raises(ValueError, match="at most 26"):
+        nfo.classify_message(0, len(nfo.MARKS))
     sc, _ = nfo.build_requests(d, ["scene"], [0, 1, 2, 3], per_prefix=2)
     base, _ = nfo.build_requests(d, ["scene"], [0, 2])
     assert [q["prefix"] for q in sc] == [0, 0, 1, 1] and [q["prefix"] for q in base] == [0, 0]
@@ -944,6 +953,13 @@ def test_kl_against_fp32_on_hand_made_captures() -> None:
     assert r["every"]["same"] == {"kl": 0.0, "n": 2, "argmax": 2} and r["every"]["other"]["n"] == 2
     none = nf.kl_request(ref, req, SimpleNamespace(hidden=f), None, {"prefix": 0, "item": 0})
     assert none["n_free"] == 3 and none["first"]["allowed"] == 8  # no grammar: every token, every position
+    # the tail: the prompt positions every arm computed (here 0 and 1: "other" resumed past position 0), every token
+    other[1] = f[1] + 0.5 * torch.arange(8.0)
+    caps["other"]["hvalid"] = torch.arange(7) >= 1
+    t = nf.kl_request(ref, nf.Request(0, caps), SimpleNamespace(hidden=f), masks, {"prefix": 0, "item": 0})["tail"]
+    lp1, lq1 = logp(f[1], list(range(8))), logp(other[1], list(range(8)))
+    assert (t["n"], t["from"], t["arms"]["same"]) == (1, 1, 0.0)
+    assert t["arms"]["other"] == pytest.approx(float((lp1.exp() * (lp1 - lq1)).sum()), rel=1e-5)
 
 
 def test_kl_summary_rho_lean_and_projection() -> None:
@@ -954,7 +970,8 @@ def test_kl_summary_rho_lean_and_projection() -> None:
         arms = {"a": {"kl": ka, "shift": sa, "argmax": ok_a}, "b": {"kl": kb, "shift": sb, "argmax": ok_b}}
         return {"rid": 0, "prefix": prefix, "item": 0, "n_free": 1,
                 "first": {"j": 0, "pos": 0, "allowed": 6, "top": 1, "p_top": p_top, "arms": arms},
-                "every": {k: {"kl": v["kl"], "n": 1, "argmax": int(v["argmax"])} for k, v in arms.items()}}
+                "every": {k: {"kl": v["kl"], "n": 1, "argmax": int(v["argmax"])} for k, v in arms.items()},
+                "tail": {"n": 10, "from": 5, "arms": {"a": 10 * ka, "b": 20 * kb}}}
 
     rs = [res(0, 1.0, 2.0, 0.01, 0.02, True, True, 0.5), res(0, 1.0, 2.0, 0.03, 0.02, True, False, 0.7),
           res(1, 3.0, 4.0, -0.02, 0.0, False, True, 0.9), res(1, 1.0, 4.0, 0.0, 0.0, True, True, 0.99)]
@@ -962,8 +979,16 @@ def test_kl_summary_rho_lean_and_projection() -> None:
     assert (s["requests"], s["prefixes"], len(s["ratios"])) == (4, 2, 1)
     e = s["ratios"][0]
     assert e["first"]["rho"] == pytest.approx(1 - 6 / 12) and e["first"]["lo"] <= 0.5 <= e["first"]["hi"]
-    assert e["every"]["rho"] == pytest.approx(0.5) and (e["b"], e["c"]) == (1, 1)
+    assert e["every"]["rho"] == pytest.approx(0.5) and (e["b"], e["c"], e["dropped"]) == (1, 1, 0)
+    assert e["tail"]["rho"] == pytest.approx(1 - 60 / 240) and e["tail"]["requests"] == 4
+    assert e["first"]["loo"] == pytest.approx([1 - 4 / 8, 1 - 2 / 4])  # prefix 1 out, prefix 0 out
+    assert e["first"]["top5_share"] == 1.0
     assert set(e["project"]) == {"16", "32"} and e["project"]["32"] <= e["project"]["16"]
+    gap = [*rs, {**rs[0], "first": {**rs[0]["first"], "arms": {"b": rs[0]["first"]["arms"]["b"]}}}]
+    g = nf.kl_summary(gap, [("a", "b")], draws=200)["ratios"][0]  # a request where a lacks the position: left out
+    assert g["first"]["requests"] == 4 and g["dropped"] == 1 and g["first"]["rho"] == pytest.approx(0.5)
+    st = nf.kl_summary([{**r, "prefix": p} for p in range(4) for r in rs], [("a", "b")], draws=500, stratify=2)
+    assert st["stratify"] == 2 and st["ratios"][0]["first"]["rho"] == pytest.approx(0.5)
     a = s["arms"]["a"]
     assert a["lean"] == pytest.approx([0.02, -0.01]) and a["lean_mean"] == pytest.approx(0.005)
     assert a["lean_sd"] == pytest.approx(np.std([0.02, -0.01], ddof=1)) and a["argmax_first"] == 3

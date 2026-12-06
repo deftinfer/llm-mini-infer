@@ -424,7 +424,7 @@ def build_requests(model_dir: Path, workloads: Sequence[str], indices: Sequence[
                     prompts[j] = classify_prompt(count, prefix_tokens[j % len(prefix_tokens)], seed + j)
                 msgs = [{"role": "system", "content": [{"type": "text", "text": prompts[j]}]},
                         {"role": "user", "content": [{"type": "text",
-                                                      "text": f"Message: {classify_message(seed + j, item)}"}]}]
+                                                      "text": f"Message {classify_message(seed + j, item)}"}]}]
             else:
                 msgs = chat.body(i)["messages"]
                 if wl == "recall":
@@ -513,10 +513,18 @@ def classify_schema() -> dict[str, Any]:
             "required": ["label"], "additionalProperties": False}
 
 
+MARKS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"  # a classify message's mark: where every request of a prompt leaves the others
+OPENERS = ("", "Hello, ", "Hi, ", "Good morning, ", "Quick question: ", "Please help: ")
+
+
 def classify_message(seed: int, item: int) -> str:
-    """Message `item` of prompt `seed`: two issues of different teams (one in eight a single issue), the first team's
-    the main one as the joining words put it; deterministic in (seed, item)."""
-    return _classify_item(seed, item)[0]
+    """Message `item` of prompt `seed`, led by its mark (`MARKS`: one letter a request, so that every request of a
+    prompt leaves the others at the same token, and its cached prefix is the prompt's whole shared part): two issues of
+    different teams (one in eight a single issue) from the messages' half of `ISSUES` (odd places), the first team's
+    the main one; deterministic in (seed, item). Some joining words say which issue matters most, some do not."""
+    if item >= len(MARKS):
+        raise ValueError(f"classify: at most {len(MARKS)} requests a prompt, not item {item}")
+    return f"{MARKS[item]}: {_classify_item(seed, item)[0]}"
 
 
 def _classify_item(seed: int, item: int) -> tuple[str, str]:
@@ -524,18 +532,30 @@ def _classify_item(seed: int, item: int) -> tuple[str, str]:
 
     rng = random.Random(f"classify:{seed}:{item}")
     a = rng.choice(LABELS)
-    text = rng.choice(ISSUES[a])
+    text = rng.choice(ISSUES[a][1::2])
     if rng.random() >= 0.125:
         b = rng.choice([x for x in LABELS if x != a])
-        text = rng.choice(JOINS).format(a=text, b=rng.choice(ISSUES[b]))
+        text = rng.choice(JOINS).format(a=text, b=rng.choice(ISSUES[b][1::2]))
     else:
         text = text + "."
     return text[0].upper() + text[1:], a
 
 
+def _classify_example(seed: int, i: int) -> tuple[str, str]:
+    """A system prompt's example `i`: one issue from the examples' half of `ISSUES` (even places), never one a message
+    raises, with an opener; its label is the issue's team."""
+    import random
+
+    rng = random.Random(f"classify-example:{seed}:{i}")
+    a = rng.choice(LABELS)
+    text = rng.choice(OPENERS) + rng.choice(ISSUES[a][0::2]) + "."
+    return text[0].upper() + text[1:], a
+
+
 def classify_prompt(count_tokens: Callable[[str], int], target: int, seed: int) -> str:
     """classify's system prompt `seed`: a routing instruction for `classify_schema`, the teams in an order of its own,
-    then labelled examples (`_classify_item`'s, from items of their own) until `count_tokens(text)` reaches `target`."""
+    then labelled examples, each a single issue the messages never raise (`_classify_example`), until
+    `count_tokens(text)` reaches `target`. No example raises two issues, so none teaches which matters most."""
     import random
 
     rng = random.Random(f"classify-prompt:{seed}")
@@ -550,7 +570,7 @@ def classify_prompt(count_tokens: Callable[[str], int], target: int, seed: int) 
               "customer; when no team fits, choose other.", "", "Examples:"]
     i = 0
     while count_tokens("\n".join(lines)) < target:
-        text, label = _classify_item(seed + 10_000, i)
+        text, label = _classify_example(seed, i)
         lines += [f"Message: {text}", f'Answer: {{"label": "{label}"}}']
         i += 1
     return "\n".join(lines)
@@ -799,10 +819,14 @@ def admission(req: Any, step: int, hit: int) -> dict[str, Any]:
     chunk runs in, the tokens it resumed from the cache (`cached`: the scheduler's hit counters' step), which copy of
     the prefix it resumed from (`from`: None, cold; "fp8", an FP8 checkpoint; "precise", the precise prefix's copy;
     "refine", it refines: its rows [cached, refine) PRECISE, after the precise copy below them when cached > 0) and
-    the end of its PRECISE rows (`refine`, 0: none; under `fp8_cold_prefill` bf16 a cold prompt's whole length)."""
+    the end of its PRECISE rows (`refine`, 0: none; under `fp8_cold_prefill` bf16 a cold prompt's whole length), whether
+    what it computes stands on a precise copy (`base_precise`: a refine, a precise hit, or an FP8 checkpoint whose state
+    was computed on one, `on_precise`)."""
     refine = int(req.refine)
     src = "refine" if refine else None if not hit else "precise" if req.plock is not None else "fp8"
-    return {"step": step, "cached": int(hit), "from": src, "refine": refine}
+    return {"step": step, "cached": int(hit), "from": src, "refine": refine,
+            "base_precise": bool(getattr(req, "base_precise", False)),
+            "on_precise": bool(getattr(req.lock, "on_precise", False)) if src == "fp8" else False}
 
 
 # -- the forced grammar ------------------------------------------------------------------------------------------------
