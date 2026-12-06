@@ -14,6 +14,8 @@ the model and process-wide flags).
     python3 -m tests.scripts.numerics_forced run --refs <dir>/refs.json --arm on --kv-dtype fp8 [--concurrency 8]
     python3 -m tests.scripts.numerics_forced run --refs <dir>/refs.json --arm on --set cache.kv_cache_dtype=fp8
     python3 -m tests.scripts.numerics_forced same <dir>/on-kvfp8 <dir>/on-kv8
+    python3 -m tests.scripts.numerics_forced refs --model ... --workload classify --indices 0-47 --per-prefix 12
+    python3 -m tests.scripts.numerics_forced same --common --hidden-only <off>/on <cache-c8>/on-cache
     (Gemma 4: --model RedHatAI/gemma-4-31B-it-FP8-block --assistant google/gemma-4-31B-it-assistant)
 
 **The engine** (`Engine`) is the server's, in-process: the configuration derived as the server derives it
@@ -44,7 +46,15 @@ by default, one request at a time, the prefix cache off:
   `json_schema_grammar(schema, "guidance", disable_any_whitespace=True)`);
 - `chat`: bench/load/run.py's `chat_workload` prompts (`--input-tokens`, 2,048 by default), text only, no grammar;
 - `recall`: chat's prompts asking for the words in order from the first, so the answer reads the prompt's start (at a
-  long context, past Gemma 4's sliding window); text only, no grammar.
+  long context, past Gemma 4's sliding window); text only, no grammar;
+- `classify`: a routing task, text only: system prompts of `--prefix-tokens` (`classify_prompt`: an instruction, six
+  teams in an order of the prompt's own and labelled examples), each shared by `--per-prefix` requests, each a short
+  generated customer message (`classify_message`) that mostly raises two teams' issues, so that many decisions are
+  close; the strict schema `classify_schema` (one label) as compact guidance JSON. Its first free position is the
+  label's decision.
+With `--per-prefix N` index i shares system prompt i // N (its `prefix`; `item` i % N): classify's prompts, or scene's
+(`scene_prompt`: prompt 0 the host check's, prompt j a variant led by a sentence of its own). A run holds the requests
+in rid order, which is index order: each prompt's requests one after another.
 A long context: `--input-tokens 32768 --set model.max_model_len=65536` (a forced run takes the references'
 max_model_len); a prompt whose answer could pass max_model_len is refused.
 `<out>/refs.json` keeps, per request, what rebuilds its prompt (workload, index, its token parts with each image by its
@@ -58,7 +68,10 @@ own tokens) and the drafter's whole head (`dev.speculative.draft_vocab` 0 unless
 the drafter's on the reference. `--concurrency 1` runs each request alone; N keeps N in flight (a closed loop). Each
 request's capture goes
 to `<out>/<arm>/r<rid>.pt` (`torch.save`; tensors on the CPU), and `<out>/<arm>/run.json` holds the settings, the whole
-run's counters, each request's acceptance and the timings; a markdown table is printed. A request whose output is not
+run's counters, each request's acceptance, its admissions (`admission`: the prompt tokens it resumed from the cache,
+from which copy of a prefix, FP8 or precise, and the PRECISE rows of a refine it ran) and the timings; a markdown table
+is printed. An arm's folder name does not record `runner.cuda.fp8_cold_prefill`, the budget or the concurrency: give
+each such arm its own `--out`. A request whose output is not
 its reference (a grammar error) fails the run after run.json is written.
 
 **The KV fake-quant** (`run --kv-dtype`; `KvFakeQuant`): each layer's KV write is followed, before that layer's
@@ -77,6 +90,10 @@ twice the positions changes what a prefix-cache hit reuses (`-cache` arms). The 
 
 **Bit for bit** (`same A B`): per request, whether it is in both arm folders and its tokens, the positions with a hidden
 state, the hidden states there and the acceptance at every verify step are the same; exit 1 when any request is not.
+`--common` compares the hidden states where both computed one (a prefix-cache arm against one without, or against
+another cache history: what a resumed request lacks is its cached prefix, and its later positions attend to it), every
+answer position in both; `--hidden-only` leaves the acceptance out (the drafter depends on the batch, so it moves with
+the concurrency); `--head` counts, where states differ, the positions whose fp32 head's greedy token differs.
 
 **The capture** (one dict per request; the shape the fp32 analysis reads):
 - `model` ("qwen" | "gemma"), `model_dir`, `assistant_dir`, `arm`, `settings` (the engine's: the `--set`s, the pools,
@@ -162,7 +179,10 @@ CHAT_TOKENS = 2048  # the chat workload's prompt tokens
 MAX_TOKENS = 384  # a reference answer's tokens at most
 DRAIN = 32  # captured steps kept on the device between drains (one host sync a drain)
 ARMS = ("on", "off")
-WORKLOADS = ("scene", "chat", "recall")
+WORKLOADS = ("scene", "chat", "recall", "classify")
+# classify: each prefix's system prompt length in the model's tokens (cycled over the prefixes) and its requests
+PREFIX_TOKENS = (1000, 2056, 2500, 3000)
+PER_PREFIX = 12
 # recall: chat's prompt with its instruction turned around (bench/load/run.py's chat_workload words it so)
 REVERSE, FORWARD = "Repeat these words in reverse order:", "Repeat these words in order, from the first:"
 KV_DTYPES = ("fp8", "fp8-all")  # `--kv-dtype`: the full-attention layers' KV, or every layer's (Gemma 4's sliding too)
@@ -344,12 +364,17 @@ def _bench_load() -> Any:
 
 def build_requests(model_dir: Path, workloads: Sequence[str], indices: Sequence[int], *,
                    soft_tokens: int | None = SOFT_TOKENS, input_tokens: int = CHAT_TOKENS, seed: int = 0,
-                   min_pixels: int | None = None, max_pixels: int | None = None
+                   min_pixels: int | None = None, max_pixels: int | None = None,
+                   per_prefix: int | None = None, prefix_tokens: Sequence[int] = PREFIX_TOKENS
                    ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Each workload's requests at `indices` as the server builds their prompts (module docstring), rids from 0 in that
-    order: (requests: rid, workload, index, parts (token lists and {"image": index}: the template's one placeholder
-    token taken out, the frontend's expansion puts the span there), grammar (its name, or ""), forced (its forced
-    prefix's tokens); the grammar texts by name). The image family's budget as `image_family` takes it."""
+    order: (requests: rid, workload, index, prefix and item (index // `per_prefix` and index % `per_prefix`: the
+    system prompt it shares, its place among that prompt's requests), parts (token lists and {"image": index}: the
+    template's one placeholder token taken out, the frontend's expansion puts the span there), grammar (its name, or
+    ""), forced (its forced prefix's tokens); the grammar texts by name). The image family's budget as `image_family`
+    takes it. `per_prefix`: classify's requests a system prompt (default `PER_PREFIX`), each prompt `prefix_tokens`
+    long in turn (`classify_prompt`); scene's (default: one prompt for every index), prompt j > 0 a variant of the
+    host check's (`scene_prompt`); chat and recall share none."""
     from tokenizers import Tokenizer
 
     from llm_mini_infer import synthetic
@@ -358,29 +383,46 @@ def build_requests(model_dir: Path, workloads: Sequence[str], indices: Sequence[
     from llm_mini_infer.render.renderer import Renderer
 
     tok = Tokenizer.from_file(str(model_dir / "tokenizer.json"))  # bench/load/run.py's `load_tokenizer`
+    count = lambda s: len(tok.encode(s).ids)  # noqa: E731 (specials included, as the bench counts)
     r = Renderer(model_dir)
     fam = image_family(model_dir, soft_tokens, min_pixels, max_pixels)
     kw = r.filter_template_kwargs(dict(KW))  # thinking off, as the bench's requests ask
     reqs: list[dict[str, Any]] = []
     grammars: dict[str, str] = {}
+    if per_prefix is not None and per_prefix < 1:
+        raise ValueError(f"per_prefix {per_prefix}: at least 1")
     for wl in workloads:
+        per = per_prefix or (PER_PREFIX if wl == "classify" else 0)
         if wl == "scene":
             if fam is None:
                 raise ValueError(f"{model_dir} has no vision tower: the scene workload needs one")
-            inp = synthetic_inputs(lambda s: len(tok.encode(s).ids), synthetic.PROMPT_TOKENS,  # specials included,
-                                   synthetic.TALL_SHARE)  # as the bench counts; the images as `image` gives them
-            grammars[wl] = _scene_grammar(model_dir, inp.schema)
+            inp = synthetic_inputs(count, synthetic.PROMPT_TOKENS,  # the images as `image` gives them
+                                   synthetic.TALL_SHARE)
+            grammars[wl] = _schema_grammar(model_dir, inp.schema)
             forced = len(_grammars(model_dir).forced_prefix(grammars[wl]))
         elif wl in ("chat", "recall"):
             chat = _bench_load().chat_workload(tok, input_tokens, MAX_TOKENS, seed)
             forced = 0
+        elif wl == "classify":
+            if not prefix_tokens:
+                raise ValueError("classify: no prefix lengths")
+            grammars[wl] = _schema_grammar(model_dir, classify_schema())
+            forced = len(_grammars(model_dir).forced_prefix(grammars[wl]))
+            prompts: dict[int, str] = {}
         else:
             raise ValueError(f"workload {wl!r}: one of {', '.join(WORKLOADS)}")
         for i in indices:
+            j, item = divmod(i, per) if per else (0, i)
             if wl == "scene":
-                msgs = [{"role": "system", "content": [{"type": "text", "text": inp.prompt}]},
+                msgs = [{"role": "system", "content": [{"type": "text", "text": scene_prompt(inp.prompt, j)}]},
                         {"role": "user", "content": [{"type": "text", "text": inp.user_text},
                                                      {"type": "image_url", "image_url": {"url": f"image:{i}"}}]}]
+            elif wl == "classify":
+                if j not in prompts:
+                    prompts[j] = classify_prompt(count, prefix_tokens[j % len(prefix_tokens)], seed + j)
+                msgs = [{"role": "system", "content": [{"type": "text", "text": prompts[j]}]},
+                        {"role": "user", "content": [{"type": "text",
+                                                      "text": f"Message: {classify_message(seed + j, item)}"}]}]
             else:
                 msgs = chat.body(i)["messages"]
                 if wl == "recall":
@@ -396,12 +438,122 @@ def build_requests(model_dir: Path, workloads: Sequence[str], indices: Sequence[
                     raise ValueError(f"scene {i}: {ids.count(fam.pad_id)} image placeholders in the rendered prompt")
                 k = ids.index(fam.pad_id)
                 parts = [ids[:k], {"image": i}, ids[k + 1:]]
-            reqs.append(dict(rid=len(reqs), workload=wl, index=i, parts=parts, grammar=wl if wl in grammars else "",
-                             forced=forced))
+            reqs.append(dict(rid=len(reqs), workload=wl, index=i, prefix=j, item=item,
+                             parts=parts, grammar=wl if wl in grammars else "", forced=forced))
     return reqs, grammars
 
 
-def _scene_grammar(model_dir: Path, schema: dict[str, Any]) -> str:
+def scene_prompt(prompt: str, j: int) -> str:
+    """Scene's system prompt `j`: the host check's (0), or the same led by a sentence naming the photo set, so that
+    each is a shared prefix of its own from its first tokens."""
+    return prompt if j == 0 else f"These photos come from set {j}. {prompt}"
+
+
+# -- classify: a routing task whose messages raise two issues, so that many decisions are close ---------------------
+
+LABELS = ("billing", "delivery", "account", "technical", "returns", "other")  # first letters differ
+TEAMS = {
+    "billing": "charges, invoices, refunds of money, prices, discounts and subscriptions",
+    "delivery": "parcels on their way: couriers, tracking, delivery dates, damage in transit and missing boxes",
+    "account": "signing in, passwords, profiles, personal data and loyalty points",
+    "technical": "the website, the app and devices that do not work as they should",
+    "returns": "sending items back, exchanges, return labels and the return window",
+    "other": "anything none of the teams above handles",
+}
+ISSUES = {
+    "billing": ("I was charged twice for the same order this month", "the invoice shows a fee I never agreed to",
+                "my card was billed after I cancelled the plan", "the refund on my statement is short by ten pounds",
+                "I need a copy of last quarter's invoice for my accountant",
+                "the price at checkout was higher than the one on the product page",
+                "a discount code did not apply and I paid full price",
+                "my subscription renewed at a new rate without notice"),
+    "delivery": ("the parcel has said out for delivery for four days", "the courier left the box at the wrong address",
+                 "tracking stopped updating after it left the warehouse", "the package arrived with a crushed corner",
+                 "I need to move the delivery date because I am away next week",
+                 "only half of the items arrived in the first box",
+                 "the driver marked it as delivered but nobody rang the bell",
+                 "the delivery estimate keeps moving back by a week"),
+    "account": ("I cannot sign in since I changed my email address", "the password reset link has expired twice",
+                "someone else's name appears on my profile", "I want to merge my two accounts into one",
+                "the two-factor codes are not arriving on my phone",
+                "please delete my account and the data you keep about me",
+                "my loyalty points disappeared from the account page", "the app signs me out every few minutes"),
+    "technical": ("the app crashes when I open the order history", "the checkout button does nothing on my tablet",
+                  "the website shows an error page after I add a coupon",
+                  "the product photos do not load on the mobile site",
+                  "the smart lamp I bought will not pair with your app",
+                  "the firmware update stopped halfway and the speaker is stuck",
+                  "search finds nothing, even products I can see on the home page",
+                  "order notifications arrive hours late"),
+    "returns": ("I want to send back the jacket because it is too small",
+                "the return label in your email does not scan at the post office",
+                "the item I returned two weeks ago still shows as not received",
+                "I would like to exchange the blue mug for the green one",
+                "the shoes came with a split sole and I would like to return them",
+                "the return window closed while I was waiting for your reply",
+                "I received the wrong colour and want to swap it", "the shop refused my return without a receipt"),
+    "other": ("do you have a shop in the city centre", "I would like to suggest a product you should stock",
+              "is the café in your store open on Sundays",
+              "I want to thank the staff member who helped me last week", "do you sponsor local sports clubs",
+              "can I apply for a job in your warehouse", "what is your policy on packaging waste",
+              "are you taking on students for the summer"),
+}
+JOINS = ("{a}, and also {b}.", "{b}. More importantly, {a}.", "Two things: {a}; {b}.", "{a}. By the way, {b}.",
+         "Hello, {b}, but mostly {a}.", "{a}. Also {b}. Please help.")
+COMPANIES = ("Northwind Home", "Larkspur Outdoor", "Brightwell Electronics", "Copperfield Books", "Meadowgate Grocers",
+             "Harbourline Fashion", "Pinecrest Pets", "Silverbirch Kitchen")
+
+
+def classify_schema() -> dict[str, Any]:
+    """classify's strict schema: one label of `LABELS`."""
+    return {"type": "object", "properties": {"label": {"type": "string", "enum": list(LABELS)}},
+            "required": ["label"], "additionalProperties": False}
+
+
+def classify_message(seed: int, item: int) -> str:
+    """Message `item` of prompt `seed`: two issues of different teams (one in eight a single issue), the first team's
+    the main one as the joining words put it; deterministic in (seed, item)."""
+    return _classify_item(seed, item)[0]
+
+
+def _classify_item(seed: int, item: int) -> tuple[str, str]:
+    import random
+
+    rng = random.Random(f"classify:{seed}:{item}")
+    a = rng.choice(LABELS)
+    text = rng.choice(ISSUES[a])
+    if rng.random() >= 0.125:
+        b = rng.choice([x for x in LABELS if x != a])
+        text = rng.choice(JOINS).format(a=text, b=rng.choice(ISSUES[b]))
+    else:
+        text = text + "."
+    return text[0].upper() + text[1:], a
+
+
+def classify_prompt(count_tokens: Callable[[str], int], target: int, seed: int) -> str:
+    """classify's system prompt `seed`: a routing instruction for `classify_schema`, the teams in an order of its own,
+    then labelled examples (`_classify_item`'s, from items of their own) until `count_tokens(text)` reaches `target`."""
+    import random
+
+    rng = random.Random(f"classify-prompt:{seed}")
+    teams = list(LABELS[:-1])
+    rng.shuffle(teams)
+    company = COMPANIES[seed % len(COMPANIES)]
+    lines = [f"You route messages for the customer service of {company}. Read one customer message and choose the "
+             "single team that should handle it first. Answer with one JSON object and nothing else: "
+             '{"label": "<team>"}.', "", "Teams:"]
+    lines += [f"- {t}: {TEAMS[t]}." for t in [*teams, "other"]]
+    lines += ["", "When a message raises several issues, choose the team for the issue that matters most to the "
+              "customer; when no team fits, choose other.", "", "Examples:"]
+    i = 0
+    while count_tokens("\n".join(lines)) < target:
+        text, label = _classify_item(seed + 10_000, i)
+        lines += [f"Message: {text}", f'Answer: {{"label": "{label}"}}']
+        i += 1
+    return "\n".join(lines)
+
+
+def _schema_grammar(model_dir: Path, schema: dict[str, Any]) -> str:
     from llm_mini_infer.grammar.spec import json_schema_grammar
 
     return json_schema_grammar(schema, "guidance", disable_any_whitespace=True)  # compact guidance JSON
@@ -532,6 +684,18 @@ class Engine:
             return m
 
         r._mode = counted
+        self.admits: dict[int, list[dict[str, Any]]] = {}  # rid -> its admissions (`admissions`)
+        admit = s._admit_one
+
+        def recorded(req: Any) -> Any:
+            h0 = s.prefix_hits + s.readmit_hits
+            got = admit(req)
+            if got == 0:  # Admit.ADMITTED
+                hit = s.prefix_hits + s.readmit_hits - h0
+                self.admits.setdefault(int(req.rid), []).append(admission(req, s.step_id + 1, hit))
+            return got
+
+        s._admit_one = recorded
         self.out: dict[int, list[int]] = {}
         self.finish: dict[int, int] = {}
         self.cached: dict[int, int] = {}
@@ -617,13 +781,25 @@ class Engine:
             "forced_tokens": s.forced_tokens, "forced_declined": s.forced_declined, "eos_free": s.eos_free.tolist(),
             "end_waits": s.end_waits, "preemptions": s.num_preemptions, "prefix_queries": s.prefix_queries,
             "prefix_hits": s.prefix_hits, "ckpts_taken": dict(s.ckpts_taken), "refines": s.refines,
-            "precise_tokens": s.precise_tokens, "image_cuts": s.image_cuts,
+            "precise_tokens": s.precise_tokens, "precise_hits": s.precise_hits, "precise_steps": s.precise_steps,
+            "image_cuts": s.image_cuts,
             "grammar_errors": s.grammars.errors if s.grammars is not None else 0, "final": not self.core.busy}
 
     def close(self) -> None:
         self.runner.shutdown()
         if self.pixels is not None:
             self.pixels.close()
+
+
+def admission(req: Any, step: int, hit: int) -> dict[str, Any]:
+    """A request's admission (`Engine.admits`), read off the scheduler's `Req` once it is admitted: the step its first
+    chunk runs in, the tokens it resumed from the cache (`cached`: the scheduler's hit counters' step), which copy of
+    the prefix it resumed from (`from`: None, cold; "fp8", an FP8 checkpoint; "precise", the precise prefix's copy;
+    "refine", it refines: its rows [cached, refine) PRECISE, after the precise copy below them when cached > 0) and
+    the end of its PRECISE rows (`refine`, 0: none; under `fp8_cold_prefill` bf16 a cold prompt's whole length)."""
+    refine = int(req.refine)
+    src = "refine" if refine else None if not hit else "precise" if req.plock is not None else "fp8"
+    return {"step": step, "cached": int(hit), "from": src, "refine": refine}
 
 
 # -- the forced grammar ------------------------------------------------------------------------------------------------
@@ -1362,7 +1538,8 @@ def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, sets: dict[str, A
                 raise ValueError(f"request {rid}: its prompt rebuilds differently from the references' (another "
                                  "checkpoint, tokenizer or image budget?)")
 
-        conf = {**eng.settings, "arm": arm, "taps": taps, "core_layers": list(core_layers),
+        conf = {**eng.settings, "arm": arm, "refs": str(src.resolve()) if src else None, "taps": taps,
+                "core_layers": list(core_layers),
                 "concurrency": concurrency, "teacher_forced": True,
                 "kv_fake_quant": kvq.settings() if kvq is not None else None}
 
@@ -1371,8 +1548,12 @@ def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, sets: dict[str, A
             cap = capture(eng, q, arm, conf, ids, images, forced=int(by[rid]["forced"]),
                           kinds=rec.kinds if taps else None, final=not early)
             torch.save(cap, folder / arm / f"r{rid}.pt")
+            adm = eng.admits.get(rid, [])
             summary[rid] = {"rid": rid, "workload": by[rid]["workload"], "index": by[rid]["index"],
+                            "prefix": by[rid].get("prefix", 0), "item": by[rid].get("item", by[rid]["index"]),
                             "prompt_len": len(ids), "answer_len": len(answers[rid]), "cached": eng.cached.get(rid, 0),
+                            "from": adm[0]["from"] if adm else None, "refine": adm[0]["refine"] if adm else 0,
+                            "admits": adm,
                             "hvalid": int(q.hvalid.sum()) if q.hvalid is not None else 0,
                             "tvalid": int(q.tvalid.sum()) if q.tvalid is not None else None,
                             **accept_summary(q.accept, k)}
@@ -1483,13 +1664,15 @@ def run_tables(res: dict[str, Any]) -> str:
             "tpv": c["tokens_per_verify"], "per_pos": c["accept_per_pos"], "steps": c["steps"],
             "modes": " ".join(f"{k} {v}" for k, v in sorted(c["modes"].items())),
             "plans": f"{a['replans']}/{a['kept']}/{a['unsplit']}", "forced": c["forced_tokens"],
-            "hits": c["prefix_hits"], "refines": c["refines"]}
+            "hits": c["prefix_hits"], "refines": c["refines"], "precise_hits": c.get("precise_hits")}
     top = table([head], [("arm", "arm"), ("requests", "requests"), ("tokens", "answer tokens"),
                          ("drafts", "verify steps"), ("tpv", "tokens / verify"), ("per_pos", "accepted by position"),
                          ("steps", "steps"), ("modes", "bodies"), ("plans", "replans/kept/unsplit"),
-                         ("forced", "forced tokens"), ("hits", "cache hits"), ("refines", "refines")])
+                         ("forced", "forced tokens"), ("hits", "cache hits"), ("refines", "refines"),
+                         ("precise_hits", "precise hits")])
     per = table(res["requests"], [("rid", "rid"), ("workload", "workload"), ("index", "index"),
-                                  ("prompt_len", "prompt"), ("cached", "cached"), ("answer_len", "answer"),
+                                  ("prefix", "prefix"), ("prompt_len", "prompt"), ("cached", "cached"),
+                                  ("from", "from"), ("refine", "refine"), ("answer_len", "answer"),
                                   ("verify_steps", "verify"), ("tokens_per_verify", "tokens / verify"),
                                   ("per_pos", "by position"), ("hvalid", "states"), ("tvalid", "taps")])
     kv = res.get("kv_fake_quant")
@@ -1533,13 +1716,14 @@ def cmd_refs(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     model_dir = resolve(args.model)
     asst = resolve(args.assistant) if args.assistant else None
     im = engine_config(model_dir, asst, args.arm, sets).images  # the image budget the engine takes
+    lengths = parse_ids(args.prefix_tokens)
     reqs, grammars = build_requests(model_dir, workloads, indices, soft_tokens=im.max_soft_tokens,
                                     input_tokens=args.input_tokens, seed=args.seed, min_pixels=im.min_pixels,
-                                    max_pixels=im.max_pixels)
+                                    max_pixels=im.max_pixels, per_prefix=args.per_prefix, prefix_tokens=lengths)
     refs = make_refs(args.model, reqs, assistant=args.assistant, grammars=grammars, sets=sets,
                      max_tokens=args.max_tokens, switch=args.arm, concurrency=args.concurrency,
                      options={"workloads": workloads, "indices": indices, "input_tokens": args.input_tokens,
-                              "seed": args.seed})
+                              "seed": args.seed, "per_prefix": args.per_prefix, "prefix_tokens": lengths})
     out = args.out or results_dir("forced")
     out.mkdir(parents=True, exist_ok=True)
     (out / "refs.json").write_text(json.dumps(refs, indent=1, default=str))
@@ -1558,12 +1742,19 @@ def cmd_run(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     print(run_tables(res), flush=True)
 
 
-def same(a: str | Path, b: str | Path) -> list[dict[str, Any]]:
+def same(a: str | Path, b: str | Path, *, common: bool = False, accept: bool = True,
+         head: Callable[[Any], Any] | None = None) -> list[dict[str, Any]]:
     """Two arms' forced runs request by request (the module docstring, bit for bit): for each `r<rid>.pt` in either
     folder, whether it is in both (`missing`: the folder without it), whether the tokens, the positions with a hidden
     state (`hvalid`), the hidden states there and the acceptance at every verify step (its drafts accepted and their
     positions) are the same, and where the hidden states differ, the rows and the largest difference. `ok`: all of
-    them, over at least one position."""
+    them (the acceptance only with `accept`), over at least one position.
+
+    `common`: the hidden states at the positions both runs computed (a run that resumed a prefix from the cache has
+    none of its own there; the positions after it attend to the cached prefix, so they show what it holds), the
+    positions each run alone computed counted apart (`only_a`, `only_b`), and every answer position either computed
+    required in both. `head`: hidden states [M, D] -> each row's greedy token (`numerics_fp32`'s fp32 head, `--head`),
+    run on the rows that differ: how many of them change the argmax (`argmax`)."""
     import torch
 
     def runs(folder: str | Path) -> dict[int, Path]:
@@ -1577,33 +1768,70 @@ def same(a: str | Path, b: str | Path) -> list[dict[str, Any]]:
             continue
         ca, cb = (torch.load(f, map_location="cpu", weights_only=True) for f in (fa[rid], fb[rid]))
         tokens = torch.equal(ca["tokens"], cb["tokens"])
-        masks = tokens and torch.equal(ca["hvalid"], cb["hvalid"])
-        v = ca["hvalid"] if masks else torch.zeros(0, dtype=torch.bool)
+        va, vb = ca["hvalid"].bool(), cb["hvalid"].bool()
+        only_a = only_b = 0
+        if common and tokens:
+            v = va & vb
+            only_a, only_b = int((va & ~vb).sum()), int((vb & ~va).sum())
+            ans = torch.arange(len(v)) >= int(ca["prompt_len"])
+            masks = bool(v.any()) and torch.equal(va & ans, vb & ans)
+        else:
+            masks = tokens and torch.equal(va, vb)
+            v = va
+        if not masks:
+            v = torch.zeros(0, dtype=torch.bool)
         ha, hb = (ca["hidden"][v], cb["hidden"][v]) if masks else (torch.zeros(0), torch.zeros(0))
         rows = (ha != hb).flatten(1).any(1) if len(ha) else torch.zeros(0, dtype=torch.bool)
-        accept = torch.equal(ca["accept"], cb["accept"]) and torch.equal(ca["accept_pos"], cb["accept_pos"])
+        same_accept = torch.equal(ca["accept"], cb["accept"]) and torch.equal(ca["accept_pos"], cb["accept_pos"])
         hidden = masks and not bool(rows.any())
+        argmax = None
+        if head is not None and bool(rows.any()):
+            argmax = int((head(ha[rows]) != head(hb[rows])).sum())
         out.append({"rid": rid, "missing": None, "tokens": tokens, "masks": masks, "positions": int(v.sum()),
-                    "hidden": hidden, "rows": int(rows.sum()),
+                    "only_a": only_a, "only_b": only_b, "hidden": hidden, "rows": int(rows.sum()),
                     "max_diff": float((ha.float() - hb.float()).abs().max()) if bool(rows.any()) else 0.0,
-                    "accept": accept, "ok": tokens and hidden and accept and int(v.sum()) > 0})
+                    "argmax": argmax, "accept": same_accept,
+                    "ok": tokens and hidden and (same_accept or not accept) and int(v.sum()) > 0})
     return out
 
 
+def fp32_head(model: str | Path, device: str | None = None) -> Callable[[Any], Any]:
+    """`same --head`: the checkpoint's head in fp32 (`numerics_fp32.head_top`, Gemma's softcap), each row's greedy
+    token."""
+    import torch
+
+    from .numerics_fp32 import head_top, make_ref
+
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    ref = make_ref(resolve(model), device=dev)
+    return lambda h: head_top(h.to(dev, torch.float32), ref.head, ref.softcap)[0].cpu()
+
+
 def cmd_same(args: argparse.Namespace) -> None:
-    res = same(args.a, args.b)
+    head = None
+    if args.head:
+        first = next(Path(args.a).glob("r*.pt"), None)
+        if first is None:
+            raise SystemExit(f"no request in {args.a}")
+        import torch
+
+        head = fp32_head(torch.load(first, map_location="cpu", weights_only=True)["model_dir"])
+    res = same(args.a, args.b, common=args.common, accept=not args.hidden_only, head=head)
     if not res:
         raise SystemExit(f"no request in {args.a} or {args.b}")
     for r in res:
         if r["missing"]:
             print(f"r{r['rid']}: not in {r['missing']}")
             continue
-        hidden = ("same" if r["hidden"] else f"differ ({r['rows']} rows, max {r['max_diff']:.4g})" if r["masks"]
+        hidden = ("same" if r["hidden"] else f"differ ({r['rows']} rows, max {r['max_diff']:.4g}" +
+                  (f", argmax {r['argmax']}" if r["argmax"] is not None else "") + ")" if r["masks"]
                   else "at other positions")
-        print(f"r{r['rid']}: {r['positions']} positions, tokens {'same' if r['tokens'] else 'differ'}, hidden "
+        alone = f" (+{r['only_a']} / +{r['only_b']} alone)" if r["only_a"] or r["only_b"] else ""
+        print(f"r{r['rid']}: {r['positions']} positions{alone}, tokens {'same' if r['tokens'] else 'differ'}, hidden "
               f"{hidden}, accept {'same' if r['accept'] else 'differ'}")
     bad = [r["rid"] for r in res if not r["ok"]]
-    print(f"{len(res) - len(bad)} of {len(res)} requests bit for bit the same" + (f"; not: {bad}" if bad else ""))
+    what = "the same" + (" (tokens and hidden states)" if args.hidden_only else "")
+    print(f"{len(res) - len(bad)} of {len(res)} requests bit for bit {what}" + (f"; not: {bad}" if bad else ""))
     if bad:
         raise SystemExit(1)
 
@@ -1615,11 +1843,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     p = sub.add_parser("refs", help="greedy references under the real grammars (refs.json)",
                        formatter_class=HelpFormatter)
     p.add_argument("--model", required=True, help="a checkpoint folder or a repo id")
-    p.add_argument("--workload", default="scene", help="scene, chat, recall, or several (comma-separated)")
+    p.add_argument("--workload", default="scene", help="scene, chat, recall, classify, or several (comma-separated)")
     p.add_argument("--indices", default="0-3", help="the workloads' request indices, e.g. 0-7,14")
     p.add_argument("--max-tokens", type=int, default=MAX_TOKENS, help="a reference answer's tokens at most")
     p.add_argument("--input-tokens", type=int, default=CHAT_TOKENS, help="chat, recall: each prompt's tokens")
-    p.add_argument("--seed", type=int, default=0, help="chat, recall: the prompts' seed")
+    p.add_argument("--seed", type=int, default=0, help="chat, recall, classify: the prompts' seed")
+    p.add_argument("--per-prefix", type=int, default=None,
+                   help=f"requests a system prompt: index i shares prompt i // N (classify's default {PER_PREFIX}; "
+                        "scene's default: one prompt for every index)")
+    p.add_argument("--prefix-tokens", default=",".join(map(str, PREFIX_TOKENS)),
+                   help="classify: each system prompt's tokens, cycled over the prompts")
     p.add_argument("--arm", default="on", choices=ARMS, help="dev.runner.cuda.batch_invariant on or off")
     p.add_argument("--out", type=Path, default=None,
                    help="the folder for refs.json (default: results/numerics/forced/<UTC time>)")
@@ -1648,6 +1881,14 @@ def main(argv: Sequence[str] | None = None) -> None:
                        formatter_class=HelpFormatter)
     p.add_argument("a", type=Path, help="an arm's folder (<out>/<arm>)")
     p.add_argument("b", type=Path, help="another arm's folder")
+    p.add_argument("--common", action="store_true",
+                   help="compare the hidden states at the positions both runs computed (a prefix-cache arm against "
+                        "one without: the positions after a cached prefix attend to it)")
+    p.add_argument("--hidden-only", action="store_true",
+                   help="leave the acceptance out of the verdict (the drafter depends on the batch: concurrency)")
+    p.add_argument("--head", action="store_true",
+                   help="where hidden states differ, whether the fp32 head's greedy token differs too (loads the "
+                        "captures' checkpoint's head)")
     p.set_defaults(fn=cmd_same)
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
