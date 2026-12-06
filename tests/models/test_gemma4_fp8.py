@@ -229,7 +229,7 @@ def test_gemmas_runner_mixes_precise_and_fp8_rows(tiny) -> None:
 
     def run(precise: bool) -> GDriver:
         pc = gemma_pools(budget=128, page_size=4)
-        drv = GDriver(gemma_cpu_runner(fp8_dir, pc), pc, window=W)
+        drv = GDriver(gemma_cpu_runner(fp8_dir, pc, fp8_cold_prefill="reuse"), pc, window=W)
         drv.run([dict(rows=[(2, b, 0, True, precise), (1, a, 0, True)], admit=[(1, GREEDY), (2, GREEDY)])])
         return drv
 

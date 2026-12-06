@@ -127,6 +127,7 @@ def test_the_derived_piece_with_an_assistant(tmp_path) -> None:
     cfg = config.derive(config.load(None, {
         "model.path": str(gemma), "speculative.model": str(tmp_path / "assistant"),
         "speculative.num_speculative_tokens": 3, "runner.kind": "fake", "images.enabled": False,
+        "runner.cuda.fp8_cold_prefill": "reuse",
         "dev.runner.fake": {"step_ms": 1.0, "strict": True, "precise_rows": True}}))
     runner = build_runner(cfg)
     try:

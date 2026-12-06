@@ -17,7 +17,7 @@ from ..support.fixtures import require_qwen
 
 def start(tmp: Path, cache: dict) -> Server:
     return Server(require_qwen(), tmp,
-                  extra={"runner": {"kind": "fake"},
+                  extra={"runner": {"kind": "fake", "cuda": {"fp8_cold_prefill": "reuse"}},
                          "dev": {"runner": {"fake": {"step_ms": 1.0, "strict": True, "precise_rows": True}},
                                  "cache": cache}}).start()
 

@@ -315,7 +315,7 @@ class CudaRunner(CudaRunnerBase):
                  max_num_batched_tokens: int = 2048, max_model_len: int | None = None,
                  memory_utilization: float = 0.9, memory_gb: float | None = None, check: bool = False,
                  graphs: bool = True, fused_ops: bool = True, decode_buckets: list[int] | None = None,
-                 token_buckets: list[int] | None = None, fp8_gemm: str = "auto", fp8_cold_prefill: str = "reuse",
+                 token_buckets: list[int] | None = None, fp8_gemm: str = "auto", fp8_cold_prefill: str = "fp8",
                  mtp_k: int = 0, draft_vocab: int = 0, vision: VisionOptions | None = None,
                  vision_buckets: list[int] | None = None, grammar: bool = True, pdl: bool = False,
                  sparse_head: bool = False, sparse_head_rows: int = 1024,

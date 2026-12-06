@@ -25,16 +25,17 @@ setting, as `llm-mini-infer serve --set` does. The defaults are the server's for
 (`DEFAULTS`, which `--set` overrides): k = 3 drafts on both models (the server drafts 5 with an assistant),
 `model.max_model_len` at the engine benchmark's context (8,184), the prefix cache off, and structured output on (the
 forced answers are grammars; the tiny models have no tokenizer.json); and every run keeps the forced prefix and the
-EOS-free finish on (the server turns the finish off where a grammar ends on several EOS ids). So, as the server's:
-steps of 2,048 tokens, 64 sequences, pages of 16 positions (Gemma 4: window pages of 16, full pages of as many bytes),
-the sparse head, split graphs, PDL, the precise prefix (`runner.cuda.fp8_cold_prefill` reuse; it acts on cache
-hits only), the mixed-step bound derived from the profile's step costs (off with `dev.runner.cuda.memory_gb` set),
-images on where the checkpoint has a tower. An arm sets `dev.runner.cuda.batch_invariant` (`--arm on`, `off`; Gemma 4's
-five runner switches together, as `make_cuda_runner` sets them). Its name, and its folder under `--out`:
-`<switch>[-kv8|-kv8all|-kvfp8][-cache][-eager]` (`arm_name`): `-kv8` with `--kv-dtype`, the KV an FP8 pool would hold
-(below), `-kvfp8` with `cache.kv_cache_dtype` fp8, the real FP8 pool (Gemma 4's full layers), `-cache` with
-`cache.enable_prefix_caching` on (Qwen's checkpoint slots as the server sizes them), `-eager` with
-`dev.runner.cuda.graphs` off (every step eager); e.g. `on`, `off-cache`, `on-kv8-eager`, `on-kvfp8`.
+EOS-free finish on (the server turns the finish off where a grammar ends on several EOS ids). So, as the server's: steps
+of 2,048 tokens, 64 sequences, pages of 16 positions (Gemma 4: window pages of 16, full pages of as many bytes), the
+sparse head, split graphs, PDL, `runner.cuda.fp8_cold_prefill` fp8 (every prompt on the FP8 path; with `reuse` the
+precise prefix acts on cache hits only), the mixed-step bound derived from the profile's step costs (off with
+`dev.runner.cuda.memory_gb` set), images on where the checkpoint has a tower. An arm sets
+`dev.runner.cuda.batch_invariant` (`--arm on`, `off`; Gemma 4's five runner switches together, as `make_cuda_runner`
+sets them). Its name, and its folder under `--out`: `<switch>[-kv8|-kv8all|-kvfp8][-cache][-eager]` (`arm_name`): `-kv8`
+with `--kv-dtype`, the KV an FP8 pool would hold (below), `-kvfp8` with `cache.kv_cache_dtype` fp8, the real FP8 pool
+(Gemma 4's full layers), `-cache` with `cache.enable_prefix_caching` on (Qwen's checkpoint slots as the server sizes
+them), `-eager` with `dev.runner.cuda.graphs` off (every step eager); e.g. `on`, `off-cache`, `on-kv8-eager`,
+`on-kvfp8`.
 
 **References** (`refs`; `build_requests`, `make_refs`): each request's prompt as the server builds it (the chat template
 with thinking off, `Renderer.encode`, the frontend's image expansion), answered greedily by the engine under the
