@@ -81,7 +81,8 @@ MANIFEST_NESTED = {
     "startup": {"ready_s", "first_answer_s", "cold", "wiped", "evicted", "stopped"},
     "host": {"gpu", "power_limit_w", "power_max_w", "sm_clock_max_mhz", "memory_mib", "driver", "cuda", "cpu",
              "cpus", "cpu_quota", "kernel"},
-    "client": {"seed", "warmup_requests", "warmup_s", "duration_s", "tail_s", "timeout_s", "python"},
+    "client": {"seed", "warmup_requests", "warmup_s", "duration_s", "tail_s", "timeout_s", "python", "requests",
+               "first_index", "stagger_s", "records"},
 }
 
 
@@ -188,6 +189,12 @@ def _check_manifest(data: object, path: Path, out: list[Finding]) -> None:
             for sub in value:
                 if sub not in MANIFEST_NESTED[key]:
                     out.append(Finding(path, "manifest-key", f"$.{key}.{sub}"))
+    # each load's client block (the arguments its client ran with) has the client keys
+    for i, load in enumerate(data.get("loads") or [] if isinstance(data.get("loads"), list) else []):
+        client = load.get("client") if isinstance(load, dict) else None
+        for sub in client if isinstance(client, dict) else ():
+            if sub not in MANIFEST_NESTED["client"]:
+                out.append(Finding(path, "manifest-key", f"$.loads[{i}].client.{sub}"))
 
 
 def check_file(path: Path, root: Path | None = None) -> list[Finding]:
