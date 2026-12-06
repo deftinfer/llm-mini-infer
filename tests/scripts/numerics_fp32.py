@@ -95,7 +95,7 @@ its markdown tables):
     python3 -m tests.scripts.numerics_fp32 drafter <run> --chain <a chain's --out> [--k 3]
     python3 -m tests.scripts.numerics_fp32 pairs <run> [--pair on-eager:on] [--chain <a chain's --out>]
     python3 -m tests.scripts.numerics_fp32 kl <fp8>/on <precise>/on-cache --chain <a chain's --out> \\
-        --ratio on-cache:on --min-item 3 [--project 16,24,32]
+        --ratio on-cache:on --min-item 4 [--project 16,24,32]
     python3 -m tests.scripts.numerics_fp32 report <out>
 
 The function API (tests/repo/test_numerics.py drives it on the tiny models, CPU, fp32): `make_ref`, `Request` (or
@@ -1497,8 +1497,9 @@ def kl_summary(results: list[dict[str, Any]], ratios: list[tuple[str, str]], dra
         if a not in arms or b not in arms:
             continue
         e: dict[str, Any] = {"ratio": [a, b]}
+        keep = np.isfinite(col(a, "kl")) & np.isfinite(col(b, "kl"))  # requests both arms have the position of
         for where in ("first", "every"):
-            ka, kb = (per_prefix(np.nan_to_num(col(x, "kl", where))) for x in (a, b))
+            ka, kb = (per_prefix(np.where(keep, col(x, "kl", where), 0.0)) for x in (a, b))
             rho = 1 - ka.sum() / kb.sum() if kb.sum() else None
             idx = rng.integers(0, len(prefixes), size=(draws, len(prefixes)))
             d = 1 - ka[idx].sum(1) / np.maximum(kb[idx].sum(1), 1e-30)
@@ -1511,8 +1512,9 @@ def kl_summary(results: list[dict[str, Any]], ratios: list[tuple[str, str]], dra
                     dm = 1 - ka[jdx].sum(1) / np.maximum(kb[jdx].sum(1), 1e-30)
                     q = np.quantile(dm, [0.025, 0.975])
                     e["project"][str(m)] = float((q[1] - q[0]) / 2)
-        ok_a, ok_b = col(a, "argmax").astype(bool), col(b, "argmax").astype(bool)
-        e["b"], e["c"] = int((ok_a & ~ok_b).sum()), int((~ok_a & ok_b).sum())
+        both = np.isfinite(col(a, "argmax")) & np.isfinite(col(b, "argmax"))
+        ok_a, ok_b = col(a, "argmax")[both].astype(bool), col(b, "argmax")[both].astype(bool)
+        e["b"], e["c"], e["dropped"] = int((ok_a & ~ok_b).sum()), int((~ok_a & ok_b).sum()), int((~both).sum())
         out["ratios"].append(e)
     return out
 

@@ -51,8 +51,9 @@ by default, one request at a time, the prefix cache off:
 - `classify`: a routing task, text only: system prompts of `--prefix-tokens` (`classify_prompt`: an instruction, six
   teams in an order of the prompt's own and labelled examples), each shared by `--per-prefix` requests, each a short
   generated customer message (`classify_message`) that mostly raises two teams' issues, so that many decisions are
-  close; the strict schema `classify_schema` (one label) as compact guidance JSON. Its first free position is the
-  label's decision.
+  close; the strict schema `classify_schema` (one label) as compact guidance JSON. On Gemma 4 the grammar forces
+  `{"label":"`, so the first free position is the label's decision; on Qwen3.8 the forced prefix ends at `{"label`
+  and the first free position chooses how `":"` is tokenized, the label's decision the one after it.
 With `--per-prefix N` index i shares system prompt i // N (its `prefix`; `item` i % N): classify's prompts, or scene's
 (`scene_prompt`: prompt 0 the host check's, prompt j a variant led by a sentence of its own). A run holds the requests
 in rid order, which is index order: each prompt's requests one after another.
@@ -457,7 +458,7 @@ TEAMS = {
     "billing": "charges, invoices, refunds of money, prices, discounts and subscriptions",
     "delivery": "parcels on their way: couriers, tracking, delivery dates, damage in transit and missing boxes",
     "account": "signing in, passwords, profiles, personal data and loyalty points",
-    "technical": "the website, the app and devices that do not work as they should",
+    "technical": "the website, the mobile app and devices that do not work as they should",
     "returns": "sending items back, exchanges, return labels and the return window",
     "other": "anything none of the teams above handles",
 }
@@ -478,8 +479,9 @@ ISSUES = {
                 "someone else's name appears on my profile", "I want to merge my two accounts into one",
                 "the two-factor codes are not arriving on my phone",
                 "please delete my account and the data you keep about me",
-                "my loyalty points disappeared from the account page", "the app signs me out every few minutes"),
-    "technical": ("the app crashes when I open the order history", "the checkout button does nothing on my tablet",
+                "my loyalty points disappeared from the account page", "the mobile app signs me out every few minutes"),
+    "technical": ("the mobile app crashes when I open the order history",
+                  "the checkout button does nothing on my tablet",
                   "the website shows an error page after I add a coupon",
                   "the product photos do not load on the mobile site",
                   "the smart lamp I bought will not pair with your app",
@@ -494,7 +496,7 @@ ISSUES = {
                 "the return window closed while I was waiting for your reply",
                 "I received the wrong colour and want to swap it", "the shop refused my return without a receipt"),
     "other": ("do you have a shop in the city centre", "I would like to suggest a product you should stock",
-              "is the café in your store open on Sundays",
+              "is the cafe in your store open on Sundays",
               "I want to thank the staff member who helped me last week", "do you sponsor local sports clubs",
               "can I apply for a job in your warehouse", "what is your policy on packaging waste",
               "are you taking on students for the summer"),

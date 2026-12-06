@@ -108,7 +108,7 @@ def run(pair, case: str, beside: bool, forced: int = 0, teach: bool = False, cap
     if teach:
         prompts, answers = {**prompts, 100: prompts[0]}, {**answers, 100: answers[0]}
         switches = dict(switches, draft_overrides=True, caching=False)
-    f = ForcedRun(pair, prompts, answers, device="cuda", arena=case == "image", window=W, wps=16,
+    f = ForcedRun(pair, prompts, answers, device="cuda", arena="image" in case, window=W, wps=16,
                   max_num_seqs=8, budget=256, num_pages=2048, forced=forced, forced_prefix=forced > 0,
                   **{**INVARIANT, **switches})
     if teach:
