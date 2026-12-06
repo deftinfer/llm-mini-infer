@@ -847,9 +847,8 @@ def test_qwen_batch_invariance(tmp_path) -> None:
         conf["text_config"]["max_position_embeddings"] = n
         (tmp_path / d / "config.json").write_text(json.dumps(conf))
 
-    def derive(**kw) -> config.Config:  # no refine piece to fit next to the decode rows (tight budgets below)
-        return config.derive(config.load(None, {"model.path": str(q), "structured_output.enabled": True,
-                                                "runner.cuda.fp8_cold_prefill": "fp8", **kw}))
+    def derive(**kw) -> config.Config:
+        return config.derive(config.load(None, {"model.path": str(q), "structured_output.enabled": True, **kw}))
 
     cfg = derive()
     assert cfg.dev.runner.cuda.batch_invariant is True
@@ -901,8 +900,7 @@ def test_a_pool_capped_length_names_the_invariance_default_it_missed(tmp_path) -
     key = "dev.runner.cuda.batch_invariant"
 
     def derive(path, **kw) -> config.Config:
-        return config.derive(config.load(None, {"model.path": str(path), "structured_output.enabled": True,
-                                                "runner.cuda.fp8_cold_prefill": "fp8", **kw}))
+        return config.derive(config.load(None, {"model.path": str(path), "structured_output.enabled": True, **kw}))
 
     cfg = derive(q)
     assert cfg.model.max_model_len > config.QWEN_INVARIANT_MAX_LEN and "model.max_model_len" in cfg.reasons
@@ -945,7 +943,7 @@ def test_the_budget_for_batch_invariance_is_the_schedulers(tmp_path) -> None:
     (q / "config.json").write_text(json.dumps(conf))
     cases = [({"model.path": str(_gemma(tmp_path / "g")), "speculative.model": str(_assistant(tmp_path / "a"))},
               dict(mtp_k=5, draft_kv=False, hybrid=False, checkpoint_grid=16, window=1024, window_page_size=16)),
-             ({"model.path": str(q), "runner.cuda.fp8_cold_prefill": "fp8"},  # no refine piece (budgets below)
+             ({"model.path": str(q)},  # the default fp8_cold_prefill: no refine piece (budgets below)
               dict(mtp_k=3, draft_kv=True, hybrid=True, checkpoint_grid=64))]
     def derive(model: dict, n: int | None = None) -> config.Config:
         budget = {} if n is None else {"scheduler.max_num_batched_tokens": n}
@@ -1154,13 +1152,15 @@ def test_no_room_for_a_derived_refine_piece_is_refused_at_load(tmp_path) -> None
 
     def derive(model: Path, **kw) -> config.Config:
         return config.derive(config.load(None, {"model.path": str(model), "scheduler.max_num_seqs": 512,
-                                                "scheduler.max_num_batched_tokens": 1024, **kw}))
+                                                "scheduler.max_num_batched_tokens": 1024,
+                                                "runner.cuda.fp8_cold_prefill": "reuse", **kw}))
 
     with pytest.raises(ValueError, match=r"^scheduler\.max_num_batched_tokens 1024 leaves -1024 tokens next to "
                                          r"max_num_seqs 512 decode rows x 4, under one 64-token piece"):
         derive(q)
     derive(q, **{"scheduler.max_num_batched_tokens": 512 * 4 + 64})  # one piece fits
     derive(q, **{"runner.cuda.fp8_cold_prefill": "bf16"})
+    derive(q, **{"runner.cuda.fp8_cold_prefill": "fp8"})  # the default
     derive(_model(tmp_path / "b", 248_320, 1))
 
 

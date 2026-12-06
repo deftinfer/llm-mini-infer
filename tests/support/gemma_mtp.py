@@ -8,7 +8,7 @@ import torch
 
 from llm_mini_infer.engine.core import EngineCore
 from llm_mini_infer.engine.messages import AddRequest, ImageRef
-from llm_mini_infer.sched.scheduler import Scheduler
+from llm_mini_infer.sched.scheduler import REFINE_MIN, Scheduler
 from llm_mini_infer.vision import family as vf
 
 from .mtp_common import EOS, seq
@@ -22,16 +22,19 @@ class Run:
     oracle drafter. A runner with images (its `vision` option) gets the scheduler's encoder cache and image spans;
     `forced_prefix`: the scheduler's (with `grammars`), and its batch invariance the runner's. `draft_counts`: the
     runner's counts below k; `count_schedule` cycles counts over the plans with decode rows, `adaptive` lets the
-    scheduler's policy choose among them (`sched.draft_counts`)."""
+    scheduler's policy choose among them (`sched.draft_counts`). `precise`: `runner.cuda.fp8_cold_prefill` (the
+    runner's and the scheduler's), with the scheduler's `refine_min` and `refine_chunk_tokens` (0: derived)."""
 
     def __init__(self, pair, k: int, *, caching: bool = True, max_num_seqs: int = 4, budget: int = 64,
                  num_pages: int = 512, interval: int = 8, grammars=None, make=gemma_cpu_runner, window: int = W,
                  wps: int = 4, forced_prefix: bool = False, max_model_len: int = 256,
                  draft_counts: tuple[int, ...] = (), count_schedule: tuple[int, ...] = (), adaptive: bool = False,
-                 **runner_kw):
+                 precise: str = "fp8", refine_min: int = REFINE_MIN, refine_chunk_tokens: int = 0, **runner_kw):
         target, assistant = pair
         if draft_counts:
             runner_kw["draft_counts"] = draft_counts
+        if precise != "fp8":  # the precise prefix: the runner computes PRECISE rows, the scheduler places them
+            runner_kw["fp8_cold_prefill"] = precise
         fp8 = runner_kw.get("kv_cache_dtype") == "fp8"  # the full layers' KV in FP8: twice the positions a full page
         pc = gemma_pools(max_num_seqs=max_num_seqs, budget=budget, page_size=wps, num_pages=num_pages,
                          max_model_len=max_model_len, mtp_k=k, full=2 * TINY_FULL_RATIO * wps if fp8 else 0)
@@ -49,7 +52,7 @@ class Run:
                                batch_invariant=caps.batch_invariant, count_schedule=count_schedule,
                                draft_counts=caps.draft_counts if adaptive else (),
                                mixed_draft_counts=caps.mixed_draft_counts, draft_overrides=caps.draft_overrides,
-                               **mm)
+                               precise=precise, refine_min=refine_min, refine_chunk_tokens=refine_chunk_tokens, **mm)
         self.core = EngineCore(self.sched, self.r)
         self.out: dict[int, list[int]] = {}
         self.finish: dict[int, int] = {}
@@ -59,13 +62,13 @@ class Run:
 
     def add(self, rid: int, prompt: list[int], max_tokens: int = 12, temperature: float = 0.0, seed: int = 0,
             stop: list[int] = (), ignore_eos: bool = True, top_p: float = 1.0, top_k: int = 0,
-            grammar: str = "", images: list[ImageRef] = ()) -> None:
+            grammar: str = "", images: list[ImageRef] = (), hints: list[int] = ()) -> None:
         self.prompts[rid] = list(prompt)
         self.out[rid] = []
         self.core.handle(AddRequest(rid=rid, prompt=np.asarray(prompt, np.int32), max_tokens=max_tokens,
                                     temperature=temperature, top_p=top_p, top_k=top_k, min_p=0.0,
                                     seed=seed or 100 + rid, stop_token_ids=list(stop), ignore_eos=ignore_eos,
-                                    grammar=grammar, images=list(images)))
+                                    grammar=grammar, images=list(images), cache_hints=list(hints)))
 
     def check_drafts(self) -> Run:
         """Check every step's drafts against its plan's count (`StepPlan.draft_n`): each SAMPLE row's d drafts (k on a

@@ -185,12 +185,14 @@ class ReasoningConfig(_Group):
 class CudaRunnerConfig(_Group):
     # Share of device memory for weights, activations and pools; startup fails when that much is not free
     memory_utilization: float = 0.9
-    # A block-FP8 model's precise prefix (architecture.md, "The precise prefix"): "reuse" runs prompts on the FP8 path
-    # and recomputes a cached prefix with BF16 activations at its second reuse. "bf16" runs every prefill row of a
-    # prompt without a cache hit with BF16 activations, into a precise copy (unique prompts pay too); a prompt with a
-    # hit resumes from the deeper copy, the precise one on a tie, and runs the rest on the FP8 path. "fp8" quantizes
-    # every activation
-    fp8_cold_prefill: Literal["reuse", "bf16", "fp8"] = "reuse"
+    # A block-FP8 model's precise prefix (architecture.md, "The precise prefix"): "fp8" quantizes every activation:
+    # every prompt is computed and reused on the FP8 path, one copy, so a request's bits do not depend on the cache's
+    # history. "reuse" runs prompts on the FP8 path and recomputes a cached prefix with BF16 activations at its second
+    # reuse; a request's answer then depends on whether it resumed from the FP8 copy or the precise one. "bf16" runs
+    # every prefill row of a prompt without a cache hit with BF16 activations, into a precise copy (unique prompts pay
+    # too); a prompt with a hit resumes from the deeper copy, the precise one on a tie, and runs the rest on the FP8
+    # path
+    fp8_cold_prefill: Literal["reuse", "bf16", "fp8"] = "fp8"
 
 
 class RunnerConfig(_Group):

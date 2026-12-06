@@ -263,7 +263,7 @@ def test_the_image_config_leaves_the_workload_to_the_model_and_compose_outlasts_
     cfg = cfgmod.load(str(root / "deploy" / "config.yaml"), {})
     default = cfgmod.load(None, {})
     assert cfg.runner.kind == "cuda" and cfg.model.served_model_name is None
-    assert cfg.runner.cuda.fp8_cold_prefill == "reuse"  # the precise prefix's default, as the chart's
+    assert cfg.runner.cuda.fp8_cold_prefill == "fp8"  # the default, as the chart's
     im = cfg.images
     assert (im.min_pixels, im.max_pixels, im.max_soft_tokens, cfg.speculative.model) == (None, None, None, None)
     assert cfg.scheduler.seed == 0

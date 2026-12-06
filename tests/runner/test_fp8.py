@@ -341,7 +341,7 @@ def test_a_step_mixes_precise_and_fp8_rows(tiny_fp8) -> None:
 
     def run(precise: bool) -> Driver:
         pc = pools(budget=128)
-        drv = Driver(cpu_runner(fp8_dir, pc), pc)
+        drv = Driver(cpu_runner(fp8_dir, pc, fp8_cold_prefill="reuse"), pc)
         drv.run([Step(rows=[Row(2, b, 0, precise=precise), Row(1, a, 0)], admit=[(1, 1, GREEDY), (2, 2, GREEDY)])])
         return drv
 
@@ -514,7 +514,7 @@ def test_a_mixed_steps_fp8_rows_keep_their_bits_on_cuda(tiny_fp8) -> None:
         pc = pools(budget=128)
         r = CudaRunner(fp8_dir, device="cuda", max_num_seqs=pc.max_num_seqs,
                        max_num_batched_tokens=pc.max_num_batched_tokens, max_model_len=pc.max_model_len,
-                       memory_gb=1.0, check=True, graphs=False)
+                       memory_gb=1.0, check=True, graphs=False, fp8_cold_prefill="reuse")
         r.configure(pc)
         drv = Driver(r, pc)
         drv.run([Step(rows=[Row(1, a, 0), Row(2, b, 0, precise=precise)], admit=[(1, 1, GREEDY), (2, 2, GREEDY)])])

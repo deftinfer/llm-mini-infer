@@ -96,8 +96,8 @@ def test_precise_rows_on_cuda(tiny) -> None:
                 dict(rows=[(1, seq[50:], 50, True)])]
 
     ref = hf_logits(deq_dir, seq)
-    pre, _ = logits(fp8_dir, steps(True), pc)
-    quant, _ = logits(fp8_dir, steps(False), pc)
+    pre, _ = logits(fp8_dir, steps(True), pc, fp8_cold_prefill="reuse")
+    quant, _ = logits(fp8_dir, steps(False), pc, fp8_cold_prefill="reuse")
     assert fp8.activation_quant()
     e_pre, e_quant = (pre[:50] - ref[:50]).abs().mean().item(), (quant[:50] - ref[:50]).abs().mean().item()
     assert e_pre < 0.5 * e_quant, (e_pre, e_quant)
@@ -113,7 +113,7 @@ def test_a_mixed_steps_fp8_rows_keep_their_bits(tiny) -> None:
 
     def run(precise: bool) -> GDriver:
         pc = gemma_pools(max_num_seqs=4, budget=128, page_size=16, num_pages=64)
-        drv = GDriver(cuda_runner(fp8_dir, pc, graphs=False), pc, window=W)
+        drv = GDriver(cuda_runner(fp8_dir, pc, graphs=False, fp8_cold_prefill="reuse"), pc, window=W)
         drv.run([dict(rows=[(1, a, 0, True), (2, b, 0, True, precise)], admit=[(1, GREEDY), (2, GREEDY)])])
         drv.r.shutdown()
         return drv
@@ -159,7 +159,7 @@ def test_a_precise_piece_reports_nan(tiny) -> None:
 
     def run(poison: bool) -> tuple[list, list[str]]:
         pc = gemma_pools(max_num_seqs=4, budget=128, page_size=16, num_pages=64)
-        drv = GDriver(cuda_runner(fp8_dir, pc, graphs=True), pc, window=W)
+        drv = GDriver(cuda_runner(fp8_dir, pc, graphs=True, fp8_cold_prefill="reuse"), pc, window=W)
         drv.r.logits_hook = None
         modes = spy_modes(drv.r)
         with poisoned_rope(drv.r, POISON) if poison else nullcontext():

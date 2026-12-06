@@ -336,7 +336,7 @@ class GemmaRunner(CudaRunnerBase):
                  check: bool = False, graphs: bool = True, fused_ops: bool = True,
                  decode_buckets: list[int] | None = None, token_buckets: list[int] | None = None,
                  grammar: bool = True, vision: VisionOptions | None = None, vision_buckets: list[int] | None = None,
-                 fp8_gemm: str = "auto", fp8_cold_prefill: str = "reuse", mtp_k: int = 0,
+                 fp8_gemm: str = "auto", fp8_cold_prefill: str = "fp8", mtp_k: int = 0,
                  assistant: str | Path | None = None, draft_vocab: int = 0,
                  sparse_head: bool = False, sparse_head_rows: int = 1024, draft_universe: bool = False,
                  draft_query_next: bool = False, pdl: bool = False,

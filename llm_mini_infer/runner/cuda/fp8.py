@@ -39,7 +39,7 @@ class Fp8Runtime:
     quantization config), then `attach` the loaded model. Without FP8 projections it does nothing."""
 
     def __init__(self, quantized: bool, *, cuda: bool, kernels: bool, dtype: torch.dtype, fp8_gemm: str = "auto",
-                 fp8_cold_prefill: str = "reuse", stats: dict[str, Any] | None = None):
+                 fp8_cold_prefill: str = "fp8", stats: dict[str, Any] | None = None):
         if fp8_cold_prefill not in MODES:
             raise ValueError(f"runner.cuda.fp8_cold_prefill {fp8_cold_prefill!r}: one of {', '.join(MODES)}")
         self.quantized, self.cuda, self.mode = quantized, cuda, fp8_cold_prefill

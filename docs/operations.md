@@ -133,7 +133,7 @@ A deployment sets the rest with `--set`, the chart's `config`, or a file mounted
 | `reasoning.effort_map` | the family's: Qwen3.8 `minimal` and `low` to `low`, `high`, `xhigh` and `max` to `xhigh`; Gemma 4 none | `reasoning_effort` values onto the template's, a JSON object; an effort it leaves out passes as it is |
 | `runner.kind` | `cuda` | or `fake` (random tokens, for tests). `cuda` without a GPU fails |
 | `runner.cuda.memory_utilization` | 0.9 | the part of the GPU's memory that llm-mini-infer takes |
-| `runner.cuda.fp8_cold_prefill` | `reuse` | FP8 checkpoints: `reuse`, `bf16` or `fp8` ([the precise prefix](architecture.md#the-precise-prefix)) |
+| `runner.cuda.fp8_cold_prefill` | `fp8` | FP8 checkpoints: `reuse`, `bf16` or `fp8` ([the precise prefix](architecture.md#the-precise-prefix)) |
 | `server.host`, `port` | `0.0.0.0`, 8000 | where the frontend listens |
 | `server.drain_grace_s` | 0 | after SIGTERM, the time that new requests are still served |
 | `server.drain_timeout_s` | 30 | then, the time that requests in flight have to complete |
@@ -233,7 +233,7 @@ The cache volume holds the downloads and the compile caches that the warm-up wri
 
 Logs go to stderr as `LEVEL MM-DD HH:MM:SS.mmm [process] message`. The startup lines give the effective configuration, the pools, the ATen CPU capability, the compile and warm-up times and the features in effect. With `observability.log_requests`, each chat completion gets one line of metadata: `request id=<id> status=<code> finish=<reason> stream=<0|1> prompt=<n> cached=<n> images=<n> out=<n> ttft_ms=<ms> e2e_ms=<ms> receive_ms=<ms> metric_ttft_ms=<ms> metric_e2e_ms=<ms> verify_steps=<n> verify_tokens=<n>`. `ttft_ms` and `e2e_ms` count from the request's receipt, `receive_ms` is its body's upload, the `metric_` times are those the TTFT and e2e histograms observe (from the request parsed), and under speculative decoding `verify_steps` and `verify_tokens` are its verify steps and the tokens they delivered (`-` when a stop string ended it). The status is 499 when the client left before the response started. A stream whose client left later keeps its 200, with `finish=abort`.
 
-The [precise prefix](architecture.md#the-precise-prefix) logs an INFO line, `request <id> refines a shared prefix`, with its PRECISE rows and pieces, when a request starts a refine. A WARNING, `evicting a refined checkpoint that served <n> resumes`, shows when a refined copy that served resumes is evicted. It shows when memory pressure evicts such a copy.
+Under `runner.cuda.fp8_cold_prefill: reuse`, the [precise prefix](architecture.md#the-precise-prefix) logs an INFO line, `request <id> refines a shared prefix`, with its PRECISE rows and pieces, when a request starts a refine. A WARNING, `evicting a refined checkpoint that served <n> resumes`, shows when a refined copy that served resumes is evicted. It shows when memory pressure evicts such a copy.
 
 Request lines hold no contents. The engine loop, the frontend and the image workers log an exception's type and frames, but not its message, which can quote a request. Startup errors keep their messages, which name what to fix. Secrets are never logged.
 
