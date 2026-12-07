@@ -98,7 +98,7 @@ from ..base import (
     vision_waits,
 )
 from ..mtp import MAX_GEMMA_MTP_K
-from . import memory_report
+from . import memory_report, overrides
 from . import sync_check as sync_checks
 from .core import CudaRunnerBase, _Handle
 from .draft_head import DraftHead, special_token_ids, structural_token_ids
@@ -108,6 +108,7 @@ from .heads import NO_HEADS, VARIANT_HEADS, GrammarSampling, Heads
 from .images import ImageEncoder, VisionOptions, profile_images
 from .logprobs import CHUNK as LP_CHUNK
 from .logprobs import LogprobsPass
+from .overrides import DraftOverrides
 from .penalties import PenaltyTables, apply_admit, apply_explicit, stage_explicit
 from .plan_checks import (
     check_admit,
@@ -142,6 +143,7 @@ from .step import (
     check_free_memory,
     default_decode_buckets,
     default_token_buckets,
+    exact_kv_lens,
     forward_running,
     mtp_verify,
     require_cuda_device,
@@ -335,7 +337,7 @@ class GemmaRunner(CudaRunnerBase):
                  check: bool = False, graphs: bool = True, fused_ops: bool = True,
                  decode_buckets: list[int] | None = None, token_buckets: list[int] | None = None,
                  grammar: bool = True, vision: VisionOptions | None = None, vision_buckets: list[int] | None = None,
-                 fp8_gemm: str = "auto", fp8_cold_prefill: str = "reuse", mtp_k: int = 0,
+                 fp8_gemm: str = "auto", fp8_cold_prefill: str = "fp8", mtp_k: int = 0,
                  assistant: str | Path | None = None, draft_vocab: int = 0,
                  sparse_head: bool = False, sparse_head_rows: int = 1024, draft_universe: bool = False,
                  draft_query_next: bool = False, pdl: bool = False,
@@ -343,7 +345,7 @@ class GemmaRunner(CudaRunnerBase):
                  head_fixed_m: bool = False, encode_per_image: bool = False, window_split_keys: int = 0,
                  batch_invariant: bool = False, sync_check: str | None = None, memory_history: str | None = None,
                  logprobs: bool = False, penalties: bool = False, draft_counts: tuple[int, ...] = (),
-                 kv_cache_dtype: str = "auto"):
+                 kv_cache_dtype: str = "auto", draft_overrides: bool = False):
         """`mtp_k` > 0 drafts that many tokens per step with the MTP `assistant` (its checkpoint directory;
         `draft_vocab`: its head, `runner.cuda.draft_head`). `sparse_head`, `sparse_head_rows`,
         `draft_universe`: the grammar-aware heads (`runner.cuda.heads`; with `grammar` only, the universe with MTP).
@@ -363,7 +365,9 @@ class GemmaRunner(CudaRunnerBase):
         admissions with penalties and a logit bias (`runner.cuda.penalties`). `draft_counts`: the counts below k a plan
         may verify and draft (`Capabilities.draft_counts`; decode graphs and attention backends for each).
         `kv_cache_dtype`: auto, the runner's dtype for every layer's KV; fp8, the full layers' in FP8 E4M3 at scale
-        1.0 (`_Arena`; a BF16 runner and an `attention_k_eq_v` checkpoint)."""
+        1.0 (`_Arena`; a BF16 runner and an `attention_k_eq_v` checkpoint). `draft_overrides`: the grammar's forced
+        tokens written over the assistant's drafts from the table the engine learns (`runner.cuda.overrides`; MTP and
+        `grammar`)."""
         self.device = torch.device(device)
         self.cuda = self.device.type == "cuda"
         if self.cuda:
@@ -439,6 +443,12 @@ class GemmaRunner(CudaRunnerBase):
             raise RuntimeError("Gemma 4's full attention on CUDA is our attn512 kernel: it needs "
                                "dev.runner.cuda.fused_ops (or dev.runner.cuda.attention torch)")
         self.use_graphs = graphs and kernels and self.attn_kind == "flashinfer"
+        if draft_overrides and not (mtp_k and grammar):
+            raise ValueError("draft overrides need the assistant's drafts (speculative.num_speculative_tokens) and "
+                             "grammar masks (structured output)")
+        self.ov = DraftOverrides(self.device, mtp_k) if draft_overrides else None
+        if self.ov is not None:
+            self.ov.kernel = kernels and overrides.FORM == "kernel"
         # A plan with explicit rows drafts a count below k too (`Capabilities.mixed_draft_counts`): eagerly, or on the
         # token buckets' sampling graphs, captured at each count with grammar masks (every step split; fused: k)
         self.mixed_counts = bool(self.counts) and (not self.use_graphs or grammar)
@@ -504,6 +514,8 @@ class GemmaRunner(CudaRunnerBase):
         self.fp8.log_setup()
         if gs.heads is not None:
             log.info(gs.describe())
+        if self.ov is not None:
+            log.info(self.ov.describe())
         # Images (`runner.cuda.images`): spans attend bidirectionally in the sliding layers when the checkpoint says so
         self.mm = vision is not None
         self.bidi = self.mm and cfg.bidirectional == "vision"
@@ -558,7 +570,7 @@ class GemmaRunner(CudaRunnerBase):
                 sample_step_ms=self.stats.get("sample_step_ms", 0.0),
                 launch_step_ms=self.stats.get("launch_step_ms", 0.0), batch_invariant=self.inv,
                 logprobs=self.logprobs, penalties=self.penalties, draft_counts=self.counts,
-                mixed_draft_counts=self.mixed_counts)
+                mixed_draft_counts=self.mixed_counts, draft_overrides=self.ov.n if self.ov is not None else 0)
         return self._caps
 
     def attention_counters(self) -> AttentionCounters:
@@ -790,6 +802,8 @@ class GemmaRunner(CudaRunnerBase):
         self._staging = [_GStaging(dev, cap_i, cap_f, slots, self.static.size, self.static.out.numel(), n32=n32,
                                    px_bytes=self.img.px_bytes if self.mm else 0, cap_b=cap_b) for _ in range(2)]
         self.gs.allocate(pc.max_num_seqs * L)
+        if self.ov is not None:
+            self.ov.allocate(slots)
         self.lp = LogprobsPass(smax, cfg.vocab_size, self.gs.rows if self.gs.sparse else 0, dev) \
             if self.logprobs else None
         workspace = None  # FlashInfer's float workspace, shared by its instances and the tower's attention
@@ -902,6 +916,8 @@ class GemmaRunner(CudaRunnerBase):
             self.__dict__.pop(name, None)
         self.lp = None
         self.gs.release()
+        if self.ov is not None:
+            self.ov.release()
         if self.img is not None:
             self.img.release()
         self._allocated = False
@@ -1271,8 +1287,9 @@ class GemmaRunner(CudaRunnerBase):
             self._sample(hidden, spos, s.s_slot[:st], s.y[:st], s.y_st[:st], None, splan, mask=mask, sparse=heads[0],
                          terms=True, window=(s.tok, sel))
         a, _, _ = mtp_verify(s, tb, r_slot, rp, cr, st, v if mode == "decode" else k)
-        if cr:
-            self._draft(hidden, spos, a, st, cr, mode, lay, dctx, uni=heads[1], d=d)
+        if cr:  # the draft overrides on the grammar heads' steps only (`runner.cuda.overrides`)
+            self._draft(hidden, spos, a, st, cr, mode, lay, dctx, uni=heads[1], d=d,
+                        ov=self.ov is not None and (heads[0] or heads[1]))
 
     def _check_rows(self, full: torch.Tensor, rp: int) -> None:
         """Each row's NaN flag (`_Static.out_nf`): 1 when its last token's final hidden state in `full` (each row's
@@ -1283,13 +1300,15 @@ class GemmaRunner(CudaRunnerBase):
         s.out_nf[:rp].copy_(~torch.isfinite(full.index_select(0, last)).all(-1))
 
     def _draft(self, hidden: torch.Tensor, spos: torch.Tensor, a: torch.Tensor, st: int, cr: int, mode: str,
-               lay: _Layout | None, dctx: Gemma4Context, uni: bool = False, d: int | None = None) -> None:
+               lay: _Layout | None, dctx: Gemma4Context, uni: bool = False, d: int | None = None,
+               ov: bool = False) -> None:
         """The assistant's d drafts (default k; −1 for the rest, `sched.plan`) for every sample row (the module
         docstring), after the verification: from the
         target's hidden state at the row's last committed position p (sample token r_s0 + a: window index a of a verify
         row, a SAMPLE row's one) and the token after it (now pending); draft j fills p + 2 + j and is sampled with that
         position's noise (`_sample` keys qpos + 1). `uni`: the assistant scores the grammar's universe only
-        (`runner.cuda.heads`)."""
+        (`runner.cuda.heads`). `ov`: each draft, the last included, takes the forced-token table's override before the
+        next draft step reads it (`runner.cuda.overrides`)."""
         s, tb, k = self.static, self.tables, self.k
         c_row, c_slot = s.c_row[:cr], s.c_slot[:cr]
         src = (s.r_s0.index_select(0, c_row) + a.index_select(0, c_row)).clamp(max=max(st - 1, 0))
@@ -1309,9 +1328,13 @@ class GemmaRunner(CudaRunnerBase):
         x, hb = self.assistant(self.model.embed(tok), h, dctx)
         self._sample(x, p + 1, c_slot, s.drafts[0, :cr], s.d_st[:cr], None, dplan, draft=True, uni=uni)
         d = k if d is None else d
+        if ov:
+            self.ov.apply(s, a, st, cr, 0, d)
         for j in range(1, d):
             x, hb = self.assistant(self.model.embed(s.drafts[j - 1, :cr]), hb, dctx)
             self._sample(x, p + 1 + j, c_slot, s.drafts[j, :cr], s.d_st[:cr], None, dplan, draft=True, uni=uni)
+            if ov:
+                self.ov.apply(s, a, st, cr, j, d)
         if d < k:  # the static buffer holds an earlier step's drafts there (another slot's): never verified
             s.drafts[d:, :cr] = -1
         dr = s.drafts[:, :cr].t()
@@ -1422,7 +1445,7 @@ class GemmaRunner(CudaRunnerBase):
 
     # -- host-side staging -------------------------------------------------------------------------------------
 
-    def _stage_effects(self, plan: StepPlan, st: _Staging) -> _Effects:
+    def _stage_effects(self, plan: StepPlan, st: _Staging, _internal: bool) -> _Effects:
         m, s_max = self.mirror, self.pc.max_num_seqs
         fx = _Effects()
         fx.terms = None
@@ -1991,11 +2014,23 @@ class GemmaRunner(CudaRunnerBase):
             kvw[:n] = kv_w
             lb = kvw.copy()
             lb[:n] = lay.r_kv_lb - lay.wlo * ps
-            npg = (kvw + ps - 1) // ps
-            indptr = np.concatenate([[0], np.cumsum(npg)])
-            attn_w.plan_graph(meta, rows=rows, parity=parity, qo_indptr=st.put32(np.arange(rows + 1) * L),
-                              kv_indptr=st.put32(indptr), last_page_len=st.put32(kvw - (npg - 1) * ps),
-                              kv_lens=st.put32(kvw), max_q=L, lb=lb if (lb < kvw).any() else None)
+            qo_indptr = st.put32(np.arange(rows + 1) * L)
+
+            def plan(lb: np.ndarray | None, waited: bool = False) -> None:
+                npg = (kvw + ps - 1) // ps
+                indptr = np.concatenate([[0], np.cumsum(npg)])
+                attn_w.plan_graph(meta, rows=rows, parity=parity, qo_indptr=qo_indptr, kv_indptr=st.put32(indptr),
+                                  last_page_len=st.put32(kvw - (npg - 1) * ps), kv_lens=st.put32(kvw), max_q=L, lb=lb,
+                                  waited=waited)
+
+            from ...kernels.flashinfer import UnfitPlan
+
+            try:
+                plan(lb if (lb < kvw).any() else None)
+            except UnfitPlan:  # no safe split for these bounds (short contexts reach it): the exact lengths
+                kvw[:n] = exact_kv_lens(self.tables.seq_len, self.static.r_slot[:n], L, lay.r_kv_lb,
+                                        lay.r_kv) - lay.wlo * ps
+                plan(None, waited=True)
             attn_w.g_first[:rows].copy_(st.i(lay.g_first, rows))
         attn_f.plan_graph(meta, bucket=rows, rows=full, stage=st.put32, real=n, lb=lay.r_kv_lb)
 

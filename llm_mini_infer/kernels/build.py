@@ -97,7 +97,8 @@ SIGNATURES: dict[str, list] = {
                     _I, _P, _P, _P, _P, _P, _P],
     "lmk_attn512_occupancy": [_I],
     # Gemma 4's sliding layers, batch-invariant: csrc/attn_window.cu
-    "lmk_attn_window": [_P, _I, _I, _P, _I64, _I64, _I, _P, _I64, _I, _F, _P, _P, _I, _P, _I, _I, _P, _P, _P, _P],
+    "lmk_attn_window": [_P, _I, _I, _P, _I64, _I64, _I, _P, _I64, _I, _F, _P, _P, _I, _P, _I, _I, _P, _P, _P, _P,
+                        _P],
     "lmk_attn_window_prefill": [_P, _I, _I, _P, _I64, _I64, _I, _P, _I64, _I, _F, _P, _P, _I, _P, _P, _P],
     # Qwen3.8's full layers on the same kernels, batch-invariant: csrc/attn_window.cu
     "lmk_attn_full": [_P, _I, _I, _P, _I64, _I64, _I, _P, _I64, _F, _P, _P, _I, _P, _I, _I, _P, _P, _P, _P],
@@ -108,6 +109,9 @@ SIGNATURES: dict[str, list] = {
     "lmk_g4_rmsnorm_quant": [_P, _I64, _P, _P, _P, _I64, _I64, _I, _F, _P],
     "lmk_g4_sandwich_quant": [_P, _I64, _P, _P, _P, _P, _P, _P, _P, _I64, _I64, _I, _F, _P],
     "lmk_gelu_tanh_mul_quant": [_P, _I64, _P, _P, _I64, _I64, _I, _P],
+    # Draft overrides at the grammar's forced positions: csrc/overrides.cu
+    "lmk_draft_override": [_P, _I64, _I, _P, _P, _P, _P, _P, _P, _P, _I, _P, _I64, _I, _I, _P, _I64, _I64, _I, _P, _I,
+                           _P],
     # Programmatic dependent launch (csrc/launch.cu)
     "lmk_set_pdl": [_I],
     "lmk_get_pdl": [],

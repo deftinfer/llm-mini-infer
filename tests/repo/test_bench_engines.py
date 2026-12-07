@@ -578,18 +578,19 @@ def test_family_k_runs_our_own_draft_counts_on_a1s_loads_scene_between_and_the_m
     out = capsys.readouterr().out
     assert [ln.split(":")[0] for ln in out.splitlines() if ln.startswith("K ")] == [
         "K ours-k0", "K ours-k1", "K ours-k2", "K ours-k3", "K ours", "K ours-adaptive", "K ours-k7",
-        "K ours-k7-adaptive", "K ours-k7-adaptive-cap"]
+        "K ours-k7-adaptive", "K ours-k7-adaptive-cap", "K ours-overrides", "K ours-k7-overrides"]
     assert "speculative.num_speculative_tokens=0" in out and "speculative.num_speculative_tokens=5" in out
-    assert out.count("speculative.num_speculative_tokens=7") == 3
+    assert out.count("speculative.num_speculative_tokens=7") == 4
+    assert out.count("dev.speculative.draft_overrides=true") == 2
     assert out.count("dev.speculative.adaptive=true") == 3 and out.count("adaptive_counts=[1,2,3,5]") == 2
     assert out.count("dev.speculative.adaptive_cap=[24,5]") == 1
-    assert out.count("load scene-c1: ") == 9 and out.count("load chat-c64: --workload chat") == 9
-    assert out.count("load scene-c8: --workload scene --concurrency 8 --first-index 7000000") == 9
-    assert out.count("load scene-c24: --workload scene --concurrency 24 --first-index 7200000") == 9
-    assert out.count("load scene-c32: --workload scene --concurrency 32 --first-index 7100000") == 9
+    assert out.count("load scene-c1: ") == 11 and out.count("load chat-c64: --workload chat") == 11
+    assert out.count("load scene-c8: --workload scene --concurrency 8 --first-index 7000000") == 11
+    assert out.count("load scene-c24: --workload scene --concurrency 24 --first-index 7200000") == 11
+    assert out.count("load scene-c32: --workload scene --concurrency 32 --first-index 7100000") == 11
     assert out.count("load mixed-c64-chat: --workload chat --input-tokens 1024 --max-tokens 256 --ignore-eos "
-                     "--concurrency 32 --first-index 3000000") == 9
-    assert out.count("load mixed-c64-scene: --workload scene --concurrency 32 --first-index 3000000") == 9
+                     "--concurrency 32 --first-index 3000000") == 11
+    assert out.count("load mixed-c64-scene: --workload scene --concurrency 32 --first-index 3000000") == 11
     k = {a.name: a for a in arms.arms("qwen")["K"]}
     assert sorted(k) == ["ours", "ours-k0", "ours-k1", "ours-k2"]
     assert "OURS_OWN_K" in arms.k_source(k["ours-k1"]) and arms.k_source(k["ours"]) == arms.MODELS["qwen"].k_source
@@ -984,3 +985,105 @@ def test_inherit_env_leaves_out_the_curand_note(rig, monkeypatch):
     monkeypatch.setattr(arms, "env", lambda *a, **k: {**real_env(*a, **k), "CUDA_HOME": str(cuda)})
     assert rig.run("--arm", "sglang", "--engine-bin", f"sglang={rig.bin}", "--inherit-env", engines="sglang") == 0
     assert rig.manifest("sglang")["deviations"] == []
+
+
+REAL_LOADS_FOR = drive.loads_for
+
+
+def _real_loads_with_tiny_ones(rig, monkeypatch) -> None:
+    """The real loads_for (the repeats, `--load`) over the rig's tiny loads, named as A1's own."""
+    def tiny(ctx, unit):
+        scene, chat = rig.tiny_loads(ctx, unit)
+        return [drive.LoadSpec("scene-c1", scene.args), drive.LoadSpec("chat-c1", chat.args)]
+
+    monkeypatch.setattr(drive, "loads_for", REAL_LOADS_FOR)
+    monkeypatch.setattr(drive, "family_loads", tiny)
+
+
+def test_client_args_go_last_and_the_manifest_records_them_as_a_deviation(rig, monkeypatch):
+    _real_loads_with_tiny_ones(rig, monkeypatch)
+    calls = fake_children(monkeypatch)
+    extra = ["--requests", "9", "--first-index", "150", "--records", "--tail=50", "--warmup-requests", "0"]
+    assert rig.run(*[f"--client-arg=chat-c1={a}" for a in extra], family="A1") == 0
+    scene, chat = calls
+    fixed = [x for kv in drive.FIXED.items() for x in kv]
+    assert scene[-len(fixed):] == fixed and chat[-len(extra) - len(fixed):] == [*fixed, *extra]
+    m = rig.manifest(family="A1")
+    base = {"seed": 0, "warmup_s": 10.0, "duration_s": 60.0, "tail_s": 30.0, "timeout_s": 120.0}
+    assert m["loads"][0]["client"] == {**base, "warmup_requests": 2}  # scene-c1 as before
+    assert m["loads"][1]["client"] == {**base, "tail_s": 50.0, "warmup_requests": 0, "requests": 9, "first_index": 150,
+                                       "stagger_s": None, "records": True}
+    assert m["deviations"] == [f"load chat-c1: client arguments {' '.join(extra)} (--client-arg)"]
+    assert findings(rig, rig.unit(family="A1") / "manifest.json") == []
+
+
+def test_a_repeat_runs_the_load_again_last_with_its_own_client_args(rig, monkeypatch):
+    _real_loads_with_tiny_ones(rig, monkeypatch)
+    calls = fake_children(monkeypatch)
+    assert rig.run("--repeat", "scene-c1", "--client-arg", "scene-c1-repeat=--first-index",
+                   "--client-arg", "scene-c1-repeat=0", family="A1") == 0
+    assert [Path(c[c.index("--out") + 1]).name for c in calls] == ["scene-c1.json", "chat-c1.json",
+                                                                   "scene-c1-repeat.json"]
+    assert calls[2][-2:] == ["--first-index", "0"] and calls[2][:-2] == [
+        a.replace("scene-c1.json", "scene-c1-repeat.json") for a in calls[0]]
+    m = rig.manifest(family="A1")
+    assert [ld["name"] for ld in m["loads"]] == ["scene-c1", "chat-c1", "scene-c1-repeat"]
+    assert m["loads"][2]["client"]["first_index"] == 0 and m["loads"][2]["client"]["requests"] == 6
+    assert m["deviations"] == ["load scene-c1-repeat: scene-c1 again after the unit's other loads (--repeat)",
+                               "load scene-c1-repeat: client arguments --first-index 0 (--client-arg)"]
+    assert findings(rig, rig.unit(family="A1") / "manifest.json") == []
+
+
+def test_load_keeps_a_repeat_with_its_load(rig, monkeypatch):
+    _real_loads_with_tiny_ones(rig, monkeypatch)
+    calls = fake_children(monkeypatch)
+    assert rig.run("--repeat", "chat-c1", "--load", "chat-c1", family="A1") == 0
+    assert [Path(c[c.index("--out") + 1]).name for c in calls] == ["chat-c1.json", "chat-c1-repeat.json"]
+    calls.clear()
+    (rig.unit(family="A1") / "done").unlink()
+    assert rig.run("--repeat", "chat-c1", "--load", "scene-c1", family="A1") == 0
+    assert [Path(c[c.index("--out") + 1]).name for c in calls] == ["scene-c1.json"]
+
+
+@pytest.mark.parametrize(("argv", "why"), [
+    (["--client-arg", "chat-c99=--records"], "--client-arg chat-c99: not a load of this family"),
+    (["--client-arg", "chat-c1-repeat=--records"], "--client-arg chat-c1-repeat: not a load of this family"),
+    (["--repeat", "chat-c99"], "--repeat chat-c99: not a load of this family"),
+    (["--client-arg", "chat-c1"], "--client-arg chat-c1: LOAD=ARG"),
+    (["--client-arg", "chat-c1=--out=x.json"], "--client-arg chat-c1=--out=x.json: the driver sets this option"),
+    (["--client-arg", "chat-c1=--model"], "--client-arg chat-c1=--model: the driver sets this option"),
+    (["--client-arg=chat-c1=--first-index", "--client-arg=chat-c1=abc"], "--first-index 'abc' is not a number"),
+    (["--client-arg", "chat-c1=--stagger=x"], "--stagger 'x' is not a number"),
+])
+def test_client_args_and_repeats_name_a_load_of_the_family(rig, capsys, argv, why):
+    with pytest.raises(SystemExit) as exc:
+        drive.main(["--out", str(rig.out), "--model", "gemma", "--family", "A1", "--engines", "vllm", "--dry-run",
+                    *argv])
+    assert why in capsys.readouterr().err + str(exc.value.code)
+
+
+def test_dry_run_shows_a_loads_client_args_and_repeats(rig, capsys):
+    rig.mp.undo()  # the real loads_for
+    assert drive.main(["--out", str(rig.out), "--model", "gemma", "--family", "A1", "--engines", "vllm", "--dry-run",
+                       "--engine-bin", f"vllm={rig.bin}", "--repeat", "chat-c1",
+                       "--client-arg=chat-c1=--requests", "--client-arg=chat-c1=300"]) == 0
+    out = capsys.readouterr().out
+    assert "load chat-c1: --workload chat" in out and out.count("| client: --requests 300") == 1
+    assert out.index("load chat-c64:") < out.index("load chat-c1-repeat:")
+
+
+def test_last_value_reads_an_option_as_run_py_does():
+    args = ["--requests", "5", "--first-index=3", "--requests", "9", "--records"]
+    assert drive.last_value(args, "--requests") == "9" and drive.last_value(args, "--first-index") == "3"
+    assert drive.last_value(args, "--stagger") is None and drive.last_value(["--requests"], "--requests") is None
+    assert drive.warmup_requests_of(["--warmup-requests", "4", "--warmup-requests", "0"]) == 0
+    assert drive.warmup_requests_of(["--requests=9"]) == drive.WARMUP_REQUESTS
+    assert drive.warmup_requests_of(["--find-rate=1,8"]) == drive.WARMUP_REQUESTS
+
+
+@pytest.mark.parametrize("flag", ["--repeat", "--client-arg"])
+def test_the_control_family_refuses_load_options(rig, capsys, flag):
+    with pytest.raises(SystemExit):
+        drive.main(["--out", str(rig.out), "--family", "control", "--label", "start", flag, "x=--records"
+                    if flag == "--client-arg" else "x"])
+    assert f"{flag}: the control family has no loads" in capsys.readouterr().err

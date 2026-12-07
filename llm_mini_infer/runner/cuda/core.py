@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+import msgspec
 import numpy as np
 import torch
 
@@ -16,7 +17,7 @@ from ..base import NONFINITE, HeadCounters, Runner, StepResult
 from . import sync_check as sync_checks
 from .graphs import graph_name, parse_graph_name
 from .heads import NO_HEADS, Heads
-from .plan_checks import check_drafts, check_grammar, check_mask_count, check_no_masks
+from .plan_checks import check_drafts, check_grammar, check_mask_count, check_no_masks, check_overrides
 from .step import _LEAD_CYCLES, _VERIFY, _CpuEvent, _Staging, check_mirror, plan_bracket, split_step, step_timing
 
 log = logging.getLogger(__name__)
@@ -34,7 +35,10 @@ class CudaRunnerBase(Runner):
     `_layout`, `_stage_static`, `_apply_effects`, `_mode`, `_sizes`, `_row_meta`, `_eager`, `_capture`, `_body`), and
     a hook for each difference between the families' steps: `_refuse` (what a plan may not hold), `_break_ctx` (the
     contexts a breakable graph reads) and `_eager_sample` (a split step's sampling, eagerly); the hooks at the end of
-    this class default to one family's behaviour, and the other overrides them."""
+    this class default to one family's behaviour, and the other overrides them. `ov`: the draft overrides
+    (`runner.cuda.overrides`; Gemma 4's assistant only, else None)."""
+
+    ov: Any = None
 
     def _synthetic_tokens(self, slot: int, n: int, start: int = 0) -> np.ndarray:
         return ((np.arange(start, start + n, dtype=np.int64) * 7919 + slot) % self.cfg.vocab_size).astype(np.int32)
@@ -86,6 +90,11 @@ class CudaRunnerBase(Runner):
         check_grammar(self.grammar)
         return self.gs.mask_buffer(h.parity)
 
+    def override_buffer(self, h: _Handle) -> Any:
+        if self.ov is None:
+            return super().override_buffer(h)
+        return self.ov.buffer(h.parity)
+
     def launch_forward(self, plan: StepPlan, _internal: bool = False, _capture: tuple | None = None) -> _Handle:
         """The step's forward (`Runner.launch_forward`), under the sync check unless internal (warm-up, capture)."""
         if self._sync is None or _internal:
@@ -117,7 +126,7 @@ class CudaRunnerBase(Runner):
         h.prev_end = self._last_end
         h.result = None
         h.fwd_end = h.plan_events = None
-        fx = self._stage_effects(plan, st)
+        fx = self._stage_effects(plan, st, _internal)
         enc = self.img.stage(plan, st, _internal) if len(plan.enc_key) else None
         lay = self._layout(plan, st)
         self._after_layout(lay, fx, st)
@@ -193,11 +202,15 @@ class CudaRunnerBase(Runner):
                     st.tok.copy_(st.dout, non_blocking=True)
                     if h.lp is not None:
                         self.lp.copy_out(h.parity, h.lp[2])
+                    if self.ov is not None:
+                        self.ov.copy_counts(h.parity)
                 ev[4].record(self.copy_stream)
             else:
                 st.tok.copy_(st.dout)
                 if h.lp is not None:
                     self.lp.copy_out(h.parity, h.lp[2])
+                if self.ov is not None:
+                    self.ov.copy_counts(h.parity)
         self._last_end = ev[3]
 
     def _part(self, kind: str, size: int, meta: Any, lay: Any, step_id: int, part: str, ctx: Any = None,
@@ -238,8 +251,16 @@ class CudaRunnerBase(Runner):
         h.split = None
         check_mask_count(h.step_id, n_masks, lay.n_masks)
         heads = self.gs.choose(h.parity, n_masks, lay.constrained, internal=h.internal, internal_heads=_heads)
+        ov = self.ov if n_masks else None  # the draft overrides' input rides with the masks
+        if ov is not None:
+            if h.internal:
+                ov.clear(h.parity)
+            else:
+                check_overrides(h.step_id, ov.buffer(h.parity), self.cfg.vocab_size, ov.capacity, ov.max_deltas)
         h.events[2].record()  # the sampling's device work starts here: the host's choice above is not device time
-        self.gs.upload(h.parity, n_masks, heads, self.copy_stream)
+        self.gs.upload(h.parity, n_masks, heads, self.copy_stream, late=ov.copies(h.parity) if ov is not None else ())
+        if ov is not None:
+            ov.install(h.parity)
         self.gs.install_universe(heads, h.internal)
         self._part(kind, size, meta, lay, h.step_id, "smp", ctx, heads=heads)
         self._logprobs(h, lay, heads)
@@ -264,6 +285,8 @@ class CudaRunnerBase(Runner):
         if h.n_sample:
             n, s = h.n_sample, self.static.s
             out = h.stage.ntok
+            if self.ov is not None:
+                self.ov.counts(h.parity)
             nn = out[s * L:s * (L + 1)][:n] if k else np.ones(n, np.int64)
             toks = np.where(np.arange(L)[None, :] < nn[:, None], out[:s * L].reshape(s, L)[:n], -1)  # −1 padding
             st = out[s * (L + 1):s * (L + 2)][:n]
@@ -315,7 +338,11 @@ class CudaRunnerBase(Runner):
                          self.gs.sp_src if heads[0] else None, (self.gs.mask_src, s.s_mask) if lay.n_masks else None)
 
     def head_counters(self) -> HeadCounters:
-        return self.gs.counters()
+        c = self.gs.counters()
+        if self.ov is not None:
+            o = self.ov.totals
+            c = msgspec.structs.replace(c, overrides=int(o[0]), overrides_changed=int(o[1]))
+        return c
 
     def shutdown(self) -> None:
         if self._allocated:

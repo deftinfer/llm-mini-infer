@@ -157,7 +157,7 @@ class EngineStats(_Msg):
     ckpts_evicted: list[int] = []
     evicted_window_pages: int = 0
     windows: int = 0
-    num_failed: int = 0  # requests failed: NONFINITE (their own or a rolled-back write), MASK_EMPTY, a rejected token
+    num_failed: int = 0  # requests failed: NONFINITE (their own or a rolled-back write), MASK_EMPTY, their grammar
     # MTP speculative decoding (cumulative; empty per-position list when MTP is off)
     spec_drafts: int = 0  # verify steps of requests (`vllm:spec_decode_num_drafts`)
     spec_draft_tokens: int = 0
@@ -168,6 +168,8 @@ class EngineStats(_Msg):
     # FlashInfer's attention-plan counters (`runner.base.AttentionCounters`)
     attention_replans: int = 0
     attention_plans_kept: int = 0
+    attention_plans_kept_exact: int = 0
+    attention_plans_waited: int = 0
     attention_plans_unsplit: int = 0
     vision_plan_waits: int = 0  # the vision tower's plans that waited for their buffer (`AttentionCounters`)
     # the grammar-aware heads' counters (`runner.base.HeadCounters`; cumulative but draft_universe_tokens, a gauge),
@@ -181,6 +183,15 @@ class EngineStats(_Msg):
     draft_universe_tokens: int = 0
     draft_universe_steps: int = 0
     draft_universe_rebuilds: int = 0
+    # draft overrides at the grammar's forced positions (`dev.speculative.draft_overrides`, `_on`): the drafts the
+    # table's token replaced and of them those it changed (the runner's `HeadCounters`), the table's live keys now (a
+    # gauge) and the keys it killed (cumulative; `sched.forced_table`); /debug/engine's only: a frontend exports none
+    # of them to /metrics (`EngineClient._on_stats`)
+    draft_overrides_on: bool = False
+    draft_overrides: int = 0
+    draft_overrides_changed: int = 0
+    draft_override_keys: int = 0
+    draft_override_kills: int = 0
     # images (cumulative)
     encoder_images: int = 0  # images encoded (encoder cache misses)
     encoder_tokens: int = 0  # embeddings computed
@@ -208,7 +219,7 @@ class EngineStats(_Msg):
     grammar_rejects: int = 0  # requests whose grammar the engine could not compile, or not in time
     grammar_masks: int = 0  # masks filled
     grammar_mask_ns: int = 0  # engine time filling them
-    grammar_errors: int = 0  # requests failed by a token their grammar rejected (never expected)
+    grammar_errors: int = 0  # requests failed by their grammar: a rejected token, or its lexer's limits
     grammar_end_waits: int = 0  # decode rows skipped behind a row in flight that could end its grammar
     dropped_samples: int = 0  # sample rows computed for requests that had left (a stop, an abort, a preemption)
     # the forced prefix and the EOS-free finish (cumulative): requests whose final prefill chunk took their grammar's

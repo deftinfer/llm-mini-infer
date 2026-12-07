@@ -7,7 +7,7 @@ Struct-of-arrays numpy views, handed to the runner by reference. Sections and th
    (architecture.md, "Speculative decoding"), and set its drafter hidden vector to the last one's. The scheduler folds a
    live slot it donates as a checkpoint (finish, abort, preemption) in the plan that FREEs it: −1 when no step for the
    slot is in flight, 1 when a decode step is (that step folds the previous commit itself and always commits its first
-   token, the pending one). A FOLDed slot must be FREEd in the same plan.
+   token, the pending one). A FOLDed slot occurs once and must be FREEd in the same plan.
 1. **FREE** `free_slot` — clear these slot rows (request finished, aborted or preempted).
 2. **ADMIT** `admit_*` — initialise a slot row: live state slot, starting `seq_len` (0, or the length of the cached
    prefix on a prefix-cache hit), sampling parameters (temperature 0 = greedy; top_p 1, top_k 0 and min_p 0 = off)

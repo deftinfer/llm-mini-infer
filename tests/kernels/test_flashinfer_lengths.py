@@ -4,11 +4,13 @@
 Under MTP the host knows a decode row's KV length only within [lb, ub]. The runner plans for ub and rewrites each
 row's last-page length on the device from the true length (`fix_lengths`); a split-KV plan whose chunk count some true
 length could change (the kernel then reads a row's later queries from the wrong partial outputs: wrong but finite) is
-made again with chunks whose count cannot, and a decode graph's keeps the captured split within the captured grid.
+made again with chunks whose count cannot, and a decode graph's keeps the captured split within the captured grid;
+where no chunk size fits, rows of several queries are planned again for their true lengths (`UnfitPlan`).
 These tests compare such runs with the torch reference attention at the true lengths, with true lengths on both sides
 of page boundaries and chunk boundaries, eagerly and in a CUDA graph (the decode graphs' wrappers, at Gemma 4's
-sliding-layer shape under MTP at k = 3, 5 and 7), and check the model of FlashInfer's CUDA-graph plan that
-tests/kernels/test_flashinfer_selfcheck.py sweeps on CPU against the real one.
+sliding-layer shape under MTP at k = 3, 5 and 7 and at Qwen3.8's full-attention shape at k = 3), and check the model of
+FlashInfer's CUDA-graph plan that tests/kernels/test_flashinfer_selfcheck.py sweeps on CPU against the real one, at both
+shapes.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ import torch
 from llm_mini_infer.models.qwen3_5.backend import Pools, StepMeta, TorchAttention
 from llm_mini_infer.runner.cuda.graphs import no_gc
 
-from ..support.flashinfer_plan import BUCKETS, graph_plan
+from ..support.flashinfer_plan import BUCKETS, QWEN_BUCKETS, QWEN_HKV, QWEN_HQ, graph_plan
 
 pytestmark = pytest.mark.gpu(reason="needs a CUDA GPU and the kernel library")
 DEV = "cuda"
@@ -260,9 +262,9 @@ def test_a_graph_callers_self_check_reads_its_own_wrappers(monkeypatch) -> None:
 
 
 def _window_reference(kv: torch.Tensor, pages: np.ndarray | torch.Tensor, true_len: int, q: torch.Tensor, window: int,
-                      ps: int) -> torch.Tensor:
+                      ps: int, scale: float = 1.0) -> torch.Tensor:
     """One row's window attention at its true length: its queries are the last `qo` positions of KV [0, true_len)
-    (named from the row's first window page), each sees keys within `window` of it, scale 1 (Gemma 4's)."""
+    (named from the row's first window page), each sees keys within `window` of it, scale 1 (Gemma 4's) or `scale`."""
     qo, hq, d = q.shape
     hkv = kv.shape[3]
     idx = torch.as_tensor(pages, device=kv.device, dtype=torch.long)
@@ -272,7 +274,7 @@ def _window_reference(kv: torch.Tensor, pages: np.ndarray | torch.Tensor, true_l
     k, v = k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1)
     qpos = torch.arange(true_len - qo, true_len, device=kv.device)
     kpos = torch.arange(true_len, device=kv.device)
-    s = torch.einsum("qhd,khd->hqk", q.float(), k)
+    s = torch.einsum("qhd,khd->hqk", q.float(), k) * scale
     ok = (kpos[None, :] <= qpos[:, None]) & (kpos[None, :] > qpos[:, None] - window)
     s = s.masked_fill(~ok[None], float("-inf"))
     return torch.einsum("hqk,khd->qhd", s.softmax(-1), v)
@@ -388,7 +390,7 @@ def test_decode_graph_plans_keep_the_captured_split(rows, k, role) -> None:
         # outputs near 4.6); a row that attends wrongly is off by 0.4-6.6, 10% or more
         assert rel[r] < 0.012, (rows, it, r, int(ub[r]), int(true[r]), float(err[r]), float(rel[r]), _read_plan(w),
                                 lost)
-    assert lost == 0 and attn.kept == 0
+    assert lost == 0 and attn.kept == attn.kept_exact == attn.waited == 0
 
 
 @pytest.mark.parametrize("window", [1024, 0])
@@ -527,31 +529,46 @@ def test_the_graph_plan_model_matches_flashinfer(k, role) -> None:
         if rows == 16:
             draws.append(np.asarray([1042] * 4 + [1035 if role == "target" else 1034] * 12, np.int64))
         for ub in draws:
-            npg = plan(w, ub)
-            own = graph_plan(np.full(rows, qo), npg, bound, sms)
-            chunks = {own.chunk - 1, own.chunk + 1}
-            chunks.add(fl.safe_chunk_pages(np.maximum(ub - band, qo), ub, ps, own.chunk, keep_split=True,
-                                           max_work=own.padded, tiles=-(-qo * (hq // hkv) // own.tile),
-                                           window_left=window - 1, cta_tile_q=own.tile) or 0)
-            for c in [0, *sorted(c for c in chunks if c > 0)]:
-                want = graph_plan(np.full(rows, qo), npg, bound, sms, c)
-                if want.work > want.padded:
-                    continue  # FlashInfer refuses a plan that overflows the captured grid
-                if c:
-                    plan(w, ub, c)
-                split, padded_batch, tile, chunk = _read_plan(w, ps)
-                got = dict(split=bool(split), padded=padded_batch, tile=tile, chunk=chunk)
-                exp = dict(split=want.split, padded=want.padded, tile=want.tile, chunk=want.chunk)
-                if split:  # the merge offsets (one entry per query) and the valid-block mask (one per work item)
-                    info, buf = w._plan_info, w._pin_memory_int_workspace_buffer
-                    mo, vo = int(info[_PLAN_MERGE_INDPTR_OFFSET]), int(info[_PLAN_VALID_MASK_OFFSET])
-                    got["counts"] = np.diff(buf[mo:mo + 4 * (rows * qo + 1)].view(torch.int32).numpy()).tolist()
-                    got["work"] = int(buf[vo:vo + padded_batch].sum())
-                    exp["counts"], exp["work"] = np.repeat(want.counts, qo).tolist(), want.work
-                    checked["split"] += 1
-                assert got == exp, (rows, c, ub.tolist(), got, exp)
-                checked["fixed" if c else "own"] += 1
+            _model_matches(w, plan, ub, qo, band, bound, sms, checked, hq=hq, hkv=hkv, window_left=window - 1)
     assert checked["own"] == len(BUCKETS) * 10 + 1 and checked["fixed"] >= checked["own"], checked
+
+
+def _model_matches(w, plan, ub: np.ndarray, qo: int, band: int, bound: int, sms: int, checked: dict[str, int], *,
+                   hq: int, hkv: int, window_left: int, ps: int = 16) -> None:
+    """`graph_plan` against the wrapper `w`'s real plans of rows of `qo` queries at KV lengths `ub` (`plan(w, ub,
+    fixed)` plans them and returns the pages per row): FlashInfer's own, and fixed chunks one page around its own and
+    at the safe size for lengths known within `band`, where they fit the grid."""
+    from llm_mini_infer.kernels import flashinfer as fl
+
+    rows = len(ub)
+
+    def model(npg: np.ndarray, c: int = 0):
+        return graph_plan(np.full(rows, qo), npg, bound, sms, c, window_left=window_left, hq=hq, hkv=hkv, ps=ps)
+
+    npg = plan(w, ub)
+    own = model(npg)
+    chunks = {own.chunk - 1, own.chunk + 1}
+    chunks.add(fl.safe_chunk_pages(np.maximum(ub - band, qo), ub, ps, own.chunk, keep_split=True, max_work=own.padded,
+                                   tiles=-(-qo * (hq // hkv) // own.tile), window_left=window_left,
+                                   cta_tile_q=own.tile) or 0)
+    for c in [0, *sorted(c for c in chunks if c > 0)]:
+        want = model(npg, c)
+        if want.work > want.padded:
+            continue  # FlashInfer refuses a plan that overflows the captured grid
+        if c:
+            plan(w, ub, c)
+        split, padded_batch, tile, chunk = _read_plan(w, ps)
+        got = dict(split=bool(split), padded=padded_batch, tile=tile, chunk=chunk)
+        exp = dict(split=want.split, padded=want.padded, tile=want.tile, chunk=want.chunk)
+        if split:  # the merge offsets (one entry per query) and the valid-block mask (one per work item)
+            info, buf = w._plan_info, w._pin_memory_int_workspace_buffer
+            mo, vo = int(info[_PLAN_MERGE_INDPTR_OFFSET]), int(info[_PLAN_VALID_MASK_OFFSET])
+            got["counts"] = np.diff(buf[mo:mo + 4 * (rows * qo + 1)].view(torch.int32).numpy()).tolist()
+            got["work"] = int(buf[vo:vo + padded_batch].sum())
+            exp["counts"], exp["work"] = np.repeat(want.counts, qo).tolist(), want.work
+            checked["split"] += 1
+        assert got == exp, (rows, c, ub.tolist(), got, exp)
+        checked["fixed" if c else "own"] += 1
 
 
 def test_plan_info_mismatch_with_decode_graphs_fails_startup(monkeypatch) -> None:
@@ -565,3 +582,166 @@ def test_plan_info_mismatch_with_decode_graphs_fails_startup(monkeypatch) -> Non
     with pytest.raises(RuntimeError, match="decode graphs"):
         fl.self_check(attn, torch.bfloat16)
     monkeypatch.setattr(fl, "_checked", {})
+
+
+# -- decode graphs at Qwen3.8's full-attention shape (24 query and 4 KV heads of 256, k = 3) ------------------------
+
+QK = 3  # Qwen3.8's MTP drafts: verify rows of 4 queries known within 3 positions, the chain's of one within 7
+
+
+@pytest.mark.parametrize("role", ["target", "chain"])
+def test_the_graph_plan_model_matches_flashinfer_at_qwens_shape(role) -> None:
+    """`graph_plan` against the real planner at Qwen3.8's shape without a window, as `CudaRunner` makes its FlashInfer
+    instances without batch invariance: the target's (rows of 4 queries; from 48 rows its wrappers' row bound gives
+    the grid room for two chunks per row, `graph_wrapper`) and the drafter's chain's (one query a row), every decode
+    bucket up to 64 rows and 80. Lengths: the capture's, rows that started together (a few positions apart near 256 to
+    512 and near 4,096 to 8,192), anywhere in a reply, short contexts (100 to 200 and 20 to 140 positions) and behind
+    padding rows; FlashInfer's own plans and fixed chunks around them, as `_model_matches` compares them."""
+    from llm_mini_infer.kernels import flashinfer as fl
+
+    ps, hq, hkv, d = 16, QWEN_HQ, QWEN_HKV, 256
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    qo, band = (1 + QK, QK) if role == "target" else (1, 3 * QK - 2)
+    max_pages = 8192 // ps + 2
+    pools = Pools(kv=torch.zeros(2, 2, ps, hkv, d, device=DEV, dtype=torch.bfloat16), conv=torch.zeros(1),
+                  rec=torch.zeros(1), page_size=ps)  # plans read no KV
+    attn = fl.FlashInferAttention(pools, hq, hkv, d, torch.bfloat16, torch.device(DEV), max_rows=QWEN_BUCKETS[-1],
+                                  max_pages=max_pages, qo_per_row=qo, upper_bounds=role == "target")
+    assert attn.split_items == (2 * sms // hkv if role == "target" else 0)
+
+    def plan(w, ub: np.ndarray, fixed: int = 0) -> np.ndarray:  # as `plan_graph`, or with a fixed chunk
+        npg = (ub + ps - 1) // ps
+        w.plan(_pin(np.arange(len(ub) + 1) * qo), _pin(np.concatenate([[0], np.cumsum(npg)])), attn.g_kv_indices[:0],
+               _pin(ub - (npg - 1) * ps), hq, hkv, d, ps, causal=True, q_data_type=torch.bfloat16,
+               kv_data_type=torch.bfloat16, seq_lens=_pin(ub), max_token_per_sequence=qo, non_blocking=True,
+               fixed_split_size=fixed or None)
+        return npg
+
+    rng = np.random.default_rng(qo)
+    checked = {"own": 0, "fixed": 0, "split": 0}
+    for rows in QWEN_BUCKETS:
+        w = attn.graph_wrapper(rows)
+        capture = np.full(rows, qo + 3, np.int64)
+        plan(w, capture)  # sets the row bound, unless `graph_wrapper` did
+        bound = w._max_total_num_rows
+        grown = role == "target" and rows < 2 * sms // hkv < 2 * rows
+        assert bound == (max(rows * qo, -(-(rows + 1) * 128 // (hq // hkv))) if grown else rows * qo), (rows, bound)
+        draws = [capture]
+        for _ in range(3):
+            wave = (256 + int(rng.integers(0, 256)) + rng.integers(0, 8, rows)).astype(np.int64)
+            behind = wave.copy()
+            behind[int(rng.integers(1, rows + 1)):] = qo  # padding rows: KV of their own queries on the null page
+            draws += [wave, behind, (4096 + int(rng.integers(0, 4096)) + rng.integers(0, 8, rows)).astype(np.int64),
+                      rng.integers(1036, 1548, rows).astype(np.int64), rng.integers(100, 201, rows).astype(np.int64),
+                      rng.integers(20, 141, rows).astype(np.int64)]
+        for ub in draws:
+            _model_matches(w, plan, ub, qo, band, bound, sms, checked, hq=hq, hkv=hkv, window_left=-1)
+    assert checked["own"] == len(QWEN_BUCKETS) * 19 and checked["fixed"] >= checked["own"], checked
+
+
+def _qwen_graph(rows: int, qo: int, max_pages: int, upper_bounds: bool):
+    """Qwen3.8's full attention of one decode bucket (`FlashInferAttention` at 24 query and 4 KV heads of 256, each
+    row its own pages), its wrapper captured in a CUDA graph as the runner's decode graphs run it: the page indices
+    built inside, the true lengths written in, then the kernel. Returns the attention, the wrapper,
+    `plan(kv_lens, lb, waited)` (`plan_graph`) and `run(true)`: the replay at the true lengths and each row's error
+    against the fp32 reference, relative to the row's largest output."""
+    from llm_mini_infer.kernels import flashinfer as fl
+
+    ps, hq, hkv, d = 16, QWEN_HQ, QWEN_HKV, 256
+    torch.manual_seed(2)
+    kv = torch.randn(rows * max_pages + 1, 2, ps, hkv, d, device=DEV, dtype=torch.bfloat16)
+    pools = Pools(kv=kv, conv=torch.zeros(1), rec=torch.zeros(1), page_size=ps)
+    attn = fl.FlashInferAttention(pools, hq, hkv, d, torch.bfloat16, torch.device(DEV), max_rows=rows,
+                                  max_pages=max_pages, qo_per_row=qo, upper_bounds=upper_bounds)
+    table = torch.zeros(rows + 1, max_pages, dtype=torch.int32, device=DEV)
+    for r in range(rows):
+        table[r + 1] = torch.arange(1 + r * max_pages, 1 + (r + 1) * max_pages, dtype=torch.int32)
+    slots = torch.arange(1, rows + 1, device=DEV)
+    lens = torch.zeros(rows, dtype=torch.int64, device=DEV)
+    q = torch.randn(rows * qo, hq, d, device=DEV, dtype=torch.bfloat16)
+    out = torch.empty_like(q)
+
+    def plan(kv_lens: np.ndarray, lb: np.ndarray | None, waited: bool = False):
+        npg = (kv_lens + ps - 1) // ps
+        return attn.plan_graph(None, rows=rows, parity=0, qo_indptr=_pin(np.arange(rows + 1) * qo),
+                               kv_indptr=_pin(np.concatenate([[0], np.cumsum(npg)])),
+                               last_page_len=_pin(kv_lens - (npg - 1) * ps), kv_lens=_pin(kv_lens), max_q=qo, lb=lb,
+                               waited=waited)
+
+    short = np.full(rows, qo + 3, np.int64)
+    w = plan(short, None)
+    assert int(w._plan_info[fl._PLAN_SPLIT_KV]) == 1  # FlashInfer's graph schedule splits
+    lens.copy_(torch.as_tensor(short))
+    torch.cuda.synchronize()
+
+    def body() -> None:
+        attn.graph_page_indices(rows, table, slots)
+        attn.fix_lengths(w, rows, lens)
+        w.run(q, kv, out=out, enable_pdl=False)
+
+    g, s = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        body()
+        torch.cuda.synchronize()
+        with no_gc(), torch.cuda.graph(g, stream=s):
+            body()
+
+    def run(true: np.ndarray, _held: tuple = (slots,)) -> np.ndarray:  # the graph reads `slots` at every replay
+        lens.copy_(torch.as_tensor(true))
+        g.replay()
+        torch.cuda.synchronize()
+        refs = [_window_reference(kv, table[r + 1].long(), int(true[r]), q[r * qo:(r + 1) * qo], 1 << 30, ps,
+                                  scale=d ** -0.5) for r in range(rows)]
+        err = torch.stack([(out[r * qo:(r + 1) * qo].float() - refs[r]).abs().max() for r in range(rows)])
+        return (err / torch.stack([ref.abs().max() for ref in refs])).cpu().numpy()
+
+    return attn, w, plan, run
+
+
+@pytest.mark.parametrize("grown", [True, False])
+def test_qwen_rows_never_run_on_a_split_their_lengths_change(grown) -> None:
+    """48 verify rows (4 queries, k = 3) within a page of each other: 24 known within [284, 287] and 24 within
+    [286, 289], all at 286. FlashInfer's own plan for the upper bounds takes chunks of 18 pages on 188 and on 170 SMs
+    (72 work items; two chunks for every row need 96, more than its 94 or 85), so the rows planned for 289 hold two
+    chunks and run with one.
+
+    - Run as planned, those rows come out wrong (the defect this guards against: the kernel strides each query's
+      partial outputs by the true chunk count, the merge reads them at the planned one), the others right.
+    - Through `plan_graph`, with the grid's room (`upper_bounds`: 146 work items) the plan is made again with chunks
+      of 17 pages, two for every row at any true length; without it no chunk size fits, `plan_graph` raises
+      `UnfitPlan` and the plan made for the true lengths runs instead. Either way every row equals the fp32 reference
+      within 1.2% of its largest output, the bar of the window shape's test above."""
+    from llm_mini_infer.kernels import flashinfer as fl
+
+    rows, qo, ps = 48, 1 + QK, 16
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    lb = np.r_[np.full(24, 284), np.full(24, 286)].astype(np.int64)
+    ub, true = lb + QK, np.full(rows, 286, np.int64)
+    attn, w, plan, run = _qwen_graph(rows, qo, 20, grown)
+
+    def safely(true: np.ndarray) -> np.ndarray:
+        try:
+            plan(ub, lb)
+        except fl.UnfitPlan:
+            plan(true, None, waited=True)
+        return run(true)
+
+    plan(ub, None)  # FlashInfer's own plan for the upper bounds, unchecked
+    _, padded, tile, chunk = _read_plan(w, ps)
+    known = sms in (170, 188)
+    assert not known or (chunk, padded) == (18, 146 if grown else 2 * sms // QWEN_HKV), (chunk, padded)
+    dropped = fl.chunk_counts(true, ps, chunk) < fl.chunk_counts(ub, ps, chunk)
+    assert bool(dropped.any()) == fl.unsafe_chunks(lb, ub, ps, chunk, cta_tile_q=tile) and (dropped.any() or not known)
+    rel = run(true)
+    wrong = ~(rel < 0.05)  # a NaN too
+    assert not dropped.any() or wrong[dropped].mean() >= 0.9, rel.tolist()
+    assert (rel[~dropped] < 0.012).all(), rel.tolist()
+    rel = safely(true)
+    assert not known or (attn.replans, attn.waited) == ((1, 0) if grown else (0, 1)), (attn.replans, attn.waited)
+    assert not known or _read_plan(w, ps)[3] == (17 if grown else 18)
+    assert (rel < 0.012).all() and attn.kept == 0, rel.tolist()
+    rng = np.random.default_rng(int(grown))
+    for _ in range(4):  # true lengths anywhere in the bounds
+        rel = safely(lb + rng.integers(0, QK + 1, rows))
+        assert (rel < 0.012).all(), rel.tolist()
+    assert attn.kept == 0 and (not known or attn.waited == (0 if grown else 5))

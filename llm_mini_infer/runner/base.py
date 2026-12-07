@@ -9,7 +9,8 @@ Lifecycle, all on the engine thread:
         h1 = runner.launch_forward(plan_n1)          # enqueue plan effects + forward of step N+1; returns at once
         res = runner.wait(h0)                        # tokens of step N
         ...                                          # the engine processes N, sends its outputs
-        n = fill(runner.mask_buffer(h1))             # grammar masks of N+1's MASKED rows, if any
+        n = fill(runner.mask_buffer(h1))             # grammar masks of N+1's MASKED rows, if any (and with
+                                                     # `draft_overrides`, `override_buffer(h1)` too)
         runner.launch_sample(h1, n)                  # enqueue sampling of N+1 (+ MTP drafts for N+2)
     runner.shutdown()
 
@@ -47,6 +48,10 @@ Contract (architecture.md, "The step plan"; the plan's sections, effects and lif
   passes their count to `launch_sample`, which may run none of the step's sampling before. A step without MASKED rows
   needs no masks (count 0). A mask is applied to the target's logits before the sampler's noise, so verification
   compares the drafts with masked samples. A used sample whose mask allows nothing reports `MASK_EMPTY`.
+- **Draft overrides** (`draft_overrides` n > 0; `sched.forced_table`, `runner.cuda.overrides`). With the masks, the
+  engine stages into `override_buffer(handle)` each MASKED row's slot context (its last n reply tokens through the
+  pending token, and its grammar's id, 0 for none) and the forced-token table's changes; the runner writes the table's
+  token over a draft whose context hits a live key. Drafts change, never a verified token.
 - **Sliding windows** (`window` W > 0). Window pages and full pages are `num_pages` pages of equal bytes, one id space
   (`cache.pools.size_arena`): a runner lays its KV out so that a page id addresses the same bytes as either kind.
 - **Images** (`images`): the runner owns an image encoder and a pool of `encoder_rows` embedding rows, which only plans
@@ -60,7 +65,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, NamedTuple
 
 import msgspec
 import numpy as np
@@ -76,6 +81,15 @@ MASK_EMPTY = 2  # a used sample's grammar mask allowed no token (MASKED rows): i
 
 class PlanError(ValueError):
     """The scheduler sent a plan that breaks the runner contract (every runner raises it)."""
+
+
+class OverrideBuffer(NamedTuple):
+    """The draft overrides' late input of one step (`Runner.override_buffer`), int64 views the engine fills between
+    `launch_forward` and `launch_sample` (`sched.forced_table`; contract: "Draft overrides")."""
+
+    ctx: np.ndarray  # [slots, n + 1] per slot: its last n reply tokens (−1 before the reply's start), its grammar id
+    n_deltas: np.ndarray  # [1]: rows of `deltas` this step
+    deltas: np.ndarray  # [cap, 3] (table slot, key, token): the table's changes, one row per slot
 
 
 class Capabilities(msgspec.Struct, frozen=True, kw_only=True):
@@ -104,6 +118,9 @@ class Capabilities(msgspec.Struct, frozen=True, kw_only=True):
     # The MTP drafter writes KV of its own at the target's positions (Qwen's MTP layer; `sched.plan`'s module docstring,
     # "MTP drafting"). False: it reads the target's KV and writes none (Gemma 4's assistant, cross-model KV sharing)
     draft_kv: bool = True
+    # Draft overrides at the grammar's forced positions: the context's tokens (`sched.forced_table.CONTEXT`); 0: none.
+    # The scheduler learns and stages for the runner when it is set and it has MTP and grammars (`override_buffer`)
+    draft_overrides: int = 0
     cuda_graphs: bool = False
     images: bool = False  # runs ENCODE: an image encoder and its pool of embedding rows
     encoder_rows: int = 0  # embedding rows of the encoder pool (the scheduler's encoder cache)
@@ -191,23 +208,34 @@ class AttentionCounters(msgspec.Struct, frozen=True, kw_only=True):
     them, its warm-up and captures included (`Runner.attention_counters`; llm_mini_infer:attention_*_total on /metrics:
     a plan that attends wrongly shows otherwise only as falling acceptance)."""
 
-    # plans made again with chunks whose count no true length can change (`FlashInferAttention._plan_safely`); a
-    # decode graph's re-plan that FlashInfer reports unsplit is undone and counts in `kept` too
+    # plans made again with chunks whose count no true length can change (`FlashInferAttention._plan_safely`). A
+    # decode graph's re-plan that FlashInfer reports unsplit, or with another chunk size than the one asked for, counts
+    # here and is not run: the plan then counts in `kept_exact` (rows of one query) or `waited` (rows of several)
     replans: int = 0
-    kept: int = 0  # decode-graph plans kept although no safe split fit their grid: those rows may attend wrongly
-    unsplit: int = 0  # plans made without a split instead (the self-check's fallback: correct, slower)
+    # decode-graph plans of several-query rows run although no safe split fit their grid, whose rows could attend
+    # wrongly. 0 by construction: nothing counts here, such a plan is made again from exact lengths (`waited`). The
+    # field and its series stay for the alerts written on them
+    kept: int = 0
+    kept_exact: int = 0  # decode-graph plans of one-query rows kept where no safe split fit: exact at any true length
+    # decode-graph plans of several-query rows that fit no safe split, made again from the rows' exact lengths after a
+    # wait for the step in flight (`kernels.flashinfer.UnfitPlan`): correct, that launch overlaps no step
+    waited: int = 0
+    # eager plans made without a split instead (correct, slower): every plan of uncertain lengths when the self-check
+    # could not read the plan info; and a plan for which no safe chunk size was found, or whose re-plan reported a
+    # split of another chunk size, a guard that FlashInfer 0.7.2 does not reach (`FlashInferAttention._plan_safely`)
+    unsplit: int = 0
     # the vision tower's plans that waited for their page-locked buffer's last copy (`FlashInferVisionAttention.waits`:
     # more encoder calls in flight than its buffers), a host wait in the step's launch
     vision_waits: int = 0
 
 
 def sum_attention_counters(attns: Iterable[Any]) -> AttentionCounters:
-    """The counters of FlashInfer attention instances (`FlashInferAttention.replans`, `kept`, `unsplit`: host ints its
-    planning keeps, so no device sync), summed: each instance once (defensive: no runner holds one under two names),
-    none of those without them (None, the torch references)."""
+    """The counters of FlashInfer attention instances (`FlashInferAttention.replans`, `kept`, `kept_exact`, `waited`,
+    `unsplit`: host ints its planning keeps, so no device sync), summed: each instance once (defensive: no runner holds
+    one under two names), none of those without them (None, the torch references)."""
     seen = {id(a): a for a in attns if hasattr(a, "replans")}.values()
-    return AttentionCounters(replans=sum(a.replans for a in seen), kept=sum(a.kept for a in seen),
-                             unsplit=sum(a.unsplit for a in seen))
+    return AttentionCounters(**{f: sum(getattr(a, f) for a in seen)
+                                for f in ("replans", "kept", "kept_exact", "waited", "unsplit")})
 
 
 def vision_waits(counters: AttentionCounters, img: Any) -> AttentionCounters:
@@ -241,6 +269,10 @@ class HeadCounters(msgspec.Struct, frozen=True, kw_only=True):
     universe: int = 0  # tokens in the draft universe now (0: off or empty)
     universe_steps: int = 0  # steps whose drafts used the universe head
     universe_rebuilds: int = 0  # times the universe head was rebuilt (it grew)
+    # Draft overrides (`Capabilities.draft_overrides`): drafts the table's token replaced, and of them those whose token
+    # changed (the rest equalled the drafter's)
+    overrides: int = 0
+    overrides_changed: int = 0
 
 
 class Runner(ABC):
@@ -266,6 +298,11 @@ class Runner(ABC):
         """Where the engine writes that step's grammar masks before `launch_sample`: int32 [capacity, words], words =
         ceil(vocab_size / 32), C-contiguous (page-locked on CUDA); valid until `launch_sample` returns."""
         raise PlanError("this runner takes no grammar masks")
+
+    def override_buffer(self, handle: Any) -> OverrideBuffer:
+        """With `Capabilities.draft_overrides`: where the engine writes that step's draft-override input beside its
+        masks (contract, "Draft overrides"); valid until `launch_sample` returns."""
+        raise PlanError("this runner takes no draft overrides")
 
     @abstractmethod
     def wait(self, handle: Any) -> StepResult:

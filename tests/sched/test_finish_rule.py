@@ -59,7 +59,7 @@ def by_held(s: Scheduler, toks: list[int], n_out: int, max_out: int, stop_ids: l
     req.n_out, req.first_done, req.held = n_out, True, AID
     s._held[AID] = req
     s.num_waiting += 1  # it waits: a finish counts it out
-    inf = SimpleNamespace(sample=np.array([True]), aids=np.array([AID]), device=np.array([False]))
+    inf = SimpleNamespace(sample=np.array([True]), aids=np.array([AID]), device=np.array([False]), ov_pos=None)
     s._held_rows.clear()
     assert s._deliver_held(inf, padded(toks), np.array([len(toks)], np.int32), np.array([False]), None, None, 0) == 1
     _, new, finish, *_ = s._held_rows[0]

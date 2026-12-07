@@ -620,6 +620,8 @@ class EngineClient:
         m.failed.set_total(s.num_failed)
         m.attention_replans.set_total(s.attention_replans)
         m.attention_plans_kept.set_total(s.attention_plans_kept)
+        m.attention_plans_kept_exact.set_total(s.attention_plans_kept_exact)
+        m.attention_plans_waited.set_total(s.attention_plans_waited)
         m.attention_plans_unsplit.set_total(s.attention_plans_unsplit)
         m.vision_plan_waits.set_total(s.vision_plan_waits)
         head_steps = m.grammar_head_steps  # the grammar-aware heads: zeros from a runner without them
@@ -632,6 +634,8 @@ class EngineClient:
         m.draft_universe_tokens.set(s.draft_universe_tokens)
         m.draft_universe_steps.set_total(s.draft_universe_steps)
         m.draft_universe_rebuilds.set_total(s.draft_universe_rebuilds)
+        # the forced-token table's counts (draft_override*) stay off /metrics, which needs no API key: each shows
+        # whether a reply's last tokens had occurred in other requests' replies (/debug/engine has them)
         m.preemptions.set_total(s.num_preemptions)
         for reason, n in zip(ABORT_REASONS, s.aborts):
             m.engine_aborts.set_total(n, reason)

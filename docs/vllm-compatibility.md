@@ -48,7 +48,6 @@ Tool calls are the reference's, with `--enable-auto-tool-choice --tool-call-pars
 - a value under a `$ref` into the tool's `$defs` is typed by its definition, where vLLM keeps it a string;
 - an object schema without `properties` and `additionalProperties` takes any keys with any values (a dict);
 - inside such a dict, Gemma 4's bare values are typed by their syntax: integers, numbers, `true`, `false` and `null`;
-- on Gemma 4 under `required` or a named tool, an extra key (`additionalProperties`) is refused when it sorts before a named one. The template writes it there;
 - the grammars enforce `type`, `nullable`, `enum`, `const`, `properties`, `required`, `items`, `additionalProperties`, `anyOf`, `oneOf` and `$ref`. With `properties`, an absent `additionalProperties` allows no other key. They ignore the annotations, and read an `allOf` of one schema as that schema. They take `pattern`, `format`, the length, range and count bounds and `uniqueItems` without enforcing them. Any other keyword is a 400. So are an empty `enum`, a `$ref` cycle that can produce no value, and a schema outside the subset ([structured output](#structured-output)).
 
 ## Reasoning

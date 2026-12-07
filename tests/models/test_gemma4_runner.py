@@ -272,7 +272,7 @@ def test_a_precise_piece_reports_nan(tiny_fp8) -> None:
 
     def run(poison: bool) -> list:
         pc = gemma_pools(budget=64, page_size=4)
-        drv = GDriver(gemma_cpu_runner(tiny_fp8, pc), pc, window=W)
+        drv = GDriver(gemma_cpu_runner(tiny_fp8, pc, fp8_cold_prefill="reuse"), pc, window=W)
         drv.r.logits_hook = None
         with poisoned_rope(drv.r, POISON) if poison else nullcontext():
             return drv.run(steps)

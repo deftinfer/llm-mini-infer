@@ -37,8 +37,10 @@ into its copy).
 **The host mirror** (`_Mirror`) of `seq_len` is exact without MTP; under it a range [lo, lo + slack], widened by k at
 each launch and closed at `wait`, so a row is planned at most k above its true length with one step in flight. Attention
 is planned for the upper bound and the kernels read the true lengths on the device (`kernels.flashinfer`). The step path
-syncs with the device only in two rare waits for a page-locked buffer: the vision tower's attention planning, and a
-draft head's rebuild.
+syncs with the device only in three rare waits: two for a page-locked buffer (the vision tower's attention planning, and
+a draft head's rebuild), and, under MTP, a decode graph's attention plan for rows of several queries (the verify rows)
+that fits no safe split, whose launch waits for the step in flight and reads the rows' exact lengths
+(`step.exact_kv_lens`).
 
 Block-FP8 checkpoints and PRECISE rows: `runner.cuda.fp8.Fp8Runtime`, shared with Gemma 4's runner (a step with
 PRECISE rows runs eagerly, those rows last). Images: `runner.cuda.images`. Logprobs: `runner.cuda.logprobs`, shared
@@ -143,6 +145,7 @@ from .step import (
     check_free_memory,
     default_decode_buckets,
     default_token_buckets,
+    exact_kv_lens,
     mtp_verify,
     require_cuda_device,
     stage_terms,
@@ -313,7 +316,7 @@ class CudaRunner(CudaRunnerBase):
                  max_num_batched_tokens: int = 2048, max_model_len: int | None = None,
                  memory_utilization: float = 0.9, memory_gb: float | None = None, check: bool = False,
                  graphs: bool = True, fused_ops: bool = True, decode_buckets: list[int] | None = None,
-                 token_buckets: list[int] | None = None, fp8_gemm: str = "auto", fp8_cold_prefill: str = "reuse",
+                 token_buckets: list[int] | None = None, fp8_gemm: str = "auto", fp8_cold_prefill: str = "fp8",
                  mtp_k: int = 0, draft_vocab: int = 0, vision: VisionOptions | None = None,
                  vision_buckets: list[int] | None = None, grammar: bool = True, pdl: bool = False,
                  sparse_head: bool = False, sparse_head_rows: int = 1024,
@@ -712,7 +715,8 @@ class CudaRunner(CudaRunnerBase):
                 workspace = torch.zeros(WORKSPACE_BYTES, dtype=torch.uint8, device=dev)
             else:
                 self.attn = FlashInferAttention(self.pools, cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, dt, dev,
-                                                max_rows=max_rows, max_pages=self.max_pages, qo_per_row=self.L)
+                                                max_rows=max_rows, max_pages=self.max_pages, qo_per_row=self.L,
+                                                upper_bounds=bool(self.k))
                 workspace = self.attn.workspace
             if self.k:  # the drafter's chain: one query per sample row, planned in the same steps as the target
                 self.chain_attn = FlashInferAttention(self.pools, cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, dt,
@@ -981,7 +985,9 @@ class CudaRunner(CudaRunnerBase):
     # -- the step path -----------------------------------------------------------------------------------------
 
     def _refuse(self, plan: StepPlan) -> None:
-        """A plan this runner cannot run, refused before any staging: ENCODE without a vision tower."""
+        """A plan this runner cannot run, refused before any staging."""
+        if len(plan.span_sched):
+            raise PlanError(f"step {plan.step_id}: SPANS, but this model's image spans are causal")
         if len(plan.enc_key) and not self.mm:
             raise PlanError(f"step {plan.step_id}: ENCODE, but this runner has no vision tower")
 
@@ -1336,7 +1342,7 @@ class CudaRunner(CudaRunnerBase):
 
     # -- host-side staging -------------------------------------------------------------------------------------
 
-    def _stage_effects(self, plan: StepPlan, st: _Staging) -> _Effects:
+    def _stage_effects(self, plan: StepPlan, st: _Staging, _internal: bool) -> _Effects:
         """FOLD, FREE, ADMIT, PAGES, KV_COPY and STATE_COPY: validate against the mirrors, update them, stage the
         device writes."""
         m, s_max = self.mirror, self.pc.max_num_seqs
@@ -1348,10 +1354,12 @@ class CudaRunner(CudaRunnerBase):
             check_once(plan.step_id, what, a)
         if len(plan.state_copy_dst) > 1 and len(set(plan.state_copy_dst.tolist())) != len(plan.state_copy_dst):
             raise PlanError(f"step {plan.step_id}: two STATE_COPYs into one slot: {plan.state_copy_dst.tolist()}")
-        if len(plan.fold_slot):
+        fold = plan.fold_slot.astype(np.int64)
+        if len(fold):
             if not self.k:
                 raise PlanError(f"step {plan.step_id}: FOLD without MTP")
-            fs, fn = plan.fold_slot.astype(np.int64), plan.fold_n.astype(np.int64)
+            check_once(plan.step_id, "FOLD", fold)
+            fs, fn = fold, plan.fold_n.astype(np.int64)
             if (fs < 1).any() or (fs > s_max).any() or not m.admitted[fs].all() or not np.isin(fs, free).all() or \
                     (fn < FOLD_ALL).any() or (fn > self.L).any():
                 raise PlanError(f"step {plan.step_id}: FOLD {fs.tolist()} {fn.tolist()}: slots must be admitted and "
@@ -1371,6 +1379,8 @@ class CudaRunner(CudaRunnerBase):
             check_admit(plan.step_id, adm, m.admitted, s_max)
             if (ss < 1).any() or (ss >= n_states).any():
                 raise PlanError(f"step {plan.step_id}: ADMIT with an invalid state slot: {ss.tolist()}")
+            if not _internal and (len(np.unique(ss)) != len(ss) or np.isin(ss, m.state_slot[m.admitted]).any()):
+                raise PlanError(f"step {plan.step_id}: ADMIT with a state slot in use: {ss.tolist()}")
             check_admit_seq_len(plan.step_id, seq, self.pc.max_model_len)
             m.admitted[adm], m.sampled[adm], m.seq_len[adm], m.state_slot[adm] = True, False, seq, ss
             m.slack[adm] = 0
@@ -1837,11 +1847,22 @@ class CudaRunner(CudaRunnerBase):
         kv[:n] = lay.r_kv
         lb = kv.copy()
         lb[:n] = lay.r_kv_lb
-        n_pages = (kv + ps - 1) // ps
-        indptr = np.concatenate([[0], np.cumsum(n_pages)])
-        self.attn.plan_graph(meta, rows=rows, parity=parity, qo_indptr=st.put32(np.arange(rows + 1) * L),
-                             kv_indptr=st.put32(indptr), last_page_len=st.put32(kv - (n_pages - 1) * ps),
-                             kv_lens=st.put32(kv), max_q=L, lb=lb if (lb < kv).any() else None)
+        qo_indptr = st.put32(np.arange(rows + 1) * L)
+
+        def plan(lb: np.ndarray | None, waited: bool = False) -> None:
+            n_pages = (kv + ps - 1) // ps
+            indptr = np.concatenate([[0], np.cumsum(n_pages)])
+            self.attn.plan_graph(meta, rows=rows, parity=parity, qo_indptr=qo_indptr, kv_indptr=st.put32(indptr),
+                                 last_page_len=st.put32(kv - (n_pages - 1) * ps), kv_lens=st.put32(kv), max_q=L, lb=lb,
+                                 waited=waited)
+
+        from ...kernels.flashinfer import UnfitPlan
+
+        try:
+            plan(lb if (lb < kv).any() else None)
+        except UnfitPlan:  # no safe split for these bounds: the exact lengths, after the step in flight
+            kv[:n] = exact_kv_lens(self.tables.seq_len, self.static.r_slot[:n], L, lb[:n], kv[:n])
+            plan(None, waited=True)
 
     def _layout_ckpts(self, plan: StepPlan, st: _Staging, lay: _Layout, slots: np.ndarray, nq: np.ndarray,
                       order: np.ndarray, r_nq: np.ndarray, n_first: int, dev: np.ndarray) -> None:

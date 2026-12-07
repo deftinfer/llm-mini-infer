@@ -198,7 +198,8 @@ def scheduler_args(cfg: Config, caps: Any, s: Sizing, *, grammars: Callable[[], 
                 compile_timeout_s=dso.compile_timeout_s,
                 draft_counts=tuple(dsp.adaptive_counts or ()) if dsp.adaptive else (),
                 draft_cap=tuple(dsp.adaptive_cap) if dsp.adaptive and dsp.adaptive_cap else None,
-                count_schedule=tuple(dsp.count_schedule or ()), mixed_draft_counts=caps.mixed_draft_counts)
+                count_schedule=tuple(dsp.count_schedule or ()), mixed_draft_counts=caps.mixed_draft_counts,
+                draft_overrides=caps.draft_overrides)
 
 
 def build_core(cfg: Config, runner: Runner, caps: Any, *, grammars: Callable[[], Any],

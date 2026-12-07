@@ -508,6 +508,9 @@ class GDriver:
                                                ("window", self.wpages, self.wps, b.add_wpages, b.add_wkv_copy)):
                 whole = upto // ps
                 mine = list(pages[src][:whole])
+                if kind == "window":  # as the scheduler: no page below the first one the resumed row's query reads
+                    lo = min(max(0, upto - self.W + 1) // ps, len(mine))
+                    mine[:lo] = [0] * lo
                 for p in mine:
                     if p:
                         self.refs[p] += 1

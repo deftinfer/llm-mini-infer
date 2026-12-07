@@ -243,6 +243,24 @@ def test_the_grammar_heads_switches(tmp_path) -> None:
             derive(model, **{"dev.speculative.draft_query_next": True})
     with pytest.raises(ValueError, match="1-65,536 tokens"):
         derive(target, **{"dev.runner.cuda.sparse_head_rows": 0})
+    # draft overrides at the grammar's forced positions: Gemma 4's assistant, structured output
+    ov = {"dev.speculative.draft_overrides": True}
+    assert derive(target, **so, **ov, **{"speculative.model": str(asst)}).dev.speculative.draft_overrides
+    with pytest.raises(ValueError, match="draft_overrides: needs structured output"):
+        derive(target, **ov, **{"speculative.model": str(asst)})
+    with pytest.raises(ValueError, match="draft_overrides: Gemma 4's assistant only"):
+        derive(qwen, **so, **ov)  # its MTP layer drafts, but the Qwen runner has no overrides
+    for kw in ({}, {"speculative.model": str(asst), "speculative.num_speculative_tokens": 0}):
+        with pytest.raises(ValueError, match="draft_overrides: needs drafts"):
+            derive(target, **so, **ov, **kw)
+    # and a grammar-aware head: the device overrides only on the steps one serves; either alone will do
+    heads = {"dev.runner.cuda.sparse_head": False, "dev.speculative.draft_universe": False}
+    with pytest.raises(ValueError, match=r"draft_overrides: needs a grammar-aware head, dev\.runner\.cuda\.sparse_head "
+                                         r"or dev\.speculative\.draft_universe"):
+        derive(target, **so, **ov, **heads, **{"speculative.model": str(asst)})
+    for on in heads:
+        cfg = derive(target, **so, **ov, **{**heads, on: True}, **{"speculative.model": str(asst)})
+        assert cfg.dev.speculative.draft_overrides
 
 
 def test_structured_output_backend_settings(tmp_path) -> None:
@@ -429,9 +447,10 @@ def test_the_url_allow_lists_are_validated(tmp_path) -> None:
             config.derive(config.load(None, {"model.path": path, "images.allowed_domains": [bad]}))
 
 
-def refused_on_both_routes(caplog, monkeypatch, path, extra: list[str], text: str) -> None:
+def refused_on_both_routes(caplog, monkeypatch, path, extra: list[str], text: str, start: str = "") -> None:
     """`llm-mini-infer serve --config <path> <extra>` and the container's entrypoint (`LLM_MINI_INFER_CONFIG=<path>`,
-    `serve <extra>`) each exit 2 with one ERROR line that holds `text`, before anything starts."""
+    `serve <extra>`) each exit 2 with one ERROR line that starts with `start` and holds `text`, before anything
+    starts."""
     from llm_mini_infer import cli, entrypoint
 
     monkeypatch.setenv("LLM_MINI_INFER_CONFIG", str(path))
@@ -442,6 +461,43 @@ def refused_on_both_routes(caplog, monkeypatch, path, extra: list[str], text: st
             route()
         errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
         assert exc.value.code == 2 and len(errors) == 1 and text in errors[0], errors
+        assert errors[0].startswith(start), errors
+
+
+def test_a_refusal_names_the_file_only_for_its_own_values(tmp_path, monkeypatch, caplog) -> None:
+    """A refused start's line names where the refused value came from, on the cli and the container's entrypoint alike:
+    the file when the command line gave nothing; the command line and the key when the refusal is about a key that
+    `--set` or a flag gave, or its group (it wins over the file's), whatever the schema's message; the file and the
+    command line when it is about none of theirs, though its text suggests one of them; a malformed `--set` is the
+    command line's."""
+    good, bad = tmp_path / "good.yaml", tmp_path / "bad.yaml"
+    good.write_text("server:\n  port: 8001\n")
+    bad.write_text("dev:\n  runner:\n    cuda:\n      fp8_small_m: 0\n")
+    (tmp_path / "retired.yaml").write_text("dev:\n  server:\n    cpus: [3]\n")  # refused: dev.server.cpu pins it
+    refused_on_both_routes(caplog, monkeypatch, tmp_path / "retired.yaml", ["--set", "dev.server.cpu=3"],
+                           "dev.server.cpus: removed after 0.8.0", f"configuration {tmp_path / 'retired.yaml'} and the "
+                           "command line: ")
+    refused_on_both_routes(caplog, monkeypatch, good, ["--set", "schedular.policy=fcfs"], "unknown field `schedular`",
+                           "configuration from the command line (schedular.policy): ")
+    for key, text in (("cache.page_size", "dev settings"), ("pool_dir", "the server's own state")):  # moved, state
+        refused_on_both_routes(caplog, monkeypatch, good, ["--set", f"{key}=8"], text,
+                               f"configuration from the command line ({key}): ")
+    (tmp_path / "scalar.yaml").write_text("server: 8001\n")  # the override cannot go in: the file's and its
+    refused_on_both_routes(caplog, monkeypatch, tmp_path / "scalar.yaml", ["--port", "9000"], "server is not a group",
+                           f"configuration {tmp_path / 'scalar.yaml'} and the command line: ")
+    retired = "server.num_frontends 4: retired after 0.8.0"
+    for extra in (["--set", "server.num_frontends=4"], ["--frontends", "4"]):
+        refused_on_both_routes(caplog, monkeypatch, good, extra, retired,
+                               "configuration from the command line (server.num_frontends): ")
+    for extra, key, text in ((["--set", "server.port=x"], "server.port", "Expected `int`, got `str`"),
+                             (["--set", "dev.runner.cuda.nope=1"], "dev.runner.cuda.nope", "unknown field `nope`")):
+        refused_on_both_routes(caplog, monkeypatch, good, extra, text, f"configuration from the command line ({key}): ")
+    unknown = "unknown field `fp8_small_m` - at `$.dev.runner.cuda`"
+    refused_on_both_routes(caplog, monkeypatch, bad, [], unknown, f"configuration {bad}: ")
+    refused_on_both_routes(caplog, monkeypatch, bad, ["--set", "server.port=8002"], unknown,
+                           f"configuration {bad} and the command line: ")
+    refused_on_both_routes(caplog, monkeypatch, bad, ["--set", "server.port"], "expected key=value",
+                           "configuration from the command line: ")
 
 
 DELETED = [  # (group, key, a value it took): every deleted setting, refused whatever the value, its old default too
@@ -452,6 +508,7 @@ DELETED = [  # (group, key, a value it took): every deleted setting, refused wha
     ("runner.cuda", "attn512_split", "waves"), ("runner.cuda", "vision_glue", "fused"),
     ("speculative", "method", "mtp"),  # one value, mtp, the only method there is
     ("dev.runner.cuda", "fp8_small_m", 0),  # the small-M FP8 GEMM's switch; 0 its last default
+    ("dev.runner.cuda", "prefill_split_from", 8192),  # added and removed between two releases: unknown, as any
 ]
 
 
@@ -478,7 +535,6 @@ def test_deleted_settings_are_refused(tmp_path, monkeypatch, caplog, group, key,
 
 REMOVED = [  # (dotted name, a value it took, the value refused or None for any): removed after 0.8.0
     ("dev.speculative.draft_head_dtype", "fp8", None),
-    ("dev.runner.cuda.prefill_split_from", 8192, None),
     ("dev.runner.cuda.fp8_gemm", "flashinfer", "flashinfer"),  # the value alone
     ("dev.runner.cuda.always_split", False, None),  # true too (tests/sched/test_boundary.py)
     ("dev.server.cpus", [3], None),  # one frontend: dev.server.cpu
@@ -791,9 +847,8 @@ def test_qwen_batch_invariance(tmp_path) -> None:
         conf["text_config"]["max_position_embeddings"] = n
         (tmp_path / d / "config.json").write_text(json.dumps(conf))
 
-    def derive(**kw) -> config.Config:  # no refine piece to fit next to the decode rows (tight budgets below)
-        return config.derive(config.load(None, {"model.path": str(q), "structured_output.enabled": True,
-                                                "runner.cuda.fp8_cold_prefill": "fp8", **kw}))
+    def derive(**kw) -> config.Config:
+        return config.derive(config.load(None, {"model.path": str(q), "structured_output.enabled": True, **kw}))
 
     cfg = derive()
     assert cfg.dev.runner.cuda.batch_invariant is True
@@ -845,8 +900,7 @@ def test_a_pool_capped_length_names_the_invariance_default_it_missed(tmp_path) -
     key = "dev.runner.cuda.batch_invariant"
 
     def derive(path, **kw) -> config.Config:
-        return config.derive(config.load(None, {"model.path": str(path), "structured_output.enabled": True,
-                                                "runner.cuda.fp8_cold_prefill": "fp8", **kw}))
+        return config.derive(config.load(None, {"model.path": str(path), "structured_output.enabled": True, **kw}))
 
     cfg = derive(q)
     assert cfg.model.max_model_len > config.QWEN_INVARIANT_MAX_LEN and "model.max_model_len" in cfg.reasons
@@ -889,7 +943,7 @@ def test_the_budget_for_batch_invariance_is_the_schedulers(tmp_path) -> None:
     (q / "config.json").write_text(json.dumps(conf))
     cases = [({"model.path": str(_gemma(tmp_path / "g")), "speculative.model": str(_assistant(tmp_path / "a"))},
               dict(mtp_k=5, draft_kv=False, hybrid=False, checkpoint_grid=16, window=1024, window_page_size=16)),
-             ({"model.path": str(q), "runner.cuda.fp8_cold_prefill": "fp8"},  # no refine piece (budgets below)
+             ({"model.path": str(q)},  # the default fp8_cold_prefill: no refine piece (budgets below)
               dict(mtp_k=3, draft_kv=True, hybrid=True, checkpoint_grid=64))]
     def derive(model: dict, n: int | None = None) -> config.Config:
         budget = {} if n is None else {"scheduler.max_num_batched_tokens": n}
@@ -1023,7 +1077,7 @@ def test_the_settings_split(tmp_path, monkeypatch, caplog) -> None:
     import yaml
 
     dev = [k.removeprefix("dev.") for k in config.leaves(config.Config) if k.startswith("dev.")]
-    assert len(config.SETTINGS) == 59 < 62 and len(dev) == 63 and not set(dev) & set(config.SETTINGS)
+    assert len(config.SETTINGS) == 59 < 62 and len(dev) == 64 and not set(dev) & set(config.SETTINGS)
     for name, value in (("runner.cuda.fused_ops", False), ("cache.num_pages", 10), ("runner.fake.step_ms", 1.0),
                         ("scheduler.mixed_step_row_tokens", 100)):
         got = config.load(None, {f"dev.{name}": value}).dev
@@ -1098,13 +1152,15 @@ def test_no_room_for_a_derived_refine_piece_is_refused_at_load(tmp_path) -> None
 
     def derive(model: Path, **kw) -> config.Config:
         return config.derive(config.load(None, {"model.path": str(model), "scheduler.max_num_seqs": 512,
-                                                "scheduler.max_num_batched_tokens": 1024, **kw}))
+                                                "scheduler.max_num_batched_tokens": 1024,
+                                                "runner.cuda.fp8_cold_prefill": "reuse", **kw}))
 
     with pytest.raises(ValueError, match=r"^scheduler\.max_num_batched_tokens 1024 leaves -1024 tokens next to "
                                          r"max_num_seqs 512 decode rows x 4, under one 64-token piece"):
         derive(q)
     derive(q, **{"scheduler.max_num_batched_tokens": 512 * 4 + 64})  # one piece fits
     derive(q, **{"runner.cuda.fp8_cold_prefill": "bf16"})
+    derive(q, **{"runner.cuda.fp8_cold_prefill": "fp8"})  # the default
     derive(_model(tmp_path / "b", 248_320, 1))
 
 

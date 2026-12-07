@@ -1,0 +1,9 @@
+{
+ "ready_s": 25.8,
+ "first_answer_s": 25.87,
+ "stopped": {
+  "signal": "SIGINT",
+  "seconds": 1.67,
+  "port_free": true
+ }
+}

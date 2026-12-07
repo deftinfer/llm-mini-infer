@@ -15,9 +15,16 @@ different mask unions, so a token's column in the sparse head moves between them
 - **Long contexts:** the full layers' split sizes double with the position (16 keys to 512, then 32, then 64) and a
   prefill row's queries past 64 keys split by 16 (`attn512_prefill`): a request whose prompt passes 64 and whose answer
   passes 512 and 1024 positions, alone and beside requests that arrive while it runs.
+- **The chunking:** the same request alone under chunk caps (64, 100: off the window page grid; 128 with a 1-token
+  final chunk), with and without the prefix cache.
+- **A prefix hit:** a request that resumes on a window page where an earlier request branched (one prefix of text,
+  one holding an image span), against the same request computed from position 0.
 - **The forced prefix** (an answer's first tokens forced): taken whole by the final chunk, alone and beside.
 - **An FP8 KV cache** (`cache.kv_cache_dtype fp8`, the full layers' KV in E4M3): the text case alone and beside,
   other bits than over BF16 KV.
+- **Draft overrides** (`dev.speculative.draft_overrides`): the table taught by a first pass of request 0's own
+  grammar, so that every draft of its measured run it taught is its answer's; the target's bits are the run's without
+  them, alone and beside, and its alone run's hidden states have the text case's golden digest.
 - **The dense head** (the sparse head off): its GEMM runs at each step's M, which batch invariance leaves as it is; an
   expected failure that records whether its logits' bits move.
 - **The golden:** each alone run's digest, recorded per GPU (its architecture and SM count) and tiny weights in
@@ -27,6 +34,8 @@ different mask unions, so a token's column in the sparse head moves between them
 CUDA, the kernel library and the CUTLASS library only."""
 
 from __future__ import annotations
+
+import json
 
 import numpy as np
 import pytest
@@ -57,6 +66,7 @@ def text(n: int, seed: int) -> list[int]:
     return tokens(n, seed, 490)  # below the multimodal model's image tokens (500-503)
 
 
+SHARED = tokens(140, 99)  # the hit cases' shared prefix (below the image tokens)
 CASES = {  # each request's prompt (its parts) and forced answer
     "text": ({0: [tokens(70, 1)], 1: [tokens(120, 2)], 2: [tokens(35, 3)], 3: [tokens(90, 4)]},
              {r: tokens(30 + 7 * r, 10 + r) for r in range(4)}),
@@ -65,6 +75,17 @@ CASES = {  # each request's prompt (its parts) and forced answer
     "image": ({0: [text(20, 21), png(48, 36, 1), text(12, 22)], 1: [text(9, 23), png(40, 40, 2), text(5, 24)],
                2: [text(60, 25)], 3: [text(14, 26), png(30, 60, 3), text(8, 27)]},
               {r: text(30 + 7 * r, 30 + r) for r in range(4)}),
+    # a prompt alone under chunk caps: 220 tokens, and 129 (its last chunk one token under a cap of 128)
+    "cap": ({0: [text(220, 71)], 1: [text(30, 72)], 2: [text(40, 73)], 3: [text(50, 74)]},
+            {r: text(25, 80 + r) for r in range(4)}),
+    "tail": ({0: [text(129, 75)], 1: [text(30, 76)], 2: [text(40, 77)], 3: [text(50, 78)]},
+             {r: text(20 + 3 * r, 90 + r) for r in range(4)}),
+    # requests 0, 1 and 3 share a prefix: 0 runs, then 1, which leaves a checkpoint where they branch, on a window
+    # page; then 3 resumes there. The image one's prefix holds an image span, which the resume lies past
+    "hit": ({0: [SHARED + text(30, 51)], 1: [SHARED + text(20, 52)], 2: [text(50, 53)], 3: [SHARED + text(25, 54)]},
+            {r: text(25, 60 + r) for r in range(4)}),
+    "hit-image": ({r: [text(30, 61), png(48, 36, 4), text(70, 62) + text(20 + 5 * r, 63 + r)] for r in (0, 1, 3)} |
+                  {2: [text(50, 64)]}, {r: text(25, 70 + r) for r in range(4)}),
 }
 
 
@@ -77,17 +98,40 @@ def mm_pair(tmp_path_factory):
     return target, assistant
 
 
-def run(pair, case: str, beside: bool, forced: int = 0, **switches) -> Bits:
+def run(pair, case: str, beside: bool, forced: int = 0, teach: bool = False, cap: int = 0, **switches) -> Bits:
     """Request 0's forced answer, alone or beside requests 1-3; its captures where its inputs are the reference's.
-    `forced`: the forced prefix's tokens."""
+    `forced`: the forced prefix's tokens. `teach`: draft overrides on, the table taught first by a pass of request 0's
+    prompt under its grammar (request 100), the prefix cache off so that the pass leaves the run no hit. `cap`: the
+    scheduler's chunk cap (long_prefill_token_threshold). The hit cases return request 3's: after requests 0 and 1
+    (`beside`: resumed from their checkpoint), or alone (cold)."""
     prompts, answers = CASES[case]
-    f = ForcedRun(pair, prompts, answers, device="cuda", arena=case == "image", window=W, wps=16,
+    if teach:
+        prompts, answers = {**prompts, 100: prompts[0]}, {**answers, 100: answers[0]}
+        switches = dict(switches, draft_overrides=True, caching=False)
+    f = ForcedRun(pair, prompts, answers, device="cuda", arena="image" in case, window=W, wps=16,
                   max_num_seqs=8, budget=256, num_pages=2048, forced=forced, forced_prefix=forced > 0,
                   **{**INVARIANT, **switches})
+    if teach:
+        ids, refs = f.prompts[100]
+        f.run.add(100, ids, max_tokens=len(answers[0]) + 8, grammar="forced:0", ignore_eos=False, images=refs)
+        f.run.run()
+        assert f.run.sched.ftable.learned >= len(answers[0]) - forced - 1
     if "attn512_prefill" in switches:  # the settings reached the full layers' kernel (a run without them is invariant)
         a = f.run.r.attn_f
         assert (a.split_keys, (a.prefill_from, a.prefill_keys)) == (switches["attn512_split_keys"],
                                                                      switches["attn512_prefill"])
+    f.run.sched.chunk_cap = cap
+    if case.startswith("hit"):
+        if beside:
+            for rid in (0, 1):
+                f.add(rid)
+                f.finish(rid)
+        f.add(3)
+        bits = f.bits(3)
+        a, b = f.prompts[0][0], f.prompts[1][0]
+        branch = next(i for i, (x, y) in enumerate(zip(a, b)) if x != y) // 16 * 16  # the window page 1 left
+        assert f.run.cached[3] == (branch if beside else 0) and branch > 16, (f.run.cached, branch)
+        return bits
     if not beside:
         f.add(0)
     elif case == "text":  # 1 and 2 decode while 0's prompt prefills; 3's prompt prefills beside 0's answer
@@ -124,7 +168,7 @@ def runs(fp8_pair, mm_pair):
     def get(case: str, beside: bool, **switches) -> Bits:
         k = (case, beside, tuple(sorted(switches.items())))
         if k not in done:
-            done[k] = run(mm_pair if case == "image" else fp8_pair, case, beside, **switches)
+            done[k] = run(mm_pair if "image" in case else fp8_pair, case, beside, **switches)
         return done[k]
 
     return get
@@ -210,6 +254,34 @@ def test_a_requests_bits_do_not_depend_on_the_requests_beside_it_past_the_split_
     assert alone.heads.sparse > 0 and beside.heads.sparse > 0 and moved > 0
 
 
+@pytest.mark.parametrize(("case", "cap", "caching"), [("cap", 64, True), ("cap", 100, False), ("tail", 128, True),
+                                                      ("tail", 64, True), ("cap", 0, False)])
+def test_a_requests_bits_do_not_depend_on_its_chunking(runs, case, cap, caching) -> None:
+    """The same request alone, its prompt cut by the step's budget (256) or by a chunk cap, on the window page grid or
+    off it (100), with the prefix cache or without it; the 129-token prompt's last chunk under a cap of 128 is one
+    token."""
+    alone, capped = runs(case, False), runs(case, False, cap=cap, caching=caching)
+    common = same_states(alone, capped, case)
+    n, _, differ = logits_compared(alone, capped, common)
+    assert n >= len(common) and not differ, f"{len(differ)} of {n} logits differ, the first at {differ[:1]}"
+
+
+@pytest.mark.parametrize("case", ["hit", "hit-image"])
+def test_a_hit_on_a_checkpoint_gives_the_cold_bits(runs, case) -> None:
+    """Request 3 shares a prefix with requests 0 and 1, which ran before it one at a time: it resumes on the window
+    page where 1 branched from 0 (in the image case past an image span the prefix holds), and its states, logits and
+    image rows have the bits it gets computing its prompt from position 0 alone."""
+    cold, hit = runs(case, False), runs(case, True)
+    common = sorted(set(cold.hidden) & set(hit.hidden))
+    assert len(common) >= len(CASES[case][1][3])
+    bad = [p for p in common if not np.array_equal(cold.hidden[p], hit.hidden[p])]
+    assert not bad, f"{len(bad)} of {len(common)} positions' states differ, the first at {min(bad)}"
+    n, _, differ = logits_compared(cold, hit, common)
+    assert n >= len(common) and not differ, f"{len(differ)} of {n} logits differ, the first at {differ[:1]}"
+    assert set(cold.images) == set(hit.images) and len(cold.images) == (case == "hit-image")
+    assert all(np.array_equal(cold.images[p], hit.images[p]) for p in cold.images)
+
+
 def test_the_forced_prefix_is_taken_whole(runs) -> None:
     """With the forced prefix (an answer's first 4 tokens forced), the final chunk takes them whole, alone and beside:
     their positions and the first sample after them run in the prefill row either way."""
@@ -218,6 +290,25 @@ def test_the_forced_prefix_is_taken_whole(runs) -> None:
     common = same_states(alone, beside, "text", forced=4)
     n, _, differ = logits_compared(alone, beside, common)
     assert n >= len(common) and not differ, f"{len(differ)} of {n} logits differ, the first at {differ[:1]}"
+
+
+def test_draft_overrides_leave_a_requests_bits(runs, fp8_pair) -> None:
+    """Draft overrides on, the table taught by a first pass of request 0's grammar: request 0 alone and beside requests
+    1-3 has the hidden states' and logits' bits of its alone run without them, every step on the sparse head, the
+    overrides applied (most of its drafts); its alone run's hidden states have the text case's golden digest, never
+    refreshed here. (Its logits' digest holds each position's columns, the union of its step's masks, which the
+    overrides widen: longer runs of valid drafts fill more masks. Every token both runs scored keeps its bits.)"""
+    base = runs("text", False)
+    for beside in (False, True):
+        other = runs("text", beside, teach=True)
+        h = other.heads
+        assert h.overrides > 0 and h.dense_over_cap == h.dense_unconstrained == h.dense_off == 0, h
+        common = same_states(base, other, "text")
+        n, _, differ = logits_compared(base, other, common)
+        assert n >= len(common) and not differ, f"beside {beside}: {len(differ)} of {n} logits differ, {differ[:1]}"
+    alone = runs("text", False, teach=True)
+    rec = json.loads(GOLDEN.read_text())[golden.key("text", golden.gpu(), golden.weights_digest(fp8_pair))]
+    assert golden.bits_digest(alone.hidden, alone.logits, alone.images)["hidden"] == rec["hidden"]
 
 
 @pytest.mark.xfail(raises=LogitsDiffer, strict=False,

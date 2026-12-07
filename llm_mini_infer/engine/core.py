@@ -210,7 +210,9 @@ class EngineCore:
             inf = planned[1]
             n_masks = 0
             if inf.masked is not None:
-                n_masks = sched.fill_masks(inf, runner.mask_buffer(handle))
+                buf = runner.mask_buffer(handle)
+                n_masks = sched.fill_masks(inf, buf) if sched.ftable is None else \
+                    sched.fill_masks(inf, buf, runner.override_buffer(handle))  # draft overrides' input with them
                 t2 = clock()
                 ph[P_MASKS] += t2 - t1
                 t1 = t2

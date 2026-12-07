@@ -1,6 +1,6 @@
 [project]
 name = "llm-mini-infer"
-version = "0.8.0"
+version = "0.9.0"
 description = "An LLM inference server for recent open models on NVIDIA GPUs, with an OpenAI-compatible API."
 readme = "README.md"
 license = "Apache-2.0"

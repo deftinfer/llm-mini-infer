@@ -40,10 +40,14 @@ def bucket_counts(sizes: tuple[int, ...]) -> tuple[int, ...]:
     return tuple(counts)
 
 
-def through_the_engine(monkeypatch, counters: HeadCounters | None) -> tuple[EngineStats, str, str]:
+def through_the_engine(monkeypatch, counters: HeadCounters | None, **harness) -> tuple[EngineStats, str, str]:
     """A runner's head counters (the fake's own when None) through a step's stats (`EngineLoop._stats`, across the IPC
-    encoding) to a frontend's /metrics: the stats it decoded, its page before them and its page after."""
-    h = Harness(specs=[])
+    encoding) to a frontend's /metrics: the stats it decoded, its page before them and its page after. `harness`: the
+    scheduler's and fake's switches (`Harness`); with draft overrides, the table holds a live key and a killed one."""
+    h = Harness(specs=[], **harness)
+    if h.sched.ftable is not None:
+        keys = np.array([1 << 41, 2 << 41, 2 << 41], np.int64)
+        h.sched.ftable.observe(keys, np.array([7, 8, 9]), np.array([True, True, True]))
     if counters is not None:
         monkeypatch.setattr(h.runner, "head_counters", lambda: counters)
     path = ipc.ipc_dir()
@@ -110,6 +114,21 @@ def test_the_engine_carries_a_runners_head_counters_to_metrics(monkeypatch) -> N
                  f"llm_mini_infer:draft_universe_steps_total{{{BASE}}} 6.0",
                  f"llm_mini_infer:draft_universe_rebuilds_total{{{BASE}}} 4.0"):
         assert line in after, line
+
+
+def test_the_draft_overrides_counts_reach_the_stats_and_never_metrics(monkeypatch) -> None:
+    """The drafts overridden and of them those whose token changed (the runner's), the table's live keys and its kills
+    (the scheduler's) reach the engine's stats (/debug/engine's) with the setting on; /metrics, which needs no API key,
+    exports none of them, on or off: each shows whether a reply's last tokens had occurred in other requests'
+    replies."""
+    counters = HeadCounters(overrides=5, overrides_changed=3)
+    stats, before, after = through_the_engine(monkeypatch, counters, mtp_k=3, draft_overrides=True)
+    assert (stats.draft_overrides_on, stats.draft_overrides, stats.draft_overrides_changed,
+            stats.draft_override_keys, stats.draft_override_kills) == (True, 5, 3, 1, 1)
+    assert "llm_mini_infer:draft_universe_steps_total" in after  # the page is there, without the table's series
+    assert "draft_override" not in before + after
+    stats, _, after = through_the_engine(monkeypatch, counters, mtp_k=3)
+    assert not stats.draft_overrides_on and "draft_override" not in after
 
 
 def test_a_runner_without_the_heads_exports_zeros(monkeypatch) -> None:

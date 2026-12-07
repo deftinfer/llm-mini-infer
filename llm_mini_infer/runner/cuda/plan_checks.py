@@ -2,7 +2,8 @@
 each is one condition and one `PlanError` message, whichever runner raises it. A runner calls each where it checks
 (`_stage_effects`, `_layout`, the launches), in its order among the checks only that runner makes, so a plan that
 breaks two rules reports the rule that comes first there; every check is vectorised over the plan's arrays, once a
-step, and builds its message only when it raises. The fake runner keeps its own (`runner.fake_checks`)."""
+step, and builds its message only when it raises. The fake runner keeps its own (`runner.fake_checks`), but for the
+draft overrides' input, Gemma 4's runner's alone, which it checks here too (`check_overrides`)."""
 
 from __future__ import annotations
 
@@ -34,19 +35,36 @@ def check_no_masks(step: int, n_masks: int) -> None:
         raise PlanError(f"step {step}: {n_masks} masks for a step without MASKED rows")
 
 
+def check_overrides(step: int, buf: Any, vocab: int, capacity: int, max_deltas: int) -> None:
+    """A step's draft-override input (`runner.base.OverrideBuffer`): context tokens in the vocabulary or −1 (before a
+    reply's start); at most `max_deltas` table changes, each to its own slot of 1 .. capacity − 1, a key's token in the
+    vocabulary (it reaches the embedding) and a cleared slot's (key 0) −1."""
+    ctx = buf.ctx[:, :-1]
+    if int(ctx.min()) < -1 or int(ctx.max()) >= vocab:
+        raise PlanError(f"step {step}: a draft-override context token out of vocabulary")
+    m = int(buf.n_deltas[0])
+    if not 0 <= m <= max_deltas:
+        raise PlanError(f"step {step}: {m} draft-override table changes (at most {max_deltas})")
+    if m:
+        s, key, tok = buf.deltas[:m].T
+        if int(s.min()) < 1 or int(s.max()) >= capacity or len(np.unique(s)) != m:
+            raise PlanError(f"step {step}: draft-override table changes to slots out of range or repeated")
+        live = key != 0
+        if (live & ((tok < 0) | (tok >= vocab))).any() or (~live & (tok != -1)).any():
+            raise PlanError(f"step {step}: a draft-override table token out of vocabulary")
+
+
 def check_mask_count(step: int, n_masks: int, drawn: int) -> None:
     """A split step takes a mask for each sample token of its MASKED rows (`drawn`)."""
     if n_masks != drawn:
         raise PlanError(f"step {step}: {n_masks} masks for MASKED rows that draw {drawn}")
 
 
-# -- the effects: FREE, ADMIT and KV_COPY, before the mirror takes them -----------------------------------------
+# -- the effects: FOLD, FREE, ADMIT and KV_COPY, before the mirror takes them -----------------------------------
 
 
 def check_once(step: int, what: str, slots: np.ndarray) -> None:
-    """A slot at most once in the FREE or the ADMIT list (`what`; a FREE and an ADMIT of one slot is its reuse): the
-    mirror's `epoch[adm] += 1` counts a repeated index once, and `index_copy_` keeps one of its entries, in no set
-    order."""
+    """A slot at most once in one plan list (`what`; a FREE and an ADMIT of one slot is its reuse)."""
     if len(slots) > 1 and len(set(slots.tolist())) != len(slots):
         raise PlanError(f"step {step}: a slot appears twice in {what}: {slots.tolist()}")
 
@@ -78,10 +96,10 @@ def check_admit_logprobs(step: int, logprobs: bool, lp: np.ndarray, adm: np.ndar
 
 def check_pages_once(step: int, slots: np.ndarray, indices: np.ndarray, pool: str | None = None) -> None:
     """One PAGES entry for each (slot, page index) pair in the pool (`pool`, or the runner's only pool)."""
-    pairs = np.column_stack((slots, indices))
-    if len(pairs) > 1 and len(np.unique(pairs, axis=0)) != len(pairs):
+    pairs = list(zip(slots.tolist(), indices.tolist()))
+    if len(set(pairs)) != len(pairs):
         what = f"{pool} PAGES" if pool else "PAGES"
-        raise PlanError(f"step {step}: a (slot, page index) pair appears twice in {what}: {pairs.tolist()}")
+        raise PlanError(f"step {step}: a (slot, page index) pair appears twice in {what}: {pairs}")
 
 
 def check_kv_copy(step: int, pages: np.ndarray, num_pages: int) -> None:

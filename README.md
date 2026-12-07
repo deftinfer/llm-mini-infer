@@ -9,21 +9,23 @@ llm-mini-infer is an LLM inference server for one NVIDIA RTX Blackwell GPU (SM12
 
 ## Performance
 
-On one RTX PRO 6000 Blackwell Server Edition at 600 W, serving Gemma 4 31B FP8 with its assistant (5 drafts) at a context of 8,184, against vLLM v0.33.0 and SGLang v0.5.23 with the same drafter. The scene workload sends an image and asks for JSON under a strict schema, and the chat workload asks for 256-token replies to 1,024-token prompts. Each cell is one run:
-- **Latency.** At 1 request in flight, the median time per output token after the first (TPOT p50) is 5.86 ms on scene, against vLLM's 7.07 and SGLang's 12.27: 17% under vLLM. On chat it is 13.97 ms against 19.21 and 23.13: 27% under vLLM ([table](bench/reports/v0.8.0/summary.md#gemma-a1-1-in-flight-ms-tokens)).
-- **Saturated throughput.** At 64 requests in flight, scene gets 7.90 requests/s, against 6.58 and 3.82. Chat gets 661 tokens/s against vLLM's 657, a tie, and SGLang's 316 ([table](bench/reports/v0.8.0/summary.md#gemma-a1-64-in-flight-ms-tokens)).
-- **Reproducible answers.** Batch invariance makes a request's output independent of the other requests in its step. With it on, two servers started from empty caches gave the same answer to 500 of 500 scene requests ([table](bench/reports/v0.8.0/summary.md#gemma-stability-answers-identical-between-two-passes-percent-95-wilson-interval)). Invariance is on by default on Gemma 4 at any context: each query's attention split comes from its own position. On host `p3` it costs 4.2% of chat throughput at a context of 8,184: 678 against 708 tokens/s ([table](bench/reports/v0.8.0/summary.md#gemma-cost-of-invariance-at-64-in-flight-family-i-both-modes-from-fresh-servers-on-one-host-other-mode--the-engines-non-default-mode)). vLLM also gave 500 of 500 with DeepGEMM, its default FP8 kernel on Gemma 4, turned off, on another host of the same type; with DeepGEMM it gave 57.2%. On Qwen3.8 27B, llm-mini-infer's two servers agreed on 496 of 500, over only 13 to 20 distinct answers, and vLLM refuses invariance.
-- **Start-up.** With the caches of all three emptied, the first answer comes 24.1 s after the start, against 205.1 s and 140.9 s. llm-mini-infer's kernels come prebuilt in its image, and the others compile theirs at the start. A warm restart takes 21.6 s, against 68.2 s and 36.5 s ([table](bench/reports/v0.8.0/summary.md#gemma-start-up-seconds)).
+On one RTX PRO 6000 Blackwell Server Edition at 600 W, serving Gemma 4 31B FP8 with its assistant (5 drafts) at a context of 8,184, against vLLM v0.34.0 with the same drafter and draft count. The scene workload sends an image and asks for JSON under a strict schema, and the chat workload asks for 256-token replies to 1,024-token prompts. Each comparison ran on one host. At 1 request in flight both engines answer the same prompts, paired, and a ratio comes with its 95% interval over the prompts. At 64 in flight each engine ran two fresh servers, and a ratio comes with a band from their spread ([the record](bench/reports/v0.9.0/README.md)):
+- **Latency.** At 1 request in flight on scene, an output token after the first takes 5.74 ms against vLLM's 7.01, weighted by tokens: 18% less (95% interval 17.5% to 18.8%, 300 prompts). vLLM answers 31% of the images in under 50 tokens against 17%, so that figure mixes long and short replies; the record does not test why the replies differ (vLLM runs this model's FP8 layers on DeepGEMM, its default). Over the 204 prompts where both replies have at least 100 tokens, the time is 17% less (16.7% to 17.9%). On chat a token takes 15.87 ms against 16.26 on average: that is within ±5% over 500 prompts and does not rank the engines, while a verify step takes 2.0% less time ([scene](bench/reports/v0.9.0/summary.md#gemma-4-scene-h1), [chat](bench/reports/v0.9.0/summary.md#gemma-4-chat-h2)).
+- **Saturated throughput.** At 64 requests in flight, scene gets 8.30 requests/s against 7.12, with replies of 227 tokens against 185: 17% more (±0.3%). Chat gets 709 tokens/s against 677: 4.7% more (±0.4%). On chat neither engine runs all 64 requests at once at a memory fraction of 0.9 (about 54 and 49 at a time), and both preempt ([who ran how many](bench/reports/v0.9.0/summary.md#who-ran-how-many-at-once)).
+- **Reproducible answers.** Batch invariance makes a request's output independent of the other requests in its step. It is on by default on Gemma 4 at any context: each query's attention split comes from its own position. By default an answer does not depend on the prefix cache's history either, within batch invariance's [limits](docs/architecture.md#batch-invariance). Sent again at 1 in flight to a second fresh server, after its loads at 64 in flight (on Gemma 4, one that had evicted the cached scene prefix), 50 of 50 scene prompts and 50 of 50 chat prompts got the same answer, on Gemma 4 and on Qwen3.8 27B. vLLM v0.34.0 gave 50 and 50 on Gemma 4, and 49 and 50 on Qwen3.8 ([table](bench/reports/v0.9.0/summary.md#repeats)). No batch varies at 1 in flight, so these repeats test a fresh start and the cache's history, not batch invariance. Answers under load were last compared for 0.8.0: with invariance on, two fresh servers gave the same answer to 500 of 500 scene requests at 16 in flight, and on one host invariance cost 4.2% of chat throughput at 64 in flight ([the v0.8.0 record](docs/benchmarks.md#batch-invariance-under-load-the-v080-record)).
+- **Start-up.** With each engine's cache folders emptied and the weights advised out of the page cache, the first answer comes 25.9 s after the start, against vLLM's 204.6 s. llm-mini-infer's kernels come prebuilt in its image and were not emptied; vLLM, here from its release wheel, compiles its own and captures its graphs at the start. A warm restart takes 19.8 s against 66.7 s ([table](bench/reports/v0.9.0/summary.md#start-up)).
 
-| Gemma 4 31B FP8 | llm-mini-infer | vLLM v0.33.0 | SGLang v0.5.23 |
+| Gemma 4 31B FP8 | llm-mini-infer | vLLM v0.34.0 | llm-mini-infer / vLLM |
 |---|---|---|---|
-| TPOT p50 at 1 in flight, scene (ms; host `p1`) | 5.86 | 7.07 | 12.27 |
-| Requests/s at 64 in flight, scene (`p1`) | 7.90 | 6.58 | 3.82 |
-| Tokens/s at 64 in flight, chat (`p1`) | 661 (a tie with vLLM) | 657 | 316 |
-| Start-up to the first answer, cold / warm (s; `p2`) | 24.1 / 21.6 | 205.1 / 68.2 | 140.9 / 36.5 |
-| Identical answers, two fresh servers, invariance on | 500/500 (`p2`) | 500/500 with DeepGEMM off (`p3`); 57.2% with its default DeepGEMM (`p2`) | not compared |
+| Time per output token at 1 in flight, scene (ms, token-weighted; host `h1`) | 5.74 | 7.01 | 0.818 [0.812, 0.825] |
+| The same, over the 204 prompts with at least 100 reply tokens from both | | | 0.827 [0.821, 0.833] |
+| Time per output token at 1 in flight, chat (ms, mean; `h2`) | 15.87 | 16.26 | 0.976 [0.950, 1.003]: within ±5% |
+| Requests/s at 64 in flight, scene (`h1`) | 8.30 | 7.12 | 1.166 ± 0.3% |
+| Tokens/s at 64 in flight, chat (`h2`) | 709 | 677 | 1.047 ± 0.4% |
+| Start-up to the first answer, cold / warm (s; `h1`) | 25.9 / 19.8 | 204.6 / 66.7 | |
+| Identical answers on a second fresh server, 50 scene / 50 chat prompts (`h1`) | 50 / 50 | 50 / 50 | |
 
-The hosts `p1`, `p2` and `p3` are three machines with the same GPU model at 600 W. vLLM and SGLang ran from their wheels with their documented recipe flags, and their speed rows ran with invariance off, their default. KV capacity, the tokens of one step, the FP8 kernel and the attention backend are not matched. SGLang's deterministic mode gave nearly every image one answer, so its stability is not compared. The author of llm-mini-infer wrote the harness, and results move with versions. [docs/benchmarks.md](docs/benchmarks.md) gives Qwen3.8, every condition and what not to conclude.
+The hosts `h1` and `h2` are two machines with the same GPU model at 600 W, and no ratio crosses hosts. llm-mini-infer ran at the commit whose engine this release ships, with batch invariance on, its default. vLLM ran from its wheel with its documented flags, with invariance off, its default. KV capacity, the tokens of one step, the FP8 kernel and the attention backend are not matched. The author of llm-mini-infer wrote the harness, and results move with versions. [docs/benchmarks.md](docs/benchmarks.md) gives Qwen3.8, SGLang's cells from the v0.8.0 record, every condition and what not to conclude.
 
 To reproduce these numbers, run the image with `--set model.max_model_len=8184`: the benchmark did, with the image's configuration file.
 
@@ -35,7 +37,7 @@ You need an SM120 GPU with enough memory, such as the RTX PRO 6000 Blackwell (96
 export LLM_MINI_INFER_API_KEY=$(openssl rand -hex 16)
 docker run -d --name llm-mini-infer --gpus all --init -p 8000:8000 \
     -v llm-mini-infer-cache:/cache -e LLM_MINI_INFER_API_KEY \
-    ghcr.io/deftinfer/llm-mini-infer:0.8.0 serve \
+    ghcr.io/deftinfer/llm-mini-infer:0.9.0 serve \
     --set model.path=RedHatAI/gemma-4-31B-it-FP8-block \
     --set speculative.model=google/gemma-4-31B-it-assistant
 docker logs -f llm-mini-infer            # wait for "ready in N s: http://0.0.0.0:8000"
@@ -98,7 +100,7 @@ The GPU is SM120. A GeForce RTX 50 card (at most 32 GB) is too small for these c
 - **One thread drives the GPU.** The scheduler, the cache, the grammar masks and the runner share one Python thread, which plans step N+1 while step N runs. Other processes do HTTP, tokenizing and image decoding.
 - **A radix prefix cache for hybrid and sliding-window models.** The prefill pass writes state checkpoints at prompt ends and branch points. A client can ask for one at any message's end (`cache_control`).
 - **Grammar-aware sampling.** When every sampled row has a mask and the masks allow at most 1,024 tokens, the LM head scores only those. With the image's `guidance` backend, tokens that a grammar forces at its start need no sampling steps ([grammar-aware heads](docs/architecture.md#grammar-aware-heads)).
-- **Reproducible answers.** Sampling noise depends only on a request's seed and position. On Gemma 4, and on Qwen3.8 with an FP8 checkpoint up to a `model.max_model_len` of 32,768, the kernels are [batch-invariant](docs/architecture.md#batch-invariance), so a request's output can be independent of its batch ([measured](#performance)).
+- **Reproducible answers.** Sampling noise depends only on a request's seed and position. On Gemma 4, and on Qwen3.8 with an FP8 checkpoint up to a `model.max_model_len` of 32,768, the kernels are [batch-invariant](docs/architecture.md#batch-invariance), so a request's output can be independent of its batch ([measured](#performance)). By default a request's answer does not depend on which requests came before it on a shared prefix (the cache's history) either, within batch invariance's limits.
 - **Exact images.** CPU processes decode and resize images with the reference processors' exact integer path. The GPU caches each image's embeddings.
 
 ## The API
@@ -131,7 +133,7 @@ Responses carry `usage.prompt_tokens_details.cached_tokens` (on a stream, with `
 
 ## Status
 
-This is the first public release, before 1.0: settings and metrics can change between releases, and the [changelog](CHANGELOG.md) lists each change. It is tested on the RTX PRO 6000 Blackwell (SM120) only, with two model families and no mixture-of-experts models. [SECURITY.md](SECURITY.md) tells how to report a vulnerability, and [CONTRIBUTING.md](CONTRIBUTING.md) how to contribute.
+llm-mini-infer is before 1.0: settings and metrics can change between releases. The [changelog](CHANGELOG.md) lists each change, and [Upgrading from 0.8.0](docs/operations.md#upgrading-from-080) tells what a running server must check. It is tested on the RTX PRO 6000 Blackwell (SM120) only, with two model families and no mixture-of-experts models. [SECURITY.md](SECURITY.md) tells how to report a vulnerability, and [CONTRIBUTING.md](CONTRIBUTING.md) how to contribute.
 
 ## Licence
 

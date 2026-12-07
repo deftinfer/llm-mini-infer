@@ -338,6 +338,32 @@ class Server:
         assert found, (name, labels)
         return total
 
+    def wait_log(self, *texts: str, timeout: float = 10) -> str:
+        """The log's text once it holds each of `texts` (`wait_for_log`): for a frontend's line asserted while the
+        server runs."""
+        return wait_for_log(self.log_path, *texts, timeout=timeout)
+
+
+def wait_for_log(path: Path, *texts: str, timeout: float = 10) -> str:
+    """The text of the log at `path`, once it holds each of `texts`; an AssertionError after `timeout` seconds, with
+    the texts still missing and the log's end.
+
+    A frontend's log lines go through a queue to a writer thread (`llm_mini_infer.logutil`, `Queued`), so a line reaches
+    the file some time after the response it describes: a test that reads a running server's log for a frontend's line
+    waits for it here. The launcher, the engine and the image pool write their lines directly, and a frontend that
+    exits by itself, as at a server's stop, first writes every line it queued (one that is killed loses them). For a
+    line that must be absent, wait first for a line the same frontend logged after it (the queue keeps the order), then
+    assert on the text returned."""
+    deadline = time.monotonic() + timeout
+    while True:
+        log = path.read_text(errors="replace")
+        missing = [t for t in texts if t not in log]
+        if not missing:
+            return log
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"not in the log after {timeout:g} s: {missing}; the log's end:\n{log[-3000:]}")
+        time.sleep(0.02)
+
 
 _PARENT = """import json, os, subprocess, sys, time
 owner = os.getppid()
