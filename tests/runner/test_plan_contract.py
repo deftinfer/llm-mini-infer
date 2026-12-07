@@ -190,6 +190,8 @@ RAISE = [
          "PAGES out of range or for a slot that is not admitted"),
     only("qwen", "state-copy-destination-twice", lambda f: [lambda b: (b.add_state_copy(1, 3), b.add_state_copy(2, 3))],
          r"two STATE_COPYs into one slot: \[3, 3\]"),
+    only("qwen", "spans-refused", lambda f: [lambda b: (f.admit(b, 1, 1), row(b, 1), b.add_span(0, 0, 5))],
+         r"SPANS, but this model's image spans are causal"),
     only("gemma", "full-pages-slot-minus-1",
          lambda f: [lambda b: (f.admit(b, 1, 1), f.admit(b, 4, 4), b.add_pages(-1, 1, [7]))],
          "full PAGES out of range or for a slot that is not admitted"),
