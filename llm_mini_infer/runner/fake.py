@@ -498,6 +498,9 @@ class FakeRunner(FakeChecks, Runner):
 
     def _apply_tables(self, plan: StepPlan) -> set[int]:
         nseq, n_states = self.pools.max_num_seqs, self.pools.num_state_slots
+        fold_slots = plan.fold_slot.tolist()
+        if self.k and len(set(fold_slots)) != len(fold_slots):
+            self._fail(plan, f"a slot appears twice in FOLD: {fold_slots}")
         for slot, n in zip(plan.fold_slot.tolist(), plan.fold_n.tolist()):
             if not self.k:
                 self._fail(plan, "FOLD without MTP")

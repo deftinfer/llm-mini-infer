@@ -270,7 +270,7 @@ def test_the_runner_stages_and_encodes_469_images_in_a_step(tiny) -> None:
     with torch.inference_mode():
         st = r._staging[0]
         st.reset()
-        r._stage_effects(plan, st)
+        r._stage_effects(plan, st, True)
         enc = r.img.stage(plan, st, True)
         lay = r._layout(plan, st)
         kind, size = r._mode(lay, False)
