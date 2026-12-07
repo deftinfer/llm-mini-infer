@@ -1,0 +1,28 @@
+{
+ "torch": "2.14.1+cu130",
+ "cuda": "13.0",
+ "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+ "phases": {
+  "bf16": {
+   "tflops": 403.9,
+   "sm_mhz_median": 2167.0,
+   "power_w_median": 599.96,
+   "throttle": [],
+   "seconds": 35.02
+  },
+  "fp8": {
+   "tflops": 772.9,
+   "sm_mhz_median": 2130.0,
+   "power_w_median": 600.1,
+   "throttle": [],
+   "seconds": 35.01
+  },
+  "copy": {
+   "gbs": 1459.6,
+   "sm_mhz_median": 2422.0,
+   "power_w_median": 266.79,
+   "throttle": [],
+   "seconds": 35.01
+  }
+ }
+}

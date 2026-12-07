@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -72,6 +73,28 @@ def test_text_rule_flags(tmp_path, rule, line):
     found = check.check_file(_text(tmp_path, "first line\n" + line + "\n"))
     assert {f.rule for f in found} == {rule}, [(f.rule, f.where) for f in found]
     assert found[0].where == "line 2"
+
+
+def test_a_pinned_version_of_four_parts_is_no_address(tmp_path):
+    """A line or a JSON string that is a package pin and nothing else (`name==1.2.3.4`) holds a version; the same
+    digits anywhere else are still an address."""
+    pins = "nvidia-cublas==13.1.1.3\npartial-json-parser==0.2.1.1.post7\ntorch==2.14.0\n"
+    freeze = _text(tmp_path, pins, "freeze.txt")
+    assert check.check_file(freeze) == []
+    j = tmp_path / "pins.json"
+    j.write_text(json.dumps({"constraints": ["z3-solver==4.15.4.0"]}))
+    assert check.check_file(j) == []
+    for line in ("host 13.1.1.3", "peer=13.1.1.3", "nvidia-cublas == 13.1.1.3", "a==1.2.3.4 then 10.0.12.7",
+                 "HOST==10.0.12.7 x", "--host==10.0.12.7", "x==8.8.8.8/32", "x==10.0.12.7:8000"):
+        assert _rules(_text(tmp_path, line + "\n", "other.txt")) == {"ip"}, line
+
+
+def test_the_v090_summary_follows_from_its_files():
+    """bench/reports/v0.9.0/summary.md and summary.json are what its summarize.py derives from the record's files with
+    bench/load/pair.py: a change to either that moves a published number fails here."""
+    script = REPORTS / "v0.9.0" / "summarize.py"
+    run = subprocess.run([sys.executable, "-B", str(script), "--check"], capture_output=True, text=True, timeout=300)
+    assert run.returncode == 0, run.stdout[-2000:] + run.stderr[-2000:]
 
 
 def test_token_finding_never_prints_the_text(tmp_path):
