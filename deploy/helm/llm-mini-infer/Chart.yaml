@@ -8,8 +8,8 @@ sources:
 maintainers:
   - name: deftinfer
     url: https://github.com/deftinfer
-version: 0.1.0
+version: 0.2.0
 # pyproject's version: a release (git tag v<version>) publishes the image ghcr.io/deftinfer/llm-mini-infer:<version>, the
 # default tag (values.yaml); tests/deploy/test_image_build.py keeps the three equal (docs/development.md, "Releasing").
 # `version` is the chart's own: it goes up when the chart changes
-appVersion: "0.8.0"
+appVersion: "0.9.0"

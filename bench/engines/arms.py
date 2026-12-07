@@ -4,7 +4,7 @@ place that holds them.
 Three engines serve each model in turn on one GPU, on the loopback interface, without an API key:
 - `ours`: llm-mini-infer, from the GPU tests' image of the measured commit (its venv, its configuration file: the
   guidance backend with compact JSON, seed 0);
-- `vllm`: vLLM v0.33.0, from its CUDA 13 release wheel in a venv of its own;
+- `vllm`: vLLM v0.34.0, from its CUDA 13 release wheel in a venv of its own;
 - `sglang`: SGLang v0.5.23, from its CUDA 13 wheels in a venv of its own.
 
 **Held equal** on every arm: the context (`CONTEXT` unless the run sets one: llm-mini-infer's batch invariance is on by
@@ -80,9 +80,9 @@ MODELS = {
 }
 # vLLM's own settings (the second table), each with its source
 VLLM_OWN_K = {
-    "gemma": ((1, "vLLM v0.33.0's code default: the assistant's n_predict"),
-              (4, "vLLM v0.33.0's recipe, recipes/models/Google/gemma-4-31B-it.yaml")),
-    "qwen": ((1, "the value vLLM v0.33.0's docs start at (an MTP layer needs an explicit k)"),),
+    "gemma": ((1, "vLLM v0.34.0's code default: the assistant's n_predict"),
+              (4, "vLLM v0.34.0's recipe, recipes/models/Google/gemma-4-31B-it.yaml")),
+    "qwen": ((1, "the value vLLM v0.34.0's docs start at (an MTP layer needs an explicit k)"),),
 }
 # llm-mini-infer's own draft counts (family K), the headline k among them: its assistant takes 0 to 7 drafts, the Qwen
 # runner's MTP layer 0 to 3; k = 0 keeps the drafter configured and drafts nothing

@@ -2,7 +2,7 @@
 # runs. On Kubernetes: the Helm chart in deploy/helm/llm-mini-infer/ (docs/operations.md, "Kubernetes").
 #
 #   export LLM_MINI_INFER_MODEL_DIR=/models/gemma-4-31B-it-FP8-block   # the checkpoint on the host
-#   export LLM_MINI_INFER_IMAGE=ghcr.io/deftinfer/llm-mini-infer:0.8.0   # a release's image
+#   export LLM_MINI_INFER_IMAGE=ghcr.io/deftinfer/llm-mini-infer:0.9.0   # a release's image
 #   docker compose -f deploy/docker-compose.yaml up -d     # without LLM_MINI_INFER_IMAGE: builds deploy/Dockerfile once
 #
 # The image runs as its llm-mini-infer user (uid 10001), which owns /cache: a new llm-mini-infer-cache volume takes that

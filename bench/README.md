@@ -64,7 +64,7 @@ python3 bench/engines/drive.py --out results/engines --model gemma --family A1 -
 python3 bench/engines/drive.py --out results/engines --model gemma --family A1
 ```
 
-| need | llm-mini-infer | vLLM v0.33.0 | SGLang v0.5.23 |
+| need | llm-mini-infer | vLLM v0.34.0 | SGLang v0.5.23 |
 |---|---|---|---|
 | cached tokens in `usage` | always | `--enable-prompt-tokens-details` | `--enable-cache-report` |
 | verify steps in `/metrics` | always | always | `--enable-metrics` |

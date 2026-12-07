@@ -1,0 +1,177 @@
+{
+ "schema": 1,
+ "arm": "vllm",
+ "family": "Q",
+ "engine": "vllm",
+ "model": "RedHatAI/gemma-4-31B-it-FP8-block",
+ "drafter": "google/gemma-4-31B-it-assistant",
+ "revisions": {
+  "RedHatAI/gemma-4-31B-it-FP8-block": "5f5219032b1eff7a928d54a3f89c363ec6d3f57e",
+  "google/gemma-4-31B-it-assistant": "627c5ec1458b9086b841a91e0512fd31fd2fbbf1"
+ },
+ "k": 5,
+ "k_source": "the same k as the other engines (vLLM's own: bench/engines/arms.py, VLLM_OWN_K)",
+ "batch_invariant": false,
+ "batch_invariant_source": "default",
+ "argv": [
+  "vllm",
+  "serve",
+  "RedHatAI/gemma-4-31B-it-FP8-block",
+  "--host",
+  "127.0.0.1",
+  "--port",
+  "8000",
+  "--max-model-len",
+  "8184",
+  "--max-num-seqs",
+  "64",
+  "--gpu-memory-utilization",
+  "0.9",
+  "--enable-prefix-caching",
+  "--limit-mm-per-prompt",
+  "{\"image\":16}",
+  "--seed",
+  "0",
+  "--enable-prompt-tokens-details",
+  "--structured-outputs-config",
+  "{\"backend\":\"guidance\",\"disable_any_whitespace\":true}",
+  "--speculative-config",
+  "{\"method\":\"mtp\",\"model\":\"google/gemma-4-31B-it-assistant\",\"num_speculative_tokens\":5}"
+ ],
+ "env_names": [
+  "CUDA_CACHE_PATH",
+  "CUDA_HOME",
+  "FLASHINFER_WORKSPACE_BASE",
+  "HF_HOME",
+  "HF_HUB_OFFLINE",
+  "HOME",
+  "LANG",
+  "LD_LIBRARY_PATH",
+  "NVIDIA_DRIVER_CAPABILITIES",
+  "NVIDIA_VISIBLE_DEVICES",
+  "PATH",
+  "PYTHONUNBUFFERED",
+  "TORCHINDUCTOR_CACHE_DIR",
+  "TRITON_CACHE_DIR",
+  "VLLM_CACHE_ROOT",
+  "(and the vendor image's own variables)"
+ ],
+ "env_inherited": true,
+ "deviations": [
+  "load scene-c1: client arguments --records (--client-arg)",
+  "load scene-c64: client arguments --records (--client-arg)"
+ ],
+ "status": "ok",
+ "status_line": null,
+ "versions": {},
+ "source": "vendor image, its whole environment under the arm's variables",
+ "resolved": {
+  "kv_tokens": 55960,
+  "max_running_requests": 64,
+  "prefix_cache": true,
+  "attention_backend": "TRITON_ATTN",
+  "fp8_kernel": "DeepGemmFp8BlockScaledMMKernel",
+  "chunk_tokens": 8192,
+  "memory_fraction": 0.9,
+  "batch_invariant_active": false,
+  "spec": "mtp k=5",
+  "context": 8184,
+  "cuda_graphs": "captured, 1.04 GiB",
+  "model_runner": null,
+  "kv_dtype": null,
+  "notes": null
+ },
+ "smoke": {
+  "ok": true,
+  "failures": [],
+  "scene_prompt_tokens": 2349,
+  "scene_completion_tokens": 203,
+  "scene_cached_tokens_second": 2304,
+  "scene_valid": true,
+  "scene_compact": true,
+  "chat_prompt_tokens": 1037,
+  "chat_completion_tokens": 64,
+  "reasoning_free": true,
+  "verify_steps": 136.0,
+  "seconds": 8.86
+ },
+ "startup": {
+  "ready_s": 201.72,
+  "first_answer_s": 202.96,
+  "cold": null,
+  "wiped": null,
+  "evicted": null,
+  "stopped": {
+   "signal": "SIGINT",
+   "seconds": 1.17,
+   "port_free": true
+  }
+ },
+ "loads": [
+  {
+   "name": "scene-c1",
+   "file": "scene-c1.json",
+   "exit": 0,
+   "seconds": 169.6,
+   "sm_mhz_median": 2422.0,
+   "power_w_median": 332.31,
+   "throttle": [],
+   "ok": true,
+   "client": {
+    "seed": 0,
+    "warmup_s": 10.0,
+    "duration_s": 60.0,
+    "tail_s": 30.0,
+    "timeout_s": 120.0,
+    "warmup_requests": 20,
+    "requests": 100,
+    "first_index": 0,
+    "stagger_s": null,
+    "records": true
+   }
+  },
+  {
+   "name": "scene-c64",
+   "file": "scene-c64.json",
+   "exit": 0,
+   "seconds": 89.7,
+   "sm_mhz_median": 2362.0,
+   "power_w_median": 518.27,
+   "throttle": [],
+   "ok": true,
+   "client": {
+    "seed": 0,
+    "warmup_s": 10.0,
+    "duration_s": 60.0,
+    "tail_s": 30.0,
+    "timeout_s": 120.0,
+    "warmup_requests": null,
+    "requests": null,
+    "first_index": 2000000,
+    "stagger_s": null,
+    "records": true
+   }
+  }
+ ],
+ "host": {
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "power_limit_w": 600.0,
+  "power_max_w": 600.0,
+  "sm_clock_max_mhz": 2430.0,
+  "memory_mib": 97887.0,
+  "driver": "595.112.07",
+  "cuda": "13.2",
+  "cpu": "AMD EPYC 9335 32-Core Processor",
+  "cpus": 128,
+  "cpu_quota": 13.6,
+  "kernel": "6.8.0-149-generic"
+ },
+ "client": {
+  "python": "3.12.3"
+ },
+ "order": [
+  "vllm"
+ ],
+ "when": "2026-12",
+ "image": "vllm/vllm-openai:v0.34.0@sha256:cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484"
+}

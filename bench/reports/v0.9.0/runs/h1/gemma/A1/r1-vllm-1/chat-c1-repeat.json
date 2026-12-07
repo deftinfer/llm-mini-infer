@@ -1,0 +1,235 @@
+{
+ "when": "2026-12",
+ "client": {
+  "host": "Linux-6.8.0-149-generic-x86_64-with-glibc2.39",
+  "python": "3.12.3"
+ },
+ "model": "RedHatAI/gemma-4-31B-it-FP8-block",
+ "workload": {
+  "name": "chat",
+  "mode": "chat",
+  "input_tokens": 1024,
+  "max_tokens": 256
+ },
+ "stream": true,
+ "temperature": 0.0,
+ "ignore_eos": true,
+ "extra_body": {
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  }
+ },
+ "request_seeds": false,
+ "metrics": true,
+ "warmup_s": 10.0,
+ "duration_s": 60.0,
+ "seed": 0,
+ "requests": 50,
+ "warmup_requests": 20,
+ "first_index": 0,
+ "meta": {
+  "engine": "vllm",
+  "arm": "vllm",
+  "family": "A1",
+  "model": "RedHatAI/gemma-4-31B-it-FP8-block",
+  "k": 5,
+  "batch_invariant": false,
+  "unit": "vllm"
+ },
+ "loads": [
+  {
+   "load": "concurrency 1, 50 requests",
+   "concurrency": 1,
+   "requests": 50,
+   "measured": 50,
+   "ok": 50,
+   "dropped": 0,
+   "failed": 0,
+   "errors": {},
+   "finish": {
+    "length": 50
+   },
+   "seconds": 213.484,
+   "offered_rps": 0.234,
+   "served_rps": 0.234,
+   "output_tokens_per_s": 60.0,
+   "e2e_ms": {
+    "n": 50,
+    "p50": 4427.8,
+    "p90": 5513.5,
+    "p99": 5806.4,
+    "mean": 4266.6,
+    "max": 5806.4
+   },
+   "ttft_ms": {
+    "n": 50,
+    "p50": 167.8,
+    "p90": 170.4,
+    "p99": 171.6,
+    "mean": 162.0,
+    "max": 171.6
+   },
+   "tpot_ms": {
+    "n": 50,
+    "p50": 16.7,
+    "p90": 21.04,
+    "p99": 22.1,
+    "mean": 16.1,
+    "max": 22.1
+   },
+   "reply_tokens": {
+    "n": 50,
+    "p50": 256.0,
+    "p90": 256.0,
+    "p99": 256.0,
+    "mean": 256.0,
+    "max": 256.0
+   },
+   "prompt_tokens": {
+    "n": 50,
+    "p50": 1037.0,
+    "p90": 1037.0,
+    "p99": 1037.0,
+    "mean": 1037.0,
+    "max": 1037.0
+   },
+   "in_flight": {
+    "mean": 1.0,
+    "p99": 1,
+    "max": 1
+   },
+   "cache_reported": 50,
+   "cache_hit_rate": 0.0,
+   "uncached_tokens": {
+    "n": 50,
+    "p50": 1037.0,
+    "p90": 1037.0,
+    "p99": 1037.0,
+    "mean": 1037.0,
+    "max": 1037.0
+   },
+   "cache_by_turn": null,
+   "engine": {
+    "verify_steps": 6844,
+    "accept": {
+     "drafts": 6844,
+     "per_pos": [
+      0.479,
+      0.125,
+      0.1,
+      0.089,
+      0.081
+     ],
+     "tokens_per_verify": 1.874,
+     "verify_steps_per_request": 136.88
+    },
+    "gpu_idle_pct": null,
+    "head_steps": {},
+    "head_dense_reasons": {},
+    "sparse_share": null,
+    "union_tokens": null,
+    "draft_universe_tokens": null,
+    "draft_universe_steps": null,
+    "draft_universe_rebuilds": null,
+    "forced_requests": null,
+    "forced_tokens": null,
+    "eos_free_gated": null,
+    "requests_failed": null,
+    "grammar_errors": null,
+    "draft_overrides": null,
+    "draft_overrides_changed": null,
+    "draft_override_keys": null,
+    "draft_override_kills": null,
+    "generation_tokens": 12800,
+    "forced_tokens_per_request": null,
+    "eos_free_finishes": null,
+    "plans_kept": 0,
+    "plans_kept_since_start": 0,
+    "plans_waited": null,
+    "plans_kept_exact": null
+   },
+   "spec": {
+    "series": "vllm:spec_decode_num_drafts_total",
+    "verify_steps": 6844,
+    "requests": 50,
+    "completion_tokens_minus_one": 12750,
+    "tokens_per_verify": 1.863,
+    "no_usage": 0
+   },
+   "answers": {
+    "0": ["5a6a82a245468fdc", 256, "length"],
+    "1": ["7d3ed4bc750e7ffd", 256, "length"],
+    "2": ["3be1527d3a7a7f45", 256, "length"],
+    "3": ["725f4b6a4fa0d879", 256, "length"],
+    "4": ["17f8042dfd22a08f", 256, "length"],
+    "5": ["74a7534382af44bc", 256, "length"],
+    "6": ["e6d76675231e4818", 256, "length"],
+    "7": ["516eed5541ddaac0", 256, "length"],
+    "8": ["5426c89ab2c9191b", 256, "length"],
+    "9": ["de3a030cf7968c42", 256, "length"],
+    "10": ["d17a186015b36bfe", 256, "length"],
+    "11": ["7a42e4733fdd1cf6", 256, "length"],
+    "12": ["8e5a22a5f6e38545", 256, "length"],
+    "13": ["96003054b3cb5472", 256, "length"],
+    "14": ["27a289e981e6987e", 256, "length"],
+    "15": ["ebf0df65eb4b372e", 256, "length"],
+    "16": ["e8e19240cfa11222", 256, "length"],
+    "17": ["7d334b9b9954a12d", 256, "length"],
+    "18": ["1610315e4fc99c3a", 256, "length"],
+    "19": ["734dc896e173e612", 256, "length"],
+    "20": ["4330cae1e66a82b6", 256, "length"],
+    "21": ["83a6f141cacfa7e9", 256, "length"],
+    "22": ["46d68fecb688b1ed", 256, "length"],
+    "23": ["85c0c47870a07ac5", 256, "length"],
+    "24": ["413bf1710ef67fdc", 256, "length"],
+    "25": ["415a54f81fb780b2", 256, "length"],
+    "26": ["e304179468c32de7", 256, "length"],
+    "27": ["db807ececa6062be", 256, "length"],
+    "28": ["76b6c896f561a539", 256, "length"],
+    "29": ["6ff0525d25776b40", 256, "length"],
+    "30": ["36b24222ec0286a2", 256, "length"],
+    "31": ["6f2a52ac95b31ee9", 256, "length"],
+    "32": ["984fb87191899482", 256, "length"],
+    "33": ["261db31464fd5063", 256, "length"],
+    "34": ["d03bcec081c147f7", 256, "length"],
+    "35": ["e4988d8405e63644", 256, "length"],
+    "36": ["ad1288127ed9d06f", 256, "length"],
+    "37": ["d8de52a6a620db53", 256, "length"],
+    "38": ["01ab282c462fd0ef", 256, "length"],
+    "39": ["f3f7714ac1c357b7", 256, "length"],
+    "40": ["4071febf4aec905a", 256, "length"],
+    "41": ["fa5bc83095eff2dc", 256, "length"],
+    "42": ["11f095f7e3513aa8", 256, "length"],
+    "43": ["dbb065cb4847b472", 256, "length"],
+    "44": ["051d0a1c96509d71", 256, "length"],
+    "45": ["193602a2bae705b6", 256, "length"],
+    "46": ["611dafe87cf1fa63", 256, "length"],
+    "47": ["f9e646cf5794a2fe", 256, "length"],
+    "48": ["e6ec742e95676d9d", 256, "length"],
+    "49": ["fab32e2ce8527202", 256, "length"]
+   },
+   "records": {
+    "window_s": [0.0073, 213.4911],
+    "index": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49],
+    "turn": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "start_s": [0.0073, 5.3153, 7.9562, 13.1979, 18.7137, 24.5225, 29.4719, 31.8649, 34.8866, 39.6501, 44.0834, 46.0265, 49.5253, 55.1626, 60.5316, 63.6832, 69.1029, 72.0712, 77.491, 81.0589, 85.1589, 90.249, 95.9364, 98.5187, 101.1777, 103.248, 108.0342, 113.0931, 116.9597, 120.9433, 126.1224, 130.0291, 135.658, 141.2565, 146.5051, 149.645, 153.4214, 158.9006, 164.3475, 167.7364, 171.3877, 176.8061, 182.1443, 185.1784, 190.4757, 194.4877, 196.7029, 202.0028, 203.9735, 208.0741],
+    "end_s": [5.313, 7.9538, 13.1955, 18.7115, 24.5202, 29.4696, 31.8625, 34.883, 39.6449, 44.0779, 46.0213, 49.5231, 55.1603, 60.5274, 63.681, 69.1007, 72.0691, 77.4889, 81.0566, 85.1565, 90.2467, 95.9337, 98.5139, 101.1753, 103.2436, 108.0301, 113.0906, 116.9574, 120.9382, 126.1186, 130.0259, 135.6557, 141.2541, 146.4999, 149.6425, 153.4192, 158.8982, 164.3451, 167.7341, 171.3838, 176.8035, 182.1417, 185.173, 190.4733, 194.4839, 196.6975, 202.0005, 203.9711, 208.0714, 213.4911],
+    "ttft_ms": [148.02, 147.617, 170.55, 148.045, 170.383, 147.505, 168.469, 170.089, 169.963, 168.746, 165.724, 168.688, 147.557, 147.859, 150.235, 168.824, 148.239, 170.271, 146.009, 170.654, 170.43, 168.125, 147.327, 166.789, 170.572, 164.135, 169.69, 146.845, 170.117, 167.419, 154.731, 169.242, 168.768, 147.33, 167.823, 147.572, 171.593, 168.694, 150.43, 170.003, 169.181, 149.451, 148.57, 167.567, 168.127, 168.801, 167.19, 167.536, 170.914, 169.853],
+    "e2e_ms": [5305.59, 2638.393, 5239.298, 5513.485, 5806.395, 4947.043, 2390.611, 3018.055, 4758.271, 4427.823, 1937.818, 3496.574, 5634.94, 5364.746, 3149.289, 5417.373, 2966.123, 5417.581, 3565.492, 4097.569, 5087.745, 5684.73, 2577.404, 2656.503, 2065.893, 4782.038, 5056.369, 3864.276, 3978.378, 5175.26, 3903.499, 5626.61, 5596.072, 5243.35, 3137.347, 3774.155, 5476.726, 5444.432, 3386.601, 3647.289, 5415.677, 5335.524, 3028.633, 5294.799, 4008.134, 2209.759, 5297.551, 1968.19, 4097.881, 5416.88],
+    "tokens": [256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256],
+    "prompt_tokens": [1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037],
+    "finish": ["length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length"],
+    "ok": [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true],
+    "measured": [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]
+   }
+  }
+ ],
+ "gpu": {
+  "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "power_limit_w": 600.0,
+  "power_max_w": 600.0,
+  "sm_clock_mhz": 2430.0,
+  "memory_mib": 97887.0,
+  "driver": "595.112.07"
+ }
+}
