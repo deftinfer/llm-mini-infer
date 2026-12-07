@@ -96,7 +96,7 @@ The harness runs the fuzz suites' workloads through both trees and compares ever
 
 ## Numerics
 
-Three GPU tools measure accuracy against fp32 on the real checkpoints: `numerics_forced`, `numerics_fp32` and `numerics_kernels`. Run each inside the GPU tests' image in `/opt/llm-mini-infer/test` with `python3 -m tests.scripts.<tool>`; its docstring describes the subcommands. `numerics_forced` forces greedy references through each arm (batch invariance on or off), because greedy answers differ at near ties: the arms' acceptance must compare on the same tokens. `numerics_fp32` replays the captures in fp32, and `numerics_kernels` probes single kernels.
+Three GPU tools measure accuracy against fp32 on the real checkpoints: `numerics_forced`, `numerics_fp32` and `numerics_kernels`. Run each inside the GPU tests' image in `/opt/llm-mini-infer/test` with `python3 -m tests.scripts.<tool>`; its docstring describes the subcommands. `numerics_forced` forces greedy references through each arm (batch invariance on or off), because greedy answers differ at near ties: the arms' acceptance must compare on the same tokens. `numerics_fp32` replays the captures in fp32, and `numerics_kernels` probes single kernels. `numerics_forced` builds the engine as the server builds it (`llm_mini_infer/engine/startup.py`) from the configuration it derives for the checkpoint, `profile_verify` its runner and pools beside a scheduler of its own, and the CPU tool `multi_turn` the engine over the fake runner; each takes `--set GROUP.KEY=VALUE` as `serve` does, and its docstring names the defaults it changes.
 
 ## Measurement rules
 
@@ -108,12 +108,15 @@ Follow these rules when you compare llm-mini-infer with vLLM, or one configurati
 - **A cached prefix freezes one FP8 draw** for every request that reuses it. Average engines over draws (prefix cache off, or several chunkings), or compare per server instance. Never compare one instance with another as if it were the engine.
 - **The standing paired test:** send the same corpus twice to both engines at a stated concurrency. Pair the answers and cluster them by source. A difference counts when it is at least 2 points with Benjamini-Hochberg q < 0.05 in both rounds, while each engine agrees with itself.
 - **Answer reproducibility:** every kernel on the answer's path keeps `tests/runner/test_batch_invariance_gpu.py` green. See [batch invariance](architecture.md#batch-invariance).
+- **The FP8 dispatch table:** `tests.scripts.fp8_gemm_bench` times a model's projection GEMMs per CUTLASS configuration against the GPU's read bandwidth, and tables as whole steps. A row of `DEFAULT_TABLE` goes in when, in each of at least 5 interleaved repeats, it saves more than 2% of the time of the GEMMs it changes, no size that steps run gets slower, and the other model's choices stay as they are. The tail split (`TAIL_SPLIT_WAVES`, an arm's `/` in `step`) goes by the same rule, the GEMMs it changes being those it splits; a split that reaches the other model's shapes passes on that model too.
 - **Closed loops arrive in waves:** a p50 can fall in a wave's late group while the mean, p90 and p99 are lower. Repeat close cells, and report the mean and p90 beside the p50. Or use an open loop.
 - **Under MTP:** compare TPOT per request, (e2e − TTFT) / (tokens − 1). Count acceptance as tokens delivered per verify step, because vLLM's counters keep drafts that it later trims. llm-mini-infer also delivers tokens that no verify step makes, its forced prefixes and an EOS-free finish's EOS (`llm_mini_infer:grammar_forced_tokens_total`, `llm_mini_infer:grammar_eos_free_finishes_total`): subtract them for its drafter's own acceptance.
 
 ## Building the image
 
 `.github/workflows/image.yml` builds `deploy/Dockerfile` on GitHub's amd64 runners, checks it on the CPU (`tests/deploy/test_image_checks.py`), and publishes it. Start a branch build with `gh workflow run image.yml --ref <branch>`.
+
+The `[build-system]` table in `pyproject.toml` pins Hatchling. uv applies `build-constraint-dependencies` across the workspace, including when it builds third-party packages from source.
 
 | trigger | tags |
 |---|---|

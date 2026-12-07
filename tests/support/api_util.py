@@ -6,20 +6,19 @@ holds everything it starts; `Server.stop` kills what is left of the group once t
 (`servers_dir`): `sweep` kills the servers this process never stopped (pytest's session finish, tests/conftest.py, and
 this process's exit), and `sweep_stale` those of a pytest process that was killed and so ran neither (the OOM killer, a
 timeout). A launcher stops by itself once the process that started it exits (`server.stop_with_parent`, on in the
-configuration written here); these remain for what that misses: a launcher killed outright (its pixel arena and IPC
-directory stay), a pytest process stopped rather than killed, and the entrypoint's checks, which run before the
-launcher watches its parent. `Server.start(under_parent=True)` puts a process between the two, for the tests to kill."""
+configuration written here); these remain for what that misses: a pytest process stopped rather than killed. A
+launcher killed outright leaves its socket directory, a few socket files in the session's root, which goes when the
+session finishes (tests/conftest.py).
+`Server.start(under_parent=True)` puts a process between the launcher and this one, for the tests to kill."""
 
 from __future__ import annotations
 
 import atexit
 import contextlib
-import glob
 import http.client
 import json
 import os
 import re
-import shutil
 import signal
 import socket
 import stat
@@ -33,17 +32,14 @@ from typing import Any
 import psutil
 import yaml
 
-from llm_mini_infer import leftovers
 from llm_mini_infer.output.detokenizer import Detokenizer
 from llm_mini_infer.render.messages import to_template_messages
 from llm_mini_infer.render.renderer import Renderer
 from llm_mini_infer.runner.fake import fake_generate
-from llm_mini_infer.vision import arena
 
 from .paths import ROOT
 
 SERVERS_ENV = "LLM_MINI_INFER_TEST_SERVERS"  # the PID files' folder, when set (`servers_dir`)
-IPC_PREFIX = leftovers.PREFIX  # an IPC directory's name starts so (`engine.ipc.ipc_dir`)
 _LIVE: dict[int, Server] = {}  # the servers this process launched and has not stopped, by process group id
 
 
@@ -211,12 +207,10 @@ class Server:
     def _end(self) -> None:
         """The end of a launched server, whatever ended it (`stop`, a failed `start` or registration, `sweep`); once.
         A launcher still running is killed with its group; one that exited keeps its exit code, and what is left of
-        its group is killed. A launcher that died of a signal (killed here or by the test) leaves its pixel arena and
-        IPC directory, which are removed; one that exited by itself removes them itself, and what it left is its own
-        bug, to stay visible (CI reports the files left in /dev/shm). Then the server is unregistered and its log
-        closed. A group is killed only while its id is known to be this server's: its launcher running and not reaped
-        yet, or reaped with no process given its pid since. An intermediate parent (`launch_under_parent`) is killed
-        after its launcher; a launcher of its that exited is then reaped by an init, which `_end_parent` waits for."""
+        its group is killed. Then the server is unregistered and its log closed. A group is killed only while its id
+        is known to be this server's: its launcher running and not reaped yet, or reaped with no process given its pid
+        since. An intermediate parent (`launch_under_parent`) is killed after its launcher; a launcher of its that
+        exited is then reaped by an init, which `_end_parent` waits for."""
         if self._ended:
             return
         self._ended = True
@@ -232,10 +226,6 @@ class Server:
                     self._end_parent()
                     if not _exists(pgid):
                         _kill_group(pgid)
-                code = self.proc.returncode
-                # died of a signal, and no other process has the pid since (the arena named by it would be its own)
-                if code is not None and code < 0 and not _running(pgid):
-                    _remove_leftovers(pgid)
                 self._unregister()
         finally:
             self._end_parent()
@@ -347,6 +337,32 @@ class Server:
             return default
         assert found, (name, labels)
         return total
+
+    def wait_log(self, *texts: str, timeout: float = 10) -> str:
+        """The log's text once it holds each of `texts` (`wait_for_log`): for a frontend's line asserted while the
+        server runs."""
+        return wait_for_log(self.log_path, *texts, timeout=timeout)
+
+
+def wait_for_log(path: Path, *texts: str, timeout: float = 10) -> str:
+    """The text of the log at `path`, once it holds each of `texts`; an AssertionError after `timeout` seconds, with
+    the texts still missing and the log's end.
+
+    A frontend's log lines go through a queue to a writer thread (`llm_mini_infer.logutil`, `Queued`), so a line reaches
+    the file some time after the response it describes: a test that reads a running server's log for a frontend's line
+    waits for it here. The launcher, the engine and the image pool write their lines directly, and a frontend that
+    exits by itself, as at a server's stop, first writes every line it queued (one that is killed loses them). For a
+    line that must be absent, wait first for a line the same frontend logged after it (the queue keeps the order), then
+    assert on the text returned."""
+    deadline = time.monotonic() + timeout
+    while True:
+        log = path.read_text(errors="replace")
+        missing = [t for t in texts if t not in log]
+        if not missing:
+            return log
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"not in the log after {timeout:g} s: {missing}; the log's end:\n{log[-3000:]}")
+        time.sleep(0.02)
 
 
 _PARENT = """import json, os, subprocess, sys, time
@@ -471,9 +487,9 @@ def servers_dir(create: bool = False) -> Path:
 
 
 def sweep() -> None:
-    """Kill every server this process launched and has not stopped, with its group, and remove what it leaves: a test
-    or a fixture that failed before its stop, or a run interrupted. At pytest's session finish (tests/conftest.py) and
-    at this process's exit."""
+    """Kill every server this process launched and has not stopped, with its group: a test or a fixture that failed
+    before its stop, or a run interrupted. At pytest's session finish (tests/conftest.py) and at this process's
+    exit."""
     for srv in list(_LIVE.values()):
         if srv._owner == os.getpid():  # not a forked child's copy of its parent's servers
             srv._end()
@@ -500,8 +516,6 @@ def sweep_stale() -> None:
         pid = int(path.name)
         if _is_launcher(pid, record.get("started")):
             _kill_group(pid)
-        if not _running(pid):  # a dead launcher's arena and IPC directory
-            _remove_leftovers(pid)
         _forget(path, _key(record))
 
 
@@ -565,10 +579,6 @@ def _alive(pid: int, started: float | None) -> bool:
         return True
 
 
-def _running(pid: int) -> bool:
-    return _alive(pid, None)
-
-
 def _is_launcher(pid: int, started: float | None) -> bool:
     """Whether `pid` runs a server's launcher: the leader of its own group, `llm_mini_infer` in its command line, and
     started at `started`. Never when that is unknown (a launcher already gone at its registration): a later launcher
@@ -615,28 +625,6 @@ def _still_runs(p: psutil.Process) -> bool:
         return p.is_running() and p.status() != psutil.STATUS_ZOMBIE  # is_running: not a later process given its pid
     except psutil.Error:
         return False
-
-
-def _remove_leftovers(pid: int) -> None:
-    """What a launcher that died of a signal as `pid` leaves (one that exits by itself removes them): its pixel arena,
-    named by its pid and its IPC directory's name (`launcher._start_images`; in /dev/shm on Linux, inside the IPC
-    directory on macOS: under the tests' root, `llm_mini_infer.leftovers`; with UNLOCKED_SUFFIX where its filesystem
-    refuses flock, `vision.arena.create_locked`), and that IPC directory. A server without images leaves only its IPC
-    directory, a few sockets, which nothing names here: it stays, for the next server's start to remove
-    (`leftovers.sweep`). An arena this user cannot remove (another user's, in a shared /dev/shm) stays, with its IPC
-    directory."""
-    base = leftovers.tmp_root()  # where `engine.ipc.ipc_dir` makes it
-    head, tail = os.path.basename(arena.arena_path(base, "{}")).split("{}")  # the arena's name around its tag
-    named = arena.arena_path(arena.default_dir(os.path.join(base, IPC_PREFIX + "*")), f"{pid}-*")
-    for path in glob.glob(named) + glob.glob(named + leftovers.UNLOCKED_SUFFIX):
-        name = os.path.basename(path).removesuffix(leftovers.UNLOCKED_SUFFIX)
-        name = name.removeprefix(head).removesuffix(tail).removeprefix(f"{pid}-")
-        try:
-            arena.remove(path)
-        except OSError:
-            continue
-        if name.startswith(IPC_PREFIX) and os.sep not in name:
-            shutil.rmtree(os.path.join(base, name), ignore_errors=True)
 
 
 atexit.register(sweep)

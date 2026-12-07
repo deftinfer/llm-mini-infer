@@ -48,7 +48,7 @@ def test_a_server_that_fails_to_start_shows_its_log(tmp_path) -> None:
         srv.wait_ready(60)
     msg = str(err.value)
     assert msg.startswith("the server exited during startup (code 2); the last ") and "lines of its log" in msg
-    assert f"model directory {tmp_path / 'no-checkpoint'} does not exist" in msg
+    assert f"model.path {tmp_path / 'no-checkpoint'} has no config.json" in msg
 
 
 # -- the host ----------------------------------------------------------------------------------------------------------
@@ -218,6 +218,8 @@ llm_mini_infer:grammar_head_steps_total{model_name="m",engine="0",path="dense",r
 llm_mini_infer:draft_universe_tokens{model_name="m",engine="0"} 351
 llm_mini_infer:grammar_forced_tokens_total{model_name="m",engine="0"} %(forced)s
 llm_mini_infer:attention_plans_kept_total{model_name="m",engine="0"} %(kept)s
+llm_mini_infer:attention_plans_waited_total{model_name="m",engine="0"} %(waited)s
+llm_mini_infer:attention_plans_kept_exact_total{model_name="m",engine="0"} %(exact)s
 llm_mini_infer:requests_failed_total{model_name="m",engine="0"} %(failed)s
 llm_mini_infer:grammar_errors_total{model_name="m",engine="0"} %(gerr)s
 llm_mini_infer:grammar_head_union_tokens_bucket{model_name="m",engine="0",le="16"} %(u16)s
@@ -237,6 +239,7 @@ vllm:generation_tokens_total{model_name="m",engine="0"} %(gen)s
 
 
 _PAGE_BASE = {"drafts": 0, "p0": 0, "p1": 0, "busy": 0, "idle": 0, "sparse": 0, "dense": 0, "forced": 0, "kept": 0,
+              "waited": 0, "exact": 0,
               "u16": 0, "u32": 0, "u64": 0, "usum": 0, "usteps": 0, "rebuilds": 0, "freq": 0, "eos_no": 0,
               "eos_yes": 0, "gated": 0, "gen": 0, "failed": 0, "gerr": 0}
 
@@ -250,8 +253,9 @@ def test_the_engines_window_from_its_metrics() -> None:
              usum=2000, usteps=80, rebuilds=2, freq=20, eos_no=5, eos_yes=1, gated=1, gen=900)
     b = page(drafts=300, p0=230, p1=180, busy=30, idle=0.02, sparse=290, dense=10, forced=80, u16=40, u32=150, u64=290,
              usum=7400, usteps=270, rebuilds=3, freq=40, eos_no=20, eos_yes=3, gated=2, gen=1500,
-             failed=2, gerr=1)
+             failed=2, gerr=1, waited=7, exact=30)
     d = hostcheck.engine_delta(a, b, completed=20)
+    assert (d["plans_waited"], d["plans_kept_exact"]) == (7, 30)
     assert d["accept"] == {"drafts": 200, "per_pos": [0.9, 0.8], "tokens_per_verify": 2.7,
                            "verify_steps_per_request": 10.0}
     assert d["gpu_idle_pct"] == round(100 * 0.01 / 20.01, 4)
@@ -265,6 +269,12 @@ def test_the_engines_window_from_its_metrics() -> None:
     assert (d["requests_failed"], d["grammar_errors"]) == (2, 1)
     assert d["eos_free_finishes"] == {"no": 15, "yes": 2} and d["eos_free_gated"] == 1
     assert hostcheck.engine_delta(a, a, completed=0)["union_tokens"] is None  # no union in the window
+    assert all(d[k] is None for k in hostcheck.TABLE_COUNTS)  # not on /metrics: /debug/engine's (`table_delta`)
+    ov = ('llm_mini_infer:draft_overrides_total{token="changed"} %d\n'  # an older server's page: never read
+          'llm_mini_infer:draft_overrides_total{token="same"} %d\n'
+          "llm_mini_infer:draft_override_keys %d\nllm_mini_infer:draft_override_kills_total %d\n")
+    old = [hostcheck.prometheus(METRICS % _PAGE_BASE + ov % n) for n in ((10, 4, 300, 2), (70, 14, 420, 3))]
+    assert all(hostcheck.engine_delta(*old, completed=20)[k] is None for k in hostcheck.TABLE_COUNTS)
     # with a draft count per step: each position's accepted over the verify steps that held it
     held = "llm_mini_infer:spec_decode_num_verified_per_pos_total{position=\"%s\"} %d\n"
     va = hostcheck.prometheus(METRICS % {**_PAGE_BASE, "drafts": 100, "p0": 50, "p1": 20}
@@ -288,6 +298,20 @@ def test_the_engines_window_from_its_metrics() -> None:
                                        "forced_requests", "forced_tokens", "forced_tokens_per_request",
                                        "eos_free_finishes", "eos_free_gated", "gpu_idle_pct", "draft_universe_tokens",
                                        "requests_failed", "grammar_errors"))
+
+
+def test_the_forced_token_tables_window_from_the_engines_stats() -> None:
+    """The table's counts over a window from two of /debug/engine's `stats`: the drafts overridden, those changed and
+    the kills as differences, the live keys at the end; all None with the setting off or a snapshot missing."""
+    a = dict(draft_overrides_on=True, draft_overrides=10, draft_overrides_changed=4, draft_override_keys=300,
+             draft_override_kills=2)
+    b = {**a, "draft_overrides": 80, "draft_overrides_changed": 64, "draft_override_keys": 420,
+         "draft_override_kills": 3}
+    assert hostcheck.table_delta(a, b) == {"draft_overrides": 70, "draft_overrides_changed": 60,
+                                           "draft_override_keys": 420, "draft_override_kills": 1}
+    off = {**b, "draft_overrides_on": False}
+    for x, y in ((a, off), (None, b), (a, None)):
+        assert hostcheck.table_delta(x, y) == dict.fromkeys(hostcheck.TABLE_COUNTS)
 
 
 def test_ttft_comes_from_the_servers_request_log(tmp_path) -> None:
@@ -576,7 +600,9 @@ def test_the_gemma_load_end_to_end_on_the_fake_runner(tmp_path, monkeypatch, cap
     the model's own budget, the fake runner drafting as the assistant at k = 5: both loads run, short, in synthetic
     mode, with no reference to match (no GPU, so no power class): raw numbers, no verdict against a reference. Replies
     stop at 64 tokens and the seeds are fixed: the fake samples anywhere its grammar allows, and documents of 400-670
-    tokens take 1.4-3.6 s on a busy host, which fills the 8 slots at 3 requests a second and drops arrivals."""
+    tokens take 1.4-3.6 s on a busy host, which fills the 8 slots at 3 requests a second and drops arrivals. The
+    forced-token table is on (dev.speculative.draft_overrides): its counts come from /debug/engine, since /metrics has
+    none; the fake learns and stages the table but never overrides a draft."""
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.setattr(hostcheck, "cpubench", lambda: {"python_loop_s": 0.2, "import_s": 2.0, "launch_us": 4.0})
     (tmp_path / "assistant").mkdir()
@@ -585,8 +611,8 @@ def test_the_gemma_load_end_to_end_on_the_fake_runner(tmp_path, monkeypatch, cap
     cfg = tmp_path / "config.yaml"
     cfg.write_text(json.dumps({
         "model": {"path": str(GEMMA), "max_model_len": 4096}, "runner": {"kind": "fake"},
-        "dev": {"runner": {"fake": {"step_ms": 0.5}}}, "scheduler": {"seed": 0},
-        "images": {"max_per_request": 1, "workers": 2},
+        "dev": {"runner": {"fake": {"step_ms": 0.5}}, "speculative": {"draft_overrides": True}},
+        "scheduler": {"seed": 0}, "images": {"max_per_request": 1, "workers": 2},
         "structured_output": {"backend": "guidance", "disable_any_whitespace": True},
         "speculative": {"model": str(tmp_path / "assistant")}}))
     code = hostcheck.main(["--config", str(cfg), "--port", str(free_port()), "--starts", "1", "--out",
@@ -608,6 +634,8 @@ def test_the_gemma_load_end_to_end_on_the_fake_runner(tmp_path, monkeypatch, cap
         assert ld["wide"]["e2e_ms"]["n"] + ld["tall"]["e2e_ms"]["n"] == ld["e2e_ms"]["n"]
         assert ld["engine"]["accept"]["drafts"] > 0 and len(ld["engine"]["accept"]["per_pos"]) == 5
         assert ld["engine"]["plans_kept_since_start"] == 0 and ld["verdicts"]["plans_kept"] == "ok"
+        table = [ld["engine"][k] for k in hostcheck.TABLE_COUNTS]  # overrides, changed, live keys, kills
+        assert table[:2] == [0, 0] and table[2] > 0 and table[3] >= 0, table
         assert ld["verdicts"]["e2e"] == ld["verdicts"]["accept"] == "no reference"
         # each answer's digest by its image (16 hex digits), the load's images only: never an answer's text
         assert len(ld["answers"]) >= ld["e2e_ms"]["n"] and all(re.fullmatch("[0-9a-f]{16}", d)

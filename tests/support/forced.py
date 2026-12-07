@@ -254,11 +254,11 @@ class ForcedRun:
     `device` (`gemma_mtp.Run`, whose other arguments `kw` takes, the runner's switches among them), each sample
     token's final hidden state and logits captured (`Logits`, `Capture`), and each image's encoder rows after its
     ENCODE. `prompts`: each request's parts, token lists and PNG images; a model with a vision tower takes the images
-    through a pixel arena at `arena`. `add` a request, run `steps` of the engine, then `bits` runs the rest and returns
-    one request's captures."""
+    through a pixel arena (`arena`: whether it has one). `add` a request, run `steps` of the engine, then `bits` runs
+    the rest and returns one request's captures."""
 
     def __init__(self, pair: tuple[Path, Path], prompts: dict[int, list], answers: dict[int, list[int]], *,
-                 device: str = "cuda", arena: str | None = None, k: int = 3, forced: int = 0, **kw: Any):
+                 device: str = "cuda", arena: bool = False, k: int = 3, forced: int = 0, **kw: Any):
         """`forced`: an answer's first tokens its grammar forces (the forced prefix's), 0: none."""
         from llm_mini_infer.grammar.engine import Grammars
         from llm_mini_infer.runner.cuda.images import VisionOptions
@@ -270,9 +270,9 @@ class ForcedRun:
         self.encodes: list[int] = []
         self.calls: list[int] = []
         self.images: dict[int, Any] = {}  # span key -> its encoder rows, as its first ENCODE wrote them
-        self.pixels = Pixels(pair[0], arena) if arena else None
+        self.pixels = Pixels(pair[0]) if arena else None
         if arena:
-            kw["vision"] = VisionOptions(encoder_rows=512, encoder_budget=160, arena=arena)
+            kw["vision"] = VisionOptions(encoder_rows=512, encoder_budget=160, arena=self.pixels.handle)
         self.head: Logits | None = None
         self.run = Run(self._model(pair), k, grammars=Grammars(Forced(vocab, eos, answers, forced)), make=self._make,
                        **kw)
@@ -338,17 +338,27 @@ class ForcedRun:
             r.img.encode, r.img._tower = counted_encode, counted_tower
         return r
 
-    def add(self, rid: int) -> None:
+    def add(self, rid: int, hints: list[int] = ()) -> None:
+        """`rid`'s request, with cache `hints` (prompt offsets: exact checkpoints, as a client's cache_control)."""
         ids, refs = self.prompts[rid]
         self.run.add(rid, ids, max_tokens=max(80, len(self.answers[rid]) + 8), grammar=f"forced:{rid}",
-                     ignore_eos=False, images=refs)
+                     ignore_eos=False, images=refs, hints=list(hints))
+
+    def finish(self, rid: int, limit: int = 3000) -> None:
+        """Engine turns until request `rid` has finished (its outputs kept, as `steps`)."""
+        for _ in range(limit):
+            if rid in self.run.finish:
+                return
+            self.steps(1)
+        raise AssertionError(f"request {rid} not finished after {limit} turns")
 
     def steps(self, n: int) -> None:
         """`n` turns of the engine, their outputs kept (as `Run.run`)."""
         r = self.run
         for _ in range(n):
             rep = r.core.step()
-            for out in rep.outputs.values() if rep is not None else ():
+            if rep is not None and (out := rep.outputs) is not None:
+                r.cached.update(zip(out.first_rids.tolist(), out.first_cached.tolist()))
                 off = 0
                 for rid, nn, fin in zip(out.rids.tolist(), out.n_new.tolist(), out.finish.tolist()):
                     r.out[rid].extend(out.tokens[off:off + nn].tolist())
@@ -359,6 +369,10 @@ class ForcedRun:
     def bits(self, rid: int = 0) -> Bits:
         """Run to the end (every answer the forced one, then the runner shut down) and return `rid`'s captures where
         its inputs are the reference's (`Capture.drain`), with its images' encoder rows."""
+        return self.all_bits([rid])[rid]
+
+    def all_bits(self, rids: list[int]) -> dict[int, Bits]:
+        """`bits` of each request of `rids`, from the one run."""
         import torch
 
         r = self.run
@@ -368,12 +382,13 @@ class ForcedRun:
         hidden: dict[tuple[int, int], np.ndarray] = {}
         logits: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
         self.cap.drain(hidden, logits)
-        images = {ref.offset: self.images[ref.key].view(dtype=torch.int16).cpu().numpy().view(np.uint16)
-                  for ref in self.prompts[rid][1]}
+        images = {rid: {ref.offset: self.images[ref.key].view(dtype=torch.int16).cpu().numpy().view(np.uint16)
+                        for ref in self.prompts[rid][1]} for rid in rids}
         heads = r.r.head_counters()
         r.r.shutdown()
-        return Bits({p: v for (q, p), v in hidden.items() if q == rid},
-                    {p: v for (q, p), v in logits.items() if q == rid}, images, heads, self.encodes, self.calls)
+        return {rid: Bits({p: v for (q, p), v in hidden.items() if q == rid},
+                          {p: v for (q, p), v in logits.items() if q == rid}, images[rid], heads, self.encodes,
+                          self.calls) for rid in rids}
 
 
 class QwenForcedRun(ForcedRun):

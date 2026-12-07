@@ -2,9 +2,9 @@
 
 One call of `step()` is one turn of the loop, one step ahead of the device: it collects the grammar builds that ended
 (`collect`: their requests join the waiting), schedules and launches step N+1, waits
-for step N's tokens, folds them in, emits step N's outputs per frontend (through `emit`, or returned to the caller),
+for step N's tokens, folds them in, emits step N's outputs (through `emit`, or returned to the caller),
 fills step N+1's grammar masks (`Scheduler.fill_masks`) and launches its sampling. The process wrapper (`process.py`)
-polls the frontends before each call and sends the outputs through `emit` before the masks are filled, so their
+polls the frontend before each call and sends the outputs through `emit` before the masks are filled, so their
 computation never delays a token on its way to the client.
 
 **Planning at the forward/sampling boundary** (`engine.plan_at_boundary`; architecture.md, "Planning at the
@@ -61,7 +61,7 @@ def derive_plan_at_boundary(*, forward_end: bool, sample_ms: float, launch_ms: f
 class StepReport:
     """What one turn produced: outputs of the step that completed, and its accounting."""
 
-    outputs: dict[int, FrontendOutputs]
+    outputs: FrontendOutputs | None  # None: nothing for the frontend
     step_id: int  # the step whose results these are (0: none, only rejections, aborts or pixel releases)
     step_tokens: int
     runner_ns: int
@@ -79,10 +79,13 @@ class EngineCore:
         self.gpu_sample_ns = 0  # device time of split steps' sampling parts (`StepResult.gpu_sample_ns`)
         self.encoder_ns = 0  # device time of ENCODE sections (images)
         self.last_encoder_ns = 0  # of the step whose results came last
+        # ... and its shape: decode (device) rows, the drafts they verified and those its sample rows made (MTP; 0:
+        # none), its explicit rows, its sampling's device time (`EngineStats.step_rows` ...)
+        self.last_shape = (0, 0, 0, 0, 0)
         self.steps = 0
         # Every completed step's decode (verify) rows and encoded images, as counts per bucket of STEP_ROWS and
         # STEP_IMAGES (llm_mini_infer:step_decode_rows, llm_mini_infer:step_encoder_images): kept here, not observed by
-        # the frontends, so a step that sends no outputs (a non-final prefill chunk, a refine's piece alone) counts too
+        # the frontend, so a step that sends no outputs (a non-final prefill chunk, a refine's piece alone) counts too
         self.rows_hist = [0] * (len(STEP_ROWS) + 1)
         self.rows_sum = 0
         self.images_hist = [0] * (len(STEP_IMAGES) + 1)
@@ -93,7 +96,7 @@ class EngineCore:
         if isinstance(msg, AddRequest):
             self.sched.add(msg)
         elif isinstance(msg, Abort):
-            self.sched.abort(msg.frontend, msg.rids, msg.reason)
+            self.sched.abort(msg.rids, msg.reason)
 
     @property
     def busy(self) -> bool:
@@ -130,12 +133,12 @@ class EngineCore:
 
     @property
     def paused_only(self) -> bool:
-        """Nothing in flight, and the scheduler's work waits only for paused frontends (`Scheduler.paused_only`)."""
+        """Nothing in flight, and the scheduler's work waits only for paused admissions (`Scheduler.paused_only`)."""
         return self._inflight is None and self.sched.paused_only()
 
     def await_boundary(self, poll: Callable[[], int]) -> int:
         """Planning at the forward/sampling boundary (module docstring): while the step in flight still runs its
-        forward on the device, `poll` the frontends (their arrivals join the next plan; it returns the ns it spent
+        forward on the device, `poll` the frontend (its arrivals join the next plan; it returns the ns it spent
         on handled work, messages and a collect that did work: the caller's poll time and engine CPU). Returns the ns
         spent waiting (P_BOUNDARY)."""
         inf = self._inflight
@@ -187,6 +190,10 @@ class EngineCore:
             self.gpu_idle_ns += res.gpu_idle_inside_ns + (res.gpu_idle_before_ns if prev_pipelined else 0)
             self.steps += 1
             rows = int(prev.device.sum())
+            k = sched.k
+            self.last_shape = (rows, sched._v(prev) if k and rows else 0,
+                               sched._d(prev) if k and prev.sample.any() else 0, len(prev.slots) - rows,
+                               res.gpu_sample_ns)
             self.rows_hist[bisect_left(STEP_ROWS, rows)] += 1
             self.rows_sum += rows
             self.images_hist[bisect_left(STEP_IMAGES, prev.n_encode)] += 1
@@ -203,7 +210,9 @@ class EngineCore:
             inf = planned[1]
             n_masks = 0
             if inf.masked is not None:
-                n_masks = sched.fill_masks(inf, runner.mask_buffer(handle))
+                buf = runner.mask_buffer(handle)
+                n_masks = sched.fill_masks(inf, buf) if sched.ftable is None else \
+                    sched.fill_masks(inf, buf, runner.override_buffer(handle))  # draft overrides' input with them
                 t2 = clock()
                 ph[P_MASKS] += t2 - t1
                 t1 = t2

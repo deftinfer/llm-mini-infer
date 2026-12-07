@@ -1,7 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# check_free_memory is adapted from vllm/v1/worker/utils.py of vLLM v0.30.0 (https://github.com/vllm-project/vllm), and
-# changed for llm-mini-infer.
 """`CudaRunner`: Qwen3.5/3.8 dense models (text, and images with `VisionOptions`) in BF16 or block-FP8 behind
 `runner.base.Runner`, with CUDA graphs and MTP speculative decoding (architecture.md, "The step plan", "The CUDA
 runner").
@@ -14,11 +10,11 @@ state slot) and it samples greedily. Plus the KV pool of every attention layer (
 recurrent state pools (`models.qwen3_5.backend.Pools`; under MTP each state slot also holds the drafter's hidden vector
 at its position − 1).
 
-**launch_forward** writes the step's int64 host arrays into a pinned staging buffer (two alternate: a plan's data must
-survive until its step runs on the device) and copies them to the device in one H2D copy, plus one for the float
-sampling parameters of admitted requests and one for the **static input block** the step body reads; the attention
-plans copy their own int32 tables. It then enqueues the plan's effects eagerly (`sched.plan`), and the drafter's KV at
-`pos0 − 1` of a resumed admission's first row (`_mtp_resume_kv`).
+**launch_forward** (`runner.cuda.core`, shared with Gemma 4's runner) writes the step's int64 host arrays into a pinned
+staging buffer (two alternate: a plan's data must survive until its step runs on the device) and copies them to the
+device in one H2D copy, plus one for the float sampling parameters of admitted requests and one for the **static input
+block** the step body reads; the attention plans copy their own int32 tables. It then enqueues the plan's effects
+eagerly (`sched.plan`), and the drafter's KV at `pos0 − 1` of a resumed admission's first row (`_mtp_resume_kv`).
 
 **The step body** (`_body`) is one function: it builds the inputs on the device from the static block, runs the model,
 samples the sample tokens (`kernels.ops.sample`) and advances `seq_len` and the pending token. It runs eagerly
@@ -26,12 +22,12 @@ samples the sample tokens (`kernels.ops.sample`) and advances `seq_len` and the 
 "CUDA graphs"). After it, end-of-chunk and end-of-step checkpoints copy live state slots, and the outputs go to a
 per-parity device buffer and from there to the host on the copy stream; `wait` synchronises on that copy's event.
 
-**A split step** (a step with MASKED rows; every step with rows under `always_split`) runs its forward in
+**A split step** (every step with rows when the runner has grammar masks, `grammar`) runs its forward in
 `launch_forward` and its sampling in `launch_sample` (`part`), each with graphs of its own (`graphs.graph_names`). This
 runner reports no forward end (`Capabilities.forward_end`: architecture.md, "Planning at the forward/sampling
 boundary"). Its heads are `runner.cuda.heads.GrammarSampling`, shared with Gemma 4's runner.
 
-**MTP** (`mtp_k` k > 0; architecture.md, "Speculative decoding"). Verification (`mtp_verify`, shared with Gemma 4's
+**MTP** (`mtp_k` k > 0; architecture.md, "Speculative decoding"). Verification (`step.mtp_verify`, shared with Gemma 4's
 runner), the MTP layer (`models.qwen3_5.model.MTP`) and its chain run inside the body, every graph included. The drafter
 runs over the step's own token layout, so it reuses the target's attention plan; the chain has a plan of its own
 (`chain_attn`). The GDN state rolls back by replay (`ops.GdnMtp`, `ops.ConvMtp`): a decode step's commit stays as window
@@ -41,8 +37,10 @@ into its copy).
 **The host mirror** (`_Mirror`) of `seq_len` is exact without MTP; under it a range [lo, lo + slack], widened by k at
 each launch and closed at `wait`, so a row is planned at most k above its true length with one step in flight. Attention
 is planned for the upper bound and the kernels read the true lengths on the device (`kernels.flashinfer`). The step path
-syncs with the device only in two rare waits for a page-locked buffer: the vision tower's attention planning, and a
-draft head's rebuild.
+syncs with the device only in three rare waits: two for a page-locked buffer (the vision tower's attention planning, and
+a draft head's rebuild), and, under MTP, a decode graph's attention plan for rows of several queries (the verify rows)
+that fits no safe split, whose launch waits for the step in flight and reads the rows' exact lengths
+(`step.exact_kv_lens`).
 
 Block-FP8 checkpoints and PRECISE rows: `runner.cuda.fp8.Fp8Runtime`, shared with Gemma 4's runner (a step with
 PRECISE rows runs eagerly, those rows last). Images: `runner.cuda.images`. Logprobs: `runner.cuda.logprobs`, shared
@@ -59,12 +57,8 @@ from __future__ import annotations
 
 import gc
 import logging
-import math
-import os
 import time
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from dataclasses import dataclass
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -90,7 +84,6 @@ from ...sched.plan import (
     CKPT_END_OF_STEP,
     CKPT_GRID,
     FOLD_ALL,
-    LOGPROBS,
     MASKED,
     PRECISE,
     SAMPLE,
@@ -104,267 +97,62 @@ from ...sched.plan import (
 from ..base import (
     AttentionCounters,
     Capabilities,
-    HeadCounters,
     PlanError,
     PoolConfig,
-    Runner,
-    StepResult,
     sum_attention_counters,
     vision_waits,
 )
 from ..mtp import MAX_CUDA_MTP_K
 from . import sync_check as sync_checks
+from .core import CudaRunnerBase
 from .draft_head import DraftHead, special_token_ids, structural_token_ids
 from .fp8 import Fp8Runtime
-from .graphs import BreakableCapture, graph_name, graph_names, graph_summary, no_gc, parse_graph_name, warm_libraries
+from .graphs import BreakableCapture, graph_names, graph_summary, no_gc, parse_graph_name, warm_libraries
 from .heads import NO_HEADS, VARIANT_HEADS, GrammarSampling, Heads
 from .images import ImageEncoder, VisionOptions
 from .logprobs import CHUNK as LP_CHUNK
 from .logprobs import LogprobsPass
-from .penalties import PenaltyTables, apply_admit, apply_explicit, commit_mtp, stage_admit, stage_explicit
+from .penalties import PenaltyTables, apply_admit, apply_explicit, stage_explicit
+from .plan_checks import (
+    check_admit,
+    check_admit_logprobs,
+    check_admit_seq_len,
+    check_device_input,
+    check_explicit_rows,
+    check_free,
+    check_kv_copy,
+    check_masked,
+    check_no_logprobs,
+    check_once,
+    check_positions,
+    check_precise,
+    check_vocab,
+    sched_rows,
+)
 from .sampler import draw, host_plan
+from .step import (
+    _HOOK_CHUNK,
+    _NO_SAMPLE,
+    _SAMPLE,
+    _VERIFY,
+    CPU_POOL_BYTES,
+    PROFILE_MARGIN_BYTES,
+    LogitsChunk,
+    _bucket,
+    _Staging,
+    _Static,
+    check_free_memory,
+    default_decode_buckets,
+    default_token_buckets,
+    exact_kv_lens,
+    mtp_verify,
+    require_cuda_device,
+    stage_terms,
+    step_rows,
+    warm_terms,
+)
 
 log = logging.getLogger(__name__)
-
-PROFILE_MARGIN_BYTES = 512 << 20  # left unused on top of the measured peak (fragmentation, lazy allocations)
-CPU_POOL_BYTES = 1 << 30  # pool memory reported on CPU unless dev.runner.cuda.memory_gb says otherwise
-_HOOK_CHUNK = 256  # tokens per logits-hook call (256 × 248k × 4 B = 254 MB of fp32 logits)
-_LEAD_CYCLES = 200_000_000  # a device sleep of about 70-100 ms (2-3 GHz) ahead of a timed profile step
-
-# Row kinds (the static block's r_kind)
-_NO_SAMPLE, _SAMPLE, _VERIFY = 0, 1, 2
-
-
-def check_free_memory(free: int, total: int, utilization: float, device: str) -> None:
-    """The startup check: this server claims `utilization` of the device's memory, so that much must be free when it
-    starts. On a time-sliced GPU another process or container can hold memory on the same device; starting anyway
-    would shrink the KV and state pools, or fail minutes later after the weights loaded."""
-    want = math.ceil(total * utilization)
-    if free < want:
-        raise RuntimeError(
-            f"Free memory on device {device} ({free / 2**30:.2f}/{total / 2**30:.2f} GiB) on startup is less than "
-            f"llm-mini-infer's share (runner.cuda.memory_utilization {utilization:g}: {want / 2**30:.2f} GiB): "
-            f"{(total - free) / 2**30:.2f} GiB are in use, by another process (on a time-sliced Kubernetes GPU, "
-            "another pod) or a previous server still exiting. Free the GPU, or lower runner.cuda.memory_utilization.")
-
-
-def require_cuda_device() -> None:
-    """A CUDA runner's first check: torch must see a GPU, or startup fails, naming the setting. Nothing falls back
-    (runner.kind is never derived from what is visible), so a server whose GPU went missing fails here instead of
-    serving the fake runner's random tokens."""
-    if torch.cuda.is_available():
-        return
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-    why = ("torch was built without CUDA" if not torch.backends.cuda.is_built() else
-           f"no device or driver (CUDA_VISIBLE_DEVICES {'unset' if cvd is None else repr(cvd)})")
-    raise RuntimeError(f"runner.kind cuda (the default) needs a CUDA GPU, and torch {torch.__version__} sees none: "
-                       f"{why}. runner.kind fake answers with random tokens (tests); dev.runner.cuda.device cpu runs "
-                       "the torch reference")
-
-
-def default_decode_buckets(max_num_seqs: int) -> list[int]:
-    """Batch sizes with a decode graph: 1, 2, 4, 8, then every 8 up to 32, every 16 above and `max_num_seqs` (a padded
-    row costs a little attention and GDN work; the weights are read once whatever the batch)."""
-    out = [b for b in (1, 2, 4, 8, 16, 24, 32) if b < max_num_seqs]
-    out += list(range(48, max_num_seqs, 16))
-    return sorted({*out, max_num_seqs})
-
-
-def step_rows(tokens: int, max_model_len: int, max_rows: int) -> list[int]:
-    """The prompt lengths of a synthetic step of `tokens` tokens (the memory profile, graph capture): one row when a
-    request can be that long, else the fewest rows of at most max_model_len − 64 tokens (room for the decode steps a
-    synthetic row reserves, so that each fits a slot's page table). At most `max_rows` (max_num_seqs): a step no set of
-    requests can fill is cut to one that can."""
-    if tokens <= max_model_len:
-        return [tokens]
-    longest = max(1, max_model_len - 64)
-    n = -(-tokens // longest)
-    if n > max_rows:
-        return [longest] * max_rows
-    q, r = divmod(tokens, n)
-    return [q + (i < r) for i in range(n)]
-
-
-def default_token_buckets(max_tokens: int) -> list[int]:
-    """Token counts with a breakable graph: 16, 32, 64, 128, then every 128 up to the budget (padding wastes at most
-    one 128-row GEMM tile above 128 tokens)."""
-    out = [t for t in (16, 32, 64, 128) if t < max_tokens] + list(range(256, max_tokens, 128))
-    return sorted({*out, max_tokens})
-
-
-@dataclass
-class LogitsChunk:
-    """Passed to a CUDA runner's `logits_hook` (tests): full logits of some of a step's tokens."""
-
-    step_id: int
-    rows: np.ndarray  # SCHED row (plan order) of each token
-    positions: np.ndarray  # position of each token: the step's own (device rows: the device's seq_len, exact under MTP)
-    logits: torch.Tensor  # [n, vocab] fp32, on the device
-
-
-class _CpuEvent:
-    """CUDA-event stand-in on CPU, where work runs synchronously."""
-
-    __slots__ = ("t",)
-
-    def __init__(self) -> None:
-        self.t = 0
-
-    def record(self, stream: Any = None) -> None:
-        self.t = time.perf_counter_ns()
-
-    def synchronize(self) -> None:
-        pass
-
-    def elapsed_time(self, end: _CpuEvent) -> float:
-        return (end.t - self.t) / 1e6
-
-
-class _Static:
-    """The static device inputs and outputs of the step body, at fixed addresses for every CUDA graph.
-
-    One int64 block, filled by one H2D copy per step:
-    - per token: `slot`, `tok` (explicit token; −1 − i for device input: window token i, the pending token at 0),
-      `pos` (explicit position; −1 − i: the slot's seq_len + i), `dtok` (MTP: the drafter's input token at this
-      position, the token after it; −1: the target's sample here);
-    - per sample token (MTP decode rows: their 1 + k tokens; SAMPLE rows: the last): `s_idx` (its token), `s_slot`,
-      `s_put` (where its sample goes in `y_tok`; tmax: the dump), `s_mask` (its grammar mask's row in the mask buffer,
-      −1: none; read by the split steps' sampling only);
-    - per row: `r_slot`, `r_nq` (n_query; the seq_len advance of explicit rows), `r_kind` (no sample, SAMPLE,
-      verify), `r_start` (first token), `r_s0` (first sample token);
-    - per sample row: `c_row` (its row; the drafter chains from it), `c_slot` (its slot; padding: 0).
-    Outputs per sample row (`out`): tokens [S, 1 + k], n_out, status, and under MTP the drafts it made [S, k]; then
-    per row `out_nf`, 1 where its last token's final hidden state is not finite (Gemma 4's runner, outside decode
-    graphs: `runner.cuda.gemma`; this runner leaves it 0 and reads none of it).
-    `hid_out` holds the forward's hidden states: of every token under MTP (mid-chunk checkpoints and the split steps'
-    sampling read them), of the sample tokens without. Padding: slot 0 (`_stage_static`)."""
-
-    def __init__(self, tmax: int, s: int, smax: int, width: int, k: int, hidden: int, dtype: torch.dtype,
-                 device: torch.device, mm: bool = False, mrope: bool = False):
-        self.tmax, self.s, self.smax, self.width = tmax, s, smax, width
-        names = [("slot", tmax), ("tok", tmax), ("pos", tmax), ("dtok", tmax), ("s_idx", smax), ("s_slot", smax),
-                 ("s_put", smax), ("s_mask", smax), ("r_slot", s), ("r_nq", s), ("r_kind", s), ("r_start", s),
-                 ("r_s0", s), ("c_row", s), ("c_slot", s)]
-        # Images: per token the encoder row of its input (−1: its token's embedding), of the drafter's input (MTP), and
-        # its three M-RoPE deltas (consecutive: `rd` is a [3, tmax] view)
-        if mm:
-            names.append(("emb", tmax))
-            if k:
-                names.append(("demb", tmax))
-        if mrope:
-            names += [("rd0", tmax), ("rd1", tmax), ("rd2", tmax)]
-        self.off: dict[str, int] = {}
-        o = 0
-        for name, n in names:
-            self.off[name] = o
-            o += n
-        self.size = o
-        self.block = torch.zeros(o, dtype=torch.int64, device=device)
-        for name, n in names:
-            setattr(self, name, self.block[self.off[name]:self.off[name] + n])
-        if mrope:
-            self.rd = self.block[self.off["rd0"]:self.off["rd0"] + 3 * tmax].view(3, tmax)
-        self.out = torch.zeros(s * (width + 3 + k), dtype=torch.int64, device=device)
-        self.out_tok = self.out[:s * width].view(s, width)
-        self.out_n = self.out[s * width:s * (width + 1)]
-        self.out_st = self.out[s * (width + 1):s * (width + 2)]
-        self.out_dr = self.out[s * (width + 2):s * (width + 2 + k)].view(s, k)
-        self.out_nf = self.out[s * (width + 2 + k):]
-        self.hid_out = torch.zeros((tmax, hidden), dtype=dtype, device=device)
-        self.y = torch.zeros(smax, dtype=torch.int64, device=device)  # the samples of the sample tokens
-        self.y_st = torch.zeros(smax, dtype=torch.int64, device=device)
-        self.arange64 = torch.arange(max(tmax, smax, s) + 1, dtype=torch.int64, device=device)
-        self.arange32 = torch.arange(s + 1, dtype=torch.int32, device=device)
-        self.ones32 = torch.ones(s, dtype=torch.int32, device=device)
-        if k:
-            self.y_tok = torch.zeros(tmax + 1, dtype=torch.int64, device=device)
-            self.drafts = torch.zeros((k, s), dtype=torch.int64, device=device)  # the chain's drafts, step-major
-            self.d_st = torch.zeros(s, dtype=torch.int64, device=device)  # the drafter's statuses (ignored)
-            self.d_len = torch.zeros(s, dtype=torch.int64, device=device)  # the chain's true KV lengths
-            self.kv_len = torch.zeros(s, dtype=torch.int64, device=device)  # the target's true KV lengths
-
-
-class _Staging:
-    """Pinned host arrays for one step and their device twin. Two alternate; see the module docstring."""
-
-    def __init__(self, device: torch.device, cap_i: int, cap_f: int, cap_rows: int, static_size: int, out_size: int,
-                 px_bytes: int = 0, cap_b: int = 0):
-        pin = device.type == "cuda"
-        self.px = torch.empty(px_bytes, dtype=torch.uint8, pin_memory=pin) if px_bytes else None  # ENCODE's pixels
-        self.npx = self.px.numpy() if self.px is not None else None
-        self.hi = torch.empty(cap_i, dtype=torch.int64, pin_memory=pin)
-        self.hf = torch.empty(cap_f, dtype=torch.float32, pin_memory=pin)
-        self.h32 = torch.empty(16 * cap_rows + 32, dtype=torch.int32, pin_memory=pin)
-        self.hs = torch.zeros(static_size, dtype=torch.int64, pin_memory=pin)  # the static input block
-        self.tok = torch.empty(out_size, dtype=torch.int64, pin_memory=pin)  # D2H target: the static outputs
-        self.ni, self.nf, self.n32 = self.hi.numpy(), self.hf.numpy(), self.h32.numpy()
-        self.ns, self.ntok = self.hs.numpy(), self.tok.numpy()
-        # The device twins, on CPU too: an array staged after `upload` never reaches its twin, on CPU as on the GPU, so
-        # the CPU tests catch it
-        self.di = torch.empty(cap_i, dtype=torch.int64, device=device)
-        self.df = torch.empty(cap_f, dtype=torch.float32, device=device)
-        self.dout = torch.empty(out_size, dtype=torch.int64, device=device)  # the step's outputs, kept
-        # int32 words copied to the device (penalties: the prompt bitsets and bias ids of admissions)
-        self.hb = torch.empty(cap_b, dtype=torch.int32, pin_memory=pin)
-        self.nb = self.hb.numpy()
-        self.db = torch.empty(cap_b, dtype=torch.int32, device=device)
-        self.ki = self.kf = self.k32 = self.kb = 0
-        self.handle: _Handle | None = None  # the step that last used this buffer
-
-    def reset(self) -> None:
-        self.ki = self.kf = self.k32 = self.kb = 0
-
-    def put(self, a: np.ndarray) -> int:
-        off, n = self.ki, len(a)
-        if off + n > len(self.ni):
-            raise RuntimeError(f"staging buffer too small ({off + n} > {len(self.ni)})")
-        self.ni[off:off + n] = a
-        self.ki = off + n
-        return off
-
-    def putf(self, a: np.ndarray) -> int:
-        off, n = self.kf, len(a)
-        if off + n > len(self.nf):
-            raise RuntimeError(f"float staging too small ({off + n} > {len(self.nf)})")
-        self.nf[off:off + n] = a
-        self.kf = off + n
-        return off
-
-    def putb(self, a: np.ndarray) -> int:
-        off, n = self.kb, len(a)
-        if off + n > len(self.nb):
-            raise RuntimeError(f"int32 word staging too small ({off + n} > {len(self.nb)})")
-        self.nb[off:off + n] = a
-        self.kb = off + n
-        return off
-
-    def put32(self, a: np.ndarray) -> torch.Tensor:
-        """A pinned int32 host view (attention planning reads it and copies it to the device in stream order)."""
-        off, n = self.k32, len(a)
-        if off + n > len(self.n32):
-            raise RuntimeError(f"int32 staging too small ({off + n} > {len(self.n32)})")
-        self.n32[off:off + n] = a
-        self.k32 = off + n
-        return self.h32[off:off + n]
-
-    def upload(self, static: _Static | None) -> None:
-        if self.ki:
-            self.di[:self.ki].copy_(self.hi[:self.ki], non_blocking=True)
-        if self.kf:
-            self.df[:self.kf].copy_(self.hf[:self.kf], non_blocking=True)
-        if self.kb:
-            self.db[:self.kb].copy_(self.hb[:self.kb], non_blocking=True)
-        if static is not None:
-            static.block.copy_(self.hs, non_blocking=True)
-
-    def i(self, off: int, n: int) -> torch.Tensor:
-        return self.di[off:off + n]
-
-    def f(self, off: int, n: int) -> torch.Tensor:
-        return self.df[off:off + n]
-
-    def b(self, off: int, n: int) -> torch.Tensor:
-        return self.db[off:off + n]
 
 
 class _Tables:
@@ -513,11 +301,6 @@ class _Layout:
     )
 
 
-class _Handle:
-    __slots__ = ("enc_events", "events", "fwd_end", "internal", "lp", "mtp_rows", "n_sample", "n_sched", "observe",
-                 "parity", "plan_events", "prev_end", "result", "s_plan_rows", "split", "stage", "step_id")
-
-
 def _resolve(kind: str, cuda: bool, ok: bool, what: str) -> str:
     if kind == "auto":
         return "flashinfer" if cuda and ok else "torch"
@@ -526,172 +309,16 @@ def _resolve(kind: str, cuda: bool, ok: bool, what: str) -> str:
     return kind
 
 
-def _bucket(buckets: list[int], n: int) -> int | None:
-    for b in buckets:
-        if b >= n:
-            return b
-    return None
-
-
-def mtp_verify(s: _Static, tb: Any, r_slot: torch.Tensor, rp: int, cr: int, st: int,
-               k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """MTP verification (architecture.md, "Speculative decoding") in both CUDA runners' step bodies (graph-safe). The
-    target's samples of the step's sample tokens are `s.y[:st]` (statuses `s.y_st`). A verify row (kind _VERIFY) is
-    the window [pending, v drafts], v = its `r_nq` − 1, at most `k` (the widest window the body was built for: the
-    step's count in a decode graph, the runner's k otherwise): its drafts are accepted while each equals the target's
-    sample at its position, is no stop token, keeps the bonus below the slot's `max_len` and the sample there has
-    status 0 (finite, mask not empty). The bonus (the target's sample after the `a` accepted drafts) becomes pending,
-    and seq_len += 1 + a.
-    Explicit rows advance by n_query; a SAMPLE row's sample becomes pending. Writes each sample row's outputs (tokens
-    [cr, 1 + k], n_out, status) and, with penalties, counts the committed samples (`penalties.commit_mtp`); returns
-    per row (a, verify rows, rows that sampled)."""
-    kind = s.r_kind[:rp]
-    ar = s.arange64[:1 + k]
-    win = (s.r_s0[:rp, None] + ar[None, :]).clamp(max=max(st - 1, 0))
-    yw, nw = s.y[win], s.y_st[win]
-    ver = (kind == _VERIFY) & (r_slot > 0)
-    cur = tb.seq_len.index_select(0, r_slot)
-    lim = tb.max_len.index_select(0, r_slot)
-    ok = (tb.drafts.index_select(0, r_slot)[:, :k] == yw[:, :k]) & \
-        ~(tb.stop.index_select(0, r_slot)[:, :, None] == yw[:, None, :k]).any(1) & \
-        (cur[:, None] + 2 + ar[None, :k] <= lim[:, None] - 1) & (nw[:, :k] == 0) & \
-        (ar[None, :k] < (s.r_nq[:rp] - 1)[:, None])  # a row narrower than k verifies its own drafts only
-    a = ok.long().cumprod(1).sum(1) * ver
-    bonus = yw.gather(1, a[:, None])[:, 0]
-    bst = nw.gather(1, a[:, None])[:, 0]
-    sampled = kind > _NO_SAMPLE
-    c_row = s.c_row[:cr]
-    n_out = torch.where(ver, 1 + a, sampled.long())
-    s.out_tok[:cr, :1 + k] = yw[c_row]
-    s.out_n[:cr] = n_out[c_row]
-    s.out_st[:cr] = bst[c_row]
-    adv = torch.where(ver, 1 + a, s.r_nq[:rp]) * (r_slot > 0)
-    tb.seq_len.index_add_(0, r_slot, adv)
-    tb.pending.index_copy_(0, r_slot, torch.where(sampled, bonus, tb.pending.index_select(0, r_slot)))
-    if tb.pen is not None:  # the committed samples count for penalised slots (`runner.cuda.penalties`)
-        commit_mtp(tb.pen, r_slot, yw, n_out, nw, ar)
-    return a, ver, sampled
-
-
-def split_step(n_masks: int, n_rows: int, always_split: bool) -> bool:
-    """Whether a step runs as its forward (`launch_forward`) and its sampling (`launch_sample`): it has MASKED rows
-    (their masks come in between), or, always split, any rows at all."""
-    return n_masks > 0 or (always_split and n_rows > 0)
-
-
-def forward_running(h: Any) -> bool:
-    """`Runner.forward_pending` of a step's handle: its forward-end event (`fwd_end`: a split step's `events[1]`,
-    recorded between the forward and the sampling) not reached yet on the device. A fused step records that event only
-    after its sampling, and an eager CPU step has no device: no `fwd_end` for either, False."""
-    return h.fwd_end is not None and not h.fwd_end.query()
-
-
-@contextmanager
-def plan_bracket(h: Any, timed: bool) -> Iterator[None]:
-    """Brackets a step's attention planning (`timed`: a CUDA step, not a capture) for `step_timing`: when the device has
-    run out of work before the host finished the plans (a late launch), the handle keeps the bracket (`plan_events`) and
-    `wait` counts that wait idle before the step; otherwise the time between the two events is the plans' own copies,
-    busy."""
-    e = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) if timed else None
-    if e is not None:
-        e[0].record()
-    yield
-    if e is not None:
-        late = e[0].query()  # the device reached the plans' start: it waits for the host
-        e[1].record()
-        h.plan_events = e if late else None
-
-
-def step_timing(h: Any, cuda: bool) -> dict[str, int]:
-    """A waited step's timing fields of `StepResult` from its handle's events (`events`: the device work's start, the
-    forward's end, the sampling's start, the end; `prev_end`, `plan_events`, `enc_events`, `fwd_end`): busy = start to
-    end less the gap between a split step's forward and its sampling (idle inside), and less a late launch's planning
-    (`plan_bracket`), which counts idle before the step with the time since the previous step's end; a split step's
-    sampling (0 for the others); the encoder's time. An eager body also idles inside itself whenever the host enqueues
-    kernels slower than they run, which counts as busy here. On CPU nothing idles."""
-    ev = h.events
-    sample = ev[2].elapsed_time(ev[3])
-    busy = ev[0].elapsed_time(ev[1]) + sample
-    if cuda:
-        inside = ev[1].elapsed_time(ev[2])
-        before = h.prev_end.elapsed_time(ev[0]) if h.prev_end is not None else 0.0
-        if h.plan_events is not None:  # a late launch: the device waited for the attention plans
-            gap = max(0.0, h.plan_events[0].elapsed_time(h.plan_events[1]))
-            busy -= gap
-            before = max(0.0, before) + gap
-    else:
-        inside = before = 0.0
-    enc_ns = int(h.enc_events[0].elapsed_time(h.enc_events[1]) * 1e6) if h.enc_events is not None else 0
-    return dict(gpu_busy_ns=int(busy * 1e6), gpu_idle_before_ns=max(0, int(before * 1e6)),
-                gpu_idle_inside_ns=max(0, int(inside * 1e6)), encoder_busy_ns=enc_ns,
-                gpu_sample_ns=int(sample * 1e6) if h.fwd_end is not None else 0)
-
-
-def check_mirror(tables: Any, mirror: Any, cuda: bool) -> None:
-    """Debug (dev.runner.cuda.check), both runners' check after a step's sampling: the device seq_len lies in the host
-    mirror's range for admitted slots, and an admitted slot has a pending token exactly when the mirror says it has
-    sampled. Syncs."""
-    if cuda:
-        torch.cuda.synchronize()
-    dev = tables.seq_len.cpu().numpy()
-    m = mirror
-    bad = np.flatnonzero(m.admitted & ((dev < m.seq_len) | (dev > m.seq_len + m.slack)))
-    if bad.size:
-        raise AssertionError(f"device seq_len {dev[bad].tolist()} outside the host mirror "
-                             f"[{m.seq_len[bad].tolist()}, +{m.slack[bad].tolist()}] for slots {bad.tolist()}")
-    pend = tables.pending.cpu().numpy()
-    if (m.admitted & m.sampled & (pend < 0)).any() or (m.admitted & ~m.sampled & (pend >= 0)).any():
-        raise AssertionError("pending tokens disagree with the host mirror's sampled flags")
-
-
-def warm_terms(lens: list[int]) -> list[dict | None]:
-    """Both runners' warm-up: penalties and a logit bias on its first row (greedy) and third (top-p and min-p), so the
-    sampler's terms path and their bookkeeping run before the graphs are captured."""
-    t = [dict(rep=1.1, pres=0.5, freq=0.25, prompt_len=n, bias_ids=[1, 3], bias_val=[2.0, -1.5]) for n in lens]
-    return [t[i] if i in (0, 2) else None for i in range(len(lens))]
-
-
-def stage_terms(plan: StepPlan, st: Any, adm: np.ndarray, seq: np.ndarray, mirror: Any,
-                pen: PenaltyTables | None, max_model_len: int) -> Any:
-    """Both runners' `_stage_effects` for the ADMITs' penalties and logit bias (`runner.cuda.penalties`): checked
-    against the plan's contract (`sched.plan`), staged, and the mirror's `terms` and `prompt_len` set; None when the
-    runner has no penalties, after checking that the plan brings none."""
-    from ...sched.plan import ADMIT_PENALTIES
-
-    pen_on = (plan.admit_flags & ADMIT_PENALTIES) != 0
-    nb = plan.admit_bias_n
-    if pen is None:
-        if pen_on.any() or (len(nb) and nb.any()):
-            raise PlanError(f"step {plan.step_id}: ADMIT with penalties or a logit bias, but this runner was built "
-                            "without them (server.penalties)")
-        return None
-    plen = plan.admit_prompt_len
-    if (nb < 0).any() or (nb > plan.admit_bias_ids.shape[1]).any() or (plen < 0).any() or \
-            (plen > max_model_len).any() or (pen_on & (seq > plen)).any():
-        raise PlanError(f"step {plan.step_id}: ADMIT with bias counts {nb.tolist()} or prompt lengths {plen.tolist()} "
-                        "out of range (a penalised admission resumes within its prompt)")
-    for i in np.flatnonzero(nb).tolist():
-        ids = plan.admit_bias_ids[i, :nb[i]]
-        if ids[0] < 0 or ids[-1] >= pen.vocab or (len(ids) > 1 and (np.diff(ids) <= 0).any()):
-            raise PlanError(f"step {plan.step_id}: ADMIT with logit bias ids that are not distinct, ascending and "
-                            "in the vocabulary")
-    rp = np.stack([plan.admit_rep, plan.admit_pres, plan.admit_freq])
-    if not np.isfinite(rp).all() or (plan.admit_rep <= 0).any():
-        raise PlanError(f"step {plan.step_id}: ADMIT with penalties that are not finite, or a repetition penalty "
-                        "not above 0")
-    return stage_admit(plan, mirror, st, adm, pen.vocab)
-
-
-class CudaRunner(Runner):
+class CudaRunner(CudaRunnerBase):
     def __init__(self, model_dir: str | Path, *, device: str = "cuda", dtype: torch.dtype | None = None,
                  attention: str = "auto", gdn: str = "auto", max_num_seqs: int = 64,
                  max_num_batched_tokens: int = 2048, max_model_len: int | None = None,
                  memory_utilization: float = 0.9, memory_gb: float | None = None, check: bool = False,
                  graphs: bool = True, fused_ops: bool = True, decode_buckets: list[int] | None = None,
-                 token_buckets: list[int] | None = None, fp8_gemm: str = "auto", fp8_cold_prefill: str = "reuse",
+                 token_buckets: list[int] | None = None, fp8_gemm: str = "auto", fp8_cold_prefill: str = "fp8",
                  mtp_k: int = 0, draft_vocab: int = 0, vision: VisionOptions | None = None,
                  vision_buckets: list[int] | None = None, grammar: bool = True, pdl: bool = False,
-                 always_split: bool = False, sparse_head: bool = False, sparse_head_rows: int = 1024,
+                 sparse_head: bool = False, sparse_head_rows: int = 1024,
                  draft_universe: bool = False, batch_invariant: bool = False, attn_split_keys: int = 0,
                  attn_prefill: tuple[int, int] | None = None, sync_check: str | None = None, logprobs: bool = False,
                  penalties: bool = False):
@@ -701,8 +328,6 @@ class CudaRunner(Runner):
         `attn_window.FULL_PREFILL_KEYS`; `kernels.attn_window.FullAttention`). `logprobs`: takes LOGPROBS rows, its
         head's logits kept for them (`runner.cuda.logprobs`). `penalties`: takes admissions with penalties and a logit
         bias (`runner.cuda.penalties`)."""
-        if always_split and not grammar:
-            raise ValueError("always-split graphs need the grammar masks' split (structured output)")
         self.device = torch.device(device)
         self.cuda = self.device.type == "cuda"
         if self.cuda:
@@ -725,8 +350,7 @@ class CudaRunner(Runner):
         self.logprobs = logprobs
         self.lp: LogprobsPass | None = None
         self.penalties = penalties
-        self.grammar = grammar  # MASKED rows (structured output): mask buffers and the split steps' graphs
-        self.always_split = always_split  # every step with rows split, masked or not; only the split graphs
+        self.grammar = grammar  # MASKED rows (structured output): mask buffers, every step split, only split graphs
         self.inv = batch_invariant
         self.max_model_len = min(max_model_len or cfg.max_position_embeddings, cfg.max_position_embeddings)
         from ...kernels.attn512 import PREFILL_FROM, SPLIT_KEYS
@@ -751,8 +375,7 @@ class CudaRunner(Runner):
         # leaves the library alone
         self.pdl = ops.set_pdl(pdl and kernels) if self.cuda else False
         self.stats: dict[str, Any] = {"kernels": kbuild.stats.get("state", "unused") if self.cuda else "cpu",
-                                      "pdl": self.pdl, "always_split": always_split,
-                                      "batch_invariant": batch_invariant}
+                                      "pdl": self.pdl, "batch_invariant": batch_invariant}
         if kbuild.stats.get("load_s") is not None:
             self.stats["kernel_load_s"] = kbuild.stats["load_s"]
         # CUDA graphs need the kernels (the torch references read host values) and FlashInfer attention.
@@ -1091,7 +714,8 @@ class CudaRunner(Runner):
                 workspace = torch.zeros(WORKSPACE_BYTES, dtype=torch.uint8, device=dev)
             else:
                 self.attn = FlashInferAttention(self.pools, cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, dt, dev,
-                                                max_rows=max_rows, max_pages=self.max_pages, qo_per_row=self.L)
+                                                max_rows=max_rows, max_pages=self.max_pages, qo_per_row=self.L,
+                                                upper_bounds=bool(self.k))
                 workspace = self.attn.workspace
             if self.k:  # the drafter's chain: one query per sample row, planned in the same steps as the target
                 self.chain_attn = FlashInferAttention(self.pools, cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, dt,
@@ -1152,10 +776,6 @@ class CudaRunner(Runner):
         self._last_end = None
         for st in self._staging:
             st.handle = None
-
-    def reset(self) -> None:
-        """Public `_reset_tables` (tests)."""
-        self._reset_tables()
 
     def _warmup(self) -> None:
         """Run the step path once per kernel variant (FlashInfer JIT, the GDN prefill and the checkpointed prefill's
@@ -1287,9 +907,6 @@ class CudaRunner(Runner):
         b.add_explicit_row(slot, self._synthetic_tokens(slot, n), 0, STATE_ZERO | SAMPLE, emb=emb, rope=rope)
         return b.finish(step)
 
-    def _synthetic_tokens(self, slot: int, n: int, start: int = 0) -> np.ndarray:
-        return ((np.arange(start, start + n, dtype=np.int64) * 7919 + slot) % self.cfg.vocab_size).astype(np.int32)
-
     def _resume_plan(self, b: PlanBuilder, step: int, *, slot: int, state_slot: int, src_state: int, seq_len: int,
                      pages: list[int], copy_page: tuple[int, int]) -> StepPlan:
         """Free `slot`, readmit it at `seq_len` from checkpoint `src_state` (STATE_COPY), copy one page (KV_COPY)
@@ -1314,36 +931,6 @@ class CudaRunner(Runner):
             b.add_ckpt(ckpt_row, CKPT_END_OF_STEP, ckpt_dst)
         return b.finish(step)
 
-    def _run(self, plans: list[Callable[[], StepPlan]], lead: bool = False,
-             heads: list[Heads] = ()) -> list[StepResult]:
-        """Drive internal plans (profile, warm-up) in the engine's call order: launch N+1, wait N, sample N+1.
-        Each plan is built just before it is launched: PlanBuilder reuses its buffers two plans later. Returns the
-        steps' results. Masks allow every token, and each masked step samples on the next heads of `heads` (then
-        NO_HEADS; `GrammarSampling.choose`). `lead`: a device sleep before each step, longer than its CPU launch, so its
-        timing is the device's alone (CUDA)."""
-        prev, hook = None, self.logits_hook
-        self.logits_hook = None
-        out: list[StepResult] = []
-        it = iter(heads)
-        try:
-            for make in plans:
-                plan = make()
-                if lead and self.cuda:
-                    torch.cuda._sleep(_LEAD_CYCLES)
-                h = self.launch_forward(plan, _internal=True)
-                if prev is not None:
-                    out.append(self.wait(prev))
-                n = h.split[3].n_masks if h.split is not None else 0
-                if n:
-                    self.gs.mask_np[h.parity][:n] = -1
-                self.launch_sample(h, n, _heads=next(it, NO_HEADS) if n else None)
-                prev = h
-            if prev is not None:
-                out.append(self.wait(prev))
-        finally:
-            self.logits_hook = hook
-        return out
-
     # -- CUDA graph capture -----------------------------------------------------------------------------------
 
     def _capture_all(self) -> None:
@@ -1357,7 +944,7 @@ class CudaRunner(Runner):
         pc = self.pc
         b = self._builder()
         torch.cuda.synchronize()
-        naming = dict(grammar=self.grammar, always_split=self.always_split, variants=self.gs.variants)
+        naming = dict(grammar=self.grammar, variants=self.gs.variants)
         warm_libraries(self.device)  # cuBLAS's handle before the first capture
         with no_gc(), torch.cuda.stream(stream):
             for t in sorted(self.token_buckets, reverse=True):
@@ -1376,11 +963,6 @@ class CudaRunner(Runner):
         self._reset_tables()
         self.stats["graphs"] = graph_summary(self._graphs, variants=self.gs.variants if self.grammar else [],
                                              vision=self.img.graph_buckets() if self.mm else [])
-
-    def _capture_one(self, key: tuple[str, int], make: Callable[[], StepPlan]) -> None:
-        self._reset_tables()
-        h = self.launch_forward(make(), _internal=True, _capture=key)
-        self.wait(h)
 
     def _decode_capture_plan(self, b: PlanBuilder, n: int) -> StepPlan:
         """Slots 1..n admitted and sampled, at a short context on page 1, sharing state slot 1 (scratch); then a
@@ -1401,230 +983,21 @@ class CudaRunner(Runner):
 
     # -- the step path -----------------------------------------------------------------------------------------
 
-    def launch_forward(self, plan: StepPlan, _internal: bool = False,
-                       _capture: tuple[str, int] | None = None) -> _Handle:
-        """The step's forward (`Runner.launch_forward`), under the sync check unless internal (warm-up, capture)."""
-        if self._sync is None or _internal:
-            return self._launch_forward(plan, _internal, _capture)
-        with self._sync.launch():
-            return self._launch_forward(plan, _internal, _capture)
-
-    @torch.inference_mode()
-    def _launch_forward(self, plan: StepPlan, _internal: bool = False,
-                        _capture: tuple[str, int] | None = None) -> _Handle:
-        if not (self._ready or _internal):
-            raise RuntimeError("configure() first")
-        if not self.k and plan.sched_n_draft.any():
-            raise PlanError(f"step {plan.step_id}: drafts to verify, but MTP is off")
-        st = self._staging[self._flip]
-        h = _Handle()
-        h.parity, h.step_id, h.stage, h.internal = self._flip, plan.step_id, st, _internal
-        h.observe = self.draft_head is not None and self.draft_head.reduced and not _internal
-        self._flip ^= 1
-        if st.handle is not None and st.handle.result is None:
-            # Only if the two-steps-in-flight call order was broken: the buffer's previous step must have run.
-            log.warning("staging buffer reused before wait() of step %d", st.handle.step_id)
-            sync_checks.blocked(f"launch_forward: the staging buffer of step {st.handle.step_id} reused before its "
-                                "wait()")
-            self.wait(st.handle)
-        st.handle = h
-        st.reset()
-        h.events = [torch.cuda.Event(enable_timing=True) for _ in range(5)] if self.cuda else \
-            [_CpuEvent() for _ in range(5)]
-        h.prev_end = self._last_end
-        h.result = None
-        h.fwd_end = h.plan_events = None
-        fx = self._stage_effects(plan, st)
+    def _refuse(self, plan: StepPlan) -> None:
+        """A plan this runner cannot run, refused before any staging."""
+        if len(plan.span_sched):
+            raise PlanError(f"step {plan.step_id}: SPANS, but this model's image spans are causal")
         if len(plan.enc_key) and not self.mm:
             raise PlanError(f"step {plan.step_id}: ENCODE, but this runner has no vision tower")
-        enc = self.img.stage(plan, st, _internal) if len(plan.enc_key) else None
-        lay = self._layout(plan, st)
+
+    def _after_layout(self, lay: _Layout, fx: _Effects, st: _Staging) -> None:
+        """The STATE_ZERO rows' live state slots, which `_apply_effects` zeroes before the forward."""
         if lay.zero_states is not None:
             fx.n_zero, fx.o_zero = len(lay.zero_states), st.put(lay.zero_states)
-        split = split_step(lay.n_masks, lay.n, self.always_split) and _capture is None
-        if _capture is not None:
-            kind, size = parse_graph_name(_capture[0])[0], _capture[1]
-        else:
-            kind, size = self._mode(lay, split)
-        if lay.n:
-            self._stage_static(lay, st, size, kind)
-        # The step's device work starts at its upload, the host's layout and staging before it: when the device waits
-        # for them, `wait` counts that time idle before the step, not busy
-        h.events[0].record()
-        st.upload(self.static if lay.n else None)
-        self._apply_effects(fx, st)
-        h.enc_events = None
-        if enc is not None:  # ENCODE: after the copies, before the body (stream order)
-            h.enc_events = [torch.cuda.Event(enable_timing=True) for _ in range(2)] if self.cuda else \
-                [_CpuEvent() for _ in range(2)]
-            h.enc_events[0].record()
-            self.img.encode(plan, st, enc, self.use_graphs)
-            h.enc_events[1].record()
-        if h.observe:  # a re-ranked draft head, gathered before this step's body (stream order)
-            self.draft_head.apply()
-        h.n_sched, h.n_sample, h.s_plan_rows = lay.n, lay.n_sample, lay.s_plan_rows
-        h.lp = lay.lp
-        h.mtp_rows = None
-        h.split = None
-        if lay.n_mtp:  # resolved at wait(): the device advance of each verify row
-            sr = np.flatnonzero(lay.r_kind[lay.c_row] == _VERIFY)
-            slots = lay.r_slot[lay.c_row[sr]]
-            h.mtp_rows = (sr, slots, self.mirror.epoch[slots].copy())
-        if lay.n:
-            if lay.resume is not None:
-                self._mtp_resume_kv(lay, st)
-            with plan_bracket(h, self.cuda and _capture is None):
-                meta = self._row_meta(lay, st, h.parity, kind, size)
-            if _capture is not None:
-                self._capture(_capture[0], size, meta, lay)
-            elif split:  # the forward now, its sampling in launch_sample (module docstring)
-                ctx = self._part(kind, size, meta, lay, plan.step_id, "fwd")
-                h.split = (kind, size, meta, lay, ctx)
-                h.events[1].record()  # the forward's end: until the sampling starts, the device idles
-                h.fwd_end = h.events[1] if self.cuda else None  # its sampling part timed (`step_timing`)
-                return h
-            elif kind == "eager":
-                self._eager(meta, lay, plan.step_id)
-            else:
-                g = self._graphs[(kind, size)]
-                if kind == "break":
-                    self._bctx.meta = meta
-                    if self.k:
-                        self._cctx.meta = meta.chain
-                g.replay()
-            self._logprobs(h, lay, NO_HEADS)
-            self._after_body(lay, st)
-        self._outputs(h, lay)
-        return h
-
-    def _outputs(self, h: _Handle, lay: _Layout, split: bool = False) -> None:
-        """After the body: the step's outputs to its device buffer and on to the host (copy stream); the timing
-        events (ev[1] and ev[2] bracket the gap between a split step's forward and its sampling, empty otherwise)."""
-        ev, st = h.events, h.stage
-        if lay.n_sample:
-            st.dout.copy_(self.static.out)  # the next step's body rewrites the static outputs
-        if not split:
-            ev[1].record()
-            ev[2].record()
-        ev[3].record()
-        if lay.n_sample:
-            if self.cuda:
-                self.copy_stream.wait_event(ev[3])
-                with torch.cuda.stream(self.copy_stream):
-                    st.tok.copy_(st.dout, non_blocking=True)
-                    if h.lp is not None:
-                        self.lp.copy_out(h.parity, h.lp[2])
-                ev[4].record(self.copy_stream)
-            else:
-                st.tok.copy_(st.dout)
-                if h.lp is not None:
-                    self.lp.copy_out(h.parity, h.lp[2])
-        self._last_end = ev[3]
-
-    def _part(self, kind: str, size: int, meta: StepMeta, lay: _Layout, step_id: int, part: str,
-              ctx: ForwardContext | None = None, heads: Heads = NO_HEADS) -> ForwardContext | None:
-        """One part of a split step (`_body`): its graph, or eagerly (returns the eager context the parts share); the
-        sampling on the heads `heads` names (`runner.cuda.heads`)."""
-        if kind == "eager":
-            if part == "fwd":
-                return self._eager(meta, lay, step_id, part="fwd")
-            if self.k:
-                self._cctx.meta = meta.chain
-            t, st, rp, cr = self._sizes("eager", lay.T, lay)
-            with self.fp8.activations(t, lay.n_precise):  # the drafter runs over the step's layout here
-                self._body(ctx, t, st, rp, cr, "eager", lay, part="smp", heads=heads)
-            return ctx
-        if kind == "break":
-            self._bctx.meta = meta
-            if self.k:
-                self._cctx.meta = meta.chain
-        self._graphs[(graph_name(kind, part, heads), size)].replay()
-        return None
-
-    def mask_buffer(self, h: _Handle) -> np.ndarray:
-        if not self.grammar:
-            raise PlanError("this runner was built without grammar masks")
-        return self.gs.mask_buffer(h.parity)
-
-    def launch_sample(self, h: _Handle, n_masks: int = 0, _heads: Heads | None = None) -> None:
-        """The step's sampling (`Runner.launch_sample`), under the sync check unless internal."""
-        if self._sync is None or h.internal:
-            return self._launch_sample(h, n_masks, _heads)
-        with self._sync.launch():
-            return self._launch_sample(h, n_masks, _heads)
-
-    @torch.inference_mode()
-    def _launch_sample(self, h: _Handle, n_masks: int = 0, _heads: Heads | None = None) -> None:
-        """A fused step sampled inside its body (`launch_forward`). A split one samples now: its heads chosen from its
-        masks on the host (`runner.cuda.heads`; internal steps take `_heads`), its masks and the sparse head's ids
-        copied to the device on the copy stream (while the forward may still run; a step without masks, always split,
-        copies none and samples every row unmasked on the dense head), then its sampling part (graph or eager), its
-        checkpoints (`_after_body`) and the outputs' copy."""
-        sp = h.split
-        if sp is None:
-            if n_masks:
-                raise PlanError(f"step {h.step_id}: {n_masks} masks for a step without MASKED rows")
-            if self.check:
-                check_mirror(self.tables, self.mirror, self.cuda)
-            return
-        kind, size, meta, lay, ctx = sp
-        h.split = None
-        if n_masks != lay.n_masks:
-            raise PlanError(f"step {h.step_id}: {n_masks} masks for MASKED rows that draw {lay.n_masks}")
-        heads = self.gs.choose(h.parity, n_masks, lay.constrained, internal=h.internal, internal_heads=_heads)
-        h.events[2].record()  # the sampling's device work starts here: the host's choice above is not device time
-        self.gs.upload(h.parity, n_masks, heads, self.copy_stream)
-        self.gs.install_universe(heads, h.internal)
-        self._part(kind, size, meta, lay, h.step_id, "smp", ctx, heads=heads)
-        self._logprobs(h, lay, heads)
-        self._after_body(lay, h.stage)
-        self._outputs(h, lay, split=True)
-        if self.check:
-            check_mirror(self.tables, self.mirror, self.cuda)
-
-    def wait(self, h: _Handle) -> StepResult:
-        if h.result is not None:
-            return h.result
-        if h.split is not None:
-            raise RuntimeError(f"wait() of step {h.step_id} before its launch_sample()")
-        ev = h.events
-        if self.cuda:
-            (ev[4] if h.n_sample else ev[3]).synchronize()
-        L = self.L
-        tokens = np.full((h.n_sched, L), -1, np.int32)
-        n_out = np.zeros(h.n_sched, np.int32)
-        drafts = np.full((h.n_sched, self.k), -1, np.int32) if self.k else None
-        status = None
-        if h.n_sample:
-            n, s = h.n_sample, self.static.s
-            out = h.stage.ntok
-            toks = out[:s * L].reshape(s, L)[:n]
-            nn = out[s * L:s * (L + 1)][:n] if self.k else np.ones(n, np.int64)
-            st = out[s * (L + 1):s * (L + 2)][:n]
-            tokens[h.s_plan_rows] = toks
-            n_out[h.s_plan_rows] = nn
-            if self.k:
-                drafts[h.s_plan_rows] = out[s * (L + 2):s * (L + 2 + self.k)].reshape(s, self.k)[:n]
-            if st.any():
-                status = np.zeros(h.n_sched, np.uint32)
-                status[h.s_plan_rows] = st.astype(np.uint32)
-            if h.observe:  # the draft head's ranking counts the emitted tokens
-                self.draft_head.observe(toks[np.arange(L)[None, :] < nn[:, None]])
-            if h.mtp_rows is not None:  # the mirror's range closes: the device advanced each verify row by n_out
-                sr, slots, epochs = h.mtp_rows
-                m = self.mirror
-                live = m.admitted[slots] & (m.epoch[slots] == epochs)
-                sl = slots[live]
-                m.seq_len[sl] += nn[sr[live]] - 1
-                m.slack[sl] -= self.k
-        lp = self.lp.result(h.parity, h.lp[0], L) if h.lp is not None else None
-        h.result = StepResult(tokens=tokens, n_out=n_out, status=status, drafts=drafts, logprobs=lp,
-                              **step_timing(h, self.cuda))
-        return h.result
 
     def _mode(self, lay: _Layout, split: bool = False) -> tuple[str, int]:
         """Which body runs this step: a decode graph (every row a device-input row), a breakable graph (by token
-        count), or the eager body; a split step (grammar masks, or always split) needs both of its graphs."""
+        count), or the eager body; a split step (grammar masks) needs both of its graphs."""
         if not self.use_graphs or self.logits_hook is not None or not self._graphs or \
                 self.fp8.precise_step(lay.n_precise):
             return "eager", lay.T
@@ -1653,16 +1026,6 @@ class CudaRunner(Runner):
             rp = min(size, self.S)
             return size, min(size, self.S * self.L), rp, rp
         return lay.T, lay.n_stok, lay.n, lay.n_sample
-
-    def _ids(self, t: int) -> torch.Tensor:
-        """The tokens' input ids: explicit tokens, or the slot's pending token and drafts on device rows."""
-        s, tb = self.static, self.tables
-        slot, tok = s.slot[:t], s.tok[:t]
-        if self.k:
-            w = (-1 - tok).clamp(min=0)  # device tokens: −1 − (window index)
-            dev = torch.where(w == 0, tb.pending.index_select(0, slot), tb.drafts[slot, (w - 1).clamp(min=0)])
-            return torch.where(tok >= 0, tok, dev)
-        return torch.where(tok >= 0, tok, tb.pending.index_select(0, slot))
 
     def _positions(self, ctx: ForwardContext, t: int, mode: str) -> torch.Tensor:
         """The tokens' sequence positions (device rows: from the device seq_len), and the meta's KV slots and RoPE
@@ -1827,22 +1190,11 @@ class CudaRunner(Runner):
         draw(logits, ids, padded, cuda=self.cuda, tables=self.tables, slots=slots, qpos=qpos, out=out, status=status,
              pending=pending, plan=splan, mask=mask, vocab_ids=self._vocab_ids, terms=terms, window=window)
 
-    def _logprobs(self, h: _Handle, lay: _Layout, heads: Heads) -> None:
-        """The step's LOGPROBS samples' values, after its sampling on `heads`, from the logits it read
-        (`runner.cuda.logprobs`)."""
-        if h.lp is not None:
-            s = self.static
-            self.lp.step(h.lp, h.parity, h.stage, s.y if self.k else s.out_tok[:, 0],
-                         self.gs.sp_src if heads[0] else None, (self.gs.mask_src, s.s_mask) if lay.n_masks else None)
-
     def _sparse_logits(self, hidden: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         """[n, rows] fp32: `GrammarSampling.sparse_logits`, with the GEMM and the widening of
         `Qwen35ForCausalLM.logits`; graph-safe. The masked choice is the dense head's up to the GEMM's rounding: cuBLAS
         picks its kernel by N, so no M gives the dense head's bits. `out`: the logprobs' buffer."""
         return self.gs.sparse_logits(hidden, out)
-
-    def head_counters(self) -> HeadCounters:
-        return self.gs.counters()
 
     def _mtp_meta(self, n: int, req: torch.Tensor) -> MtpMeta:
         tb = self.tables
@@ -1868,8 +1220,23 @@ class CudaRunner(Runner):
             self._body(ctx, t, st, rp, cr, "eager", lay, hook=hook, part=part)
         return ctx
 
-    def _capture(self, name: str, size: int, meta: StepMeta, lay: _Layout) -> None:
-        """Capture graph `name` (`graphs.parse_graph_name`) for `size` rows (decode) or tokens (break)."""
+    def _break_ctx(self, meta: StepMeta) -> None:
+        """A breakable graph's step metadata, in the contexts its eager breaks read (the chain's under MTP)."""
+        self._bctx.meta = meta
+        if self.k:
+            self._cctx.meta = meta.chain
+
+    def _eager_sample(self, ctx: ForwardContext, meta: StepMeta, lay: _Layout, heads: Heads) -> None:
+        """A split step's sampling part, eagerly, with the chain under MTP and the PRECISE rows' activations."""
+        if self.k:
+            self._cctx.meta = meta.chain
+        t, st, rp, cr = self._sizes("eager", lay.T, lay)
+        with self.fp8.activations(t, lay.n_precise):  # the drafter runs over the step's layout here
+            self._body(ctx, t, st, rp, cr, "eager", lay, part="smp", heads=heads)
+
+    def _capture(self, key: tuple[str, int], meta: StepMeta, lay: _Layout) -> None:
+        """Capture graph `key`, a name (`graphs.parse_graph_name`) and `size` rows (decode) or tokens (break)."""
+        name, size = key
         kind, part, heads = parse_graph_name(name)
         t, st, rp, cr = self._sizes(kind, size, None)
         if kind == "decode":
@@ -1931,6 +1298,10 @@ class CudaRunner(Runner):
             -1, 1, tb.rec_hid.shape[2]))[:, 0]
         p.hid.index_copy_(0, to, torch.where((n > 0)[:, None], rh, p.hid.index_select(0, src)))
 
+    def _before_body(self, lay: _Layout, st: _Staging) -> None:
+        if lay.resume is not None:
+            self._mtp_resume_kv(lay, st)
+
     def _after_body(self, lay: _Layout, st: _Staging) -> None:
         """Checkpoints after the body: end-of-chunk and end-of-step copies of live states; under MTP also decode rows'
         end-of-step copies (folded with the step's commit) and the hidden vectors of mid-chunk checkpoints."""
@@ -1970,7 +1341,7 @@ class CudaRunner(Runner):
 
     # -- host-side staging -------------------------------------------------------------------------------------
 
-    def _stage_effects(self, plan: StepPlan, st: _Staging) -> _Effects:
+    def _stage_effects(self, plan: StepPlan, st: _Staging, _internal: bool) -> _Effects:
         """FOLD, FREE, ADMIT, PAGES, KV_COPY and STATE_COPY: validate against the mirrors, update them, stage the
         device writes."""
         m, s_max = self.mirror, self.pc.max_num_seqs
@@ -1978,25 +1349,23 @@ class CudaRunner(Runner):
         fx.fold = fx.terms = None
         free, adm = plan.free_slot.astype(np.int64), plan.admit_slot.astype(np.int64)
         fx.n_free, fx.n_admit, fx.n_pages, fx.n_zero = len(free), len(adm), len(plan.page_id), 0
-        # a slot at most once per list (a FREE and an ADMIT of one slot is its reuse): `m.epoch[adm] += 1` counts a
-        # repeated index once, and `index_copy_` keeps one of its entries, in no set order
-        for what, a in (("FREE", free), ("ADMIT", adm)):
-            if len(a) > 1 and len(set(a.tolist())) != len(a):
-                raise PlanError(f"step {plan.step_id}: a slot appears twice in {what}: {a.tolist()}")
+        for what, a in (("FREE", free), ("ADMIT", adm)):  # a slot at most once per list (a FREE and an ADMIT: reuse)
+            check_once(plan.step_id, what, a)
         if len(plan.state_copy_dst) > 1 and len(set(plan.state_copy_dst.tolist())) != len(plan.state_copy_dst):
             raise PlanError(f"step {plan.step_id}: two STATE_COPYs into one slot: {plan.state_copy_dst.tolist()}")
-        if len(plan.fold_slot):
+        fold = plan.fold_slot.astype(np.int64)
+        if len(fold):
             if not self.k:
                 raise PlanError(f"step {plan.step_id}: FOLD without MTP")
-            fs, fn = plan.fold_slot.astype(np.int64), plan.fold_n.astype(np.int64)
+            check_once(plan.step_id, "FOLD", fold)
+            fs, fn = fold, plan.fold_n.astype(np.int64)
             if (fs < 1).any() or (fs > s_max).any() or not m.admitted[fs].all() or not np.isin(fs, free).all() or \
                     (fn < FOLD_ALL).any() or (fn > self.L).any():
                 raise PlanError(f"step {plan.step_id}: FOLD {fs.tolist()} {fn.tolist()}: slots must be admitted and "
                                 "FREEd in the same plan")
             fx.fold = (st.put(fs), st.put(fn), len(fs))
         if fx.n_free:
-            if (free < 1).any() or (free > s_max).any() or not m.admitted[free].all():
-                raise PlanError(f"step {plan.step_id}: FREE of a slot that is not admitted: {free.tolist()}")
+            check_free(plan.step_id, free, m.admitted, s_max)
             m.admitted[free] = m.sampled[free] = m.lp[free] = False
             m.seq_len[free] = m.slack[free] = 0
             m.resumed[free] = False
@@ -2006,12 +1375,12 @@ class CudaRunner(Runner):
         if fx.n_admit:
             ss = plan.admit_state_slot.astype(np.int64)
             seq = plan.admit_seq_len.astype(np.int64)
-            if (adm < 1).any() or (adm > s_max).any() or m.admitted[adm].any():
-                raise PlanError(f"step {plan.step_id}: ADMIT into a slot in use: {adm.tolist()}")
+            check_admit(plan.step_id, adm, m.admitted, s_max)
             if (ss < 1).any() or (ss >= n_states).any():
                 raise PlanError(f"step {plan.step_id}: ADMIT with an invalid state slot: {ss.tolist()}")
-            if (seq < 0).any() or (seq >= self.pc.max_model_len).any():
-                raise PlanError(f"step {plan.step_id}: ADMIT with seq_len {seq.tolist()}")
+            if not _internal and (len(np.unique(ss)) != len(ss) or np.isin(ss, m.state_slot[m.admitted]).any()):
+                raise PlanError(f"step {plan.step_id}: ADMIT with a state slot in use: {ss.tolist()}")
+            check_admit_seq_len(plan.step_id, seq, self.pc.max_model_len)
             m.admitted[adm], m.sampled[adm], m.seq_len[adm], m.state_slot[adm] = True, False, seq, ss
             m.slack[adm] = 0
             m.epoch[adm] += 1
@@ -2019,8 +1388,7 @@ class CudaRunner(Runner):
             m.temperature[adm], m.top_p[adm] = plan.admit_temperature, plan.admit_top_p
             m.top_k[adm], m.min_p[adm] = plan.admit_top_k, plan.admit_min_p
             m.lp[adm] = (plan.admit_flags & ADMIT_LOGPROBS) != 0
-            if self.lp is None and m.lp[adm].any():
-                raise PlanError(f"step {plan.step_id}: ADMIT_LOGPROBS, but this runner was built without logprobs")
+            check_admit_logprobs(plan.step_id, self.lp is not None, m.lp, adm)
             fx.terms = self._stage_terms(plan, st, adm, seq)
             fx.o_adm, fx.o_ss, fx.o_admseq = st.put(adm), st.put(ss), st.put(seq)
             fx.o_topk = st.put(plan.admit_top_k)
@@ -2040,8 +1408,7 @@ class CudaRunner(Runner):
         fx.n_kvc, fx.n_sc = len(plan.kv_copy_src), len(plan.state_copy_src)
         if fx.n_kvc:
             kv = np.concatenate([plan.kv_copy_src, plan.kv_copy_dst]).astype(np.int64)
-            if (kv < 1).any() or (kv >= self.pc.num_pages).any():
-                raise PlanError(f"step {plan.step_id}: KV_COPY page out of range")
+            check_kv_copy(plan.step_id, kv, self.pc.num_pages)
             fx.o_kvc = st.put(kv)
         if fx.n_sc:
             sc = np.concatenate([plan.state_copy_src, plan.state_copy_dst]).astype(np.int64)
@@ -2132,51 +1499,21 @@ class CudaRunner(Runner):
                 raise PlanError(f"step {plan.step_id}: CKPT without SCHED rows")
             lay.T = lay.n_dec = lay.n_dev = 0
             return lay
-        nq = plan.sched_n_query.astype(np.int64)
-        tok_off = plan.sched_tok_off.astype(np.int64)
-        dev = tok_off < 0
-        flags = plan.sched_flags
-        sample_rows = (flags & SAMPLE) != 0
-        zero = (flags & STATE_ZERO) != 0
         pc, step = self.pc, plan.step_id
-        if n > pc.max_num_seqs or (slots < 1).any() or (slots > pc.max_num_seqs).any() or \
-                not m.admitted[slots].all():
-            raise PlanError(f"step {step}: SCHED rows for slots that are not admitted: {slots.tolist()}")
-        if n > 1 and len(set(slots.tolist())) != n:
-            raise PlanError(f"step {step}: a slot appears twice in SCHED")
-        t_total = int(nq.sum())
-        if (nq < 1).any() or t_total > pc.max_num_batched_tokens:
-            raise PlanError(f"step {step}: {t_total} query tokens (budget {pc.max_num_batched_tokens})")
-        seq = m.seq_len[slots]
-        slack = m.slack[slots]
+        rows = sched_rows(plan, slots, m, pc)
+        nq, tok_off, dev, flags, sample_rows, zero, t_total, seq, slack = rows
         if dev.any():
             if (nq[dev] != L).any() or (plan.sched_pos0[dev] != -1).any() or zero[dev].any() or \
                     (plan.sched_n_draft[dev] != k).any():
                 raise PlanError(f"step {step}: device-input rows need n_query {L}, n_draft {k}, pos0 -1 and no "
                                 "STATE_ZERO")
-            if not m.sampled[slots[dev]].all():
-                raise PlanError(f"step {step}: device input before a SAMPLE step of the admission")
-        ex = ~dev
-        if ex.any():
-            if (plan.sched_pos0[ex] != seq[ex]).any() or (slack[ex] != 0).any():
-                raise PlanError(f"step {step}: pos0 {plan.sched_pos0[ex].tolist()} != seq_len {seq[ex].tolist()} "
-                                "(or explicit tokens while a decode step of the slot is in flight)")
-            if (zero[ex] != (seq[ex] == 0)).any():
-                raise PlanError(f"step {step}: STATE_ZERO must be set exactly on the chunk at position 0")
-            if (tok_off[ex] + nq[ex] > len(plan.tokens)).any():
-                raise PlanError(f"step {step}: explicit tokens out of range")
-            if (plan.sched_n_draft[ex] != 0).any():
-                raise PlanError(f"step {step}: drafts on an explicit row")
+            check_device_input(step, slots, dev, m.sampled)
+        check_explicit_rows(plan, rows)
         kv_len = seq + slack + nq  # the upper bound (exact without MTP)
-        if int(np.where(dev, seq + 1, seq + nq).max()) > pc.max_model_len:
-            raise PlanError(f"step {step}: positions beyond max_model_len {pc.max_model_len}")
+        check_positions(step, rows, pc.max_model_len)
         precise = (flags & PRECISE) != 0
         if precise.any():
-            if not self.fp8.precise:
-                raise PlanError(f"step {step}: PRECISE rows, but this runner computes none (no block-FP8 "
-                                "projections, or runner.cuda.fp8_cold_prefill fp8)")
-            if (precise & dev).any():
-                raise PlanError(f"step {step}: PRECISE on a device-input row")
+            check_precise(step, precise, dev, self.fp8.precise)
             lay.n_precise = int(nq[precise].sum())
         # Row order: device rows, then (without MTP) explicit 1-token rows (both decode-shaped), then multi-token rows,
         # then PRECISE rows (their tokens last: `kernels.fp8.precise_rows`). Under batch invariance every prompt token
@@ -2202,8 +1539,7 @@ class CudaRunner(Runner):
             j = np.arange(t_total - n_dtok)
             ex_idx = np.repeat(tok_off[ex_rows] - ex_starts, ex_nq) + j  # each explicit token's index in the plan
             ex_tok = plan.tokens[ex_idx]
-            if int(ex_tok.min()) < 0 or int(ex_tok.max()) >= self.cfg.vocab_size:
-                raise PlanError(f"step {step}: token out of vocabulary")
+            check_vocab(step, ex_tok, self.cfg.vocab_size)
             tok_in[n_dtok:] = ex_tok
         # Images: each token's encoder row (−1: its token's embedding) and M-RoPE deltas (device rows: the ADMIT
         # offset, read on the device)
@@ -2239,10 +1575,7 @@ class CudaRunner(Runner):
         lay.r_s0, lay.r_kind = r_s0, r_kind
         masked = (flags & MASKED) != 0
         if masked.any():  # grammar masks: in plan order, 1 + k per verify row, 1 per other SAMPLE row (runner.base)
-            if not self.grammar:
-                raise PlanError(f"step {step}: MASKED rows, but this runner was built without grammar masks")
-            if (masked & ~sample_rows).any():
-                raise PlanError(f"step {step}: MASKED on a row without SAMPLE")
+            check_masked(step, masked, sample_rows, self.grammar)
             per = np.where(masked, np.where(dev & (k > 0), L, 1), 0)
             moff = np.cumsum(per) - per
             lay.n_masks = int(per.sum())
@@ -2254,8 +1587,8 @@ class CudaRunner(Runner):
         lay.s_plan_rows = order[c_row]
         if self.lp is not None:  # LOGPROBS rows: 1 + k samples each under MTP (`runner.cuda.logprobs`)
             lay.lp = self.lp.layout(plan, sample_rows | dev, m.lp[slots], order, c_row, r_s0, lay.n_stok, L, st)
-        elif (flags & LOGPROBS).any():
-            raise PlanError(f"step {step}: LOGPROBS rows, but this runner was built without logprobs")
+        else:
+            check_no_logprobs(step, flags)
         if k:
             # The drafter's input token at each position: the next explicit token; at a chunk's last, its next token
             # (−1 on a final chunk); −1 on device rows: the target's sample there.
@@ -2512,11 +1845,22 @@ class CudaRunner(Runner):
         kv[:n] = lay.r_kv
         lb = kv.copy()
         lb[:n] = lay.r_kv_lb
-        n_pages = (kv + ps - 1) // ps
-        indptr = np.concatenate([[0], np.cumsum(n_pages)])
-        self.attn.plan_graph(meta, rows=rows, parity=parity, qo_indptr=st.put32(np.arange(rows + 1) * L),
-                             kv_indptr=st.put32(indptr), last_page_len=st.put32(kv - (n_pages - 1) * ps),
-                             kv_lens=st.put32(kv), max_q=L, lb=lb if (lb < kv).any() else None)
+        qo_indptr = st.put32(np.arange(rows + 1) * L)
+
+        def plan(lb: np.ndarray | None, waited: bool = False) -> None:
+            n_pages = (kv + ps - 1) // ps
+            indptr = np.concatenate([[0], np.cumsum(n_pages)])
+            self.attn.plan_graph(meta, rows=rows, parity=parity, qo_indptr=qo_indptr, kv_indptr=st.put32(indptr),
+                                 last_page_len=st.put32(kv - (n_pages - 1) * ps), kv_lens=st.put32(kv), max_q=L, lb=lb,
+                                 waited=waited)
+
+        from ...kernels.flashinfer import UnfitPlan
+
+        try:
+            plan(lb if (lb < kv).any() else None)
+        except UnfitPlan:  # no safe split for these bounds: the exact lengths, after the step in flight
+            kv[:n] = exact_kv_lens(self.tables.seq_len, self.static.r_slot[:n], L, lb[:n], kv[:n])
+            plan(None, waited=True)
 
     def _layout_ckpts(self, plan: StepPlan, st: _Staging, lay: _Layout, slots: np.ndarray, nq: np.ndarray,
                       order: np.ndarray, r_nq: np.ndarray, n_first: int, dev: np.ndarray) -> None:
@@ -2572,7 +1916,3 @@ class CudaRunner(Runner):
                 seg = gdn_segments(lay.pf_cu, r - n_first, offs[mid], src, lambda a: st.i(st.put(a), len(a)))
             lay.ck_mid = (cu, st.put(src), st.put(dst[mid]), k, conv, hid, seg)
 
-    def shutdown(self) -> None:
-        if self._allocated:
-            self._release()
-        self._ready = False

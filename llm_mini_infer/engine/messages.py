@@ -1,9 +1,9 @@
-"""Messages to and from the engine: the frontends' requests, aborts and acks, the launcher's `Shutdown`, and the
+"""Messages to and from the engine: the frontend's requests, aborts and acks, the launcher's `Shutdown`, and the
 engine's `StepOutputs` (docs/architecture.md, "Frontend and engine messages"); and the engine's start, reported to the
 launcher over a pipe (`EngineReady`, `EngineFailed`).
 
-msgspec Structs (`array_like`, `gc=False`) behind a one-byte type frame; the wire format is `ipc`'s. Request IDs are
-frontend-local ints: the engine keys requests by (frontend, rid), and every output message goes to one frontend only.
+msgspec Structs (`array_like`, `gc=False`) behind a one-byte type frame; the wire format is `ipc`'s. Request IDs are the
+frontend's ints, and the engine keys requests by them.
 """
 
 from __future__ import annotations
@@ -50,7 +50,6 @@ class ImageRef(_Msg):
 
 class AddRequest(_Msg):
     rid: int
-    frontend: int
     prompt: np.ndarray  # int32 token IDs
     max_tokens: int
     temperature: float
@@ -81,15 +80,13 @@ class AddRequest(_Msg):
 
 
 class Abort(_Msg):
-    frontend: int
     rids: list[int]
     reason: int = 0  # why the frontend aborts them: an ABORT_REASONS index
 
 
 class Ack(_Msg):
-    """From a frontend: it has processed its StepOutputs up to `seq` (backpressure, `engine.process`)."""
+    """From the frontend: it has processed its StepOutputs up to `seq` (backpressure, `engine.process`)."""
 
-    frontend: int
     seq: int
 
 
@@ -160,7 +157,7 @@ class EngineStats(_Msg):
     ckpts_evicted: list[int] = []
     evicted_window_pages: int = 0
     windows: int = 0
-    num_failed: int = 0  # requests failed: NONFINITE (their own or a rolled-back write), MASK_EMPTY, a rejected token
+    num_failed: int = 0  # requests failed: NONFINITE (their own or a rolled-back write), MASK_EMPTY, their grammar
     # MTP speculative decoding (cumulative; empty per-position list when MTP is off)
     spec_drafts: int = 0  # verify steps of requests (`vllm:spec_decode_num_drafts`)
     spec_draft_tokens: int = 0
@@ -171,6 +168,8 @@ class EngineStats(_Msg):
     # FlashInfer's attention-plan counters (`runner.base.AttentionCounters`)
     attention_replans: int = 0
     attention_plans_kept: int = 0
+    attention_plans_kept_exact: int = 0
+    attention_plans_waited: int = 0
     attention_plans_unsplit: int = 0
     vision_plan_waits: int = 0  # the vision tower's plans that waited for their buffer (`AttentionCounters`)
     # the grammar-aware heads' counters (`runner.base.HeadCounters`; cumulative but draft_universe_tokens, a gauge),
@@ -184,12 +183,28 @@ class EngineStats(_Msg):
     draft_universe_tokens: int = 0
     draft_universe_steps: int = 0
     draft_universe_rebuilds: int = 0
+    # draft overrides at the grammar's forced positions (`dev.speculative.draft_overrides`, `_on`): the drafts the
+    # table's token replaced and of them those it changed (the runner's `HeadCounters`), the table's live keys now (a
+    # gauge) and the keys it killed (cumulative; `sched.forced_table`); /debug/engine's only: a frontend exports none
+    # of them to /metrics (`EngineClient._on_stats`)
+    draft_overrides_on: bool = False
+    draft_overrides: int = 0
+    draft_overrides_changed: int = 0
+    draft_override_keys: int = 0
+    draft_override_kills: int = 0
     # images (cumulative)
     encoder_images: int = 0  # images encoded (encoder cache misses)
     encoder_tokens: int = 0  # embeddings computed
     encoder_hits: int = 0  # image spans prefilled from embeddings already cached
     encoder_ns: int = 0  # device time of the encoder
     step_encoder_ns: int = 0  # the encoder's device time in this step (0: no image encoded)
+    # this step's decode (device) rows, the drafts they verified and those its sample rows made (MTP), its explicit
+    # rows, and its sampling's device time (a split step's; part of step_runner_ns, 0: not split)
+    step_rows: int = 0
+    step_verify: int = 0
+    step_drafts: int = 0
+    step_explicit: int = 0
+    step_sample_ns: int = 0
     # every completed step's decode (verify) rows and encoded images (EngineCore.rows_hist, images_hist): counts per
     # bucket since start (metrics.STEP_ROWS and STEP_IMAGES, the last one +Inf) and sums
     step_rows_counts: list[int] = []
@@ -204,7 +219,7 @@ class EngineStats(_Msg):
     grammar_rejects: int = 0  # requests whose grammar the engine could not compile, or not in time
     grammar_masks: int = 0  # masks filled
     grammar_mask_ns: int = 0  # engine time filling them
-    grammar_errors: int = 0  # requests failed by a token their grammar rejected (never expected)
+    grammar_errors: int = 0  # requests failed by their grammar: a rejected token, or its lexer's limits
     grammar_end_waits: int = 0  # decode rows skipped behind a row in flight that could end its grammar
     dropped_samples: int = 0  # sample rows computed for requests that had left (a stop, an abort, a preemption)
     # the forced prefix and the EOS-free finish (cumulative): requests whose final prefill chunk took their grammar's
@@ -214,10 +229,10 @@ class EngineStats(_Msg):
     grammar_forced_tokens: int = 0
     grammar_eos_free: list[int] = []
     grammar_eos_free_gated: int = 0
-    # backpressure: admissions of a frontend paused while it lags behind its outputs (cumulative; gauge), and the loop
-    # turns that blocked on the poll because the only work waited for paused frontends (cumulative)
+    # backpressure: the frontend's admissions paused while it lags behind its outputs (cumulative; now), and the loop
+    # turns that blocked on the poll because the only work waited for its paused admissions (cumulative)
     backpressure_pauses: int = 0
-    paused_frontends: int = 0
+    backpressure_paused: bool = False
     backpressure_waits: int = 0
     # split steps (cumulative): the device time of their sampling parts (`StepResult.gpu_sample_ns`), and the engine's
     # polling for the step in flight's forward to end (planning at the boundary: phase_ns's "boundary")
@@ -239,7 +254,7 @@ class Logprobs(_Msg):
 
 
 class StepOutputs(_Msg):
-    """At most one per step per frontend: what the step produced for that frontend's requests (results by position)."""
+    """At most one per step: what the step produced for the frontend's requests (results by position)."""
 
     step: int
     rids: np.ndarray  # int64 [n]
@@ -257,7 +272,7 @@ class StepOutputs(_Msg):
     # Requests with images whose pixels the frontend may free: they left the engine and every step launched until
     # then completed (an abort in flight included). Sent once per request, finished or not.
     released: list[int] = []
-    seq: int = 0  # this frontend's message number (from 1), which it acknowledges (`Ack`)
+    seq: int = 0  # the message's number (from 1), which the frontend acknowledges (`Ack`)
     # MTP: requests finishing in this message, with their verify rows and the tokens those delivered (all admissions)
     spec_rids: list[int] = []
     spec_rows: list[int] = []

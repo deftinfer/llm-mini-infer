@@ -391,6 +391,13 @@ class Gemma4ForCausalLM(nn.Module):
                 embeds: torch.Tensor | None = None) -> torch.Tensor:
         """Final hidden states [T, hidden] (after the final norm), or only the rows in `select` (logit rows).
         `embeds`: the input embeddings ready-made (scaled), instead of looking up `input_ids`."""
+        x, _ = self.run_layers(input_ids, ctx, embeds)
+        return x if select is None else x.index_select(0, select)
+
+    def run_layers(self, input_ids: torch.Tensor, ctx: Gemma4Context, embeds: torch.Tensor | None = None,
+                   stop: int | None = None) -> tuple[torch.Tensor | QuantAct, torch.Tensor]:
+        """The layers before `stop` (None: all of them): (layer `stop`'s input, input-normed and quantized for a
+        block-FP8 qkv_proj, or after the last layer the final hidden states; the residual stream)."""
         residual = self.embed(input_ids) if embeds is None else embeds
         layers = self.layers
         quant = fp8.activation_quant()
@@ -398,13 +405,13 @@ class Gemma4ForCausalLM(nn.Module):
         x = gops.rmsnorm_quant(residual, first.input_layernorm.weight, first.eps) \
             if quant and first.self_attn.in_fp8 else first.input_layernorm(residual)
         last = len(layers) - 1
-        for i, layer in enumerate(layers):
+        for i, layer in enumerate(layers[:stop]):
             m, residual = layer(x, residual, ctx)
             nxt = self.norm.weight if i == last else layers[i + 1].input_layernorm.weight
             sw = gops.sandwich_quant if quant and i < last and layers[i + 1].self_attn.in_fp8 else gops.sandwich
             residual, x = sw(m, residual, layer.post_feedforward_layernorm.weight, nxt, layer.eps,
                              scalar=layer.layer_scalar)
-        return x if select is None else x.index_select(0, select)
+        return x, residual
 
     def logits(self, hidden: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         """[n, vocab] fp32: the head's GEMM in the model dtype, softcapped (BF16 ops on BF16 logits), then widened for

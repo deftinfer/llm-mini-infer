@@ -2,7 +2,7 @@
 
 Each reference defines the op's numerics (models/gemma4/model.py: a compiled graph's rule, fp32 inside a fused op, one
 rounding where it stores); the kernels round at the same points and differ only in reduction order
-(tests/kernels/test_gemma_kernels.py bounds it on a GPU). `ops.enabled(False)` forces the references on CUDA too.
+(tests/kernels/test_gemma_kernels.py bounds it on a GPU). `launch.enabled(False)` forces the references on CUDA too.
 
 **Quantizing producers** (block-FP8 checkpoints): `rmsnorm_quant`, `sandwich_quant` and `gelu_tanh_mul_quant` return
 their op's output quantized for a block-FP8 projection (`kernels.fp8.QuantAct`), in one kernel each that equals the BF16
@@ -17,7 +17,10 @@ import torch.nn.functional as F
 
 from . import build, fp8
 from .fp8 import QuantAct
-from .ops import _check, _p, _stream, use_kernels
+from .launch import check as _check
+from .launch import p as _p
+from .launch import stream as _stream
+from .launch import use_kernels
 
 
 def _rms(xf: torch.Tensor, eps: float) -> torch.Tensor:

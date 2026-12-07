@@ -12,7 +12,10 @@
   model ends its turn with (Qwen's turns end with `<|im_end|>`, transformers' eos_token for Qwen3.8), and the engine
   refuses to start when the model's stop ids miss the grammar's EOS;
 - compiled grammars are cached by their text (`Grammars`), and each request gets a clone (`deep_copy`, far cheaper
-  than a compile);
+  than a compile). The clones share the compile's lexer (llguidance's Python `deep_copy` is a shallow clone), whose
+  error is sticky: once a mask or token needs more lexer states or fuel than the library's limits allow, every clone
+  fails at its next mask or token that needs it. A request that fails so drops its compile from the caches
+  (`Grammars.drop`), and the next request with the text compiles it afresh;
 - a compile and a forced prefix run on a thread with a large stack (`grammar.threads`). The engine's builds run beside
   its step loop (`Grammars.submit`, `settle`): a request waits for its grammar outside the waiting heap (the scheduler's
   COMPILING).
@@ -51,7 +54,9 @@ class Matcher(Protocol):
 
     def consume_tokens(self, tokens: list[int]) -> bool: ...
 
-    def try_consume_tokens(self, tokens: list[int]) -> int: ...  # up to the first rejected token, no error state
+    # up to the first token it refuses: a rejected one sets no error state; on a lexer that failed, a forced position's
+    # token does (`sched.scheduler.grammar_fault`)
+    def try_consume_tokens(self, tokens: list[int]) -> int: ...
 
     def validate_tokens(self, tokens: list[int]) -> int: ...  # how many it would take in a row (to an EOS), unmoved
 
@@ -64,6 +69,8 @@ class Matcher(Protocol):
     def get_error(self) -> str: ...
 
     def compute_ff_tokens(self) -> list[int]: ...  # the tokens the grammar forces from here (fast-forward), maybe none
+
+    def deep_copy(self) -> Matcher: ...  # the same state; llguidance's copy keeps the last mask it computed
 
 
 class Backend(Protocol):
@@ -190,13 +197,15 @@ class Grammars:
         # The builds in flight, by (text, prefix): the build's future; and the builds whose jobs are done, for `settle`:
         # (key, the build's future, the job's)
         self._inflight: dict[tuple[str, bool], Future] = {}
+        self._walks: dict[tuple[str, bool], Any] = {}  # the builds of a cached grammar's prefix: the compile they walk
+        self._detached: set[Future] = set()  # builds `drop` took out of `_inflight`, until they settle
         self._ready: deque[tuple[tuple[str, bool], Future, Future]] = deque()
         self.compiles = self.compile_errors = 0
         self.compile_ns = 0
         self.last_compile_ns = 0
         self.mask_rows = 0
         self.mask_ns = 0
-        self.errors = 0  # requests failed by a token their grammar rejected (never expected)
+        self.errors = 0  # requests failed by their grammar: a token it rejected, or its lexer's limits (`drop`)
 
     def compile(self, text: str) -> Any:
         """The compiled grammar, or its `GrammarError`: a fresh one each time, so that a cached error's traceback does
@@ -255,6 +264,8 @@ class Grammars:
             return fut
         job = self.threads.submit(lambda: self._build(text, got, prefix))
         fut = self._inflight[key] = Future()
+        if got is not None:
+            self._walks[key] = got
         job.add_done_callback(lambda j, key=key, fut=fut: self._done(key, fut, j))
         return fut
 
@@ -288,6 +299,9 @@ class Grammars:
             n += 1
             if self._inflight.get(key) is fut:
                 del self._inflight[key]
+                self._walks.pop(key, None)
+            else:
+                self._detached.discard(fut)
             exc = CancelledError() if job.cancelled() else job.exception()  # (never cancelled: no caller cancels)
             if exc is not None:
                 fut.set_exception(exc)
@@ -299,7 +313,7 @@ class Grammars:
             if isinstance(got, GrammarError):
                 fut.set_result(GrammarError(*got.args))
                 continue
-            if forced is not None:
+            if forced is not None and self._cache.get(text) is got:  # never a prefix walked on a dropped grammar
                 self._forced[text] = forced
                 self._forced.move_to_end(text)
                 if len(self._forced) > self.cache_size:
@@ -307,10 +321,32 @@ class Grammars:
             fut.set_result((got, forced))
         return n
 
+    def cached(self, text: str) -> Any:
+        """The compile cached for a grammar text, unrenewed; None if there is none, or its compile failed."""
+        got = self._cache.get(text)
+        return None if isinstance(got, GrammarError) else got
+
+    def drop(self, text: str, compiled: Any) -> None:
+        """A compiled grammar a request failed on leaves the caches, so that the next request with its text compiles it
+        afresh (module docstring: its clones share a lexer whose error is sticky). By identity: a compile of the text
+        cached since stays. A build in flight of its prefix is forgotten: the requests that share it get it as they
+        would have, a request after this starts a build of its own, and `settle` stores no prefix walked on it."""
+        if self._cache.get(text) is compiled:
+            del self._cache[text]
+            self._forced.pop(text, None)
+        key = (text, True)
+        if self._walks.get(key) is compiled:
+            self._detached.add(self._inflight.pop(key))
+            del self._walks[key]
+
     @property
     def building(self) -> int:
-        """Builds in flight (`_inflight`), whether or not a request waits for them."""
-        return len(self._inflight)
+        """Builds in flight, whether or not a request waits for them (`_inflight`, and those `drop` detached)."""
+        return len(self._inflight) + len(self._detached)
+
+    def builds(self) -> list[Future]:
+        """The futures of the builds in flight (`building`)."""
+        return [*self._inflight.values(), *self._detached]
 
     def _compile(self, text: str) -> Any:
         try:
@@ -357,6 +393,14 @@ class Grammars:
                 break
             out.append(int(ff[0]))
         return tuple(out)
+
+    def copy(self, m: Matcher) -> Matcher:
+        """A copy of a matcher, timed with the masks (`Scheduler.fill_masks` copies a row's matcher before walking its
+        drafts)."""
+        t0 = time.perf_counter_ns()
+        c = m.deep_copy()
+        self.mask_ns += time.perf_counter_ns() - t0
+        return c
 
     def fill(self, singles: list[tuple[Any, int]], drafts: list[tuple[Any, int, list[int]]], buf: np.ndarray,
              n: int) -> None:

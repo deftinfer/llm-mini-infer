@@ -400,9 +400,8 @@ class RequestState:
 
 
 class EngineClient:
-    def __init__(self, ipc_path: str, index: int, metrics: Metrics, inline_threshold: int = 256,
-                 debug_records: int = 0, spin_ms: float = 0.0):
-        self.index = index
+    def __init__(self, ipc_path: str, metrics: Metrics, inline_threshold: int = 256, debug_records: int = 0,
+                 spin_ms: float = 0.0):
         self.spin_ns = int(spin_ms * 1e6)
         self._spinning = False
         self._spin_until = 0
@@ -414,7 +413,7 @@ class EngineClient:
         self.push.connect(ipc.engine_input_addr(ipc_path))
         self.pull = self._sctx.socket(zmq.PULL)
         ipc.configure_socket(self.pull)
-        self.pull.connect(ipc.frontend_output_addr(ipc_path, index))
+        self.pull.connect(ipc.frontend_output_addr(ipc_path))
         self.enc = ipc.Encoder(inline_threshold)
         self.dec = ipc.Decoder()
         # The requests sent to the engine and not yet finished or aborted (in at `add`, out at `_leave` only), and the
@@ -426,7 +425,9 @@ class EngineClient:
         self.engine_stats: EngineStats | None = None
         self.records: deque[dict[str, Any]] | None = deque(maxlen=debug_records) if debug_records else None
         self.on_released: Callable[[list[int]], None] | None = None  # pixels the engine no longer needs
-        self.step_samples: deque[tuple[int, int, int, int]] | None = deque(maxlen=100_000) if debug_records else None
+        # /debug/engine's steps: (tokens, CPU ns, runner calls ns, runner ns, decode rows, drafts verified, drafts made,
+        # explicit rows, sampling ns, encoder ns) of each completed step (`EngineStats.step_tokens` ...)
+        self.step_samples: deque[tuple[int, ...]] | None = deque(maxlen=100_000) if debug_records else None
         self._seq = self._acked = 0  # the last StepOutputs processed, and the last acknowledged
         self.gc = GcStats("frontend")  # this process's collections: installed by `start`
 
@@ -496,7 +497,7 @@ class EngineClient:
     def abort(self, rids: list[int], reason: int = ABORT_DISCONNECT) -> None:
         for rid in rids:
             self._leave(rid)
-        self.push.send_multipart(self.enc.encode(Abort(frontend=self.index, rids=rids, reason=reason)), copy=False)
+        self.push.send_multipart(self.enc.encode(Abort(rids=rids, reason=reason)), copy=False)
 
     def _on_readable(self) -> None:
         # ZMQ's FD only says "events may have changed": drain until ZMQ_EVENTS reports no message.
@@ -514,7 +515,7 @@ class EngineClient:
                 log.exception("failed to process engine outputs")
         if self._seq - self._acked >= ACK_EVERY:
             self._acked = self._seq
-            self.push.send_multipart(self.enc.encode(Ack(frontend=self.index, seq=self._seq)), copy=False)
+            self.push.send_multipart(self.enc.encode(Ack(seq=self._seq)), copy=False)
 
     def _on_step(self, msg: StepOutputs) -> None:
         """A step's outputs: the requests' tokens first, then the pixels the engine released and its statistics, each
@@ -619,6 +620,8 @@ class EngineClient:
         m.failed.set_total(s.num_failed)
         m.attention_replans.set_total(s.attention_replans)
         m.attention_plans_kept.set_total(s.attention_plans_kept)
+        m.attention_plans_kept_exact.set_total(s.attention_plans_kept_exact)
+        m.attention_plans_waited.set_total(s.attention_plans_waited)
         m.attention_plans_unsplit.set_total(s.attention_plans_unsplit)
         m.vision_plan_waits.set_total(s.vision_plan_waits)
         head_steps = m.grammar_head_steps  # the grammar-aware heads: zeros from a runner without them
@@ -631,6 +634,8 @@ class EngineClient:
         m.draft_universe_tokens.set(s.draft_universe_tokens)
         m.draft_universe_steps.set_total(s.draft_universe_steps)
         m.draft_universe_rebuilds.set_total(s.draft_universe_rebuilds)
+        # the forced-token table's counts (draft_override*) stay off /metrics, which needs no API key: each shows
+        # whether a reply's last tokens had occurred in other requests' replies (/debug/engine has them)
         m.preemptions.set_total(s.num_preemptions)
         for reason, n in zip(ABORT_REASONS, s.aborts):
             m.engine_aborts.set_total(n, reason)
@@ -651,7 +656,7 @@ class EngineClient:
                 m.image_stage.observe(s.step_encoder_ns / 1e9, "vit")
         m.backpressure_pauses.set_total(s.backpressure_pauses)
         m.dropped_samples.set_total(s.dropped_samples)
-        m.paused_frontends.set(s.paused_frontends)
+        m.paused_frontends.set(int(s.backpressure_paused))
         m.backpressure_waits.set_total(s.backpressure_waits)
         if s.structured_requests or s.grammar_rejects:
             m.structured.set_total(s.structured_requests)
@@ -690,7 +695,9 @@ class EngineClient:
             m.step_runner_calls.observe(s.step_runner_calls_ns / 1e9)
             m.step_runner.observe(s.step_runner_ns / 1e9)
             if self.step_samples is not None:
-                self.step_samples.append((s.step_tokens, s.step_cpu_ns, s.step_runner_calls_ns, s.step_runner_ns))
+                self.step_samples.append((s.step_tokens, s.step_cpu_ns, s.step_runner_calls_ns, s.step_runner_ns,
+                                          s.step_rows, s.step_verify, s.step_drafts, s.step_explicit,
+                                          s.step_sample_ns, s.step_encoder_ns))
 
     def on_finished(self, st: RequestState) -> None:
         """A request ended: the tokens it generated count, and unless its client abandoned it, the finished-request

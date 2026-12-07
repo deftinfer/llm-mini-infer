@@ -2,7 +2,7 @@
 
 `Scheduler` owns the requests (`Req`), the slot arrays, the pools' bookkeeping, the radix cache (`cache.radix`) and the
 encoder cache's bookkeeping (`cache.encoder`). The engine calls `add` and `abort` as messages arrive, `schedule` for
-step N + 1's plan, `process` with step N's results (it returns each frontend's outputs, `FrontendOutputs`), then
+step N + 1's plan, `process` with step N's results (it returns the frontend's outputs, `FrontendOutputs`), then
 `fill_masks` for step N + 1's grammar masks. `Inflight` keeps what reading a plan's results needs; `StepBudget` what
 the plan under construction may still take. The policies are architecture.md's: "The scheduler", "The cache",
 "Structured output", "Grammar-aware heads" and "Batch invariance".
@@ -81,6 +81,7 @@ import heapq
 import logging
 import math
 import random
+import re
 import time
 from collections.abc import Callable, Hashable, Iterator
 from dataclasses import dataclass, field
@@ -103,6 +104,7 @@ from ..engine.messages import (
 from ..grammar import GrammarError
 from ..logutil import traceback_without_messages
 from .draft_counts import DraftCounts
+from .forced_table import CONTEXT, MAX_DELTAS, START, ForcedTable, grammar_id, hashes
 from .plan import (
     ADMIT_CONSTRAINED,
     ADMIT_LOGPROBS,
@@ -127,6 +129,9 @@ log = logging.getLogger(__name__)
 
 WAITING, RUNNING, FINISHED, COMPILING = 0, 1, 2, 3
 GRAMMAR_FAILED = "its grammar does not compile with this tokenizer"  # a rejection's reason (llguidance's quotes it)
+# The first line of llguidance's message when its lexer reached a limit (its fuel or its states): all of the message
+# that is logged, since the lines after it quote the tokens the matcher parsed (`Scheduler._grammar_failed`)
+_LEXER_ERROR = re.compile(r"lexer error: [a-z ]+(?:: \d+ >= \d+)?")
 
 
 class Unverified(IntEnum):
@@ -177,6 +182,7 @@ class Req:
 
     __slots__ = (
         "arrival",
+        "aside",
         "base_precise",
         "bias",
         "cached",
@@ -192,8 +198,8 @@ class Req:
         "enc",
         "first_done",
         "forced",
-        "frontend",
         "future",
+        "gid",
         "grammar",
         "held",
         "hints",
@@ -261,9 +267,7 @@ class Req:
     )
 
     def __init__(self, msg: AddRequest, seed: int, arrival: int, max_model_len: int):
-        self.key = (msg.frontend, msg.rid)
-        self.label = msg.request_id or f"{msg.frontend}:{msg.rid}"  # in log lines: the request's id (X-Request-Id)
-        self.frontend = msg.frontend
+        self.label = msg.request_id or str(msg.rid)  # in log lines: the request's id (X-Request-Id)
         self.rid = msg.rid
         self.tokens = np.ascontiguousarray(msg.prompt, dtype=np.int32).copy()  # prompt (+ outputs after preemption)
         self.prompt_len = len(self.tokens)
@@ -299,6 +303,7 @@ class Req:
         # `_seq_tokens` reads both
         self.out_chunks: list[np.ndarray] = []
         self.n_out = 0
+        self.gid = 0  # its grammar's id in the draft overrides' keys (`sched.forced_table.grammar_id`; 0: not yet)
         self.num_preemptions = 0
         self.t_admit_ns = 0
         self.t_launch_ns = 0
@@ -365,11 +370,14 @@ class Req:
         self.rope: np.ndarray | None = None
         self.rope_off = 0
         # Structured output: the grammar text, its compiled form, while COMPILING the build's future
-        # (`Grammars.submit`) and, while admitted, the matcher
+        # (`Grammars.submit`) and, while admitted, the matcher; from a step's masks to its tokens, the matcher that
+        # walked its drafts, set aside: (the copy standing in for it, the walker, its walk, cut at a mask its lexer
+        # failed at; `fill_masks`)
         self.grammar = msg.grammar
         self.compiled = None
         self.future: Any = None
         self.matcher = None
+        self.aside: tuple[Any, Any, list[int]] | None = None
         # The forced prefix (architecture.md, "Grammar-aware heads"): the tokens its grammar forces at its start (cut
         # before a stop token), and the output tokens it was given that its frontend has not received yet (forced ones,
         # while the chunk that computes them is in flight, or after a preemption dropped their result)
@@ -394,15 +402,26 @@ class Inflight:
     invalid: np.ndarray | None = None  # MTP, per row: how many drafts its grammar refuses (`fill_masks`), not counted
     n_encode: int = 0  # images the plan encodes (ENCODE sections; llm_mini_infer:step_encoder_images)
     # MTP: the drafts the plan's device rows verify and those its SAMPLE rows make (`sched.plan`; −1: k), and whether
-    # every row of it is a decode row without logprobs (the step's time is the decode part's: `DraftCounts`)
+    # every row of it is a decode row without logprobs (the step's time is the decode part's: `DraftCounts`), and
+    # whether the scheduler expected that when it chose the count (`Scheduler._expect_decode_only`)
     v: int = -1
     d: int = -1
     decode_only: bool = False
+    expected: bool = False
+    bucket: int = 0  # the policy's bucket of the plan's count (`DraftCounts.last_bucket`)
+    # Draft overrides (`fill_masks`, `_learn`; None without): per row its index among the MASKED rows (−1: none), and
+    # per MASKED row the context staged for it, its grammar's id where it may teach (0: not), how many of its masks
+    # verification may read, and which of those allowed one token
+    ov_pos: np.ndarray | None = None
+    ov_tail: np.ndarray | None = None
+    ov_gid: np.ndarray | None = None
+    ov_read: np.ndarray | None = None
+    ov_single: np.ndarray | None = None
 
 
 @dataclass
 class FrontendOutputs:
-    """One frontend's share of a step: rows in plan order, plus requests finished without a token."""
+    """The frontend's outputs of a step: rows in plan order, plus requests finished without a token."""
 
     rids: np.ndarray
     n_new: np.ndarray
@@ -548,8 +567,9 @@ def end_drafts(m: Any, drafts: list[int]) -> int:
     the grammar's EOS (architecture.md, "Structured output"): 0 when the grammar allows nothing else now, j when it
     does after the first j drafts, NEVER_ENDS when no prefix of them gets there. The target accepts a draft only if it
     is its own masked sample, so only drafts the grammar allows can lead there: llguidance's `try_consume_tokens`
-    consumes those, stopping at the first it rejects (never entering its error state) or after the one that stops the
-    grammar, so a grammar it leaves stopped stopped at the last draft it took; they are rolled back."""
+    consumes those, stopping at the first it rejects (no error state for that) or after the one that stops the
+    grammar, so a grammar it leaves stopped stopped at the last draft it took; they are rolled back. A lexer that
+    fails, or failed, can put `m` in its error state here (`_advance_grammars` reads it after)."""
     if m.is_stopped():
         return 0
     if not drafts:
@@ -565,6 +585,34 @@ def could_end(m: Any, drafts: list[int]) -> bool:
     """Whether a sample row whose window starts at matcher `m`'s state and verifies `drafts` (MTP; [] without) could
     deliver the grammar's EOS (`end_drafts`)."""
     return end_drafts(m, drafts) <= len(drafts)
+
+
+def grammar_fault(req: Req) -> tuple[Any, int]:
+    """Whether a request's grammar failed at the masks of its step in flight: the matcher in its error state, and how
+    many of the step's tokens came from masks before the failed one; (None, 0) when it did not. llguidance's lexer is
+    shared by every matcher of one compile and its error at the library's limits (its states, or one mask's fuel) is
+    sticky, but each matcher's flag rises only at its own next mask or token that needs the lexer: so the matchers read
+    are those that computed the step's masks (`fill_masks`). The request's own: none came before (its one mask, or the
+    first, failed). The one set aside after walking its drafts, while the copy standing in for it computed nothing: the
+    rows of its walk taken to come before the failure (`Req.aside`'s walk, cut there by `fill_masks`: none or one). A
+    failed mask allows the EOS alone and a failed matcher reads as stopped, so a row that sampled there got an EOS that
+    ends no document."""
+    m = req.matcher
+    if m is not None and m.is_error():
+        return m, 0
+    a = req.aside
+    if a is not None and a[1].is_error():
+        return a[1], len(a[2])
+    return None, 0
+
+
+def eos_only_row(row: np.ndarray, eos: frozenset[int]) -> bool:
+    """Whether a mask row allows nothing but EOS ids, as a failed lexer's mask does (`fill_masks`): all of them, or
+    none for a grammar without one."""
+    w = row.view(np.uint32).copy()
+    for t in eos:
+        w[t >> 5] &= ~np.uint32(1 << (t & 31))
+    return not w.any()
 
 
 def advance_matcher(m: Any, toks: list[int], eos: frozenset[int]) -> tuple[bool, bool]:
@@ -659,7 +707,7 @@ class Scheduler:
     def __init__(self, *, max_num_seqs: int, max_num_batched_tokens: int, max_model_len: int, page_size: int,
                  num_pages: int, num_state_slots: int, eos_token_ids: tuple[int, ...] | list[int],
                  policy: Literal["fcfs", "priority"] = "fcfs", long_prefill_token_threshold: int = 0,
-                 steps_in_flight: int = 2, mtp_k: int = 0, num_frontends: int = 1, seed: int | None = None,
+                 steps_in_flight: int = 2, mtp_k: int = 0, seed: int | None = None,
                  num_live_slots: int | None = None, hybrid: bool = True, prefix_caching: bool = True,
                  checkpoint_grid: int = CKPT_GRID, decode_checkpoint_interval: int = 256,
                  demote_superseded: bool = True, mixed_step_row_tokens: int = 0, encoder_rows: int = 0,
@@ -671,7 +719,8 @@ class Scheduler:
                  forced_prefix: bool = False, eos_free_finish: bool = False, batch_invariant: bool = False,
                  logprobs: bool = False, penalties_vocab: int = 0, compile_timeout_s: float = COMPILE_TIMEOUT_S,
                  draft_counts: tuple[int, ...] = (), count_schedule: tuple[int, ...] = (),
-                 mixed_draft_counts: bool = False):
+                 mixed_draft_counts: bool = False, draft_cap: tuple[int, int] | None = None,
+                 draft_overrides: int = 0):
         self.max_num_seqs = max_num_seqs
         self.max_tokens = max_num_batched_tokens
         self.max_model_len = max_model_len
@@ -683,8 +732,9 @@ class Scheduler:
         self.reserve = reserve_positions(steps_in_flight, mtp_k)  # at k, whatever count a step runs (the largest)
         # The draft count per step (`dev.speculative.adaptive`, `sched.draft_counts`): the counts below k a plan may
         # verify and draft (`Capabilities.draft_counts`; empty: k on every step), or a schedule of counts cycled per
-        # plan with decode rows (`dev.speculative.count_schedule`: tests)
-        self.count_policy = DraftCounts(draft_counts, mtp_k) if mtp_k and draft_counts else None
+        # plan with decode rows (`dev.speculative.count_schedule`: tests); `draft_cap`: the policy's cap
+        # (`dev.speculative.adaptive_cap`: no count above its count past its rows)
+        self.count_policy = DraftCounts(draft_counts, mtp_k, draft_cap) if mtp_k and draft_counts else None
         self.count_schedule = tuple(int(c) for c in count_schedule) if mtp_k else ()
         if any(not 1 <= c <= mtp_k for c in self.count_schedule):
             raise ValueError(f"count_schedule {list(count_schedule)}: counts between 1 and k ({mtp_k})")
@@ -699,7 +749,6 @@ class Scheduler:
         # a final chunk's pages cover the positions its drafter's chain writes past its row (`chain`: `_chunk_pages`)
         self.draft_kv = bool(mtp_k) and draft_kv
         self.chain = mtp_k - 1 if self.draft_kv else 0
-        self.num_frontends = num_frontends
         self.eos_ids = np.asarray(sorted(set(eos_token_ids)), np.int32)
         self._eos = tuple(self.eos_ids.tolist())  # the same, for `among`
         self.kv = PagePool(num_pages)
@@ -777,7 +826,6 @@ class Scheduler:
 
         s = max_num_seqs + 1
         self.aid = np.zeros(s, np.int64)  # admission ID; 0 = free slot
-        self.fe = np.zeros(s, np.int32)
         self.fe_rid = np.zeros(s, np.int64)
         self.mirror = np.zeros(s, np.int64)  # device seq_len as known to the CPU
         self.dev_inflight = np.zeros(s, np.int64)  # device-input rows in flight
@@ -809,7 +857,7 @@ class Scheduler:
         self._mark_id = 0
         self.slot_req: list[Req | None] = [None] * s
 
-        self.reqs: dict[tuple[int, int], Req] = {}
+        self.reqs: dict[int, Req] = {}
         self._waiting: list[tuple[int, int, Req]] = []  # heap of (priority key, arrival, req); lazy deletion
         self.num_waiting = 0
         self.pending_free: list[int] = []
@@ -817,11 +865,11 @@ class Scheduler:
         # window mode: (slot, first index, n) entries of released window pages to clear in the next plan built (a
         # plan may be abandoned for want of rows; a slot FREEd meanwhile needs none: FREE clears its table)
         self.pending_wclear: list[tuple[int, int, int]] = []
-        self._extra: list[tuple[int, int, int]] = []  # (frontend, rid, FinishReason) finished without a token
+        self._extra: list[tuple[int, int]] = []  # (rid, FinishReason) finished without a token
         self._held: dict[int, Req] = {}  # admission ID -> request preempted while a sample of it was in flight
-        # (fe, rid, tokens, finish, first req, (verify rows, verify tokens) of a finishing request under MTP)
-        # (frontend, rid, tokens, finish, its first-token request, its verify counts, its logprobs and their width)
-        self._held_rows: list[tuple[int, int, list[int], int, Req | None, tuple[int, int] | None,
+        self._held_fault: dict[int, tuple[Any, int]] = {}  # ... whose grammar failed at that sample (`grammar_fault`)
+        # (rid, tokens, finish, its first-token request, its verify counts, its logprobs and their width)
+        self._held_rows: list[tuple[int, list[int], int, Req | None, tuple[int, int] | None,
                                     tuple[tuple, int] | None]] = []
         self._order = _E64
         self._order_dirty = False
@@ -874,7 +922,7 @@ class Scheduler:
         self.spec_trimmed = 0
         self.resampled = 0
         # Images: the encoder cache, the encoder's budget of image tokens per step, the family's M-RoPE positions, and
-        # the pixel releases owed to the frontends: (frontend, rid, step that must complete first)
+        # the pixel releases owed to the frontend: (rid, step that must complete first)
         self.encoder = EncoderCache(encoder_rows) if encoder_rows else None
         self.enc_budget = encoder_budget or encoder_rows
         self._enc_left = 0
@@ -882,7 +930,7 @@ class Scheduler:
         self.positions = positions
         self.bidi = bidirectional_images  # image spans attend bidirectionally: keep each whole
         self._budget = StepBudget(0)  # the plan being built's (`_schedule`)
-        self._released: list[tuple[int, int, int]] = []
+        self._released: list[tuple[int, int]] = []
         self.encoder_images = 0  # images encoded (encoder-cache misses)
         self.page_waits = 0  # admissions and later prefill chunks that waited for KV pages
                              # (llm_mini_infer:page_waits_total)
@@ -925,7 +973,16 @@ class Scheduler:
         # The EOS a stopped grammar allows, when it is one id (guidance's: the tokenizer's eos_token) that ends a
         # request: the EOS-free finish appends it; −1: off (a grammar with several EOS ids leaves the pick to the model)
         geos = sorted(grammars.eos) if grammars is not None else []
-        self._grammar_eos = geos[0] if len(geos) == 1 and geos[0] in set(self.eos_ids.tolist()) else -1
+        self.grammar_eos = geos[0] if len(geos) == 1 and geos[0] in set(self.eos_ids.tolist()) else -1
+        # Draft overrides at the grammar's forced positions (the runner's `Capabilities.draft_overrides`: its context's
+        # tokens; `sched.forced_table`): the table this scheduler learns in `process` from the masks `fill_masks`
+        # classifies, and stages with the masks; None: off
+        self.ftable: ForcedTable | None = None
+        if draft_overrides and mtp_k and grammars is not None:
+            if draft_overrides != CONTEXT:
+                raise ValueError(f"draft overrides of {draft_overrides} tokens: this scheduler keys {CONTEXT}")
+            self.ftable = ForcedTable()
+            self._geos = np.asarray(sorted(grammars.eos), np.int64)
         self.unrep = np.zeros(s, bool)  # its request has output tokens its frontend has not received (`Req.unrep`)
         self._n_unrep = 0
         self._last_inf: Inflight | None = None  # the last plan built (in flight while `process` reads the one before)
@@ -934,8 +991,8 @@ class Scheduler:
         self.forced_declined = 0  # final chunks that sampled theirs: a CKPT record off the grid at the prompt's end
         self.eos_free = np.zeros(2, np.int64)  # EOS-free finishes: no row of the request in flight, its row in flight
         self.eos_free_gated = 0  # requests left to the EOS the step in flight samples (the gate: nothing else stays)
-        # Backpressure (engine.process): frontends lagging behind their outputs; their waiting requests are not admitted
-        self.paused_frontends: set[int] = set()
+        # Backpressure (engine.process): the frontend lags behind its outputs, and waiting requests are not admitted
+        self.paused = False
         self.grammar_rejects = 0  # requests whose grammar the engine could not compile, or not in time
         # Requests whose grammar is being built (COMPILING), in arrival order; how long one may wait for it, from `add`;
         # and whether one entered or left the set since the engine loop last looked (it then reports the waiting count)
@@ -954,17 +1011,17 @@ class Scheduler:
             req = self._new_request(msg)
         except Exception as exc:  # its message can quote the request: the types and frames only
             log.error("rejecting request %s: admission failed (exception messages left out)\n%s",
-                      msg.request_id or f"{msg.frontend}:{msg.rid}", traceback_without_messages(exc).rstrip())
+                      msg.request_id or msg.rid, traceback_without_messages(exc).rstrip())
             req = None
         if req is None:
-            self._extra.append((msg.frontend, msg.rid, FinishReason.ERROR))
+            self._extra.append((msg.rid, FinishReason.ERROR))
             if msg.images:
-                self._released.append((msg.frontend, msg.rid, self.step_id))
+                self._released.append((msg.rid, self.step_id))
             return
         if req.compiled is not None:
             self.structured_requests += 1
         self._next_arrival += 1
-        self.reqs[req.key] = req
+        self.reqs[req.rid] = req
         if req.future is not None:
             req.status = COMPILING
             self._compiling[req] = None
@@ -984,10 +1041,9 @@ class Scheduler:
 
     def _new_request(self, msg: AddRequest) -> Req | None:
         """`add`'s checks and its request, built; None (the reason logged) when a check rejects it."""
-        key = (msg.frontend, msg.rid)
         n = len(msg.prompt)
         reason = None
-        if key in self.reqs:
+        if msg.rid in self.reqs:
             reason = "duplicate request id"
         elif n == 0:
             reason = "empty prompt"
@@ -1018,11 +1074,11 @@ class Scheduler:
                         self.grammar_rejects += 1
                         reason = GRAMMAR_FAILED
         if reason is not None:
-            log.warning("rejecting request %s: %s", msg.request_id or f"{key[0]}:{key[1]}", reason)
+            log.warning("rejecting request %s: %s", msg.request_id or msg.rid, reason)
             return None
         seed = msg.seed if msg.seed is not None else self._rng.getrandbits(63)
         if msg.seed is None:
-            log.debug("request %s: drew seed %d", msg.request_id or f"{key[0]}:{key[1]}", seed)
+            log.debug("request %s: drew seed %d", msg.request_id or msg.rid, seed)
         req = Req(msg, seed, self._next_arrival, self.max_model_len)
         if built is not None:
             self._set_grammar(req, *built)
@@ -1080,10 +1136,10 @@ class Scheduler:
             end = im.offset + im.tokens
         return None
 
-    def abort(self, frontend: int, rids: list[int], reason: int = 0) -> None:
+    def abort(self, rids: list[int], reason: int = 0) -> None:
         """The frontend's Abort of `rids`, for `reason` (an ABORT_REASONS index)."""
         for rid in rids:
-            req = self.reqs.get((frontend, rid))
+            req = self.reqs.get(rid)
             if req is None:
                 continue  # already finished: its outputs crossed the Abort
             self.num_aborts += 1
@@ -1146,7 +1202,7 @@ class Scheduler:
 
     def _reject(self, req: Req) -> None:
         """A COMPILING request fails: an ERROR finish to its frontend (`_to_finished` releases its images)."""
-        self._extra.append((req.frontend, req.rid, FinishReason.ERROR))
+        self._extra.append((req.rid, FinishReason.ERROR))
         self._to_finished(req)
 
     @property
@@ -1155,10 +1211,10 @@ class Scheduler:
         return len(self._compiling)
 
     def abort_all(self, reason: FinishReason = FinishReason.ABORT) -> None:
-        """Engine-side abort of everything (shutdown): the frontends get a finish row for each request."""
+        """Engine-side abort of everything (shutdown): the frontend gets a finish row for each request."""
         for req in list(self.reqs.values()):
-            self._extra.append((req.frontend, req.rid, reason))
-            self.abort(req.frontend, [req.rid], ABORT_SHUTDOWN)
+            self._extra.append((req.rid, reason))
+            self.abort([req.rid], ABORT_SHUTDOWN)
 
     @property
     def num_running(self) -> int:
@@ -1171,18 +1227,17 @@ class Scheduler:
         return bool(self._extra) or bool(self._released)
 
     def paused_only(self) -> bool:
-        """Whether the only work is waiting requests of paused frontends (backpressure): nothing runs or is unsent,
-        and every waiting request waits for its frontend, none for a held sample or a better hit (`_admit`). Only an
-        `Ack` can change that, and the engine's poll brings it (`EngineLoop.run` blocks)."""
-        paused = self.paused_frontends
-        if not paused or self.num_running or not self.num_waiting or self.has_unsent():
+        """Whether the only work is waiting requests while the frontend's admissions are paused (backpressure): nothing
+        runs or is unsent, and every waiting request waits for the frontend, none for a held sample or a better hit
+        (`_admit`). Only an `Ack` can change that, and the engine's poll brings it (`EngineLoop.run` blocks)."""
+        if not self.paused or self.num_running or not self.num_waiting or self.has_unsent():
             return False
-        return all(r.frontend in paused and not r.held for r in self._waiting_reqs())
+        return not any(r.held for r in self._waiting_reqs())
 
     def _release_pixels(self, req: Req) -> None:
-        """The request left: its frontend may free its pixels once every step planned so far has completed."""
+        """The request left: the frontend may free its pixels once every step planned so far has completed."""
         if req.images:
-            self._released.append((req.frontend, req.rid, self.step_id))
+            self._released.append((req.rid, self.step_id))
 
     # -- the step plan ---------------------------------------------------------------------------------------
 
@@ -1213,6 +1268,8 @@ class Scheduler:
         order = self._running_order()
         width = 1 + self.k  # tokens of a decode row
         v = d = c = self.k  # the drafts the plan's decode rows verify, those its SAMPLE rows make, the count chosen
+        expect = False  # whether the count was chosen for a plan expected to carry decode rows alone
+        bucket = 0  # ... and the policy's bucket for it (`DraftCounts.last_bucket`)
         if len(order):
             dec = order[self.decoding[order]]
             if len(dec):
@@ -1225,13 +1282,18 @@ class Scheduler:
                     # one count for all the rows, at most what each holds; a count above that verifies what they hold
                     # and drafts k, which every later count can verify (a raise). Decided on every row, then cut for
                     # the width it gives: the rows the cut (or a preemption) keeps hold at least as many
-                    c = self._choose_count(min(len(dec), fit), budget.soft)
+                    expect = self.count_policy is not None and self._expect_decode_only(order, dec)
+                    c = self._choose_count(min(len(dec), fit), budget.soft, expect)
+                    if self.count_policy is not None and not self.count_schedule:
+                        bucket = self.count_policy.last_bucket
                     held = int(self.held[dec].min())
                     v, d = (c, c) if c <= held else (held, self.k)
                     if c > held:
                         self.count_raises += 1
                         if not self.count_schedule:
                             self.count_policy.raised()
+                    elif not self.count_schedule and self.count_policy.holds():
+                        d = self.k  # a follow of the bucket waits: its rows keep k drafts (`DraftCounts.holds`)
                     width = 1 + v
                 if len(dec) * width > budget.soft:
                     dec = dec[:budget.soft // width]
@@ -1311,7 +1373,8 @@ class Scheduler:
         inf = Inflight(step_id=self.step_id, slots=slots, aids=self.aid[slots], sample=sample,
                        device=plan.sched_tok_off < 0, n_tokens=plan.n_query_tokens, admitted=admitted,
                        decode_ckpts=decode_ckpts, n_encode=self.encoder_images - enc0, v=v, d=d,
-                       decode_only=b.n_sched == b.n_device and not (flags & LOGPROBS).any())
+                       decode_only=b.n_sched == b.n_device and not (flags & LOGPROBS).any(), expected=expect,
+                       bucket=bucket)
         if self.n_masked:
             masked = np.flatnonzero(flags & MASKED)
             if len(masked):
@@ -1322,14 +1385,28 @@ class Scheduler:
         self._last_inf = inf  # the EOS-free finish's gate reads the step in flight (`_eos_free`)
         return plan, inf
 
-    def _choose_count(self, rows: int, tokens: int) -> int:
-        """The draft count of a plan with `rows` decode rows and `tokens` of budget for them: the dev schedule's next,
-        else the policy's."""
+    def _choose_count(self, rows: int, tokens: int, decode_only: bool) -> int:
+        """The draft count of a plan with `rows` decode rows and `tokens` of budget for them, expected to carry decode
+        rows alone (`decode_only`): the dev schedule's next, else the policy's."""
         if self.count_schedule:
             c = self.count_schedule[self._schedule_i % len(self.count_schedule)]
             self._schedule_i += 1
             return c
-        return self.count_policy.choose(rows, tokens)
+        return self.count_policy.choose(rows, tokens, decode_only)
+
+    def _expect_decode_only(self, order: np.ndarray, dec: np.ndarray) -> bool:
+        """Whether the plan being built will carry its decode rows `dec` alone (`Inflight.decode_only`, the steps that
+        time a count: `DraftCounts`), as far as the scheduler knows before it plans the prefill: no logprobs row among
+        them, every running request decoding (none with a chunk to come; images are encoded only in chunks), and no
+        waiting request it could admit (a free slot and live state). A plan expected so is one: only chunks and
+        admissions add explicit rows, and a plan that preempts admits nothing. One expected to carry prefill rows may
+        carry none (an admission or a chunk can fail: pages, encoder rows, a held or paused request, a better hit to
+        wait for), so `process` tells the policy which decode-only steps it expected otherwise."""
+        if self.n_lp and (self.lp[dec] >= 0).any():
+            return False
+        if not self.decoding[order].all():
+            return False
+        return not (self.num_waiting and self.slots.num_free and self.states.num_free_live)
 
     def _end_wait(self, order: np.ndarray, dec: np.ndarray) -> bool:
         """Whether this plan skips its decode rows `dec` (architecture.md, "Structured output"): each has a row in
@@ -1632,8 +1709,8 @@ class Scheduler:
             req = self._peek_waiting()
             if self.slots.num_free == 0 or self.states.num_free_live == 0:
                 break
-            if req.held or (self.paused_frontends and req.frontend in self.paused_frontends):
-                # held: its in-flight sample comes with this turn's results, readmit it with that token; paused: its
+            if req.held or self.paused:
+                # held: its in-flight sample comes with this turn's results, readmit it with that token; paused: the
                 # frontend lags behind its outputs (backpressure)
                 self._pop_waiting()
                 deferred.append(req)
@@ -1828,7 +1905,6 @@ class Scheduler:
                 self.ckpt_misses += 1
         self.slot_req[slot] = req
         self.aid[slot] = aid
-        self.fe[slot] = req.frontend
         self.fe_rid[slot] = req.rid
         self.mirror[slot] = self.num_sched[slot] = hit  # its chunk's row moves both (`_chunk_row`)
         self.dev_inflight[slot] = 0
@@ -1918,16 +1994,21 @@ class Scheduler:
     def _grammar_start(self, req: Req) -> tuple[GrammarStart, Any]:
         """An admission's grammar (`GrammarStart`): ACTIVE with a clone of the compiled grammar's matcher, advanced over
         the tokens the request generated before a preemption; ENDED if its grammar accepted an EOS among them (under
-        ignore_eos); FAILED if they no longer parse (never expected): the request then fails."""
+        ignore_eos); FAILED if they no longer parse (its lexer failed, say): the request then fails. The clone is of
+        the text's cached compile when there is one: a compile the request was given may have been dropped since
+        (`Grammars.drop`)."""
         g = self.grammars
+        c = g.cached(req.grammar)
+        if c is not None:  # a compile of its text dropped since its own (`Grammars.drop`), or one as good
+            req.compiled = c
         m = g.matcher(req.compiled)
         gen = req.tokens[req.prompt_len:].tolist()
         if not gen:
             return GrammarStart.ACTIVE, m
         ok, ended = advance_matcher(m, gen, g.eos)
         if not ok:
-            self._grammar_failed(req, m, "rebuilding it after a preemption")
-            self._extra.append((req.frontend, req.rid, FinishReason.ERROR))
+            self._grammar_failed(req, m, "rejected a token rebuilding it after a preemption")
+            self._extra.append((req.rid, FinishReason.ERROR))
             self.num_failed += 1
             self._to_finished(req)  # still waiting, and the heap's head (`_admit`)
             self._settle_unverified(req, Unverified.ORPHAN)  # this plan, being built, may read them
@@ -1962,11 +2043,13 @@ class Scheduler:
     def _force(self, req: Req, slot: int, n: int) -> np.ndarray | None:
         """The chunk was planned with n forced tokens: its matcher takes them, and they are the request's first output
         tokens from now on (its output ring, `n_out`), unreported until the chunk's result arrives (`unrep`). None if
-        the matcher refuses them (never expected: they were computed along a fresh matcher of the same grammar): it is
-        left as it was and the chunk samples them (`_commit_tails`), so a grammar that rejects the sample too fails
-        that request alone (`_advance_grammars`), not the engine."""
+        the matcher refuses them (never expected but on a failed lexer: they were computed along a fresh matcher of the
+        same grammar): it is left as it was, or in its error state when its lexer failed (llguidance's
+        `try_consume_tokens` enters it at a forced position on a failed lexer, and quietly refuses at the document's
+        start, where the first mask then fails), and the chunk samples them (`_commit_tails`), so a grammar that
+        rejects the sample too fails that request alone (`_advance_grammars`), not the engine."""
         toks = list(req.forced[:n])
-        took = req.matcher.try_consume_tokens(toks)  # up to the first refused token, without llguidance's error state
+        took = req.matcher.try_consume_tokens(toks)  # up to the first refused token
         if took < n:
             if took:
                 req.matcher.rollback(took)
@@ -2007,29 +2090,51 @@ class Scheduler:
                 self.end_at[slot] = 0 if req.matcher.is_stopped() else NEVER_ENDS
         self._tails.clear()
 
-    def _grammar_failed(self, req: Req, m: Any, when: str) -> None:
-        """llguidance's error message quotes the tokens it parsed (the output): not logged."""
-        self.grammars.errors += 1
-        log.error("request %s: its grammar rejected a token %s", req.label, when)
+    def _grammar_failed(self, req: Req, m: Any, what: str) -> None:
+        """A request fails by its grammar (`m`, the matcher there): a token it rejected, or its lexer at the library's
+        limits (`grammar_fault`). Counted, logged, and its compile leaves the caches (`Grammars.drop`): a lexer error
+        is sticky and every clone of the compile shares it, and a token rejected through it shows the same. Of
+        llguidance's message only a lexer error's first line, its reason, is logged: the rest quotes the tokens it
+        parsed (the output)."""
+        g = self.grammars
+        g.errors += 1
+        first = m.get_error().split("\n", 1)[0] if m.is_error() else ""
+        why = f" ({first}: the next request compiles it afresh)" if _LEXER_ERROR.fullmatch(first) else ""
+        log.error("request %s: its grammar %s%s", req.label, what, why)
+        g.drop(req.grammar, req.compiled)
 
     def _advance_grammars(self, s: np.ndarray, rows: np.ndarray, tok: np.ndarray, n_new: np.ndarray | None,
                           finish: np.ndarray) -> None:
         """Advance the matchers of masked slots over the tokens their rows delivered (`rows`: indices into `s`).
-        A finishing row needs nothing; an EOS under ignore_eos terminates the grammar (`advance_matcher`; unmasked
-        after); a token the grammar rejects finishes the request with an error (`finish`, in place). Otherwise, without
-        ignore_eos, `end_at` is computed for the slot's next sample row (`end_drafts`; `self.drafts` already holds its
-        window's drafts; `_end_wait` compares it with the count that row verifies)."""
+        A row that sampled where its grammar failed (`grammar_fault`) finishes its request with an error, whatever
+        finish it had (its EOS ends no document); one whose tokens all came before the failure goes on with the copy
+        (`fill_masks` dropped the failed compile already). Then a finishing row needs nothing; an EOS under
+        ignore_eos terminates the grammar (`advance_matcher`; unmasked after); a token the grammar rejects finishes
+        the request with an error (`finish`, in place). Otherwise, without ignore_eos, `end_at` is computed for the
+        slot's next sample row (`end_drafts`; `self.drafts` already holds its window's drafts; `_end_wait` compares
+        it with the count that row verifies)."""
         eos = self.grammars.eos
         off = np.cumsum(n_new) - n_new if n_new is not None else None
         for i in rows.tolist():
-            if finish[i]:
-                continue
             slot = int(s[i])
             req = self.slot_req[slot]
+            bad, read = grammar_fault(req)
+            aside, req.aside = req.aside, None
             toks = tok[off[i]:off[i] + n_new[i]].tolist() if off is not None else [int(tok[i])]
+            if bad is not None:
+                if len(toks) > read:
+                    self._grammar_failed(req, bad, f"failed at output {int(self.n_out[slot]) - len(toks) + read}")
+                    finish[i] = FinishReason.ERROR
+                    self.num_failed += 1
+                    continue
+                aside = None  # the walk failed past its tokens (dropped at the fill): never adopted
+            if finish[i]:
+                continue
+            if aside is not None and aside[0] is req.matcher and toks[:len(aside[2])] == aside[2]:
+                req.matcher = aside[1]  # it walked only drafts the request took: every mask it computed is on this path
             ok, ended = advance_matcher(req.matcher, toks, eos)
             if not ok:
-                self._grammar_failed(req, req.matcher, f"at output {int(self.n_out[slot])}")
+                self._grammar_failed(req, req.matcher, f"rejected a token at output {int(self.n_out[slot])}")
                 finish[i] = FinishReason.ERROR
                 self.num_failed += 1
             elif ended:
@@ -2038,8 +2143,12 @@ class Scheduler:
             elif not req.ignore_eos:
                 d = self.drafts[slot]  # the drafts this step made (−1 past them: `StepPlan.draft_n`)
                 self.end_at[slot] = end_drafts(req.matcher, d[d >= 0].tolist() if self.k else [])
+                if req.matcher.is_error():  # its lexer reached the state limit in that walk (`grammar_fault`)
+                    self._grammar_failed(req, req.matcher, f"failed at output {int(self.n_out[slot])}")
+                    finish[i] = FinishReason.ERROR
+                    self.num_failed += 1
 
-    def fill_masks(self, inf: Inflight, buf: np.ndarray) -> int:
+    def fill_masks(self, inf: Inflight, buf: np.ndarray, ob: Any = None) -> int:
         """The masks of a plan's MASKED rows, in plan order (`plan.py`), after `process` of the step before it:
         returns how many rows of `buf` it wrote, every one of them defined (the sparse head ORs a step's masks into the
         union it samples over, so none may keep what an earlier step left there):
@@ -2055,29 +2164,69 @@ class Scheduler:
           once it has stopped), e, the index of the first EOS among them (k: none). Verification never reads the masks
           after those (a draft the grammar rejects is never a masked sample; an EOS ends the row, or the grammar under
           ignore_eos). They allow the EOS alone too, written after the fill. v comes from the whole draft list, which
-          gives the same w as the list cut at a drafted EOS (nothing before e is an EOS): one walk a row.
+          gives the same w as the list cut at a drafted EOS (nothing before e is an EOS): one walk a row. A row whose
+          w is 0 needs only the mask at its state: the backend gets no drafts for it;
+        - **the drafts never leave a mask behind.** The backend walks the first w drafts on the request's matcher and
+          rolls them back, and llguidance (through 1.9.1) keeps the last mask a matcher computed across a rollback: had
+          the target rejected one of those drafts, a later state of the other branch with the same lexer state and
+          row index would get the abandoned branch's mask. So the matcher that walks is set aside, a copy taken before
+          the walk stands in as the request's matcher until the step's tokens come back, and the matcher that walked
+          comes back only if the request took every draft it walked (`_advance_grammars`): then the masks its walk
+          cached lie on the request's path, and the next step's first mask can reuse them. A llguidance release with
+          its fix (#390, "invalidate token mask cache after rollback") makes the copy unneeded;
+        - **a lexer that fails** (`grammar_fault`): a walk whose lexer fails at one of its masks writes that one (the
+          EOS alone) and leaves the rows after it as the buffer held them; one whose lexer fails in a consume leaves
+          every row after the last mask it wrote (at a forced position on a lexer another request failed, llguidance
+          serves the forced token as the mask, unflagged, and the consume of the first draft fails). A row left as it
+          was cannot be told from one written, so the failure is taken at row 1, or at row 0 when that row allows the
+          EOS alone: the rows from 1 allow the EOS alone too, written after the fill, and the walk set aside is cut
+          there, so that the request fails if it sampled past it. That gives up the exact row (a row that would have
+          ended on its masks before a later failure fails), and no row the walk left is read. With more than one
+          mask thread (`dev.structured_output.threads`), another thread can fail the lexer between a walk's mask and
+          its next draft, which llguidance then refuses without a flag (away from a forced position): that walk stops
+          short, unflagged, its rows after left as they were; and a forced position's mask can fail the lexer with no
+          flag at all. So with several threads each compile among the walks is tried once a fill (a copy of a walker
+          consumes its first draft: on a failed lexer a consume always raises the flag), and every walk on a compile
+          that failed is taken as failed, its walker made to read the failure the same way. The compile of a matcher
+          in its error state, walked or not, leaves the caches at once (`Grammars.drop`), before the next turn's
+          arrivals and admissions take it.
         Under MTP it also counts the drafts each row's grammar refuses (`Inflight.invalid`; all of them once the
         grammar has stopped): `vllm:spec_decode_num_draft_tokens` counts the drafts the grammar takes (and under
         ignore_eos the accepted ones past a drafted EOS: `_count_verify`), so these are not counted as drafted, here
-        or in `process`."""
+        or in `process`.
+        With draft overrides (`ob`, the runner's `override_buffer`; `sched.forced_table`) it also classifies the masks
+        verification may read and stages each row's context and the table's changes in `ob` (`_stage_overrides`)."""
         k, g = self._v(inf) if self.k else 0, self.grammars  # the drafts the plan's device rows verify
         eos = g.eos
         only = eos_only(buf.shape[1], min(eos)) if eos else -1  # a grammar with no EOS ids: all ones
         singles: list[tuple[Any, int]] = []
         drafts: list[tuple[Any, int, list[int]]] = []
         unread: list[tuple[int, int]] = []  # masks along drafts that verification never reads: [start, end) in `buf`
+        walked: list[tuple[Req, int]] = []  # the requests whose matcher walks drafts, and their first row in `buf`
+        single: list[Req] = []  # the requests that get one mask
         invalid = np.zeros(len(inf.slots), np.int64) if k else None
+        ov = ob is not None and self.ftable is not None
+        if ov:  # per MASKED row: its first mask, the masks it may teach from, its grammar's id there and as staged
+            nm = len(inf.masked)
+            o_off, o_read = np.zeros(nm, np.int64), np.zeros(nm, np.int64)
+            o_gid, o_stage = np.zeros(nm, np.int64), np.zeros(nm, np.int64)
         off = 0
-        for r in inf.masked.tolist():
+        for mi, r in enumerate(inf.masked.tolist()):
             slot = int(inf.slots[r])
             n = 1 + k if k and inf.device[r] else 1
             req = self.slot_req[slot]
+            if ov:
+                o_off[mi] = off
             if self.aid[slot] != inf.aids[r] or req is None:
                 buf[off:off + n] = only
             elif req.matcher is None:
                 buf[off:off + n] = -1  # its grammar terminated (ignore_eos): unconstrained
             elif n == 1:
                 singles.append((req.matcher, off))
+                single.append(req)
+                if ov:
+                    o_read[mi], o_gid[mi] = 1, self._gid(req)
+                    o_stage[mi] = 0 if req.matcher.is_stopped() else o_gid[mi]
             else:
                 m, d = req.matcher, self.drafts[slot, :k].tolist()
                 v = 0 if m.is_stopped() else m.validate_tokens(d)
@@ -2086,19 +2235,129 @@ class Scheduler:
                 if e < k and req.ignore_eos:  # past a drafted EOS the grammar has terminated: unconstrained
                     buf[off + e + 1:off + n] = -1
                     d = d[:e]
-                if d:
-                    drafts.append((m, off, d))
-                else:
-                    singles.append((m, off))
                 w = min(v, e)
                 if w < len(d):
                     unread.append((off + 1 + w, off + 1 + len(d)))
+                if w:  # the walk, on the matcher set aside (docstring)
+                    walk = d[:w]
+                    req.matcher = g.copy(m)
+                    req.aside = (req.matcher, m, walk)
+                    drafts.append((m, off, walk))
+                    walked.append((req, off))
+                else:
+                    singles.append((m, off))
+                    single.append(req)
+                if ov:
+                    o_read[mi], o_gid[mi] = 1 + w, self._gid(req)
+                    o_stage[mi] = 0 if m.is_stopped() else o_gid[mi]
             off += n
         g.fill(singles, drafts, buf, off)
         for start, end in unread:  # after the fill, so they never depend on what the backend wrote past w
             buf[start:end] = only
+        failed = [q for q in single if q.matcher.is_error()] + [q for q, _ in walked if q.aside[1].is_error()]
+        bad = {id(q.compiled) for q in failed}
+        many = getattr(g.backend, "threads", 1) > 1
+        if many:  # a parallel fill: each compile among the walks is tried once (docstring, a lexer that fails)
+            tried = set(bad)
+            for q, _ in walked:
+                if id(q.compiled) not in tried:
+                    tried.add(id(q.compiled))
+                    p = q.aside[1].deep_copy()
+                    p.consume_tokens(q.aside[2][:1])
+                    if p.is_error():
+                        bad.add(id(q.compiled))
+                        failed.append(q)
+        if failed:  # a lexer failed in this fill (docstring, a lexer that fails)
+            for req, o in walked:
+                copy, m, walk = req.aside
+                if many and not m.is_error() and id(req.compiled) in bad:
+                    m.consume_tokens(walk[:1])  # it may have stopped short, unflagged: a consume raises the flag
+                    if not m.is_error():
+                        m.rollback(1)
+                if m.is_error():  # rows after the failure are as they were (docstring)
+                    buf[o + 1:o + 1 + len(walk)] = only
+                    req.aside = (copy, m, walk[:0 if eos_only_row(buf[o], eos) else 1])
+            for q in failed:
+                g.drop(q.grammar, q.compiled)
         inf.invalid = invalid
+        if ov:
+            self._stage_overrides(inf, buf, ob, o_off, o_read, o_gid, o_stage)
         return off
+
+    def _gid(self, req: Req) -> int:
+        if not req.gid:
+            req.gid = grammar_id(req.grammar)
+        return req.gid
+
+    def _stage_overrides(self, inf: Inflight, buf: np.ndarray, ob: Any, o_off: np.ndarray, o_read: np.ndarray,
+                         o_gid: np.ndarray, o_stage: np.ndarray) -> None:
+        """Draft overrides (`fill_masks`, `sched.forced_table`): which of each MASKED row's first `o_read` masks allowed
+        one token (`Inflight.ov_single`; the token is the one committed under it: `_learn`), and into `ob` each row's
+        context (`_reply_tails`), its grammar id as staged (`o_stage`: 0 where the row may not be overridden: it left,
+        its grammar terminated or stopped) and the table's changes. A mask past those `o_read` is never read by
+        verification, and those of a grammar that terminated or of a request that left teach nothing (`o_gid` 0)."""
+        words = buf.shape[1]
+        view = buf.view(np.uint64) if words % 2 == 0 else buf.view(np.uint32)
+        nm, width = len(o_off), int(o_read.max()) if len(o_read) else 0
+        single = np.zeros((nm, max(width, 1)), bool)
+        for mi in np.flatnonzero(o_read).tolist():
+            o, c = int(o_off[mi]), int(o_read[mi])
+            blk = view[o:o + c]
+            one = np.count_nonzero(blk, axis=1) == 1  # one non-zero word: then is it one bit?
+            if one.any():
+                w = blk[one].max(axis=1)
+                one[one] = (w & (w - 1)) == 0
+            single[mi, :c] = one
+        slots = inf.slots[inf.masked]
+        tail = self._reply_tails(slots)
+        ob.ctx[slots, :CONTEXT] = tail
+        ob.ctx[slots, CONTEXT] = o_stage
+        dl = self.ftable.deltas(MAX_DELTAS)
+        ob.deltas[:len(dl)] = dl
+        ob.n_deltas[0] = len(dl)
+        pos = np.full(len(inf.slots), -1, np.int64)
+        pos[inf.masked] = np.arange(nm)
+        inf.ov_pos, inf.ov_tail, inf.ov_gid, inf.ov_read, inf.ov_single = pos, tail, o_gid, o_read, single
+
+    def _reply_tails(self, slots: np.ndarray) -> np.ndarray:
+        """int64 [len(slots), CONTEXT]: each slot's last CONTEXT reply tokens (`n_out` of them, START before the
+        reply's start), from its output ring; a tail that reaches into the ring's previous row reads that from the
+        request's full rows (`Req.out_chunks`: after a readmission the ring holds only the partial row)."""
+        q = self.n_out[slots]
+        cols = q[:, None] - CONTEXT + np.arange(CONTEXT)[None, :]
+        tail = self.out_buf[slots[:, None], cols % _OUT_W].astype(np.int64)
+        tail[cols < 0] = START
+        for i in np.flatnonzero((q >= _OUT_W) & (q % _OUT_W < CONTEXT)).tolist():
+            slot, c = int(slots[i]), int(q[i] % _OUT_W)
+            req = self.slot_req[slot]
+            if req is not None and req.out_chunks:
+                tail[i, :CONTEXT - c] = req.out_chunks[-1][-(CONTEXT - c):]
+        return tail
+
+    def _learn(self, inf: Inflight, rows: np.ndarray, tokens: np.ndarray, n_out: np.ndarray) -> None:
+        """Draft overrides: the table learns from the rows `rows` (plan indices) whose results their requests get, at
+        each mask verification read (the row's first `n_out`, within those `fill_masks` classified): the key, the
+        staged context then the tokens committed before it; the committed token; forced when its mask allowed that one
+        token and it is not an EOS (a grammar's end teaches that its key is not forced)."""
+        pos = inf.ov_pos[rows]
+        keep = pos >= 0
+        rows, pos = rows[keep], pos[keep]
+        if not len(rows):
+            return
+        gid = inf.ov_gid[pos]
+        cnt = np.minimum(n_out[rows].astype(np.int64), inf.ov_read[pos]) * (gid != 0)
+        total = int(cnt.sum())
+        if not total:
+            return
+        rr = np.repeat(np.arange(len(rows)), cnt)
+        ii = np.arange(total) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+        e = ii[:, None] + np.arange(CONTEXT)[None, :]  # each key token's index in [context, committed tokens]
+        tk = tokens[rows[rr]].astype(np.int64)
+        ctx = np.where(e < CONTEXT, inf.ov_tail[pos[rr][:, None], np.minimum(e, CONTEXT - 1)],
+                       np.take_along_axis(tk, np.maximum(e - CONTEXT, 0), axis=1))
+        tok = tk[np.arange(total), ii]
+        forced = inf.ov_single[pos[rr], ii] & ~np.isin(tok, self._geos)
+        self.ftable.observe(hashes(ctx, gid[rr]), tok, forced)
 
     # -- images -----------------------------------------------------------------------------------------------
 
@@ -2556,15 +2815,16 @@ class Scheduler:
 
     def process(self, inf: Inflight, tokens: np.ndarray, n_out: np.ndarray, gpu_busy_ns: int,
                 status: np.ndarray | None = None, drafts: np.ndarray | None = None,
-                logprobs: Any = None) -> dict[int, FrontendOutputs]:
-        """Fold one step's results in (vectorized) and return the outputs for each frontend. `drafts` (MTP): each
-        SAMPLE row's drafts for its slot's next step (kept for the masks of structured output). `logprobs`: the
-        LOGPROBS rows' values (`runner.base.LogprobRows`), which go out with their tokens."""
+                logprobs: Any = None) -> FrontendOutputs | None:
+        """Fold one step's results in (vectorized) and return the frontend's outputs (None: nothing to send).
+        `drafts` (MTP): each SAMPLE row's drafts for its slot's next step (kept for the masks of structured output).
+        `logprobs`: the LOGPROBS rows' values (`runner.base.LogprobRows`), which go out with their tokens."""
         slots = inf.slots
         valid = self.aid[slots] == inf.aids
         self._done_step = inf.step_id
         if self.count_policy is not None and inf.decode_only and len(slots) and not inf.n_encode:
-            self.count_policy.observe_cost(len(slots), self._v(inf), self._d(inf), gpu_busy_ns)
+            self.count_policy.observe_cost(len(slots), self._v(inf), self._d(inf), gpu_busy_ns, inf.expected,
+                                           inf.bucket or None)
         if self._orphans:  # unverified writes nothing will verify (`_admit_one`); the plans that read them are built
             for nss, ns, key, aids, ckpts, lo, pages, spans in self._orphans:
                 self._remove_unverified(nss, ns, key, aids, ckpts, lo, spans)
@@ -2604,6 +2864,8 @@ class Scheduler:
             self.dropped_samples += n_drop
         if bad_aids or self._removed:
             self._mark_nocache()
+        if inf.ov_pos is not None:  # draft overrides: the table learns from the masks verification read
+            self._learn(inf, np.flatnonzero(valid & inf.sample), tokens, n_out)
         live = slots[valid]
         if len(live):
             waiting_first = live[~self.has_first[live]]
@@ -2719,7 +2981,7 @@ class Scheduler:
         strings), nor when the step in flight samples that EOS and would run for nothing else (the gate): when no row of
         it (a prefill chunk's included) belongs to a request that stays (the requests finishing in this call leave), the
         first such request waits for its row, and the others may go, since the step then runs for it."""
-        eos = self._grammar_eos
+        eos = self.grammar_eos
         cand = np.flatnonzero((finish == 0) & self.masked[s] & ~self.ignore_eos[s] & (self.n_out[s] < self.max_out[s]))
         if eos < 0 or not len(cand):
             return []
@@ -2780,10 +3042,10 @@ class Scheduler:
             if lp is not None:
                 lparts.append(tuple(a[off[i]:off[i + 1]] for a in lp))
             if i in tail:
-                parts.append(np.asarray([self._grammar_eos], np.int32))
+                parts.append(np.asarray([self.grammar_eos], np.int32))
                 new[i] += 1
                 if lp is not None:
-                    lparts.append(forced_logprobs([self._grammar_eos]))
+                    lparts.append(forced_logprobs([self.grammar_eos]))
         return np.concatenate(parts).astype(np.int32), new.astype(np.int32), _lp_cat(lparts) if lp is not None else None
 
     def _lp_rows(self, logprobs: Any, m: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -2871,6 +3133,7 @@ class Scheduler:
         delivered = 0
         for i in np.flatnonzero(inf.sample & ~valid).tolist():
             req = self._held.pop(int(inf.aids[i]), None)
+            bad_m, read = self._held_fault.pop(int(inf.aids[i]), (None, 0)) if self._held_fault else (None, 0)
             if req is None:
                 continue
             req.held = 0
@@ -2882,6 +3145,8 @@ class Scheduler:
                 continue
             delivered += 1
             self._settle_unverified(req, Unverified.KEEP)
+            if inf.ov_pos is not None:  # draft overrides: its context was staged with its masks (`fill_masks`)
+                self._learn(inf, np.array([i]), tokens, n_out)
             n = max(1, int(n_out[i]))
             row = tokens[i:i + 1, :n]  # its tokens up to its first finish (`_finish_at`, as a running row's)
             m = row.shape[1]
@@ -2892,6 +3157,10 @@ class Scheduler:
             cut, fin, _ = self._finish_at(stop, length[None, :], np.ones((1, m), bool), np.array([m]))
             new: list[int] = row[0, :int(cut[0])].tolist()
             finish = int(fin[0])
+            if bad_m is not None and len(new) > read:  # it sampled where its grammar failed: as `_advance_grammars`
+                self._grammar_failed(req, bad_m, f"failed at output {req.n_out + read}")
+                self.num_failed += 1
+                finish = int(FinishReason.ERROR)
             if self.k and inf.device[i]:
                 self._count_verify(inf, np.array([i]), n_out[i:i + 1])
                 self.spec_trimmed += n - len(new)
@@ -2923,7 +3192,7 @@ class Scheduler:
                     lp = _lp_cat([forced_logprobs(req.unrep), lp])
                 new, req.unrep = req.unrep + new, []
             spec = (req.verify_rows, req.verify_tokens) if finish and self.k else None
-            self._held_rows.append((req.frontend, req.rid, new, int(finish), first, spec,
+            self._held_rows.append((req.rid, new, int(finish), first, spec,
                                     (lp, req.logprobs) if lp is not None else None))
             if finish:
                 self._to_finished(req)  # still waiting
@@ -2971,83 +3240,54 @@ class Scheduler:
             self._supersede(req, node)
 
     def _outputs(self, s: np.ndarray, tok: np.ndarray, finish: np.ndarray, first_idx: np.ndarray | None,
-                 n_new: np.ndarray | None, done_step: int, lp: tuple | None = None) -> dict[int, FrontendOutputs]:
-        """Group rows by frontend (one message per frontend per step). `n_new`: tokens per row (None: one each), with
+                 n_new: np.ndarray | None, done_step: int, lp: tuple | None = None) -> FrontendOutputs | None:
+        """The frontend's outputs of a step (None: nothing to send). `n_new`: tokens per row (None: one each), with
         `tok` holding them flattened in row order, and `lp` their logprobs (None: no request among them asked). Pixel
         releases go out once `done_step` (every step up to it has completed) reaches the step they wait for."""
         extra = self._extra
         self._extra = []
-        result: dict[int, FrontendOutputs] = {}
-        lp_k: dict[int, int] = {}  # per frontend with logprobs: the most top entries its requests asked
+        fo: FrontendOutputs | None = None
+        lp_k: int | None = None  # with logprobs: the most top entries a request asked
         if len(s):
             rids = self.fe_rid[s]
-            fes = self.fe[s] if self.num_frontends > 1 else None
+            fo = FrontendOutputs(rids=rids, n_new=np.ones(len(rids), np.int32) if n_new is None else n_new, tokens=tok,
+                                 finish=finish, first_rids=_E64, first_cached=_E32, first_t_admit_ns=_E64,
+                                 first_t_launch_ns=_E64, first_runner_ns=_E64)
             if first_idx is not None:
                 first_slots = s[first_idx]
                 first_reqs = [self.slot_req[x] for x in first_slots.tolist()]
                 for r, rn in zip(first_reqs, self.runner_ns[first_slots].tolist()):
                     r.first_done = True
                     r.runner_ns = rn
-                f_rids = rids[first_idx]
-                f_cached = np.fromiter((max(0, r.cached) for r in first_reqs), np.int32, len(first_reqs))
-                f_admit = np.fromiter((r.t_admit_ns for r in first_reqs), np.int64, len(first_reqs))
-                f_launch = np.fromiter((r.t_launch_ns for r in first_reqs), np.int64, len(first_reqs))
-                f_runner = self.runner_ns[first_slots].copy()
-                f_queued = np.fromiter((r.t_queued_ns for r in first_reqs), np.int64, len(first_reqs))
-                f_fes = self.fe[first_slots] if fes is not None else None
-            spec = None
+                n = len(first_reqs)
+                fo.first_rids = rids[first_idx]
+                fo.first_cached = np.fromiter((max(0, r.cached) for r in first_reqs), np.int32, n)
+                fo.first_t_admit_ns = np.fromiter((r.t_admit_ns for r in first_reqs), np.int64, n)
+                fo.first_t_launch_ns = np.fromiter((r.t_launch_ns for r in first_reqs), np.int64, n)
+                fo.first_runner_ns = self.runner_ns[first_slots].copy()
+                fo.first_t_queued_ns = np.fromiter((r.t_queued_ns for r in first_reqs), np.int64, n).tolist()
             if self.k and finish.any():  # MTP: the finishing requests' verify rows and tokens
                 fi = np.flatnonzero(finish)
-                spec = (rids[fi], self.verify_rows[s[fi]], self.verify_tokens[s[fi]],
-                        fes[fi] if fes is not None else None)
-            if n_new is not None and fes is not None:
-                tok_row = np.repeat(np.arange(len(s)), n_new)  # the row of each flattened token
-            for fe in (range(self.num_frontends) if fes is not None else (0,)):
-                if fes is not None:
-                    sel = fes == fe
-                    if not sel.any():
-                        continue
-                    r_, f_ = rids[sel], finish[sel]
-                    t_ = tok[sel] if n_new is None else tok[sel[tok_row]]
-                    nn = np.ones(len(r_), np.int32) if n_new is None else n_new[sel]
-                else:
-                    r_, t_, f_ = rids, tok, finish
-                    nn = np.ones(len(r_), np.int32) if n_new is None else n_new
-                fo = FrontendOutputs(rids=r_, n_new=nn, tokens=t_, finish=f_,
-                                     first_rids=_E64, first_cached=_E32, first_t_admit_ns=_E64,
-                                     first_t_launch_ns=_E64, first_runner_ns=_E64)
-                if first_idx is not None:
-                    fsel = slice(None) if f_fes is None else (f_fes == fe)
-                    fo.first_rids = f_rids[fsel]
-                    fo.first_cached = f_cached[fsel]
-                    fo.first_t_admit_ns = f_admit[fsel]
-                    fo.first_t_launch_ns = f_launch[fsel]
-                    fo.first_runner_ns = f_runner[fsel]
-                    fo.first_t_queued_ns = f_queued[fsel].tolist()
-                if spec is not None:
-                    ssel = slice(None) if spec[3] is None else (spec[3] == fe)
-                    fo.spec_rids, fo.spec_rows, fo.spec_tokens = (a[ssel].tolist() for a in spec[:3])
-                if lp is not None:
-                    k = int(self.lp[s if fes is None else s[sel]].max())
-                    if k >= 0:
-                        lp_k[fe] = k
-                        tsel = slice(None) if fes is None else (sel if n_new is None else sel[tok_row])
-                        fo.logprobs = (lp[0][tsel], lp[1][tsel], lp[2][tsel])
-                result[fe] = fo
+                fo.spec_rids, fo.spec_rows, fo.spec_tokens = (a.tolist() for a in (
+                    rids[fi], self.verify_rows[s[fi]], self.verify_tokens[s[fi]]))
+            if lp is not None:
+                k = int(self.lp[s].max())
+                if k >= 0:
+                    lp_k = k
+                    fo.logprobs = (lp[0], lp[1], lp[2])
         held = self._held_rows
         if held:
             self._held_rows = []
-            for fe, rid, ts, fin, freq, spec, hlp in held:
-                fo = result.get(fe)
+            for rid, ts, fin, freq, spec, hlp in held:
                 if fo is None:
-                    fo = result[fe] = FrontendOutputs(rids=_E64, n_new=_E32, tokens=_E32, finish=np.zeros(0, np.uint8),
-                                                      first_rids=_E64, first_cached=_E32, first_t_admit_ns=_E64,
-                                                      first_t_launch_ns=_E64, first_runner_ns=_E64)
+                    fo = FrontendOutputs(rids=_E64, n_new=_E32, tokens=_E32, finish=np.zeros(0, np.uint8),
+                                         first_rids=_E64, first_cached=_E32, first_t_admit_ns=_E64,
+                                         first_t_launch_ns=_E64, first_runner_ns=_E64)
                 if hlp is not None or fo.logprobs is not None:  # its tokens' logprobs, after the message's
                     have = fo.logprobs if fo.logprobs is not None else _lp_unused(len(fo.tokens))
                     fo.logprobs = _lp_cat([have, hlp[0] if hlp is not None else _lp_unused(len(ts))])
                     if hlp is not None:
-                        lp_k[fe] = max(lp_k.get(fe, -1), hlp[1])
+                        lp_k = hlp[1] if lp_k is None else max(lp_k, hlp[1])
                 fo.rids = np.append(fo.rids, np.int64(rid))
                 fo.n_new = np.append(fo.n_new, np.int32(len(ts)))
                 fo.tokens = np.append(fo.tokens, np.asarray(ts, np.int32))
@@ -3063,36 +3303,34 @@ class Scheduler:
                     fo.spec_rids.append(rid)
                     fo.spec_rows.append(spec[0])
                     fo.spec_tokens.append(spec[1])
-        for fe, rid, reason in extra:
-            fo = result.get(fe)
+        for rid, reason in extra:
             row = (np.array([rid], np.int64), np.zeros(1, np.int32), np.array([reason], np.uint8))
             if fo is None:
-                result[fe] = FrontendOutputs(rids=row[0], n_new=row[1], tokens=_E32, finish=row[2], first_rids=_E64,
-                                             first_cached=_E32, first_t_admit_ns=_E64, first_t_launch_ns=_E64,
-                                             first_runner_ns=_E64)
+                fo = FrontendOutputs(rids=row[0], n_new=row[1], tokens=_E32, finish=row[2], first_rids=_E64,
+                                     first_cached=_E32, first_t_admit_ns=_E64, first_t_launch_ns=_E64,
+                                     first_runner_ns=_E64)
             else:
                 fo.rids = np.concatenate([fo.rids, row[0]])
                 fo.n_new = np.concatenate([fo.n_new, row[1]])
                 fo.finish = np.concatenate([fo.finish, row[2]])
         if self._released:
             keep = []
-            for fe, rid, after in self._released:
+            for rid, after in self._released:
                 if after > done_step:
-                    keep.append((fe, rid, after))
+                    keep.append((rid, after))
                     continue
-                fo = result.get(fe)
                 if fo is None:
-                    fo = result[fe] = FrontendOutputs(rids=_E64, n_new=_E32, tokens=_E32, finish=np.zeros(0, np.uint8),
-                                                      first_rids=_E64, first_cached=_E32, first_t_admit_ns=_E64,
-                                                      first_t_launch_ns=_E64, first_runner_ns=_E64)
+                    fo = FrontendOutputs(rids=_E64, n_new=_E32, tokens=_E32, finish=np.zeros(0, np.uint8),
+                                         first_rids=_E64, first_cached=_E32, first_t_admit_ns=_E64,
+                                         first_t_launch_ns=_E64, first_runner_ns=_E64)
                 fo.released.append(rid)
             self._released = keep
-        for fe, k in lp_k.items():  # each frontend's top entries: as many as its requests asked for at most
-            t, ids, top = result[fe].logprobs
-            result[fe].logprobs = (t, ids[:, :k], top[:, :k])
-        return result
+        if lp_k is not None:  # the top entries: as many as its requests asked for at most
+            t, ids, top = fo.logprobs
+            fo.logprobs = (t, ids[:, :lp_k], top[:, :lp_k])
+        return fo
 
-    def take_extra(self) -> dict[int, FrontendOutputs]:
+    def take_extra(self) -> FrontendOutputs | None:
         """Rejections, engine-side aborts and pixel releases to send in a turn without a step result: every step they
         wait for has completed."""
         return self._outputs(_E64, _E32, _E32, None, None, 1 << 62)
@@ -3124,12 +3362,12 @@ class Scheduler:
             # Its forced prefix, then ERROR: the sampled path's output when it fails where it samples
             # after them (an empty mask, a NaN arising there); no first-token record, as for any failed request
             self.generation_tokens += len(req.unrep)
-            self._held_rows.append((req.frontend, req.rid, req.unrep, int(FinishReason.ERROR), None, None,
+            self._held_rows.append((req.rid, req.unrep, int(FinishReason.ERROR), None, None,
                                     (forced_logprobs(req.unrep), req.logprobs) if req.logprobs >= 0 else None))
             req.unrep = []
         else:  # a cascade fails the sampled path before any output: the forced prefix is never sent
             req.unrep = []
-            self._extra.append((req.frontend, req.rid, FinishReason.ERROR))
+            self._extra.append((req.rid, FinishReason.ERROR))
         self.num_failed += 1
         self._release(req, keep=False)
         self._drop_images(req, failed=rollback)
@@ -3321,7 +3559,7 @@ class Scheduler:
                 self.pending_wclear = [c for c in self.pending_wclear if c[0] != slot]
         if req.images:
             self._drop_images(req)
-        req.matcher = None
+        req.matcher = req.aside = None
         if self.masked[slot]:
             self._unmask(slot)
         if self.lp[slot] >= 0:
@@ -3469,6 +3707,9 @@ class Scheduler:
         if self.pending[slot] == 1:  # one step in flight samples for it: keep that token (process delivers it)
             req.held = int(self.aid[slot])
             self._held[req.held] = req
+            fault = grammar_fault(req)  # its masks are filled; its matchers go with its slot
+            if fault[0] is not None:
+                self._held_fault[req.held] = fault
         if self.cache is not None:  # its prefix outlives colder cache entries: the readmission comes soon
             self.cache.touch_path(req.lock)
             self.cache.touch_path(req.plock)
@@ -3592,7 +3833,7 @@ class Scheduler:
     def _to_finished(self, req: Req) -> None:
         """`req` ends (finished, failed or aborted), waiting or running: it leaves `reqs`, and the count if it waited
         (its heap entry is dropped when it reaches the head); its pixels go once the steps planned so far complete."""
-        self.reqs.pop(req.key, None)
+        self.reqs.pop(req.rid, None)
         if req.status == WAITING:
             self.num_waiting -= 1
         elif req.status == COMPILING:  # its build goes on, never cancelled: it may be shared, and fills the cache
@@ -3687,9 +3928,9 @@ class Scheduler:
             "compiling count out of sync"
         if self._compiling:
             g = self.grammars
-            flying = {id(f) for f in g._inflight.values()} if g is not None else set()
+            flying = {id(f) for f in g.builds()} if g is not None else set()
             for r in self._compiling:
-                assert r.status == COMPILING and self.reqs.get(r.key) is r, \
+                assert r.status == COMPILING and self.reqs.get(r.rid) is r, \
                     f"request {r.label}: compiling set out of sync"
                 assert r.future is not None and not r.future.done() and id(r.future) in flying, \
                     f"request {r.label}: compiling, but its build is not in flight"
@@ -3697,6 +3938,7 @@ class Scheduler:
                     r.lock is None and all(e is None for e in r.enc), f"request {r.label}: compiling, but admitted"
         assert self._n_stop_reqs == sum(r is not None and len(r.stop_ids) > 0 for r in self.slot_req), \
             "stop-table count out of sync"
+        assert self._held_fault.keys() <= self._held.keys(), "a grammar fault kept for no held sample"
         # The flags' counts, and each slot's phase: a free slot (aid 0) neither decodes nor holds flags; samples and
         # device-input rows in flight only once the final chunk was scheduled, after which nothing is left to prefill
         assert self.n_masked == int(self.masked.sum()), "masked-slot count out of sync"

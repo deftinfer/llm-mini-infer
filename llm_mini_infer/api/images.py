@@ -2,8 +2,8 @@
 have the image pool write the pixels into the arena, and hash the image meanwhile.
 
 Per request (`App.chat`): `prepare` fetches every image concurrently, probes and sizes each from its header (the
-stored size: the orientation is the pool's decode's, `vision.family`), allocates its pixels in this frontend's arena
-partition and submits the pool job; rendering and tokenizing run while the pool decodes. `expand` turns the one
+stored size: the orientation is the pool's decode's, `vision.family`), allocates its pixels in the pixel arena
+and submits the pool job; rendering and tokenizing run while the pool decodes. `expand` turns the one
 placeholder token per image of the tokenized prompt into the image's span (its token count does not depend on the
 orientation), and `wait` collects the pool's results: whether the pool turned the image (its size and grid then turn).
 Meanwhile each image's bytes are hashed (on the fetcher's thread from `OFF_LOOP_BYTES`, `vision.fetch.Fetcher.offload`;
@@ -86,17 +86,16 @@ class Prepared:
 
 
 class ImageInputs:
-    def __init__(self, family: ImageFamily, *, index: int, num_frontends: int, arena_bytes: int, pool_dir: str,
-                 workers: int, max_bytes: int, fetch_timeout_s: float, max_per_request: int, allow_urls: bool = False,
+    def __init__(self, family: ImageFamily, *, arena_bytes: int, pool_dir: str, workers: int, max_bytes: int,
+                 fetch_timeout_s: float, max_per_request: int, allow_urls: bool = False,
                  allowed_networks: list[str] | None = None, allowed_domains: list[str] | None = None,
                  max_source_pixels: int = MAX_SOURCE_PIXELS, pool_state: PoolState | None = None,
                  span_key_bits: int = 62, max_request_decode_bytes: int = DECODE_BYTES,
                  max_request_download_mb: int = DOWNLOAD_MB, spare: frozenset[int] = frozenset()):
         self.family = family
         self.span_key_bits = span_key_bits
-        part = arena_bytes // max(1, num_frontends) // 4096 * 4096
-        self.alloc = Allocator(index * part, part)
-        self.pool = PoolClient(pool_dir, workers, pool_state, index) if pool_dir else None
+        self.alloc = Allocator(0, arena_bytes // 4096 * 4096)  # the whole arena
+        self.pool = PoolClient(pool_dir, workers, pool_state) if pool_dir else None
         self.fetcher = Fetcher(max_bytes, fetch_timeout_s, allow_urls, allowed_networks or (), allowed_domains or (),
                                spare=spare)
         self.max_per_request = max_per_request
@@ -272,7 +271,7 @@ class ImageInputs:
             for im in self.owned.pop(rid, ()):
                 self._free_when_done(im)
 
-    # -- the arena partition -----------------------------------------------------------------------------------------
+    # -- the arena ranges ----------------------------------------------------------------------------------------------
 
     def _free_when_done(self, im: Image) -> None:
         if im.offset < 0:
@@ -291,7 +290,7 @@ class ImageInputs:
 
     async def _alloc(self, n: int) -> int:
         if n > self.alloc.size:
-            raise ApiError(400, f"the image's pixels ({n} bytes) exceed this frontend's arena ({self.alloc.size} "
+            raise ApiError(400, f"the image's pixels ({n} bytes) exceed the pixel arena ({self.alloc.size} "
                                 "bytes; dev.images.arena_mb)", "messages")
         deadline = time.monotonic() + SPACE_TIMEOUT_S
         while (off := self.alloc.alloc(n)) is None:

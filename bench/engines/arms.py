@@ -4,7 +4,7 @@ place that holds them.
 Three engines serve each model in turn on one GPU, on the loopback interface, without an API key:
 - `ours`: llm-mini-infer, from the GPU tests' image of the measured commit (its venv, its configuration file: the
   guidance backend with compact JSON, seed 0);
-- `vllm`: vLLM v0.33.0, from its CUDA 13 release wheel in a venv of its own;
+- `vllm`: vLLM v0.34.0, from its CUDA 13 release wheel in a venv of its own;
 - `sglang`: SGLang v0.5.23, from its CUDA 13 wheels in a venv of its own.
 
 **Held equal** on every arm: the context (`CONTEXT` unless the run sets one: llm-mini-infer's batch invariance is on by
@@ -80,15 +80,22 @@ MODELS = {
 }
 # vLLM's own settings (the second table), each with its source
 VLLM_OWN_K = {
-    "gemma": ((1, "vLLM v0.33.0's code default: the assistant's n_predict"),
-              (4, "vLLM v0.33.0's recipe, recipes/models/Google/gemma-4-31B-it.yaml")),
-    "qwen": ((1, "the value vLLM v0.33.0's docs start at (an MTP layer needs an explicit k)"),),
+    "gemma": ((1, "vLLM v0.34.0's code default: the assistant's n_predict"),
+              (4, "vLLM v0.34.0's recipe, recipes/models/Google/gemma-4-31B-it.yaml")),
+    "qwen": ((1, "the value vLLM v0.34.0's docs start at (an MTP layer needs an explicit k)"),),
 }
 # llm-mini-infer's own draft counts (family K), the headline k among them: its assistant takes 0 to 7 drafts, the Qwen
 # runner's MTP layer 0 to 3; k = 0 keeps the drafter configured and drafts nothing
 OURS_OWN_K = {"gemma": (0, 1, 2, 3, 5), "qwen": (0, 1, 2, 3)}
-# ... and a count per step chosen from the load at the headline k (Gemma 4's assistant only)
+# ... and a count per step chosen from the load at the headline k (Gemma 4's assistant only); on Gemma 4 also k = 7, the
+# assistant's deepest, fixed and with the count chosen from 1, 2, 3 and 5 (OURS_K7_COUNTS), without and with a cap of 5
+# past 24 decode rows (OURS_K7_CAP: from 32 rows a scene step with an arrival's prefill takes the next token bucket at
+# 7 and not at 5)
 ADAPTIVE_SET = "dev.speculative.adaptive=true"
+OURS_K7_COUNTS = "dev.speculative.adaptive_counts=[1,2,3,5]"
+OURS_K7_CAP = "dev.speculative.adaptive_cap=[24,5]"
+# ... and on Gemma 4 at the headline k and at 7, the grammar's forced tokens drafted from the table the host learns
+OVERRIDES_SET = "dev.speculative.draft_overrides=true"
 # ... and the full-attention layers' KV cache in FP8 (family L, Gemma 4 only: Qwen3.8's FP8 KV is not built): a full KV
 # page holds twice the positions, so a long request takes about half the KV arena
 KV_FP8_SET = "cache.kv_cache_dtype=fp8"
@@ -273,7 +280,13 @@ def arms(model: str, context: int = CONTEXT) -> dict[str, list[Arm]]:
     out = {"smoke": head + other_mode, "A1": head, "A2": head, "C": head + other_mode, "D": head, "S": head,
            "B": own, "I": [a for pair in zip(head, invariant, strict=True) for a in pair],
            "K": [Arm("ours", model, k=k, context=context) for k in OURS_OWN_K[model]] +
-                ([Arm("ours", model, sets=(ADAPTIVE_SET,), label="adaptive", context=context)]
+                ([Arm("ours", model, sets=(ADAPTIVE_SET,), label="adaptive", context=context),
+                  Arm("ours", model, k=7, context=context),
+                  Arm("ours", model, k=7, sets=(ADAPTIVE_SET, OURS_K7_COUNTS), label="adaptive", context=context),
+                  Arm("ours", model, k=7, sets=(ADAPTIVE_SET, OURS_K7_COUNTS, OURS_K7_CAP), label="adaptive-cap",
+                      context=context),
+                  Arm("ours", model, sets=(OVERRIDES_SET,), label="overrides", context=context),
+                  Arm("ours", model, k=7, sets=(OVERRIDES_SET,), label="overrides", context=context)]
                  if model == "gemma" else [])}
     # The long contexts: each engine in both modes, usually ours alone (--engines ours); on Gemma 4, llm-mini-infer
     # once more in its default mode with the KV cache in FP8, after its two mode arms
@@ -298,6 +311,8 @@ def k_source(arm: Arm) -> str:
         return dict(VLLM_OWN_K[arm.model]).get(arm.k, "named by the arm")
     if arm.engine == "vllm":
         return "the same k as the other engines (vLLM's own: bench/engines/arms.py, VLLM_OWN_K)"
-    if arm.k is not None and arm.k != MODELS[arm.model].k:
+    if arm.k is not None and arm.k != MODELS[arm.model].k and arm.k in OURS_OWN_K[arm.model]:
         return "named by the arm (llm-mini-infer's own draft counts: bench/engines/arms.py, OURS_OWN_K)"
+    if arm.k is not None and arm.k != MODELS[arm.model].k:
+        return "named by the arm (family K's k = 7 arms, the assistant's deepest: bench/engines/arms.py)"
     return MODELS[arm.model].k_source

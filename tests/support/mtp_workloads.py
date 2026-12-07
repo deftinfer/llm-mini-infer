@@ -104,6 +104,8 @@ def run_mtp_workload(w: dict) -> None:
         event("MTP: steps below k")
     if h.sched.count_raises:
         event("MTP: a raise (k drafted for a higher count)")
+    if (False, True) in h.expectations:
+        event("MTP: a decode-only plan the scheduler expected to carry prefill rows")
     if h.runner.counts["mixed_counts"]:
         event("MTP: a plan with explicit rows drafting a count below k")
     if any(len(s.stop_ids) > STOP_W for s in w["specs"]):

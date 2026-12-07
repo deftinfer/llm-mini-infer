@@ -13,7 +13,7 @@ import math
 import os
 import subprocess
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -160,6 +160,22 @@ def test_attn_timing_grid() -> None:
         assert nk.timing_variants(c, sps, False) == [None]
 
 
+def test_attn_timing_mixed_steps() -> None:
+    """With `--mixed-rows`, a mixed step per decode history and mixed history: the verify rows first (the decode rows
+    of the plan), then one prefill row of the long chunk over the mixed history, exact lengths; none without it."""
+    a = nk.build_parser().parse_args(["attn-timing", "--mixed-rows", "64", "--decode-histories", "4096", "--k", "5"])
+    args = (nfo.parse_ids(a.short_chunks), nfo.parse_ids(a.histories), a.long_chunk, nfo.parse_ids(a.long_histories),
+            nfo.parse_ids(a.decode_rows), nfo.parse_ids(a.decode_histories), a.k)
+    assert not any(c.name.startswith("mixed") for c in nk.timing_cases(*args))
+    mixed = [c for c in nk.timing_cases(*args, a.mixed_rows, nfo.parse_ids(a.mixed_histories))
+             if c.name.startswith("mixed")]
+    assert [c.name for c in mixed] == ["mixed-64-h4096+2048-h6144", "mixed-64-h4096+2048-h32768"]
+    for c, h in zip(mixed, (6144, 32768)):
+        assert c.n_dec == 64 and c.nq.tolist() == [6] * 64 + [2048] and not c.uncertain
+        assert c.ub.tolist() == [4096 + 6] * 64 + [h + 2048] and nk.case_history(c) == 4096
+        assert nk.timing_variants(c, [8192], True) == [None]
+
+
 def test_timing_ratios() -> None:
     def rec(impl: str, mode: str, us: float | None, sp: int | None = None) -> dict:
         return {"case": "c", "impl": impl, "mode": mode, "sp": sp, **({} if us is None else {"median_us": us})}
@@ -198,6 +214,10 @@ def test_command_line() -> None:
 
 K = 3  # drafts a verify step
 ANSWER = 24  # a reference answer's tokens
+# the engine on the CPU, small (numerics_forced's --set); EAGER: every step eager, which taps need
+CPU = {"dev.runner.cuda.device": "cpu", "model.max_model_len": 1024, "scheduler.max_num_batched_tokens": 128,
+       "scheduler.max_num_seqs": 4, "dev.runner.cuda.memory_gb": 0.05}
+EAGER = {"dev.runner.cuda.graphs": False}
 TOL = 1e-5  # relative error (RMS, and max |x − ref| / max |ref|) of a recomputed layer or kernel against the engine
 CHAIN_TOL = 1e-4  # the same of the fp32 chain's streams and final hidden states against each arm's
 TEXT = (3, 490)  # the tiny models' text tokens: below their image tokens (Qwen 496-499, Gemma 500-503) and EOS 511
@@ -259,24 +279,24 @@ def forced_and_swept(tmp: Path, model: Path, assistant: Path | None, parts: list
                      core: list[int], soft: int | None) -> Tiny:
     """The references of `parts` (greedy), a forced run of arbitrary answers for the prompts' embeddings, drafty
     answers from them, then the two arms' forced runs (`on-eager` by the command line) and the fp32 sweep."""
-    opts = nfo.Options(device="cpu", max_model_len=1024, budget=128, max_num_seqs=4, memory_gb=0.05, soft_tokens=soft)
+    soft_tokens = {"images.max_soft_tokens": soft} if soft else {}
     reqs = [dict(rid=i, workload="tiny", index=i, parts=x, grammar="", forced=f)
             for i, (x, f) in enumerate(zip(parts, forced))]
-    refs = nfo.make_refs(model, reqs, assistant=assistant, opts=opts, max_tokens=ANSWER)
+    refs = nfo.make_refs(model, reqs, assistant=assistant, sets={**CPU, **soft_tokens}, max_tokens=ANSWER)
     for q in refs["requests"]:
         q["answer"] = text(ANSWER, 50 + q["rid"])
-    nfo.run_arm(refs, switch="on", graphs=False, taps=True, out=tmp / "prompts", opts=opts)
+    nfo.run_arm(refs, switch="on", sets={**CPU, **EAGER}, taps=True, out=tmp / "prompts")
     ref = nf.make_ref(model, assistant, device="cpu")
     rng = np.random.default_rng(0)
     for q, req in zip(refs["requests"], nf.load_requests([tmp / "prompts"])):
         q["answer"] = drafty(ref, req, rng)
     (tmp / "refs.json").write_text(json.dumps(refs, default=str))
     run = tmp / "run"
-    nfo.main(["run", "--refs", str(tmp / "refs.json"), "--arm", "on", "--no-graphs", "--taps", "--core-layers",
-              ",".join(map(str, core)), "--device", "cpu", "--memory-gb", "0.05", "--max-model-len", "1024",
-              "--budget", "128", "--max-num-seqs", "4", "--k", str(K), "--out", str(run)])
-    nfo.run_arm(tmp / "refs.json", switch="off", graphs=False, taps=True, core_layers=core, concurrency=3, out=run,
-                opts=opts, hid_out=True)
+    nfo.main(["run", "--refs", str(tmp / "refs.json"), "--arm", "on", "--taps", "--core-layers",
+              ",".join(map(str, core)), *(x for k, v in {**CPU, **EAGER}.items() for x in ("--set", f"{k}={v}")),
+              "--set", f"speculative.num_speculative_tokens={K}", "--out", str(run)])
+    nfo.run_arm(tmp / "refs.json", switch="off", sets={**CPU, **EAGER}, taps=True, core_layers=core, concurrency=3,
+                out=run, hid_out=True)
     caps = nf.load_requests([run])
     return Tiny(refs, run, core, caps, ref, nf.sweep(ref, caps, say=lambda _: None))
 
@@ -484,7 +504,7 @@ def test_fp32_layers_read_what_qwens_norms_read(tiny_qwen: Tiny, monkeypatch) ->
 def test_core_layers_need_taps() -> None:
     """The in-situ kernel captures live in the taps (`taps.core`): core layers without taps are refused."""
     with pytest.raises(ValueError, match="--taps"):
-        nfo.run_arm({"requests": []}, switch="on", graphs=False, core_layers=[1])
+        nfo.run_arm({"requests": []}, switch="on", core_layers=[1])
 
 
 def test_fp32_target_agrees_with_itself(tiny: Tiny) -> None:
@@ -512,7 +532,14 @@ def test_fp32_command_line(tiny: Tiny, tmp_path, capsys) -> None:
     nf.main(["report", str(tmp_path / "all")])
     out = capsys.readouterr().out
     assert out == (tmp_path / "all" / "report.md").read_text() + "\n"
-    assert all(f"## {title}" in out for name, title, _ in nf.SECTIONS if name != "pairs")  # `all` runs no pairs
+    assert all(f"## {title}" in out for name, title, _ in nf.SECTIONS if name not in ("pairs", "kl"))  # nor `all`
+    nf.main(["kl", str(tiny.run), "--device", "cpu", "--chain", str(tmp_path / "all"), "--ratio",
+             "on-eager:off-eager", "--project", "8", "--out", str(tmp_path / "kl")])  # no grammar: every token
+    kl = json.loads((tmp_path / "kl" / "kl.json").read_text())
+    assert [r["rid"] for r in kl["requests"]] == [r.rid for r in tiny.reqs] and kl["meta"]["ratios"]
+    assert all(r["first"]["allowed"] == 512 and set(r["first"]["arms"]) == ARMS for r in kl["requests"])
+    with pytest.raises(SystemExit):
+        nf.main(["kl", str(tiny.run), "--device", "cpu", "--chain", str(tmp_path / "all"), "--ratio", "on-eager:x"])
 
 
 # -- the KV fake-quant (numerics_forced --kv-dtype) and arm against arm (numerics_fp32 pairs) -----------------------
@@ -670,9 +697,8 @@ def _spy_attention(monkeypatch, seen: dict[tuple[str, int], list[bool]]) -> None
 
 
 def _kv8_run(tiny: Tiny, out: Path, kv_dtype: str) -> dict[str, Any]:
-    opts = nfo.Options(device="cpu", max_model_len=1024, budget=128, max_num_seqs=4, memory_gb=0.05, k=K,
-                       soft_tokens=tiny.refs["options"]["soft_tokens"])
-    return nfo.run_arm(tiny.refs, switch="on", graphs=False, out=out, opts=opts, kv_dtype=kv_dtype)
+    sets = {**CPU, **EAGER, "speculative.num_speculative_tokens": K}
+    return nfo.run_arm(tiny.refs, switch="on", sets=sets, out=out, kv_dtype=kv_dtype)
 
 
 def test_kv_fake_quant_in_the_engine(tiny: Tiny, tmp_path, monkeypatch) -> None:
@@ -736,12 +762,12 @@ def test_the_real_fp8_pool_equals_the_fake_quant(tiny_gemma: Tiny, tmp_path) -> 
     a BF16 CPU runner (the torch references), eager: the two arms' tokens, hidden states and acceptance are the same
     bit for bit on every request (`same`), and both differ from the BF16 arm's. The fake-quant refuses an FP8 pool, and
     Qwen3.8 refuses the real one."""
-    opts = nfo.Options(device="cpu", dtype="bfloat16", max_model_len=1024, budget=128, max_num_seqs=4, memory_gb=0.05,
-                       k=K, soft_tokens=tiny_gemma.refs["options"]["soft_tokens"])
-    run = functools.partial(nfo.run_arm, tiny_gemma.refs, switch="on", graphs=False, out=tmp_path)
-    real = run(opts=replace(opts, kv_cache_dtype="fp8"))
-    fake = run(opts=opts, kv_dtype="fp8")
-    bf16 = run(opts=opts)
+    sets = {**CPU, **EAGER, "dev.runner.cuda.dtype": "bfloat16", "speculative.num_speculative_tokens": K}
+    fp8 = {**sets, "cache.kv_cache_dtype": "fp8"}
+    run = functools.partial(nfo.run_arm, tiny_gemma.refs, switch="on", out=tmp_path)
+    real = run(sets=fp8)
+    fake = run(sets=sets, kv_dtype="fp8")
+    bf16 = run(sets=sets)
     assert (real["arm"], fake["arm"], bf16["arm"]) == ("on-kvfp8-eager", "on-kv8-eager", "on-eager")
     assert not (real["wrong"] or fake["wrong"] or bf16["wrong"])
     assert real["settings"]["page_size"] == 2 * fake["settings"]["page_size"]  # a full page of twice the positions
@@ -760,14 +786,14 @@ def test_the_real_fp8_pool_equals_the_fake_quant(tiny_gemma: Tiny, tmp_path) -> 
     with pytest.raises(SystemExit):
         nfo.main(["same", str(tmp_path / "on-kvfp8-eager"), str(tmp_path / "on-kv8-eager")])
     with pytest.raises(ValueError, match="FP8 already"):
-        run(opts=replace(opts, kv_cache_dtype="fp8"), kv_dtype="fp8")
+        run(sets=fp8, kv_dtype="fp8")
 
 
 def test_the_real_fp8_pool_is_gemma_4s(tiny_qwen: Tiny, tmp_path) -> None:
-    opts = nfo.Options(device="cpu", dtype="bfloat16", max_model_len=1024, budget=128, max_num_seqs=4, memory_gb=0.05,
-                       k=K, kv_cache_dtype="fp8")
-    with pytest.raises(ValueError, match="Gemma 4's full layers only"):
-        nfo.run_arm(tiny_qwen.refs, switch="on", graphs=False, out=tmp_path, opts=opts)
+    sets = {**CPU, **EAGER, "dev.runner.cuda.dtype": "bfloat16", "speculative.num_speculative_tokens": K,
+            "cache.kv_cache_dtype": "fp8"}
+    with pytest.raises(ValueError, match="Gemma 4's full-attention layers only"):
+        nfo.run_arm(tiny_qwen.refs, switch="on", sets=sets, out=tmp_path)
 
 
 def _cap(tokens: list[int], prompt_len: int, forced: int, hidden: torch.Tensor, accept: list[int]) -> dict[str, Any]:
@@ -816,15 +842,224 @@ def test_pair_counts_and_the_cluster_bootstrap() -> None:
     assert "| on-kv8 : on | chat | free |" in tables and "| on-kv8 : on | all |" in tables
 
 
+def test_pairs_bootstrap_by_cluster() -> None:
+    """`pairs --cluster prefix`: `pair_summary` sums each cluster's requests before resampling, so two requests of one
+    prefix move together (the interval of their disagreement is wider than per request) and `clusters` counts them."""
+    def result(agree: int, cluster: int | None) -> dict[str, Any]:
+        return {"pair": ["a", "b"], "bands": {"free": {"n": 4, "agree": agree}}, "first_miss": None, "answer": 4,
+                "margins": [], "miss_margins": [], "accept": {"a": {"steps": 1, "accepted": 1},
+                                                              "b": {"steps": 1, "accepted": 1}},
+                **({} if cluster is None else {"cluster": cluster})}
+
+    rs = [result(4, 0), result(4, 0), result(0, 1), result(0, 1), result(4, 2), result(4, 2)]
+    flat = nf.pair_summary([{k: v for k, v in r.items() if k != "cluster"} for r in rs], "free", draws=500)
+    by = nf.pair_summary(rs, "free", draws=500)
+    assert (flat["clusters"], by["clusters"], by["share"]) == (6, 3, flat["share"])
+    assert nf.cluster_index(rs)(np.ones(6)).tolist() == [2.0, 2.0, 2.0]
+
+
+def test_classify_requests_share_their_system_prompts() -> None:
+    """The classify workload on Gemma 4's tokenizer and template (the fixture): `per_prefix` requests share a system
+    prompt of about `prefix_tokens`, prompts differ from their first sentence, the grammar forces `{"label":"` and every
+    message is deterministic; scene's prompts with `per_prefix` (prompt 0 the host check's)."""
+    from ..support.paths import MODELS_DIR
+
+    d = MODELS_DIR / "gemma-4-31b-it"
+    idx = [0, 1, 12, 13, 47]
+    reqs, g = nfo.build_requests(d, ["classify"], idx, per_prefix=12)
+    assert [(q["prefix"], q["item"]) for q in reqs] == [(0, 0), (0, 1), (1, 0), (1, 1), (3, 11)]
+    ids = [q["parts"][0] for q in reqs]
+
+    def lcp(a: list[int], b: list[int]) -> int:
+        return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+
+    assert 1000 <= lcp(ids[0], ids[1]) < 1100 and 2056 <= lcp(ids[2], ids[3]) < 2200 and lcp(ids[0], ids[2]) < 40
+    assert len(ids[4]) > 3000 and all(len(x) == 1 for x in (q["parts"] for q in reqs))
+    assert {q["forced"] for q in reqs} == {3} and {q["grammar"] for q in reqs} == {"classify"}
+    assert nfo.build_requests(d, ["classify"], idx, per_prefix=12) == (reqs, g)  # deterministic
+    # every request of a prompt leaves every other at its mark, so a later one shares all a branch checkpoint holds
+    one, _ = nfo.build_requests(d, ["classify"], list(range(12)), per_prefix=12)
+    ids = [q["parts"][0] for q in one]
+    assert len({lcp(ids[a], ids[b]) for a in range(12) for b in range(a + 1, 12)}) == 1
+    msgs = [nfo.classify_message(0, i) for i in range(len(nfo.MARKS))]
+    assert len(set(msgs)) == len(msgs) and [m[0] for m in msgs] == list(nfo.MARKS)
+    assert sum(any(j in m for j in ("Also", "also", "mostly", "By the way", "Two things")) for m in msgs) > 15
+    examples = {nfo._classify_example(0, i)[0].split(", ")[-1].split(": ")[-1].rstrip(".").lower() for i in range(200)}
+    issues = {x.lower() for v in nfo.ISSUES.values() for x in v[1::2]}  # the messages' half: never an example
+    assert examples and not examples & issues
+    with pytest.raises(ValueError, match="at most 26"):
+        nfo.classify_message(0, len(nfo.MARKS))
+    sc, _ = nfo.build_requests(d, ["scene"], [0, 1, 2, 3], per_prefix=2)
+    base, _ = nfo.build_requests(d, ["scene"], [0, 2])
+    assert [q["prefix"] for q in sc] == [0, 0, 1, 1] and [q["prefix"] for q in base] == [0, 0]
+    assert sc[0]["parts"] == base[0]["parts"] and sc[2]["parts"][0] != base[1]["parts"][0]
+    with pytest.raises(ValueError, match="at least 1"):
+        nfo.build_requests(d, ["classify"], idx, per_prefix=0)
+
+
+def test_grammar_masks_follow_the_answer() -> None:
+    """`grammar_masks`: the classify grammar's allowed tokens at each answer position, as the server's llguidance
+    computes them: one at each forced prefix token, every label's first token at the decision, the answer's own token
+    always among them; an answer the grammar refuses is an error."""
+    from tokenizers import Tokenizer
+
+    from ..support.paths import MODELS_DIR
+
+    d = MODELS_DIR / "gemma-4-31b-it"
+    _, g = nfo.build_requests(d, ["classify"], [0], per_prefix=1)
+    tok = Tokenizer.from_file(str(d / "tokenizer.json"))
+    prefix = list(nfo._grammars(d).forced_prefix(g["classify"]))
+
+    def enc(t: str) -> list[int]:
+        return tok.encode(t, add_special_tokens=False).ids
+
+    answer = prefix + enc("returns") + enc('"}')
+    masks = nf.grammar_masks(d, g["classify"], answer)
+    assert [len(m) for m in masks[:len(prefix)]] == [1] * len(prefix)
+    assert all(t in m for t, m in zip(answer, masks)) and len(masks[len(prefix)]) >= len(nfo.LABELS)
+    with pytest.raises(ValueError, match="outside its grammar"):
+        nf.grammar_masks(d, g["classify"], prefix + enc("refund"))
+
+
+def test_kl_against_fp32_on_hand_made_captures() -> None:
+    """`kl_request` (a head of 8 tokens, the identity): KL(fp32 ‖ arm) over each free position's allowed tokens (past
+    the forced prefix, more than one allowed), with Gemma's softcap; an arm equal to H_fp32 has none; at the first
+    free position H_fp32's top token, its probability, each arm's shift of it and its argmax."""
+    ref = SimpleNamespace(dev=torch.device("cpu"), dtype=torch.float32, head=torch.eye(8), softcap=30.0)
+    prompt, answer = [1, 2, 3], [4, 5, 6, 7]  # positions 2..5 predict the answer; the first forced
+    toks = prompt + answer
+    f = torch.zeros(7, 8)
+    f[3, [5, 6]] = torch.tensor([2.0, 1.0])  # predicts answer[1] (5): its allowed 5, 6, 7
+    f[4, [6, 2]] = torch.tensor([1.0, 0.5])
+    other = f.clone()
+    other[3, [5, 6]] = torch.tensor([1.0, 1.5])  # prefers 6
+    caps = {"same": _cap(toks, 3, 1, f.clone(), [1]), "other": _cap(toks, 3, 1, other, [1])}
+    req = nf.Request(0, caps)
+    masks = [np.array([4]), np.array([5, 6, 7]), np.array([2, 6]), np.array([7])]  # the last allows one: not free
+    r = nf.kl_request(ref, req, SimpleNamespace(hidden=f), masks, {"prefix": 2, "item": 0, "workload": "t"})
+    assert r["n_free"] == 2 and r["prefix"] == 2 and r["first"]["j"] == 1 and r["first"]["pos"] == 3
+    first = r["first"]
+    assert first["top"] == 5 and first["allowed"] == 3 and first["arms"]["same"] == {"kl": 0.0, "shift": 0.0,
+                                                                                     "argmax": True}
+
+    def logp(row: torch.Tensor, ids: list[int]) -> torch.Tensor:
+        return torch.log_softmax(torch.tanh(row[ids] / 30.0) * 30.0, -1)
+
+    lp, lq = logp(f[3], [5, 6, 7]), logp(other[3], [5, 6, 7])
+    o = first["arms"]["other"]
+    assert o["kl"] == pytest.approx(float((lp.exp() * (lp - lq)).sum()), rel=1e-5) and o["kl"] > 0
+    assert o["shift"] == pytest.approx(float(lq[0].exp() - lp[0].exp())) and not o["argmax"]
+    assert first["p_top"] == pytest.approx(float(lp[0].exp()))
+    assert r["every"]["same"] == {"kl": 0.0, "n": 2, "argmax": 2} and r["every"]["other"]["n"] == 2
+    none = nf.kl_request(ref, req, SimpleNamespace(hidden=f), None, {"prefix": 0, "item": 0})
+    assert none["n_free"] == 3 and none["first"]["allowed"] == 8  # no grammar: every token, every position
+    # the tail: the prompt positions every arm computed (here 0 and 1: "other" resumed past position 0), every token
+    other[1] = f[1] + 0.5 * torch.arange(8.0)
+    caps["other"]["hvalid"] = torch.arange(7) >= 1
+    t = nf.kl_request(ref, nf.Request(0, caps), SimpleNamespace(hidden=f), masks, {"prefix": 0, "item": 0})["tail"]
+    lp1, lq1 = logp(f[1], list(range(8))), logp(other[1], list(range(8)))
+    assert (t["n"], t["from"], t["arms"]["same"]) == (1, 1, 0.0)
+    assert t["arms"]["other"] == pytest.approx(float((lp1.exp() * (lp1 - lq1)).sum()), rel=1e-5)
+
+
+def test_kl_summary_rho_lean_and_projection() -> None:
+    """`kl_summary`: rho = 1 − ΣKL(A) / ΣKL(B) at the first free position with its cluster bootstrap (prefixes
+    resampled), the per-prefix lean (the mean shift of H_fp32's top token over a prefix's requests) and its spread,
+    the discordant argmax counts, the projected half-widths and H_fp32's top probability."""
+    def res(prefix: int, ka: float, kb: float, sa: float, sb: float, ok_a: bool, ok_b: bool, p_top: float) -> dict:
+        arms = {"a": {"kl": ka, "shift": sa, "argmax": ok_a}, "b": {"kl": kb, "shift": sb, "argmax": ok_b}}
+        return {"rid": 0, "prefix": prefix, "item": 0, "n_free": 1,
+                "first": {"j": 0, "pos": 0, "allowed": 6, "top": 1, "p_top": p_top, "arms": arms},
+                "every": {k: {"kl": v["kl"], "n": 1, "argmax": int(v["argmax"])} for k, v in arms.items()},
+                "tail": {"n": 10, "from": 5, "arms": {"a": 10 * ka, "b": 20 * kb}}}
+
+    rs = [res(0, 1.0, 2.0, 0.01, 0.02, True, True, 0.5), res(0, 1.0, 2.0, 0.03, 0.02, True, False, 0.7),
+          res(1, 3.0, 4.0, -0.02, 0.0, False, True, 0.9), res(1, 1.0, 4.0, 0.0, 0.0, True, True, 0.99)]
+    s = nf.kl_summary(rs, [("a", "b"), ("a", "missing")], draws=2000, project=(16, 32))
+    assert (s["requests"], s["prefixes"], len(s["ratios"])) == (4, 2, 1)
+    e = s["ratios"][0]
+    assert e["first"]["rho"] == pytest.approx(1 - 6 / 12) and e["first"]["lo"] <= 0.5 <= e["first"]["hi"]
+    assert e["every"]["rho"] == pytest.approx(0.5) and (e["b"], e["c"], e["dropped"]) == (1, 1, 0)
+    assert e["tail"]["rho"] == pytest.approx(1 - 60 / 240) and e["tail"]["requests"] == 4
+    assert e["first"]["loo"] == pytest.approx([1 - 4 / 8, 1 - 2 / 4])  # prefix 1 out, prefix 0 out
+    assert e["first"]["top5_share"] == 1.0
+    assert set(e["project"]) == {"16", "32"} and e["project"]["32"] <= e["project"]["16"]
+    gap = [*rs, {**rs[0], "first": {**rs[0]["first"], "arms": {"b": rs[0]["first"]["arms"]["b"]}}}]
+    g = nf.kl_summary(gap, [("a", "b")], draws=200)["ratios"][0]  # a request where a lacks the position: left out
+    assert g["first"]["requests"] == 4 and g["dropped"] == 1 and g["first"]["rho"] == pytest.approx(0.5)
+    st = nf.kl_summary([{**r, "prefix": p} for p in range(4) for r in rs], [("a", "b")], draws=500, stratify=2)
+    assert st["stratify"] == 2 and st["ratios"][0]["first"]["rho"] == pytest.approx(0.5)
+    a = s["arms"]["a"]
+    assert a["lean"] == pytest.approx([0.02, -0.01]) and a["lean_mean"] == pytest.approx(0.005)
+    assert a["lean_sd"] == pytest.approx(np.std([0.02, -0.01], ddof=1)) and a["argmax_first"] == 3
+    assert s["p_top"][2] == pytest.approx(0.8) and s["p_top_below"] == {"0.6": 1, "0.9": 2, "0.99": 3}
+    text = nf.kl_tables({"meta": {"ratios": [["a", "b"]], "boot": 200, "project": [16]}, "requests": rs})
+    assert "| a : b | +0.500 [" in text and "M=16: ±" in text
+
+
+@pytest.fixture(scope="module")
+def tiny_gemma_fp8(tmp_path_factory) -> tuple[Path, Path]:
+    """A tiny block-FP8 Gemma 4 and its assistant (CPU dims): its runner computes PRECISE rows."""
+    from ..support.tiny_gemma import make_tiny_assistant, make_tiny_gemma_fp8
+
+    tmp = tmp_path_factory.mktemp("numerics-gemma-fp8")
+    target, _ = make_tiny_gemma_fp8(tmp / "target", seed=5)
+    return target, make_tiny_assistant(tmp / "assistant", target, seed=6)
+
+
+def test_shared_prefix_runs_record_their_admissions(tiny_gemma_fp8, tmp_path) -> None:
+    """Five requests on one 300-token prefix, one at a time with the prefix cache on: run.json records each request's
+    admission. Under `fp8_cold_prefill` fp8 the first two are cold and the rest resume from the FP8 copy the second
+    left where they branch, no refine; under `reuse` (refine_min lowered) the fourth refines that copy (its PRECISE rows
+    from 0) and the fifth resumes from the precise one. `same --common` against the cache-off run compares the
+    positions both computed: the resumed requests' states have the cold bits under fp8 (the chunks before the hit are
+    the cold run's), and differ from the refiner on under reuse."""
+    target, assistant = tiny_gemma_fp8
+    shared = text(300, 7)
+    reqs = [dict(rid=i, workload="tiny", index=i, prefix=0, item=i, parts=[shared + text(12, 20 + i)], grammar="",
+                 forced=0) for i in range(5)]
+    sets = {**CPU, "speculative.num_speculative_tokens": K, **EAGER}
+    refs = nfo.make_refs(target, reqs, assistant=assistant, sets=sets, max_tokens=6)
+    for q in refs["requests"]:
+        q["answer"] = text(6, 60 + q["rid"])
+    (tmp_path / "refs.json").write_text(json.dumps(refs, default=str))
+    cache = {**sets, "cache.enable_prefix_caching": True, "dev.cache.refine_min": 64}
+    off = nfo.run_arm(tmp_path / "refs.json", switch="on", sets=sets, out=tmp_path / "off")
+    fp8 = nfo.run_arm(tmp_path / "refs.json", switch="on", sets={**cache, "runner.cuda.fp8_cold_prefill": "fp8"},
+                      out=tmp_path / "fp8")
+    reuse = nfo.run_arm(tmp_path / "refs.json", switch="on",
+                        sets={**cache, "runner.cuda.fp8_cold_prefill": "reuse"}, out=tmp_path / "reuse")
+    assert [q["from"] for q in off["requests"]] == [None] * 5 and {q["cached"] for q in off["requests"]} == {0}
+    # the first request's checkpoints lie past the shared part (its prompt's end): the second is cold too and leaves
+    # one where they branch, which the third resumes from
+    src = [q["from"] for q in fp8["requests"]]
+    assert src == [None, None, "fp8", "fp8", "fp8"], src
+    assert fp8["counters"]["refines"] == fp8["counters"]["precise_hits"] == 0
+    hit = fp8["requests"][2]["cached"]
+    assert 300 - 16 < hit <= 300 and {q["cached"] for q in fp8["requests"][2:]} == {hit}
+    assert [q["from"] for q in reuse["requests"]] == [None, None, "fp8", "refine", "precise"]
+    assert reuse["counters"]["refines"] == 1 and reuse["counters"]["precise_hits"] == 1
+    assert reuse["requests"][3]["refine"] == hit and reuse["requests"][3]["cached"] == 0
+    assert [q["prefix"] for q in reuse["requests"]] == [0] * 5 and reuse["settings"]["refs"]
+    same = {r["rid"]: r for r in nfo.same(tmp_path / "off" / "on-eager",
+                                          tmp_path / "fp8" / "on-cache-eager", common=True)}
+    assert all(r["ok"] for r in same.values()), same
+    assert [same[i]["only_a"] for i in range(5)] == [0, 0, hit, hit, hit]  # the resumed ones computed past the hit
+    plain = nfo.same(tmp_path / "off" / "on-eager", tmp_path / "fp8" / "on-cache-eager")
+    assert [r["masks"] for r in plain] == [True, True, False, False, False]  # not comparable without --common
+    ctl = {r["rid"]: r for r in nfo.same(tmp_path / "off" / "on-eager", tmp_path / "reuse" / "on-cache-eager",
+                                         common=True, accept=False)}
+    assert [ctl[i]["hidden"] for i in range(5)] == [True, True, True, False, False], ctl
+
+
 def test_long_prompts_are_refused_and_recall_turns_chat_around(tiny_qwen: Tiny) -> None:
     """refs refuses a prompt whose answer (+ 2, the forced run's) could pass max_model_len; `recall` turns chat's
     instruction around, so bench/load/run.py's chat_workload must still ask for `REVERSE`."""
     import inspect
 
     req = [dict(rid=0, workload="tiny", index=0, parts=[text(40, 0)], grammar="", forced=0)]
-    opts = nfo.Options(device="cpu", max_model_len=65, budget=128, max_num_seqs=4, memory_gb=0.05)
     with pytest.raises(ValueError, match="max_model_len 65"):
-        nfo.make_refs(tiny_qwen.run.parent / "model", req, opts=opts, max_tokens=24)
+        nfo.make_refs(tiny_qwen.run.parent / "model", req, sets={**CPU, "model.max_model_len": 65}, max_tokens=24)
     assert nfo.REVERSE in inspect.getsource(nfo._bench_load().chat_workload)
 
 

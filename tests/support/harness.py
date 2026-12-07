@@ -12,6 +12,7 @@ from llm_mini_infer.engine.messages import Abort, AddRequest, FinishReason, Imag
 from llm_mini_infer.grammar.engine import Grammars
 from llm_mini_infer.runner.base import PoolConfig
 from llm_mini_infer.runner.fake import FakeRunner, fake_generate
+from llm_mini_infer.sched.forced_table import CONTEXT
 from llm_mini_infer.sched.plan import MASKED, PRECISE, SAMPLE, StepPlan
 from llm_mini_infer.sched.scheduler import RUNNING, Scheduler
 from llm_mini_infer.vision.family import KEY_BASE, ImageSize, Span
@@ -125,7 +126,8 @@ class Harness:
                  refine_min: int = 0, report_unsampled: bool = False, refine_chunk_tokens: int = 0,
                  precise_cap: int = 0, forced_prefix: bool = False, eos_free_finish: bool = False,
                  batch_invariant: bool | None = None, count_schedule: tuple[int, ...] | list[int] = (),
-                 adaptive: bool = False, mixed_draft_counts: bool = True):
+                 adaptive: bool = False, mixed_draft_counts: bool = True,
+                 adaptive_cap: tuple[int, int] | None = None, draft_overrides: bool = False):
         """`bidirectional` (Gemma 4's images): image spans attend bidirectionally, positions are 1-D (no M-RoPE).
         `draft_kv` (MTP): False for a drafter that writes no KV (Gemma 4's assistant). `precise`, `refine_after`,
         `precise_cost`, `refine_min`: the precise prefix's policy (the fake takes PRECISE rows unless it is "fp8");
@@ -139,8 +141,10 @@ class Harness:
         against the requests' hints); None: off, unless `BATCH_INVARIANT_ENV` asks for it wherever the workload's
         budget lets a prefill progress under it (a pass of the fuzz campaign or the plan-diff harness with it on).
         `count_schedule` (MTP): the scheduler's dev schedule of draft counts; `adaptive`: its policy over every count
-        below k (`sched.draft_counts`), which the fake takes all of; `mixed_draft_counts`: plans with explicit rows
-        draft the count too (the fake's and the scheduler's; False: they draft k)."""
+        below k (`sched.draft_counts`), which the fake takes all of, and `adaptive_cap` its cap (rows, count);
+        `mixed_draft_counts`: plans with explicit rows draft the count too (the fake's and the scheduler's; False: they
+        draft k). `draft_overrides` (MTP): the scheduler learns the forced-token table and stages it with the masks
+        (`sched.forced_table`; the fake takes the input and drafts as without it)."""
         self.vocab = vocab
         self.mrope = bool(encoder_rows) and not bidirectional
         self.grammar = FakeGrammar(vocab, (EOS,))
@@ -183,7 +187,8 @@ class Harness:
                              forced_prefix=forced_prefix, eos_free_finish=eos_free_finish, batch_invariant=inv,
                              logprobs=True, penalties_vocab=vocab, count_schedule=tuple(count_schedule),
                              draft_counts=tuple(range(1, mtp_k)) if adaptive else (),
-                             mixed_draft_counts=mixed_draft_counts and mtp_k > 1)
+                             mixed_draft_counts=mixed_draft_counts and mtp_k > 1, draft_cap=adaptive_cap,
+                             draft_overrides=CONTEXT if draft_overrides and mtp_k else 0)
 
         try:
             self.sched = scheduler(want)
@@ -195,9 +200,27 @@ class Harness:
         p = self.sched.count_policy
         if p is not None:  # the fake reports no device time: a step's from its rows and counts, probes every 2 steps
             observe = p.observe_cost
-            p.observe_cost = lambda rows, v, d, ns: observe(rows, v, d, int((22 + 0.15 * max(0, rows * (1 + v) - 24)
-                                                                             + 0.4 * rows * d) * 1e6))
+            p.observe_cost = lambda rows, v, d, ns, *a: observe(rows, v, d, int((22 + 0.15 * max(0, rows * (1 + v) - 24)
+                                                                                 + 0.4 * rows * d) * 1e6), *a)
             p.explore_every, p.refresh_every, p.min_steps = 2, 16, 1
+            schedule = self.sched.schedule
+
+            def expecting():  # `Scheduler._expect_decode_only`: a plan expected to carry decode rows alone does
+                raises = self.sched.count_raises
+                out = schedule()
+                if out is not None and out[1].device.any():
+                    inf = out[1]
+                    assert inf.decode_only or not inf.expected, f"step {inf.step_id}: expected to be decode-only"
+                    self.expectations.append((inf.expected, inf.decode_only))
+                    self.counts_run.append((inf.bucket, inf.v, inf.d, inf.decode_only,
+                                            self.sched.count_raises > raises, p.holds()))
+                return out
+
+            self.sched.schedule = expecting
+        # per plan with decode rows under the policy: whether the scheduler expected it to be decode-only, and was it;
+        # and its policy bucket, the drafts it verified and made, whether it was decode-only, a raise, held by a follow
+        self.expectations: list[tuple[bool, bool]] = []
+        self.counts_run: list[tuple[int, int, int, bool, bool, bool]] = []
         self.runner = FakeRunner(vocab_size=vocab, max_positions=max_model_len, step_ms=0, sample_ms=0, spin_us=0,
                                  eos_at=eos_at, nonfinite_at=nonfinite_at, strict=strict, checkpoint_grid=grid,
                                  state_slot_bytes=153_954_304 if hybrid and not window else 0, mtp_k=mtp_k,
@@ -209,7 +232,8 @@ class Harness:
                                  nonfinite_once=[s.seed for s in self.specs.values() if s.nonfinite_once],
                                  batch_invariant=self.batch_invariant, full_checks=self.full_checks,
                                  exact_cuts={s.seed: [*s.hints, *(o - d for o, *_ in s.images for d in (0, 1))]
-                                             for s in self.specs.values()}, mixed_draft_counts=mixed_draft_counts)
+                                             for s in self.specs.values()}, mixed_draft_counts=mixed_draft_counts,
+                                 draft_overrides=draft_overrides)
         self.runner.configure(PoolConfig(page_size=page_size, num_pages=num_pages, num_state_slots=nss,
                                          max_num_seqs=max_num_seqs, max_num_batched_tokens=max_tokens,
                                          max_model_len=max_model_len, eos_token_ids=(EOS,), mtp_k=mtp_k,
@@ -220,7 +244,7 @@ class Harness:
 
             def preempting() -> object:  # `Spec.preempt_at`: before the plan's rows, inside its construction
                 for sp in self.specs.values():
-                    req = self.sched.reqs.get((0, sp.rid))
+                    req = self.sched.reqs.get(sp.rid)
                     if sp.preempt_at == self.turn and req is not None and req.status == RUNNING:
                         need = sp.preempt_pages
                         if not any(need) or not self.sched._ensure_pages(*need):
@@ -283,7 +307,7 @@ class Harness:
                              logprobs=logprobs)
 
     def add(self, spec: Spec) -> None:
-        self.core.handle(AddRequest(rid=spec.rid, frontend=0, prompt=prompt_of(spec, self.vocab),
+        self.core.handle(AddRequest(rid=spec.rid, prompt=prompt_of(spec, self.vocab),
                                     max_tokens=spec.max_tokens, temperature=0.0, top_p=1.0, top_k=0, min_p=0.0,
                                     seed=spec.seed, stop_token_ids=spec.stop_ids, ignore_eos=spec.ignore_eos,
                                     priority=spec.priority, cache_salt=spec.salt, cache_hints=spec.hints,
@@ -293,7 +317,7 @@ class Harness:
                                     frequency_penalty=spec.penalties[2], bias_ids=sorted(spec.bias),
                                     bias_values=[spec.bias[t] for t in sorted(spec.bias)]))
         self.results[spec.rid] = Result()
-        if (0, spec.rid) not in self.sched.reqs:
+        if spec.rid not in self.sched.reqs:
             self.rejected.add(spec.rid)
 
     def run(self, max_turns: int = 10_000, check_every_turn: bool = False) -> None:
@@ -303,7 +327,7 @@ class Harness:
                 self.add(pending.pop(0))
             for s in self.specs.values():
                 if s.abort_at == self.turn and s.rid in self.results and not self.results[s.rid].finish:
-                    self.core.handle(Abort(frontend=0, rids=[s.rid]))
+                    self.core.handle(Abort(rids=[s.rid]))
                     self.results[s.rid].finish = FinishReason.ABORT
             report = self.core.step()
             if report is not None:
@@ -316,8 +340,8 @@ class Harness:
         raise AssertionError(f"not idle after {max_turns} turns")
 
     def collect(self, report) -> None:
-        for fe, out in report.outputs.items():
-            assert fe == 0
+        out = report.outputs
+        if out is not None:
             for rid in out.released:
                 assert rid not in self.released, f"request {rid}: pixels released twice"
                 self.released.add(rid)

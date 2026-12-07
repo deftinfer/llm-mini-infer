@@ -6,7 +6,7 @@ pushed (.github/workflows/image.yml); skipped without an image:
         uv run --locked --only-group image-checks pytest tests/deploy/test_image_checks.py
 
 `docker image inspect` gives the labels, the user, the entrypoint and the port; tests/scripts/image_probe.py, run in the
-image as its user (`--network none`, `--shm-size 2g`, tests/data mounted read-only), gives the rest:
+image as its user (`--network none`, tests/data mounted read-only), gives the rest:
 - **versions:** every installed distribution at uv.lock's version for the image (no dev group, the extras cuda, images
   and image, less what the Dockerfile leaves out: flashinfer-cubin and the jit-cache providers of other GPUs), nothing
   else, llm-mini-infer at pyproject's; every file a RECORD lists present but FlashInfer's cut;
@@ -20,8 +20,9 @@ image as its user (`--network none`, `--shm-size 2g`, tests/data mounted read-on
   path it names exists, the wheels without a licence file and Pillow's bundled libraries are the ones it names,
   Pillow's licence file has the sections it refers to, the apt source is the Dockerfile's Ubuntu snapshot;
 - **imports:** every module of llm_mini_infer, Qwen's included;
-- **configuration:** the entrypoint's preflight on the image's config.yaml with the host check Job's settings, over
-  Gemma 4's own configuration files: load, derive, /dev/shm and the caches, as the image's user;
+- **configuration:** the launcher's checks (`launcher.prepare`) on the image's config.yaml with the host check Job's
+  settings, over Gemma 4's own configuration files: load, config.json, derive, the arena's memory and the caches, as
+  the image's user; and the image's entrypoint refusing a setting (exit 2) before it reads any model;
 - **user:** not root, /cache writable; `llm_mini_infer.version.version()` is the build id `<version>+<commit>`;
 - **licence:** the label, and llm-mini-infer's dist-info carrying the repository's README.md and LICENSE.
 """
@@ -60,7 +61,7 @@ def config() -> dict:
 
 @pytest.fixture(scope="module")
 def facts() -> dict:
-    out = docker("run", "--rm", "--network", "none", "--shm-size", "2g", "--entrypoint", "python3",
+    out = docker("run", "--rm", "--network", "none", "--entrypoint", "python3",
                  "-v", f"{ROOT / 'tests' / 'scripts' / 'image_probe.py'}:/checks/image_probe.py:ro",
                  "-v", f"{DATA}:/model-data:ro",
                  IMAGE, "-I", "-B", "/checks/image_probe.py", "--model-data", "/model-data")
@@ -165,9 +166,22 @@ def test_every_module_imports(facts) -> None:
     assert len(imp["modules"]) > 50 and any("qwen" in m for m in imp["modules"])
 
 
-def test_the_configuration_passes_the_preflight(facts) -> None:
-    assert facts["preflight"]["config"] == "/etc/llm-mini-infer/config.yaml"
-    assert facts["preflight"]["problems"] == []
+def test_the_configuration_passes_the_checks(facts) -> None:
+    assert facts["checks"] == {"config": "/etc/llm-mini-infer/config.yaml", "refused": None}
+
+
+def test_the_entrypoint_refuses_a_setting_with_exit_2_before_reading_a_model() -> None:
+    """The image's ENTRYPOINT with its `serve` and a setting the load refuses (no model is mounted): the build's line,
+    then one refusal that names the command line, which gave the setting, in every process's format as the launcher's,
+    and exit 2."""
+    config = "/etc/llm-mini-infer/config.yaml"
+    p = subprocess.run(["docker", "run", "--rm", "--network", "none", IMAGE, "serve", "--set", "server.nope=1"],
+                       capture_output=True, text=True, timeout=300)
+    lines = [ln for ln in p.stderr.splitlines() if re.match(r"[A-Z]+ \d\d-\d\d \d\d:\d\d:\d\d\.\d{3} \[", ln)]
+    assert p.returncode == 2 and len(lines) == 2, p.stderr[-3000:]
+    assert re.fullmatch(rf"INFO \S+ \S+ \[launcher\] llm-mini-infer \S+, configuration {config}", lines[0])
+    assert re.fullmatch(r"ERROR \S+ \S+ \[launcher\] configuration from the command line \(server\.nope\): invalid "
+                        r"configuration: Object contains unknown field `nope` - at `\$\.server`", lines[1])
 
 
 def test_it_runs_as_its_user_and_names_its_build(facts) -> None:

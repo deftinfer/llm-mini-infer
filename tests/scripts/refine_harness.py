@@ -22,8 +22,8 @@ def refine_settings(caps, *, budget: int, max_num_seqs: int, chunk_tokens: int |
     """How a refine is stepped: the scheduler's settings, and what the info records of them. A refine is cut in fixed
     pieces as on the server, the piece derived from max_num_seqs and the drafter's largest k as the server derives it
     (`make_scheduler`'s `mtp_k_max`) unless `chunk_tokens` sets it. With `chunk_tokens` or `load` given (None: not
-    given), the server's plans: the mixed-step bound derived as `engine/process.py` derives it
-    (`derive_mixed_step_row_tokens` from the runner's measured step costs; 0 when it measured none, as on the CPU).
+    given), the server's plans: the mixed-step bound derived as the server derives it (`engine.startup.scheduler_args`:
+    `derive_mixed_step_row_tokens` from the runner's measured step costs; 0 when it measured none, as on the CPU).
     With neither, no bound. A PRECISE token weighs the runner's measured ratio of a PRECISE step to an FP8 one in the
     bound, as on the server."""
     from llm_mini_infer.sched.scheduler import derive_mixed_step_row_tokens
@@ -108,7 +108,7 @@ class Turns:
             if not self.core.busy:
                 raise RuntimeError("the engine went idle first")
             rep = self.core.step()
-            for fo in (rep.outputs.values() if rep is not None else ()):
+            if rep is not None and (fo := rep.outputs) is not None:
                 at = 0
                 for rid, n, f in zip(fo.rids.tolist(), fo.n_new.tolist(), fo.finish.tolist()):
                     self.out.setdefault(int(rid), []).extend(int(t) for t in fo.tokens[at:at + n])
@@ -132,7 +132,7 @@ def prefix_request(rid: int, prompt: np.ndarray):
     """The shared prefix's request: rid -1 computes it, -2, -3, ... reuse it (`warm_up`); one greedy token each."""
     from llm_mini_infer.engine.messages import AddRequest
 
-    return AddRequest(rid=rid, frontend=0, prompt=prompt, max_tokens=1, temperature=0.0, top_p=1.0, top_k=0,
+    return AddRequest(rid=rid, prompt=prompt, max_tokens=1, temperature=0.0, top_p=1.0, top_k=0,
                       min_p=0.0, seed=0, stop_token_ids=[], ignore_eos=True, images=[])
 
 
@@ -143,7 +143,7 @@ def load_requests(n: int, tokens: int, vocab: int, seed: int = LOAD_SEED) -> lis
     from llm_mini_infer.engine.messages import AddRequest
 
     ids = np.random.default_rng(seed).integers(vocab // 4, 3 * vocab // 4, (n, tokens), dtype=np.int64)
-    return [AddRequest(rid=LOAD_RID + j, frontend=0, prompt=ids[j].astype(np.int32), max_tokens=LOAD_MAX_TOKENS,
+    return [AddRequest(rid=LOAD_RID + j, prompt=ids[j].astype(np.int32), max_tokens=LOAD_MAX_TOKENS,
                        temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=j, stop_token_ids=[], ignore_eos=True,
                        images=[]) for j in range(n)]
 
@@ -163,7 +163,7 @@ def warm_up(core, turns: Turns, pre: np.ndarray, warm: int, load: list) -> int:
         core.handle(prefix_request(-2 - w, pre))
         n += turns.finish(-2 - w)
     if rids:
-        core.handle(Abort(frontend=0, rids=rids))
+        core.handle(Abort(rids=rids))
     return n + turns.idle()
 
 

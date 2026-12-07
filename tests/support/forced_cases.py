@@ -185,12 +185,12 @@ class Probe:
                 self.events["readmitted with unreported tokens"] += 1
             return out
 
-        def _abort(frontend: int, rids: list[int], reason: int = 0) -> None:
+        def _abort(rids: list[int], reason: int = 0) -> None:
             for rid in rids:
-                req = s.reqs.get((frontend, rid))
+                req = s.reqs.get(rid)
                 if req is not None and req.unrep:
                     self.events["aborted with unreported tokens"] += 1
-            abort(frontend, rids, reason)
+            abort(rids, reason)
 
         def _accounting(full: bool = False) -> None:
             accounting(full)

@@ -1,6 +1,9 @@
-"""The MTP tests' end token, prompts and draft spy, shared by the Qwen and Gemma runners' tests."""
+"""The MTP tests' end token, prompts and draft spy, and a runner's steps without masks fused, shared by the Qwen and
+Gemma runners' tests."""
 
 from __future__ import annotations
+
+from llm_mini_infer.runner.cuda import core
 
 EOS = 511
 
@@ -27,3 +30,19 @@ def draft_positions_spy(runner, k: int) -> list[tuple[list[int], list[int]]]:
 
     runner._sample = spy
     return seen
+
+
+def fused_unmasked(runner) -> None:
+    """Run a CUDA runner's steps without grammar masks fused, as a runner with them ran those before every step split:
+    while it launches a step, `split_step`, where `runner.cuda.core` looks it up, splits on masks alone (a test's rule,
+    no setting; eager steps only, as its graphs are split). The split steps' tests compare against it."""
+    rule, launch = core.split_step, runner.launch_forward
+
+    def fused(plan, *a, **kw):
+        core.split_step = lambda n_masks, n_rows, grammar: n_masks > 0
+        try:
+            return launch(plan, *a, **kw)
+        finally:
+            core.split_step = rule
+
+    runner.launch_forward = fused

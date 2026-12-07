@@ -69,6 +69,13 @@ overrides = [
     { name = "flashinfer-jit-cache-sm121a", marker = "sys_platform == 'never'" },
     { name = "nvidia-cutlass-dsl-libs-cu12", marker = "sys_platform == 'never'" },
 ]
+build-constraints = [
+    { name = "packaging", specifier = "==26.3" },
+    { name = "pathspec", specifier = "==1.1.1" },
+    { name = "pluggy", specifier = "==1.7.0" },
+    { name = "tomlkit", specifier = "==0.15.3" },
+    { name = "trove-classifiers", specifier = "==2026.9.21.13" },
+]
 
 [[package]]
 name = "aiohappyeyeballs"
@@ -822,7 +829,7 @@ wheels = [
 
 [[package]]
 name = "llm-mini-infer"
-version = "0.8.0"
+version = "0.9.0"
 source = { editable = "." }
 dependencies = [
     { name = "blake3" },

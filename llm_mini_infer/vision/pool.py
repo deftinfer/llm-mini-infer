@@ -1,5 +1,5 @@
-"""The image process pool (architecture.md, "The image pool"): the exact CPU half of every image, off the frontends'
-event loops.
+"""The image process pool (architecture.md, "The image pool"): the exact CPU half of every image, off the frontend's
+event loop.
 
 **Workers** (`worker_main`), spawned by the launcher before the engine, so they import torch while it loads the model.
 Each runs one torch thread (`OMP_NUM_THREADS=1` and friends are set before torch is imported), so the pool never
@@ -9,10 +9,10 @@ the target turns with it), write the pixels into the arena at the job's offset, 
 image and the time it took, or with the error. (The frontend hashes the image meanwhile: a worker never loads blake3,
 which made a process's decode measurably slower.)
 
-**Clients** (`PoolClient`, one per frontend process) connect a DEALER socket to every worker and send each job to the
-ready worker with the fewest of this frontend's jobs outstanding (several frontends may queue on one worker; jobs take
-about a millisecond). Replies are read from the event loop through reader callbacks on the sockets' file descriptors,
-like the engine's outputs (`api.engine_client`), and resolve the job's future.
+**The client** (`PoolClient`, the frontend's) connects a DEALER socket to every worker and sends each job to the ready
+worker with the fewest of its jobs outstanding (jobs take about a millisecond). Replies are read from the event loop
+through reader callbacks on the sockets' file descriptors, like the engine's outputs (`api.engine_client`), and resolve
+the job's future.
 
 **A worker that dies or hangs** past the job deadline is respawned by the launcher under a new epoch (`PoolState`, in
 shared memory: each worker's epoch, pid, readiness and the job it started). A death blames that one job: the client
@@ -60,12 +60,11 @@ REFUSED = "the image reached the worker that replaced the one it was sent to"  #
 JOB_NS_PER_PIXEL = 25
 JOB_DEADLINE_MARGIN = 10
 JOB_DEADLINE_MIN_S = 5.0
-# A job's id: the client's count (wrapping), then the client's frontend index, so a dead worker's record names one
-# frontend's job; the record keeps it next to the epoch that ended, in one word
-_CLIENT_BITS = 12
+# A job's id: the client's count (wrapping, never 0: a record of 0 is no job); a dead worker's record keeps it next to
+# the epoch that ended, in one word
 _JID_BITS = 48
 _JID_MASK = (1 << _JID_BITS) - 1
-_COUNT_MAX = (1 << (_JID_BITS - _CLIENT_BITS)) - 1
+_COUNT_MAX = _JID_MASK
 _TAG = (1 << (63 - _JID_BITS)) - 1
 
 
@@ -99,8 +98,8 @@ class Done(msgspec.Struct, array_like=True, gc=False):
 
 
 class PoolState:
-    """The pool's shared state, in shared memory: created before the workers and frontends spawn, and passed to them as
-    a process argument. Every word has one writer at a time. Per worker:
+    """The pool's shared state, in shared memory: created before the workers and the frontend spawn, and passed to them
+    as a process argument. Every word has one writer at a time. Per worker:
     - its epoch (how many workers this index had before), pid and readiness: the launcher writes them, every client
       reads them;
     - the job it is running and since when (`time.monotonic_ns`; 0 between jobs): the worker writes them, the launcher
@@ -186,12 +185,13 @@ def endpoint(ipc_dir: str, index: int) -> str:
 
 
 def worker_main(model_dir: str, min_pixels: int | None, max_pixels: int | None, index: int, ipc_dir: str,
-                arena_path: str, ready: Connection | None, log_level: str = "info",
+                arena: Any, ready: Connection | None, log_level: str = "info",
                 max_soft_tokens: int | None = None, max_source_pixels: int = MAX_SOURCE_PIXELS, epoch: int = 0,
                 state: PoolState | None = None) -> None:
     """Process entry point (spawned by the launcher, which passes the parameters after `log_level` by keyword). The
     family is loaded with the derived `images` sizing, as everywhere: a worker that sized images otherwise would fail
-    Gemma 4's pixel-bound check before it reports ready. `epoch`: how many workers this index had before this one; a
+    Gemma 4's pixel-bound check before it reports ready. `arena`: the pixel arena's handle (`vision.arena.Handle`),
+    this process's own descriptor of it after the spawn. `epoch`: how many workers this index had before this one; a
     job sent under another epoch is refused undecoded. `state`: the launcher's `PoolState`, where the worker records
     the job it is running (None: tests' workers, which no launcher watches)."""
     for var in _THREAD_VARS:
@@ -216,8 +216,8 @@ def worker_main(model_dir: str, min_pixels: int | None, max_pixels: int | None, 
     family = fam.load(model_dir, min_pixels=min_pixels, max_pixels=max_pixels, max_soft_tokens=max_soft_tokens)
     if family is None:
         raise SystemExit(f"{model_dir} has no image family")
-    arena = map_writable(arena_path)
-    out_view = np.frombuffer(arena.buf, np.uint8)
+    pixels = map_writable(arena)
+    out_view = np.frombuffer(pixels.buf, np.uint8)
     ctx = zmq.Context(io_threads=1)
     sock = ctx.socket(zmq.ROUTER)
     sock.setsockopt(zmq.SNDHWM, 0)
@@ -264,7 +264,7 @@ def worker_main(model_dir: str, min_pixels: int | None, max_pixels: int | None, 
             t1 = time.perf_counter_ns()
             out = oriented(family, header, size, tuple(px.shape[1:]))
             n = 3 * out.height * out.width
-            if job.offset < 0 or job.offset + n > arena.size:
+            if job.offset < 0 or job.offset + n > pixels.size:
                 raise ValueError(f"arena range [{job.offset}, {job.offset + n}) out of bounds")
             out_view[job.offset:job.offset + n] = px.numpy().reshape(-1)
             reply.transposed = out is not size
@@ -277,7 +277,7 @@ def worker_main(model_dir: str, min_pixels: int | None, max_pixels: int | None, 
     sock.close(0)
     ctx.term()
     del out_view
-    arena.close()
+    pixels.close()
 
 
 class Asymmetric(ValueError):
@@ -323,12 +323,10 @@ def _warm(family: Any, np: Any) -> None:
 
 
 class PoolClient:
-    """A frontend's link to the pool workers (module docstring). `state`: the launcher's `PoolState` (None: workers
-    are never respawned, as in tests that run their own); `index`: the frontend's, part of every job id."""
+    """The frontend's link to the pool workers (module docstring). `state`: the launcher's `PoolState` (None: workers
+    are never respawned, as in tests that run their own)."""
 
-    def __init__(self, ipc_dir: str, workers: int, state: PoolState | None = None, index: int = 0):
-        if not 0 <= index < 1 << _CLIENT_BITS:
-            raise ValueError(f"a pool client's index must be below {1 << _CLIENT_BITS}, got {index}")
+    def __init__(self, ipc_dir: str, workers: int, state: PoolState | None = None):
         self._ctx = zmq.Context()
         self._socks: list[zmq.Socket] = []
         for i in range(workers):
@@ -342,7 +340,6 @@ class PoolClient:
         # jid -> (its future, its worker, the worker's epoch it went under, the job and its bytes: kept to re-send it
         # if the worker stops before decoding it, and how many times it was sent)
         self._futures: dict[int, tuple[asyncio.Future, int, int, Job, Any, int]] = {}
-        self._index = index
         self._count = 0
         self._enc = msgspec.msgpack.Encoder()
         self._dec = msgspec.msgpack.Decoder(Done)
@@ -388,7 +385,7 @@ class PoolClient:
         """Send the job under a new id (a re-sent job's old copy may still reach its old worker's successor), or fail
         it at once when no worker will ever serve it (`CLOSED`; False)."""
         self._count = self._count % _COUNT_MAX + 1
-        job.jid = jid = self._count << _CLIENT_BITS | self._index
+        job.jid = jid = self._count
         w = self._pick()
         if w is None:
             if not fut.done():

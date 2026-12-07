@@ -1,24 +1,26 @@
 """The test servers' helper (tests/support/api_util.py) leaves nothing running: its process handling, driven with a
-stand-in launcher that starts a child as a launcher starts its engine. No model, no server; any OS."""
+stand-in launcher that starts a child as a launcher starts its engine. And its wait for a log line that a frontend's
+writer thread has yet to write (`wait_for_log`). No model, no server; any OS."""
 
 from __future__ import annotations
 
 import contextlib
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 import psutil
 import pytest
 
-from llm_mini_infer.vision import arena
+from llm_mini_infer.engine import ipc
 
+from .. import conftest
 from ..support import api_util
 from ..support.api_util import Server
 from ..support.paths import ROOT
@@ -38,21 +40,13 @@ signal.alarm(60)
 how, port = sys.argv[1].split("+"), int(sys.argv[2])
 child = subprocess.Popen([sys.executable, "-c", CHILD])  # in its group, as an engine is
 print("child", child.pid, flush=True)
-if "arena" in how:  # what a launcher with images makes, as it makes them (launcher.serve, launcher._start_images)
-    from llm_mini_infer.engine import ipc
-    from llm_mini_infer.vision import arena
-
-    ipc_path, lock = ipc.locked_dir()  # the locks held until it exits (llm_mini_infer.leftovers)
-    pixels = arena.arena_path(arena.default_dir(ipc_path), f"{os.getpid()}-{os.path.basename(ipc_path)}")
-    pixels, pixels_lock = arena.create_locked(pixels, 4096)
-    print("arena", ipc_path, pixels, flush=True)
 if "exit" in how:
     sys.exit(3)
 
 
 def stop(*_):
     print("SIGTERM to the launcher", flush=True)
-    os._exit(0)  # its child, its arena and IPC directory left
+    os._exit(0)  # its child left
 
 
 signal.signal(signal.SIGTERM, signal.SIG_IGN if "stubborn" in how else stop)
@@ -145,9 +139,8 @@ def assert_gone(srv: StandIn, child: int, servers: Path) -> None:
 
 
 @pytest.fixture(autouse=True)
-def servers(tmp_path, monkeypatch, private_tmp) -> Path:
-    """Each test's own registry and PID files' folder, and root for the servers' files (`private_tmp`): its sweeps see
-    no other test's server, nor another session's, and no other test's server removes what a killed stand-in left.
+def servers(tmp_path, monkeypatch) -> Path:
+    """Each test's own registry and PID files' folder: its sweeps see no other test's server, nor another session's.
     What a failing test left is swept after it."""
     folder = tmp_path / "servers"
     monkeypatch.setenv(api_util.SERVERS_ENV, str(folder))
@@ -182,35 +175,15 @@ def test_a_stop_signals_the_launcher_alone(tmp_path, servers) -> None:
     assert "SIGTERM to the launcher" in log and "SIGTERM to the child" not in log, log
 
 
-def test_a_stop_whose_wait_times_out_kills_the_group_and_removes_the_arena(tmp_path, servers) -> None:
+def test_a_stop_whose_wait_times_out_kills_the_group(tmp_path, servers) -> None:
     """A launcher that ignores SIGTERM: the stop's wait times out (TimeoutExpired, as before), and the group is killed
-    first, the launcher too, and the pixel arena and IPC directory it made, which a killed launcher leaves, are
-    removed (the product's helpers name them: /dev/shm on Linux, inside the IPC directory on macOS)."""
-    srv = StandIn(tmp_path, "stubborn+arena").start(10)
+    first, the launcher too."""
+    srv = StandIn(tmp_path, "stubborn").start(10)
     child = srv.child()
-    ipc_dir, pixels = srv.logged("arena")
-    assert os.path.isdir(ipc_dir) and os.path.isfile(pixels)
     with pytest.raises(subprocess.TimeoutExpired):
         srv.stop(timeout=1)
     assert_gone(srv, child, servers)
-    assert not os.path.exists(pixels) and not os.path.exists(ipc_dir)
     assert srv.stop() == -signal.SIGKILL
-
-
-def test_a_launcher_that_exits_by_itself_keeps_what_it_left(tmp_path, servers) -> None:
-    """A launcher that exits by itself removes its arena and IPC directory (llm_mini_infer/launcher.py): one that leaves
-    them has a bug, which the stop must not hide (CI reports the files left in /dev/shm). The stand-in exits 0 on
-    SIGTERM and leaves both: the stop leaves them too, and the test removes them."""
-    srv = StandIn(tmp_path, "serve+arena").start(10)
-    child = srv.child()
-    ipc_dir, pixels = srv.logged("arena")
-    try:
-        assert srv.stop() == 0
-        assert_gone(srv, child, servers)
-        assert os.path.isdir(ipc_dir) and os.path.isfile(pixels)
-    finally:
-        arena.remove(pixels)
-        shutil.rmtree(ipc_dir, ignore_errors=True)
 
 
 @pytest.mark.parametrize(("how", "timeout", "message", "code"), [("exit", 10, "server exited", 3),
@@ -348,3 +321,101 @@ def test_the_default_folder_is_this_users_own(tmp_path, monkeypatch) -> None:
         m.setattr(os, "getuid", lambda: uid + 1)  # as another user: the folder is not theirs
         with pytest.raises(RuntimeError, match=f"llm-mini-servers-{uid + 1} is not a folder of this user's"):
             api_util.servers_dir()
+
+
+def test_the_servers_socket_directories_go_to_the_sessions_root() -> None:
+    """A socket directory is made in the tests' root (tests/conftest.py sets the package's hook, under its own name
+    for it), private to this user."""
+    assert conftest.TEST_ROOT_ENV == ipc.TEST_ROOT_ENV
+    path = ipc.ipc_dir()
+    try:
+        assert os.path.dirname(path) == os.environ[ipc.TEST_ROOT_ENV] == ipc.tmp_root()
+        assert os.path.basename(path).startswith(ipc.PREFIX) and os.stat(path).st_mode & 0o777 == 0o700
+    finally:
+        os.rmdir(path)
+
+
+def test_a_killed_sessions_root_goes_at_the_next_start(tmp_path) -> None:
+    """A session's root whose pytest process was killed before its finish: nobody holds its lock, so the next
+    session's start removes it, with the socket directories its servers left there; a root whose session runs (its
+    lock held, here by this process) and one without the lock file yet stay."""
+    dead, live, new = (str(tmp_path / f"s-{name}") for name in ("dead", "live", "new"))
+    for path in (dead, live, new):
+        os.mkdir(path)
+    os.mkdir(os.path.join(dead, ipc.PREFIX + "left"))
+    os.close(conftest.hold(dead))
+    fd = conftest.hold(live)
+    try:
+        conftest.remove_stale_roots(str(tmp_path))
+        assert not os.path.lexists(dead) and os.path.isdir(live) and os.path.isdir(new)
+    finally:
+        os.close(fd)
+
+
+# -- the wait for a log line ----------------------------------------------------------------------------------------
+
+def _later(path: Path, text: str, after: float, go: threading.Event) -> threading.Thread:
+    """`text` appended to the log at `path` by a thread, `after` seconds after `go` is set."""
+    def append() -> None:
+        go.wait(30)
+        time.sleep(after)
+        with path.open("a") as f:
+            f.write(text)
+
+    thread = threading.Thread(target=append)
+    thread.start()
+    return thread
+
+
+def test_a_line_written_after_the_read_began_is_waited_for(tmp_path) -> None:
+    """A frontend's line reaches the log some time after its response (its writer thread): `Server.wait_log` returns the
+    log once the line is there, where a read at once finds none."""
+    srv = StandIn(tmp_path, "serve")  # never started: its log is this test's to write
+    srv.log_path.write_text("INFO [launcher] ready\n")
+    line = "INFO [frontend-0] request id=late status=400 error=BadRequestError"
+    go = threading.Event()
+    writer = _later(srv.log_path, line + "\n", 0.2, go)
+    try:
+        assert line not in srv.log_path.read_text()  # the read the tests made
+        t0 = time.monotonic()
+        go.set()
+        log = srv.wait_log(line)
+        assert log.splitlines() == ["INFO [launcher] ready", line] and time.monotonic() - t0 < 5
+    finally:
+        go.set()
+        writer.join()
+
+
+def test_a_line_that_never_comes_fails_at_the_deadline_and_names_it(tmp_path) -> None:
+    """The failure comes at the deadline, not before and not much after, and says which text it waited for and how the
+    log ends."""
+    log = tmp_path / "server.log"
+    log.write_text("INFO [frontend-0] request id=other status=200\n")
+    t0 = time.monotonic()
+    with pytest.raises(AssertionError) as failure:
+        api_util.wait_for_log(log, "request id=never status=400", timeout=0.3)
+    took = time.monotonic() - t0
+    assert 0.3 <= took < 5, took
+    message = str(failure.value)
+    assert "not in the log after 0.3 s: ['request id=never status=400']" in message
+    assert message.endswith("the log's end:\nINFO [frontend-0] request id=other status=200\n"), message
+
+
+def test_every_text_is_waited_for(tmp_path) -> None:
+    """Several texts: the wait ends when the last of them is there, whatever their order in the log; a failure names
+    only those still missing."""
+    log = tmp_path / "server.log"
+    log.write_text("")
+    go = threading.Event()
+    writers = [_later(log, "second line\n", 0.1, go), _later(log, "first line\n", 0.3, go)]
+    try:
+        go.set()
+        text = api_util.wait_for_log(log, "first line", "second line")
+        assert sorted(text.splitlines()) == ["first line", "second line"]
+    finally:
+        go.set()
+        for writer in writers:
+            writer.join()
+    with pytest.raises(AssertionError, match=r"not in the log after 0\.2 s: \['third line'\]"):
+        api_util.wait_for_log(log, "first line", "third line", "second line", timeout=0.2)
+    assert api_util.wait_for_log(log, timeout=0) == text  # nothing to wait for: the log as it is

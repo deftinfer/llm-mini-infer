@@ -82,7 +82,7 @@ class Rig:
 
     def __init__(self, cfg: config.Config) -> None:
         self.path = ipc.ipc_dir()
-        self.app = App(cfg, 0, self.path)
+        self.app = App(cfg, self.path)
         self.client = self.app.client
         self.client.push = Sent()  # type: ignore[assignment]
         self.adds: list[Any] = []

@@ -4,7 +4,7 @@ I/O thread moves the bytes).
 **Supervision** (`launcher`; docs/architecture.md, "Processes"). Each loop turn stamps `heartbeat` (shared memory,
 `time.monotonic_ns`): a turn is at most one step, or a 1 s idle poll, and the launcher stops an engine whose stamp is
 older than `engine.watchdog_s`. `faulthandler` is on, so a SIGABRT (the watchdog), SIGSEGV or SIGBUS prints every
-thread's stack. SIGTERM is ignored while the launcher lives: the launcher drains the frontends first and then sends
+thread's stack. SIGTERM is ignored while the launcher lives: the launcher drains the frontend first and then sends
 `Shutdown`; a supervisor that signals the whole process group must not abort what they are still serving. An orphaned
 engine (the launcher gone) stops on SIGTERM, or by itself once idle.
 
@@ -12,8 +12,8 @@ engine (the launcher gone) stops on SIGTERM, or by itself once idle.
 a pipe the poller watches beside the input socket, so a blocked loop admits its requests at once, not after its 1 s
 poll. Its write end is never closed while a job may run (the threads are daemons): the process's exit closes it.
 
-**Backpressure** (architecture.md, "Frontend and engine messages"). A frontend more than `LAG_PAUSE` StepOutputs past
-its last `Ack` gets no new admissions until it is back within `LAG_RESUME`: its waiting requests wait, its running ones
+**Backpressure** (architecture.md, "Frontend and engine messages"). With the frontend more than `LAG_PAUSE` StepOutputs
+past its last `Ack`, nothing new is admitted until it is back within `LAG_RESUME`: waiting requests wait, running ones
 go on, and nothing is dropped.
 """
 
@@ -32,20 +32,12 @@ from typing import Any
 
 import zmq
 
-from ..cache.pools import size_arena, size_pools
-from ..config import Config, capped_invariance_note
+from ..config import Config
 from ..gcstats import GcStats
 from ..logutil import setup_logging, traceback_without_messages
-from ..runner.base import UNION_BUCKETS, PoolConfig, Runner
-from ..sched.plan import reserve_positions
-from ..sched.scheduler import (
-    Scheduler,
-    derive_mixed_step_row_tokens,
-    derive_precise_cost,
-    derive_refine_chunk_tokens,
-)
+from ..runner.base import UNION_BUCKETS, Runner
 from . import ipc
-from .core import P_BOUNDARY, P_LAUNCH, P_POLL, P_SAMPLE, P_SEND, EngineCore, StepReport, derive_plan_at_boundary
+from .core import P_BOUNDARY, P_LAUNCH, P_POLL, P_SAMPLE, P_SEND, EngineCore, StepReport
 from .messages import (
     CHECKPOINT_SOURCES,
     LOST_CAUSES,
@@ -59,6 +51,7 @@ from .messages import (
     Shutdown,
     StepOutputs,
 )
+from .startup import build_core
 
 log = logging.getLogger("llm_mini_infer.engine")
 LAG_PAUSE = 64
@@ -69,7 +62,9 @@ LAG_RESUME = 16
 COMPILE_THREADS = 2
 
 
-def build_runner(cfg: Config) -> Runner:
+def build_runner(cfg: Config, arena: Any = None) -> Runner:
+    """The configuration's runner. `arena`: the pixel arena's handle for the CUDA runner's image encoder
+    (`vision.arena.Handle`; the fake runner reads no pixels)."""
     if cfg.runner.kind == "fake":
         from ..runner.fake import make_fake_runner
 
@@ -78,10 +73,11 @@ def build_runner(cfg: Config) -> Runner:
                                 encoder_rows=(im.encoder_cache_tokens or 0) if on else 0,
                                 encoder_budget=(im.encoder_budget or 0) if on else 0, logprobs=cfg.server.logprobs,
                                 penalties=cfg.server.penalties, draft_counts=cfg.draft_counts,
-                                kv_cache_dtype=cfg.cache.kv_cache_dtype)
+                                kv_cache_dtype=cfg.cache.kv_cache_dtype,
+                                draft_overrides=bool(cfg.dev.speculative.draft_overrides))
     from ..runner.cuda import make_cuda_runner
 
-    return make_cuda_runner(cfg)
+    return make_cuda_runner(cfg, arena)
 
 
 class EngineLoop:
@@ -94,12 +90,9 @@ class EngineLoop:
         self.inp = self.ctx.socket(zmq.PULL)
         ipc.configure_socket(self.inp)
         self.inp.bind(ipc.engine_input_addr(ipc_path))
-        self.out: list[zmq.Socket] = []
-        for i in range(cfg.server.num_frontends or 1):
-            sock = self.ctx.socket(zmq.PUSH)
-            ipc.configure_socket(sock)
-            sock.bind(ipc.frontend_output_addr(ipc_path, i))
-            self.out.append(sock)
+        self.out = self.ctx.socket(zmq.PUSH)
+        ipc.configure_socket(self.out)
+        self.out.bind(ipc.frontend_output_addr(ipc_path))
         self.poller = zmq.Poller()
         self.poller.register(self.inp, zmq.POLLIN)
         # The wake-up (module docstring): both ends non-blocking; only with compile threads
@@ -125,11 +118,9 @@ class EngineLoop:
         self._spin_until = 0
         self.boundary = bool(cfg.engine.plan_at_boundary)  # plan once the step in flight's forward ended (core.py)
         self._sent: StepReport | None = None  # what the current turn emitted
-        n = len(self.out)
-        self.sent_seq, self.acked_seq = [0] * n, [0] * n
-        self.paused = core.sched.paused_frontends  # frontends whose admissions wait (backpressure)
+        self.sent_seq = self.acked_seq = 0
         self.pauses = 0
-        self.waits = 0  # loop turns that blocked because the only work waited for paused frontends
+        self.waits = 0  # loop turns that blocked because the only work waited for paused admissions
         self.gc = GcStats("engine")  # installed by `run`
 
     def _wake(self) -> None:
@@ -175,7 +166,7 @@ class EngineLoop:
                     continue
                 self.core.handle(msg)
             elif isinstance(msg, Ack):
-                self.on_ack(msg.frontend, msg.seq)
+                self.on_ack(msg.seq)
             elif isinstance(msg, Shutdown):
                 log.info("shutdown requested%s", f": {msg.reason}" if msg.reason else "")
                 self._begin_stop()  # even when stopping already: a second Shutdown aborts again
@@ -217,7 +208,9 @@ class EngineLoop:
                            spec_accepted_per_pos=[int(x) for x in s.spec_accepted_per_pos] if s.k else [],
                            spec_verified_per_pos=[int(x) for x in s.spec_verified_per_pos] if s.k else [],
                            spec_steps_by_count=[int(x) for x in s.steps_by_count] if s.k else [],
-                           attention_replans=a.replans, attention_plans_kept=a.kept, attention_plans_unsplit=a.unsplit,
+                           attention_replans=a.replans, attention_plans_kept=a.kept,
+                           attention_plans_kept_exact=a.kept_exact, attention_plans_waited=a.waited,
+                           attention_plans_unsplit=a.unsplit,
                            vision_plan_waits=a.vision_waits,
                            grammar_head_sparse=h.sparse, grammar_head_dense_off=h.dense_off,
                            grammar_head_dense_unconstrained=h.dense_unconstrained,
@@ -225,14 +218,20 @@ class EngineLoop:
                            grammar_head_union_counts=list(h.union_counts) or [0] * (len(UNION_BUCKETS) + 1),
                            grammar_head_union_sum=h.union_sum, draft_universe_tokens=h.universe,
                            draft_universe_steps=h.universe_steps, draft_universe_rebuilds=h.universe_rebuilds,
+                           draft_overrides_on=s.ftable is not None, draft_overrides=h.overrides,
+                           draft_overrides_changed=h.overrides_changed,
+                           draft_override_keys=len(s.ftable.live) if s.ftable is not None else 0,
+                           draft_override_kills=s.ftable.killed if s.ftable is not None else 0,
                            encoder_images=s.encoder_images, encoder_tokens=s.encoder_tokens,
                            encoder_hits=s.encoder_hits, encoder_ns=c.encoder_ns,
                            step_encoder_ns=c.last_encoder_ns if report else 0,
+                           **(dict(zip(("step_rows", "step_verify", "step_drafts", "step_explicit", "step_sample_ns"),
+                                       c.last_shape, strict=True)) if report and report.step_id else {}),
                            step_rows_counts=list(c.rows_hist), step_rows_sum=c.rows_sum,
                            step_images_counts=list(c.images_hist), step_images_sum=c.images_sum,
                            page_waits=s.page_waits,
                            structured_requests=s.structured_requests, grammar_rejects=s.grammar_rejects,
-                           backpressure_pauses=self.pauses, paused_frontends=len(self.paused),
+                           backpressure_pauses=self.pauses, backpressure_paused=s.paused,
                            backpressure_waits=self.waits,
                            grammar_end_waits=s.end_waits, dropped_samples=s.dropped_samples,
                            **({} if g is None else dict(grammar_compiles=g.compiles, grammar_compile_ns=g.compile_ns,
@@ -250,49 +249,48 @@ class EngineLoop:
         self.core.phase_ns[P_SEND] += time.perf_counter_ns() - t
         self._sent = report
 
-    def _send(self, fe: int, msg: StepOutputs) -> None:
-        self.sent_seq[fe] += 1
-        msg.seq = self.sent_seq[fe]
+    def _send(self, msg: StepOutputs) -> None:
+        self.sent_seq += 1
+        msg.seq = self.sent_seq
         try:
-            self.out[fe].send_multipart(self.enc.encode(msg), flags=zmq.NOBLOCK, copy=False)
+            self.out.send_multipart(self.enc.encode(msg), flags=zmq.NOBLOCK, copy=False)
         except zmq.Again:
-            log.warning("frontend %d is not connected; dropping its outputs", fe)
-        if self.sent_seq[fe] - self.acked_seq[fe] > LAG_PAUSE and fe not in self.paused:
-            self.paused.add(fe)
+            log.warning("the frontend is not connected; dropping its outputs")
+        sched = self.core.sched
+        if self.sent_seq - self.acked_seq > LAG_PAUSE and not sched.paused:
+            sched.paused = True
             self.pauses += 1
-            log.warning("frontend %d is %d outputs behind: pausing its admissions", fe,
-                        self.sent_seq[fe] - self.acked_seq[fe])
+            log.warning("the frontend is %d outputs behind: pausing admissions", self.sent_seq - self.acked_seq)
 
-    def on_ack(self, fe: int, seq: int) -> None:
-        if not 0 <= fe < len(self.out):
-            return
-        self.acked_seq[fe] = max(self.acked_seq[fe], seq)
-        if fe in self.paused and self.sent_seq[fe] - self.acked_seq[fe] <= LAG_RESUME:
-            self.paused.discard(fe)
-            log.info("frontend %d caught up: resuming its admissions", fe)
+    def on_ack(self, seq: int) -> None:
+        self.acked_seq = max(self.acked_seq, seq)
+        sched = self.core.sched
+        if sched.paused and self.sent_seq - self.acked_seq <= LAG_RESUME:
+            sched.paused = False
+            log.info("the frontend caught up: resuming admissions")
 
     def _send_report(self, report: StepReport) -> None:
         stats = self._stats(report)
         now = time.perf_counter_ns()
-        for fe, fo in report.outputs.items():
-            self._send(fe, StepOutputs(step=report.step_id, rids=fo.rids, n_new=fo.n_new, tokens=fo.tokens,
-                                       finish=fo.finish, first_rids=fo.first_rids, first_cached=fo.first_cached,
-                                       first_t_admit_ns=fo.first_t_admit_ns, first_t_launch_ns=fo.first_t_launch_ns,
-                                       first_runner_ns=fo.first_runner_ns, t_sent_ns=now, stats=stats,
-                                       released=fo.released, spec_rids=fo.spec_rids, spec_rows=fo.spec_rows,
-                                       spec_tokens=fo.spec_tokens, first_t_queued_ns=fo.first_t_queued_ns,
-                                       logprobs=Logprobs(token=fo.logprobs[0], top_ids=fo.logprobs[1],
-                                                         top=fo.logprobs[2]) if fo.logprobs is not None else None))
+        fo = report.outputs
+        if fo is not None:
+            self._send(StepOutputs(step=report.step_id, rids=fo.rids, n_new=fo.n_new, tokens=fo.tokens,
+                                   finish=fo.finish, first_rids=fo.first_rids, first_cached=fo.first_cached,
+                                   first_t_admit_ns=fo.first_t_admit_ns, first_t_launch_ns=fo.first_t_launch_ns,
+                                   first_runner_ns=fo.first_runner_ns, t_sent_ns=now, stats=stats,
+                                   released=fo.released, spec_rids=fo.spec_rids, spec_rows=fo.spec_rows,
+                                   spec_tokens=fo.spec_tokens, first_t_queued_ns=fo.first_t_queued_ns,
+                                   logprobs=Logprobs(token=fo.logprobs[0], top_ids=fo.logprobs[1],
+                                                     top=fo.logprobs[2]) if fo.logprobs is not None else None))
 
     def _send_idle_stats(self) -> None:
         import numpy as np
 
         e64, e32, eu8 = np.zeros(0, np.int64), np.zeros(0, np.int32), np.zeros(0, np.uint8)
         stats = self._stats(None)
-        for fe in range(len(self.out)):
-            self._send(fe, StepOutputs(step=0, rids=e64, n_new=e32, tokens=e32, finish=eu8, first_rids=e64,
-                                       first_cached=e32, first_t_admit_ns=e64, first_t_launch_ns=e64,
-                                       first_runner_ns=e64, t_sent_ns=time.perf_counter_ns(), stats=stats))
+        self._send(StepOutputs(step=0, rids=e64, n_new=e32, tokens=e32, finish=eu8, first_rids=e64, first_cached=e32,
+                               first_t_admit_ns=e64, first_t_launch_ns=e64, first_runner_ns=e64,
+                               t_sent_ns=time.perf_counter_ns(), stats=stats))
 
     def run(self) -> None:
         core, ph = self.core, self.core.phase_ns
@@ -309,7 +307,7 @@ class EngineLoop:
             if self._sigterm:
                 self._sigterm = False
                 if os.getppid() == self.parent:
-                    log.info("SIGTERM ignored: the launcher stops the engine once the frontends have drained")
+                    log.info("SIGTERM ignored: the launcher stops the engine once the frontend has drained")
                 elif not self.stopping:
                     log.info("SIGTERM (the launcher is gone): aborting in-flight requests")
                     self._begin_stop()
@@ -322,7 +320,7 @@ class EngineLoop:
                 self._block()
                 blocked = clock() - t0
             elif busy and core.compiling_only:  # only a build's end (the wake-up) or a message brings work
-                if not self.idle_reported:  # the frontends see the waiting count while nothing steps
+                if not self.idle_reported:  # the frontend sees the waiting count while nothing steps
                     self._send_idle_stats()
                     self.idle_reported = True
                 self._block()
@@ -377,7 +375,7 @@ class EngineLoop:
         self.core.sched.abort_all()
 
     def close(self) -> None:
-        for s in (self.inp, *self.out):
+        for s in (self.inp, self.out):
             s.close(0)
         if self._wake_r >= 0:  # the read end only (module docstring, The wake-up): a late write fails quietly
             g = self.core.sched.grammars
@@ -459,6 +457,20 @@ def _images_line(cfg: Config, caps: Any, fam: Any, grid: int) -> str:
             f"decode rows ({bound})")
 
 
+def _image_positions(cfg: Config, caps: Any, grid: int) -> Any:
+    """The image family's positions for the scheduler (`startup.scheduler_args`' images), loaded as every site loads it
+    (tests/vision/test_image_sites.py), and its start-up line (`_images_line`)."""
+    if not caps.images:
+        raise ValueError(f"images.enabled, but the {caps.backend} runner has no image encoder")
+    from ..vision import family as vf
+
+    im = cfg.images
+    fam = vf.load(cfg.model.path, min_pixels=im.min_pixels, max_pixels=im.max_pixels,
+                  max_soft_tokens=im.max_soft_tokens)
+    log.info("images: %s", _images_line(cfg, caps, fam, grid))
+    return fam.positions
+
+
 def _grammars(cfg: Config, caps: Any) -> Any:
     """The engine's grammars (structured output), or None when it is off. Its llguidance tokenizer covers the logits
     width; a completed grammar allows the backend's EOS ids (grammar.engine): the tokenizer's eos_token with guidance,
@@ -493,170 +505,19 @@ def _grammars(cfg: Config, caps: Any) -> Any:
     return Grammars(backend, threads=CompileThreads(COMPILE_THREADS, "grammar-compile"))
 
 
-def engine_main(cfg: Config, ready: Connection, ipc_path: str, heartbeat: Any = None) -> None:
-    """Process entry point (spawned by the launcher)."""
+def engine_main(cfg: Config, ready: Connection, ipc_path: str, heartbeat: Any = None, arena: Any = None) -> None:
+    """Process entry point (spawned by the launcher). `arena`: the pixel arena's handle with images on, this process's
+    own descriptor of it after the spawn (`vision.arena.Handle`); it stays out of `cfg` and of the ready message."""
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl-C goes to the launcher, which drains and then stops us
     setup_logging(cfg.observability.log_level, "engine")
     faulthandler.enable()
     try:
         t0 = time.perf_counter()
-        runner = build_runner(cfg)
+        runner = build_runner(cfg, arena)
         caps = runner.capabilities()
-        sc, cc, dsc = cfg.scheduler, cfg.dev.cache, cfg.dev.scheduler
-        len_derived = "model.max_model_len" in cfg.reasons  # not set by the user: the pool check may cap it
-        max_model_len = min(cfg.model.max_model_len, caps.max_positions or cfg.model.max_model_len)
-        if max_model_len < cfg.model.max_model_len:
-            cfg.reasons["model.max_model_len"] = f"capped by the runner's max_positions {caps.max_positions}"
-        cfg.model.max_model_len = max_model_len
-        if cc.page_size % caps.page_size_multiple:
-            raise ValueError(f"page_size {cc.page_size} must be a multiple of {caps.page_size_multiple}")
-        if cfg.cache.enable_prefix_caching and caps.state_slot_bytes and caps.checkpoints == "none":
-            log.warning("the %s runner takes no checkpoints: prefix caching is off", caps.backend)
-            cfg.cache.enable_prefix_caching = False
-            cfg.reasons["cache.enable_prefix_caching"] = f"the {caps.backend} runner takes no checkpoints"
-        grid = caps.checkpoint_grid
-        page_size, window_page_size = cc.page_size, 0
-        if caps.window:  # one arena for full and window pages; window checkpoints sit on any window page
-            grid = window_page_size = cc.page_size
-            sizes = size_arena(memory_bytes=caps.memory_free_bytes, kv_bytes_per_token=caps.kv_bytes_per_token,
-                               window_kv_bytes_per_token=caps.window_kv_bytes_per_token, window=caps.window,
-                               window_page_size=window_page_size, max_num_seqs=sc.max_num_seqs,
-                               max_model_len=max_model_len, max_num_batched_tokens=sc.max_num_batched_tokens,
-                               reserve_tokens=reserve_positions(caps.max_steps_in_flight, caps.mtp_depth),
-                               num_pages=cc.num_pages, prefix_caching=cfg.cache.enable_prefix_caching,
-                               cap_max_model_len=len_derived)
-            cc.num_pages, page_size = sizes.num_pages, sizes.page_size
-            cc.num_state_slots, cc.checkpoint_slots = sc.max_num_seqs + 1, 0
-            num_live = sc.max_num_seqs
-            reasons = dict(sizes.reasons)
-            log.info("KV arena: dev.cache.page_size %d is the window page; full pages hold %d positions (%s)",
-                     window_page_size, page_size, reasons.pop("page_size"))
-            cfg.reasons["dev.cache.page_size"] = (f"the window page; full pages of {page_size} positions fill as "
-                                                  "many bytes (one KV arena)")
-            cfg.reasons["dev.cache.checkpoint_slots"] = ("0: a sliding-window model's checkpoints are windows (KV "
-                                                         "arena)")
-        else:
-            if cfg.cache.enable_prefix_caching and caps.checkpoint_grid % cc.page_size:
-                raise ValueError(f"page_size {cc.page_size} must divide the checkpoint grid {caps.checkpoint_grid}")
-            sizes = size_pools(memory_bytes=caps.memory_free_bytes, kv_bytes_per_token=caps.kv_bytes_per_token,
-                               state_slot_bytes=caps.state_slot_bytes, page_size=cc.page_size,
-                               max_num_seqs=sc.max_num_seqs, max_model_len=max_model_len, num_pages=cc.num_pages,
-                               num_state_slots=cc.num_state_slots, checkpoint_slots=cc.checkpoint_slots,
-                               prefix_caching=cfg.cache.enable_prefix_caching,
-                               reserve_tokens=reserve_positions(caps.max_steps_in_flight, caps.mtp_depth),
-                               cap_max_model_len=len_derived)
-            cc.num_pages, cc.num_state_slots = sizes.num_pages, sizes.num_state_slots
-            cc.checkpoint_slots = sizes.num_checkpoint_slots
-            num_live = sizes.num_live_slots
-            reasons = dict(sizes.reasons)
-        if "max_model_len" in reasons:
-            cfg.reasons["model.max_model_len"] = reasons.pop("max_model_len")
-            max_model_len = cfg.model.max_model_len = sizes.max_model_len
-        if note := capped_invariance_note(cfg, len_derived):
-            log.warning(note)
-        for k, v in reasons.items():
-            cfg.reasons[f"dev.cache.{k}"] = v
-        runner.configure(PoolConfig(page_size=page_size, num_pages=cc.num_pages,
-                                    num_state_slots=cc.num_state_slots, max_num_seqs=sc.max_num_seqs,
-                                    max_num_batched_tokens=sc.max_num_batched_tokens, max_model_len=max_model_len,
-                                    eos_token_ids=tuple(cfg.eos_token_ids), mtp_k=caps.mtp_depth,
-                                    window_page_size=window_page_size))
-        if dsc.mixed_step_row_tokens is None:
-            dsc.mixed_step_row_tokens, cfg.reasons["dev.scheduler.mixed_step_row_tokens"] = \
-                derive_mixed_step_row_tokens(decode_ms=caps.decode_step_ms, decode_rows=caps.decode_step_rows,
-                                             prefill_ms=caps.prefill_step_ms, prefill_tokens=caps.prefill_step_tokens,
-                                             max_num_batched_tokens=sc.max_num_batched_tokens,
-                                             max_num_seqs=sc.max_num_seqs)
-        log.info("dev.scheduler.mixed_step_row_tokens = %d (%s)", dsc.mixed_step_row_tokens,
-                 cfg.reasons.get("dev.scheduler.mixed_step_row_tokens", "set"))
-        ec = cfg.engine
-        if ec.plan_at_boundary is None:
-            ec.plan_at_boundary = False
-            cfg.reasons["engine.plan_at_boundary"] = (
-                "off by default: it brings an arrival's first token a step earlier, but leaves the host only the "
-                "step's sampling part to launch the next step instead of its forward, so a host stall idles the "
-                "device; set it for streaming clients")
-        elif ec.plan_at_boundary and not caps.forward_end:
-            raise ValueError(f"engine.plan_at_boundary: the {caps.backend} runner reports no forward's end (Gemma 4 "
-                             "on CUDA with structured output does, and the fake runner with dev.runner.fake.sample_ms)")
-        elif ec.plan_at_boundary:  # set: warn when the runner's lone decode step leaves the next launch too little
-            on, why = derive_plan_at_boundary(forward_end=True, sample_ms=caps.sample_step_ms,
-                                              launch_ms=caps.launch_step_ms)
-            if not on:
-                log.warning("engine.plan_at_boundary is set, but %s", why.removeprefix("off: "))
-        log.info("engine.plan_at_boundary = %s (%s)", ec.plan_at_boundary,
-                 cfg.reasons.get("engine.plan_at_boundary", "set"))
-        positions = None
-        if cfg.images.enabled:
-            if not caps.images:
-                raise ValueError(f"images.enabled, but the {caps.backend} runner has no image encoder")
-            from ..vision import family as vf
-
-            im = cfg.images
-            fam = vf.load(cfg.model.path, min_pixels=im.min_pixels, max_pixels=im.max_pixels,
-                          max_soft_tokens=im.max_soft_tokens)
-            positions = fam.positions
-            log.info("images: %s", _images_line(cfg, caps, fam, grid))
-        grammars = _grammars(cfg, caps)
-        # The precise prefix (architecture.md, "The precise prefix"): the policy for a runner that computes PRECISE rows
-        # (a block-FP8 model), and their cost in the mixed-step bound (the runner's measured ratio of a PRECISE prefill
-        # step to an FP8 one)
-        precise = cfg.runner.cuda.fp8_cold_prefill if caps.precise_rows else "fp8"
-        precise_cost = derive_precise_cost(caps.precise_step_ms, caps.prefill_step_ms)
-        # A refine's piece, derived unless set (`derive_refine_chunk_tokens`, at `config.mtp_k_max`)
-        piece = cc.refine_chunk_tokens or 0
-        k_max = max(cfg.mtp_k_max, caps.mtp_depth)
-        if precise == "reuse" and not piece:
-            piece, cfg.reasons["dev.cache.refine_chunk_tokens"] = derive_refine_chunk_tokens(
-                max_num_batched_tokens=sc.max_num_batched_tokens, max_num_seqs=sc.max_num_seqs, mtp_k_max=k_max,
-                grid=grid, drafter="the assistant" if cfg.speculative.model else None)
-            cc.refine_chunk_tokens = piece
-        if caps.precise_rows:
-            log.info("the precise prefix: %s (a PRECISE token costs %.2f FP8 prefill tokens in the mixed-step bound)",
-                     {"reuse": f"a cached prefix is recomputed with BF16 activations once {cc.refine_after + 1} "
-                               f"requests reused it, if at least {cc.refine_min} tokens (dev.cache.refine_after, "
-                               f"refine_min); its PRECISE rows cut every {piece} tokens from position 0, each piece "
-                               "whole in a step (dev.cache.refine_chunk_tokens)",
-                      "bf16": "every prefill row of a prompt without a cache hit has BF16 activations",
-                      "fp8": "off"}[precise], precise_cost)
-        missing = sorted(set(cfg.draft_counts) - set(caps.draft_counts))
-        if missing:  # the runner captured fewer counts than the config asks for (`config._derive_draft_counts`)
-            have = sorted({caps.mtp_depth, *caps.draft_counts})
-            raise ValueError(f"draft counts {missing}: this runner verifies {have}")
-        dsp = cfg.dev.speculative
-        sched = Scheduler(max_num_seqs=sc.max_num_seqs, max_num_batched_tokens=sc.max_num_batched_tokens,
-                          max_model_len=max_model_len, page_size=page_size, num_pages=cc.num_pages,
-                          num_state_slots=cc.num_state_slots, eos_token_ids=cfg.eos_token_ids, policy=sc.policy,
-                          long_prefill_token_threshold=dsc.long_prefill_token_threshold,
-                          steps_in_flight=caps.max_steps_in_flight, mtp_k=caps.mtp_depth,
-                          num_frontends=cfg.server.num_frontends or 1, seed=sc.seed,
-                          num_live_slots=num_live, hybrid=caps.state_slot_bytes > 0,
-                          prefix_caching=cfg.cache.enable_prefix_caching, checkpoint_grid=grid,
-                          decode_checkpoint_interval=cc.decode_checkpoint_interval,
-                          demote_superseded=cc.demote_superseded,
-                          mixed_step_row_tokens=dsc.mixed_step_row_tokens,
-                          encoder_rows=caps.encoder_rows if cfg.images.enabled else 0,
-                          encoder_budget=caps.encoder_budget, positions=positions, grammars=grammars,
-                          window=caps.window, window_page_size=window_page_size,
-                          bidirectional_images=bool(caps.bidirectional_images and cfg.images.enabled),
-                          draft_kv=caps.draft_kv, precise=precise, precise_cost=precise_cost,
-                          refine_after=cc.refine_after, refine_min=cc.refine_min,
-                          refine_chunk_tokens=piece, mtp_k_max=k_max,
-                          forced_prefix=bool(cfg.dev.structured_output.forced_prefix),
-                          eos_free_finish=bool(cfg.dev.structured_output.eos_free_finish),
-                          batch_invariant=caps.batch_invariant, logprobs=caps.logprobs,
-                          penalties_vocab=caps.vocab_size if caps.penalties else 0,
-                          compile_timeout_s=cfg.dev.structured_output.compile_timeout_s,
-                          draft_counts=tuple(dsp.adaptive_counts or ()) if dsp.adaptive else (),
-                          count_schedule=tuple(dsp.count_schedule or ()), mixed_draft_counts=caps.mixed_draft_counts)
-        if grammars is not None:  # the scheduler refuses the EOS-free finish where it cannot keep its outputs
-            so = cfg.dev.structured_output
-            log.info("structured output: the forced prefix %s, the EOS-free finish %s (dev.structured_output."
-                     "forced_prefix, eos_free_finish)",
-                     "on" if sched.forced_prefix else "off",
-                     "on" if sched.eos_free_finish and sched._grammar_eos >= 0 else
-                     "off" + (" (the grammar ends on several EOS ids)" if so.eos_free_finish else ""))
-        loop = EngineLoop(cfg, EngineCore(sched, runner), ipc_path, heartbeat)
+        core = build_core(cfg, runner, caps, grammars=lambda: _grammars(cfg, caps),
+                          images=lambda grid: _image_positions(cfg, caps, grid))
+        loop = EngineLoop(cfg, core, ipc_path, heartbeat)
         _pin(cfg.dev.engine.cpu)
         # the capability this process built the runner's CPU tables with (the fake runner imports no torch)
         if cfg.runner.kind != "fake":

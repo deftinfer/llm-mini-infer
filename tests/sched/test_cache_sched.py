@@ -219,7 +219,7 @@ def test_a_long_generation_keeps_one_decode_checkpoint() -> None:
 
     def done(inf):
         orig(inf)
-        req = h.sched.reqs.get((0, 0))
+        req = h.sched.reqs.get(0)
         if req is not None and req.lock is not None:  # decode checkpoints on request 0's path
             node, n = req.lock, 0
             while node.parent is not None:

@@ -23,6 +23,13 @@ with no host synchronisation, so the GEMMs are captured in the runner's CUDA gra
 allocated once per device (before any capture: the runner's first steps are eager). Every configuration gives the
 same bits, those of vLLM's CUTLASS blockwise path, so the table is a speed choice only.
 
+**The tail split** (`split_edge`, `tail_split`): the kernels launch one block per output tile and one block fits an SM,
+so a GEMM runs in rounds of as many tiles as the GPU has SMs. Where configuration 2's last row of 128-row tiles alone
+spills into a last round (N = 5,376 at M = 513 to 640 on 188 SMs: 42 tiles a row, 188 + 22 in two rounds), `gemm` runs
+the rows before it and the rest as two launches, each on the table's pick for its own M (the rest on narrower tiles, in
+one round). Rows are independent and every configuration gives the same bits at every M, so the split gives the
+unsplit GEMM's bits. Measured on an RTX PRO 6000 (188 SMs): `TAIL_SPLIT_WAVES`.
+
 **BF16 activations** (per row: `precise_rows`, `bf16_rows`, `linear_bf16`): a block-FP8 projection takes the inputs
 of a step's PRECISE rows (sched/plan.py) in BF16 and multiplies them with the weight dequantized to BF16 (one rounding
 of w × scale) in a BF16 GEMM with fp32 accumulation, as the BF16 model's projection does; the step's other rows keep
@@ -32,7 +39,6 @@ prefix").
 
 from __future__ import annotations
 
-import ctypes
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -41,7 +47,9 @@ from typing import Any
 
 import torch
 
-from . import build
+from . import build, launch
+from .launch import p as _p
+from .launch import stream as _stream
 
 log = logging.getLogger(__name__)
 
@@ -55,16 +63,23 @@ FP8 = torch.float8_e4m3fn
 # every decode M; at M = 128 it still beats 128-row tiles on the 5,120-wide outputs (40 N tiles leave most SMs idle)
 # and on gate_up (34,816), while qkv and qkvz (one wave of 128 x 128 tiles) prefer the cooperative 128x128; ping-pong
 # 64x128 wins at M <= 256, cooperative 128x128 above. On Gemma 4 31B's shapes: the same picture at decode M and above
-# 256, but its two N that Qwen has not want the cooperative 128x128 earlier: gate_up (43,008) at M = 128 and 256, the
-# full layers' qkv (18,432) at 256. Those rows only cover N that Qwen's projections do not (5,120, 14,336, 16,384,
-# 34,816), so Qwen's choices stay as above (tests/runner/test_fp8.py). SGLang's swap-AB 128x64 (config 3) is never best
-# by a clear margin.
+# 256, but its two N that Qwen has not want the cooperative 128x128 at M = 128 (gate_up, 43,008) and from 193 to 256
+# (gate_up and the full layers' qkv, 18,432); from 129 to 192 every N runs the ping-pong 64x128 (whole steps:
+# tests/scripts/fp8_gemm_bench.py). The rows for those two N cover no N of Qwen's projections (5,120, 14,336, 16,384,
+# 34,816), and from 129 to 192 Qwen's had the ping-pong already, so Qwen's choices stay as above
+# (tests/runner/test_fp8.py). SGLang's swap-AB 128x64 (config 3) is never best by a clear margin.
 BIG = 1 << 30
 DEFAULT_TABLE: list[tuple[int, int, str, int]] = [
     (96, BIG, "cutlass", 0), (128, 8192, "cutlass", 0), (128, 20480, "cutlass", 2), (128, 36864, "cutlass", 0),
-    (128, BIG, "cutlass", 2), (256, 16384, "cutlass", 1), (256, 20480, "cutlass", 2), (256, 36864, "cutlass", 1),
-    (256, BIG, "cutlass", 2), (BIG, BIG, "cutlass", 2)]
+    (128, BIG, "cutlass", 2), (192, BIG, "cutlass", 1), (256, 16384, "cutlass", 1), (256, 20480, "cutlass", 2),
+    (256, 36864, "cutlass", 1), (256, BIG, "cutlass", 2), (BIG, BIG, "cutlass", 2)]
 CUTLASS_WORKSPACE_BYTES = 32 << 20
+TILE_M = {0: 32, 1: 64, 2: 128, 3: 64}  # a configuration's rows of M a tile; every tile is 128 of N wide
+# The tail split's largest first launch, in whole rounds of configuration 2's tiles (`tail_split`; 0 is off). On an RTX
+# PRO 6000 at 600 W every split of up to 3 rounds saved more than 2% of the time of the GEMMs it splits, in each of 5
+# interleaved repeats of whole steps, at every size measured on both models' shapes from 256 to 2,048 rows
+# (tests/scripts/fp8_gemm_bench.py step); the gain falls with each round before the edge.
+TAIL_SPLIT_WAVES = 3
 
 
 @dataclass
@@ -155,6 +170,7 @@ def quantize_weight(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 # -- backends -------------------------------------------------------------------------------------------------------
 
 _table: list[tuple[int, int, str, int]] = list(DEFAULT_TABLE)
+_tail_waves = TAIL_SPLIT_WAVES
 _workspace: dict[int, torch.Tensor] = {}
 _sm_count: dict[int, int] = {}
 _l2_bytes: dict[int, int] = {}
@@ -168,10 +184,22 @@ def table(rows: list[tuple[int, int, str, int]] | None = None) -> list[tuple[int
     return _table
 
 
+def tail_split(waves: int | None = None) -> int:
+    """Read or set the tail split (`split_edge`): the most whole rounds of configuration 2's tiles its first launch
+    may hold, 0 for no split. Read when a GEMM is called: a CUDA graph keeps the launches it captured."""
+    global _tail_waves
+    if waves is not None:
+        if waves < 0:
+            raise ValueError(f"tail split of {waves} rounds")
+        _tail_waves = waves
+    return _tail_waves
+
+
 def use_backend(name: str) -> None:
-    """Route every GEMM to one backend (A/B runs, `dev.runner.cuda.fp8_gemm`): 'auto' restores the measured table;
-    'cutlass' uses the original kernel's dispatch (M <= 64 swap-AB, M <= 256 ping-pong, else cooperative);
-    'sglang' SGLang's on SM120 (M <= 128 swap-AB 128×32, M <= 256 swap-AB 128×64, else cooperative)."""
+    """Route every GEMM to one backend (A/B runs, `dev.runner.cuda.fp8_gemm`): 'auto' restores the measured table and
+    the tail split; 'cutlass' uses the original kernel's dispatch (M <= 64 swap-AB, M <= 256 ping-pong, else
+    cooperative); 'sglang' SGLang's on SM120 (M <= 128 swap-AB 128×32, M <= 256 swap-AB 128×64, else cooperative).
+    Those and 'torch' run each GEMM as one launch."""
     if name == "auto":
         table(list(DEFAULT_TABLE))
     elif name == "cutlass":
@@ -182,6 +210,7 @@ def use_backend(name: str) -> None:
         table([(BIG, BIG, "torch", 0)])
     else:
         raise ValueError(f"unknown FP8 GEMM backend {name!r}")
+    tail_split(TAIL_SPLIT_WAVES if name == "auto" else 0)
 
 
 def _pick(m: int, n: int) -> tuple[str, int]:
@@ -189,6 +218,31 @@ def _pick(m: int, n: int) -> tuple[str, int]:
         if m <= max_m and n <= max_n:
             return backend, config
     return _table[-1][2], _table[-1][3]
+
+
+def split_edge(m: int, n: int, sms: int, waves: int | None = None) -> int:
+    """The rows of the first launch when `gemm` splits an [m, n] output on a GPU of `sms` SMs, or 0 for one launch.
+
+    With configuration 2 (the table's pick at m), tiles of 128 × 128 run in R rounds of `sms` tiles (one block a tile
+    and an SM). The split applies when the last row of tiles alone spills into round R (the rows before it fit R − 1
+    rounds, at most `waves`: the module's `tail_split` when None), the table picks configuration 2 for those rows too,
+    and the rest, at most 128 rows, take a narrower configuration whose tiles fit one round. The first launch then
+    runs R − 1 rounds and the second one round of shorter tiles (configuration 0's, a quarter as tall, with the
+    default table)."""
+    waves = _tail_waves if waves is None else waves
+    if waves < 1 or _pick(m, n) != ("cutlass", 2):
+        return 0
+    cols = -(-n // GROUP)  # tiles a row of tiles (every configuration's are 128 of N wide)
+    rows = -(-m // TILE_M[2])
+    rounds = -(-rows * cols // sms)
+    head = (rounds - 1) * sms // cols  # whole rows of tiles in R − 1 rounds
+    if not 1 <= rounds - 1 <= waves or head != rows - 1:
+        return 0
+    edge = head * TILE_M[2]
+    backend, config = _pick(m - edge, n)
+    if _pick(edge, n) != ("cutlass", 2) or backend != "cutlass" or config == 2:
+        return 0
+    return edge if cols * -(-(m - edge) // TILE_M[config]) <= sms else 0
 
 
 def _device_info(dev: torch.device) -> tuple[int, int]:
@@ -215,28 +269,22 @@ def cutlass_available() -> bool:
         return False
 
 
-def _p(t: torch.Tensor | None) -> ctypes.c_void_p:
-    return ctypes.c_void_p(t.data_ptr() if t is not None else None)
-
-
 def gemm_cutlass(a: QuantAct, w: torch.Tensor, ws: torch.Tensor, config: int,
                  out: torch.Tensor | None = None) -> torch.Tensor:
-    """Our CUTLASS library. a.s must be packed (ld == m): the kernel derives its scale layout from m. It launches with
-    programmatic dependent launch while our kernels do (`ops.set_pdl`)."""
-    from . import ops
-
+    """Our CUTLASS library. a.s must be packed (ld == m, contiguous): the kernel derives its scale layout from m, so a
+    column slice of a wider buffer, whose shape is right, would be read wrong. It launches with programmatic dependent
+    launch while our kernels do (`launch.set_pdl`): `launch.pdl()`, read on every call."""
     m, k = a.q.shape
     n = w.shape[0]
-    if a.s.shape[1] != m:
-        raise ValueError(f"the CUTLASS GEMM needs packed scales (ld {a.s.shape[1]} != m {m})")
+    if a.s.shape[1] != m or not a.s.is_contiguous():
+        raise ValueError(f"the CUTLASS GEMM needs packed scales (ld {a.s.stride(0)}, m {m})")
     lib = build.load_cutlass()
     sm, l2 = _device_info(a.q.device)
     swizzle = 8 if l2 and n * k > l2 else 1  # group tiles for L2 reuse when the weight exceeds the L2
     out = torch.empty((m, n), dtype=torch.bfloat16, device=a.q.device) if out is None else out
     wsp = cutlass_workspace(a.q.device)
     rc = lib.lmk_fp8_gemm_sm120(_p(a.q), _p(w), _p(a.s), _p(ws), _p(out), m, n, k, config, swizzle, sm,
-                                a.q.device.index or 0, _p(wsp), wsp.numel(), int(ops._pdl),
-                                ctypes.c_void_p(torch.cuda.current_stream(a.q.device).cuda_stream))
+                                a.q.device.index or 0, _p(wsp), wsp.numel(), int(launch.pdl()), _stream(a.q))
     if rc != 0:
         raise RuntimeError(f"fp8 GEMM (CUTLASS config {config}, m {m} n {n} k {k}) failed: {rc}")
     return out
@@ -267,22 +315,37 @@ def gemm_torch(a: QuantAct, w: torch.Tensor, ws: torch.Tensor) -> torch.Tensor:
 def gemm(a: QuantAct, w: torch.Tensor, ws: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16,
          out: torch.Tensor | None = None) -> torch.Tensor:
     """[m, N] = the activations times the block-FP8 weight (w [N, K] e4m3, ws [N / 128, K / 128] fp32). The kernels
-    write bf16; the reference (CPU, or `ops.enabled(False)`) any `out_dtype`. `out`: an [m, N] contiguous tensor to
-    write into (the rows of a step's FP8 tokens, next to its PRECISE ones: `bf16_rows`)."""
-    from . import ops
-
-    if not (a.q.is_cuda and ops.enabled()):
+    write bf16; the reference (CPU, or `launch.enabled(False)`) any `out_dtype`. `out`: an [m, N] contiguous tensor to
+    write into (the rows of a step's FP8 tokens, next to its PRECISE ones: `bf16_rows`). Past a wave edge the CUTLASS
+    GEMM runs as two launches (`split_edge`)."""
+    if not (a.q.is_cuda and launch.enabled()):
         y = gemm_ref(a, w, ws, out_dtype)
     else:
         if out_dtype != torch.bfloat16:
             raise ValueError(f"the FP8 GEMM kernels write bf16, not {out_dtype}")
         backend, config = _pick(a.m, w.shape[0])
         if backend == "cutlass":
+            edge = split_edge(a.m, w.shape[0], _device_info(a.q.device)[0]) if config == 2 and _tail_waves else 0
+            if edge and a.s.shape[1] == a.m and a.s.is_contiguous():  # else gemm_cutlass refuses it
+                return _gemm_split(a, w, ws, edge, out)
             return gemm_cutlass(a, w, ws, config, out=out)
         y = gemm_torch(a, w, ws)
     if out is None:
         return y
     out.copy_(y)
+    return out
+
+
+def _gemm_split(a: QuantAct, w: torch.Tensor, ws: torch.Tensor, edge: int, out: torch.Tensor | None) -> torch.Tensor:
+    """The GEMM as two launches, rows [0, edge) and [edge, m), each on the table's pick for its own M. A row range of
+    q and of the output is contiguous, a column range of the scales is not: both parts' scales are copied packed (in a
+    CUDA graph, into its pool), and both copies run before the first GEMM, so the two launches follow each other."""
+    m, n = a.m, w.shape[0]
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=a.q.device) if out is None else out
+    head = QuantAct(a.q[:edge], a.s[:, :edge].contiguous())
+    tail = QuantAct(a.q[edge:], a.s[:, edge:].contiguous())
+    gemm_cutlass(head, w, ws, _pick(edge, n)[1], out=out[:edge])
+    gemm_cutlass(tail, w, ws, _pick(m - edge, n)[1], out=out[edge:])
     return out
 
 
@@ -373,11 +436,11 @@ def reserve_bf16_weight(numel: int, dev: torch.device) -> torch.Tensor:
 def linear_bf16(x: torch.Tensor, w: torch.Tensor, ws: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16,
                 out: torch.Tensor | None = None) -> torch.Tensor:
     """x [m, K] in BF16 times the block-FP8 weight dequantized to BF16 (w [N, K] e4m3, ws [N / 128, K / 128]): a BF16
-    GEMM with fp32 accumulation. The reference (CPU, or `ops.enabled(False)`) multiplies in fp32. `out`: an [m, N]
+    GEMM with fp32 accumulation. The reference (CPU, or `launch.enabled(False)`) multiplies in fp32. `out`: an [m, N]
     contiguous tensor to write into."""
     from . import ops
 
-    if not (x.is_cuda and ops.enabled()):
+    if not (x.is_cuda and launch.enabled()):
         y = (x.float() @ dequant_weight(w, ws).T).to(out_dtype)
         if out is None:
             return y
@@ -393,4 +456,4 @@ def linear_bf16(x: torch.Tensor, w: torch.Tensor, ws: torch.Tensor, out_dtype: t
 
 def describe() -> dict[str, Any]:
     return {"table": [{"max_m": m, "max_n": n, "backend": b, "config": c} for m, n, b, c in _table],
-            "cutlass": build.stats_cutlass.get("state", "not loaded")}
+            "tail_split_waves": _tail_waves, "cutlass": build.stats_cutlass.get("state", "not loaded")}

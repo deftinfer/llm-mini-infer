@@ -1,5 +1,5 @@
 """Penalties and the logit bias on CUDA (`runner.cuda.penalties`, the sampler kernel's terms): both runners on CUDA
-graphs (always split, the sparse head, MTP), under the suite's sync check at error. Requests without terms get the
+graphs (split graphs, the sparse head, MTP), under the suite's sync check at error. Requests without terms get the
 tokens of a runner without the setting; the terms change the penalised ones; greedy penalised tokens are vLLM's (the
 oracle of `support.penalty_cases` on the eager runner's logits, near ties aside); each penalised slot's words at the end
 are its prompt's, its bias's and its tokens' counts. (A request's tokens alone and in a batch: tests/runner/
@@ -31,8 +31,7 @@ def setup(kind: str, qwen_tiny, pair, graphs: bool = True) -> tuple:  # noqa: F8
 @pytest.mark.parametrize("heads", ["dense", "sparse"])
 def test_penalties_on_cuda_graphs(qwen_tiny, pair, kind, k, heads) -> None:  # noqa: F811
     model, make, kw = setup(kind, qwen_tiny, pair)
-    kw.update(always_split=True, sparse_head=heads == "sparse", draft_universe=heads == "sparse" and k > 0,
-              hook=False)
+    kw.update(sparse_head=heads == "sparse", draft_universe=heads == "sparse" and k > 0, hook=False)
     on, _, _ = run(kind, model, REQS, k=k, make=make, **kw)
     off, _, _ = run(kind, model, PLAIN, k=k, penalties=False, make=make, **kw)
     assert {q["rid"]: on[q["rid"]] for q in PLAIN} == off
@@ -55,10 +54,10 @@ def test_greedy_penalised_tokens_are_vllms_on_cuda(qwen_tiny, pair, kind, k) -> 
 @pytest.mark.parametrize("kind", ["qwen", "gemma"])
 @pytest.mark.parametrize("k", [0, 3])
 def test_the_counts_are_the_tokens_on_cuda_graphs(qwen_tiny, pair, kind, k) -> None:  # noqa: F811
-    """On CUDA graphs (always split, the sparse head), with and without MTP: at the end each penalised request's slot
+    """On CUDA graphs (split graphs, the sparse head), with and without MTP: at the end each penalised request's slot
     holds its prompt's bits, its bias ids' and the counts of the tokens it was given (the forced prefix's included):
     the sampler's commits, the verify windows' (accepted drafts and the bonus) and the explicit rows' add up."""
     model, make, kw = setup(kind, qwen_tiny, pair)
-    kw.update(always_split=True, sparse_head=True, draft_universe=k > 0, hook=False, max_num_seqs=8)
+    kw.update(sparse_head=True, draft_universe=k > 0, hook=False, max_num_seqs=8)
     out, _, sched = run(kind, model, REQS, k=k, make=make, **kw)
     assert check_words(REQS, out, sched.final_words) == 5

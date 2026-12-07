@@ -2,10 +2,9 @@
 `runner.base.Runner`, with CUDA graphs and MTP with the assistant model (docs/architecture.md, "The CUDA runner",
 "Sliding-window models", "The step plan").
 
-The step path is the Qwen runner's without what only hybrid models need (state slots, checkpoints, GDN) and with Gemma
-4's KV cache. From `runner.cuda.runner` it imports the staging, the static block, `mtp_verify` and the timing and step
-helpers; the sampler, the graph capture, the FP8 path, the image path and the grammar-aware heads are the shared
-`runner.cuda` modules.
+Both CUDA runners share the step protocol (`runner.cuda.core`); this one has none of what only hybrid models need (state
+slots, checkpoints, GDN) and has Gemma 4's KV cache. The step helpers (`runner.cuda.step`), the sampler, the graph
+capture, the FP8 path, the image path and the grammar-aware heads are the shared `runner.cuda` modules.
 
 - **One KV arena** (`_Arena`) holds both kinds of page (the full layers' in FP8 with `kv_cache_dtype`). The slot
   tables (`_Tables`) hold a page table per kind (`page_table` for the full layers, per sub-page of the arena;
@@ -24,6 +23,16 @@ helpers; the sampler, the graph capture, the FP8 path, the image path and the gr
 - **The body** (`_body`) runs eagerly, as a full CUDA graph per decode bucket, or as a breakable graph per token bucket
   (both attentions as eager breaks); the logits are softcapped (`models.gemma4.model.softcap`), and with
   logprobs kept for the LOGPROBS rows' pass after the sampling (`runner.cuda.logprobs`, the Qwen runner's too).
+- **The last layer on the kept rows** (`_forward_kept`). Outside the decode graphs only the kept tokens' final hidden
+  states are read: each sample token (a verify row's window, a SAMPLE row's last token) and each row's last token
+  (its NaN flag). The last layer is a full layer, and every other token needs only its V in the KV pages, which the
+  assistant and later steps read. So it projects K over every token (whole 128-row blocks of qkv_proj's FP8 weight and
+  scales) and stores V, then runs the rest on the kept tokens alone: the q part, a second attn512 plan of each row's
+  kept suffix at its own KV length (each query keeps its fixed split), o_proj, the MLP and the norms; in a breakable
+  graph that tail is one eager break. Every row keeps its bits: the FP8 GEMMs (CUTLASS) give the same bits at every M
+  and N, the row-wise kernels per row. Where that is not shown it runs the full forward: a step holding PRECISE rows or
+  BF16 activations, BF16 projections, FP8 GEMMs off CUTLASS, the wave split (its splits follow the group count) and a
+  logits hook (every row).
 - **Grammar masks** split a step into its forward and its sampling, each with graphs of its own. Unlike the Qwen
   runner, this one reports a split step's forward end (`forward_pending`, `Capabilities.forward_end`) and profiles a
   lone masked decode step's sampling and launch, for `engine.plan_at_boundary`.
@@ -35,7 +44,7 @@ helpers; the sampler, the graph capture, the FP8 path, the image path and the gr
   projection (`kernels.fp8`), so neither this check nor the sampler's sees it.
 
 **MTP with the assistant model** (`mtp_k` k > 0, `assistant`: `models.gemma4.assistant`; architecture.md,
-"Speculative decoding"). Verification is `runner.cuda.runner.mtp_verify`. Rollback is a truncation: the window's KV at
+"Speculative decoding"). Verification is `runner.cuda.step.mtp_verify`. Rollback is a truncation: the window's KV at
 rejected positions stays in the pages past `seq_len`, which no query reads and the next window overwrites. The drafter
 runs after the verification, inside the same body (`_draft`): k assistant steps from each sample row's last committed
 position p, all at RoPE position p (p + 1 with `draft_query_next`), over the target's KV of [0, p], with attention plans
@@ -56,6 +65,8 @@ import torch
 
 from ...config import FP32_KERNELS
 from ...kernels import build as kbuild
+from ...kernels import fp8 as kfp8
+from ...kernels import gemma_ops as gops
 from ...kernels import ops
 from ...models.gemma4.backend import (
     Gemma4Context,
@@ -67,7 +78,6 @@ from ...models.gemma4.backend import (
 from ...models.gemma4.model import FULL, SLIDING, Gemma4Config, Rotary, build_model, linear, softcap
 from ...sched.plan import (
     ADMIT_LOGPROBS,
-    LOGPROBS,
     MASKED,
     PRECISE,
     SAMPLE,
@@ -80,29 +90,44 @@ from ...sched.plan import (
     window_page_write_capacity,
 )
 from ..base import (
-    NONFINITE,
     AttentionCounters,
     Capabilities,
-    HeadCounters,
     PlanError,
     PoolConfig,
-    Runner,
-    StepResult,
     sum_attention_counters,
     vision_waits,
 )
 from ..mtp import MAX_GEMMA_MTP_K
-from . import memory_report
+from . import memory_report, overrides
 from . import sync_check as sync_checks
+from .core import CudaRunnerBase, _Handle
 from .draft_head import DraftHead, special_token_ids, structural_token_ids
 from .fp8 import Fp8Runtime
-from .graphs import BreakableCapture, graph_name, graph_names, graph_summary, no_gc, parse_graph_name, warm_libraries
+from .graphs import BreakableCapture, graph_names, graph_summary, no_gc, parse_graph_name, warm_libraries
 from .heads import NO_HEADS, VARIANT_HEADS, GrammarSampling, Heads
 from .images import ImageEncoder, VisionOptions, profile_images
 from .logprobs import CHUNK as LP_CHUNK
 from .logprobs import LogprobsPass
+from .overrides import DraftOverrides
 from .penalties import PenaltyTables, apply_admit, apply_explicit, stage_explicit
-from .runner import (
+from .plan_checks import (
+    check_admit,
+    check_admit_logprobs,
+    check_admit_seq_len,
+    check_device_input,
+    check_explicit_rows,
+    check_free,
+    check_kv_copy,
+    check_masked,
+    check_no_logprobs,
+    check_once,
+    check_positions,
+    check_precise,
+    check_vocab,
+    sched_rows,
+)
+from .sampler import draw, host_plan
+from .step import (
     _HOOK_CHUNK,
     _LEAD_CYCLES,
     _NO_SAMPLE,
@@ -112,24 +137,19 @@ from .runner import (
     PROFILE_MARGIN_BYTES,
     LogitsChunk,
     _bucket,
-    _CpuEvent,
     _Staging,
     _Static,
     check_free_memory,
-    check_mirror,
     default_decode_buckets,
     default_token_buckets,
+    exact_kv_lens,
     forward_running,
     mtp_verify,
-    plan_bracket,
     require_cuda_device,
-    split_step,
     stage_terms,
     step_rows,
-    step_timing,
     warm_terms,
 )
-from .sampler import draw, host_plan
 
 log = logging.getLogger(__name__)
 
@@ -270,14 +290,8 @@ class _Layout:
                  "v", "w", "wlo")
 
 
-class _Handle:
-    __slots__ = ("checks", "enc_events", "events", "fwd_end", "internal", "lp", "mtp_rows", "n_sample", "n_sched",
-                 "observe",
-                 "parity", "plan_events", "prev_end", "result", "s_plan_rows", "split", "stage", "step_id")
-
-
 class _GStaging(_Staging):
-    """The Qwen runner's staging with room for the attention plans' int32 tables (rows, work items)."""
+    """The shared staging (`step._Staging`) with room for the attention plans' int32 tables (rows, work items)."""
 
     def __init__(self, *args: Any, n32: int, **kw: Any):
         super().__init__(*args, **kw)
@@ -287,12 +301,13 @@ class _GStaging(_Staging):
 
 
 def attention_staging(slots: int, budget: int, heads: int, full_kv_heads: int, sliding_kv_heads: int, L: int,
-                      window: int, window_split_keys: int, span_tokens: int, mtp: bool) -> int:
+                      window: int, window_split_keys: int, span_tokens: int, mtp: bool, kept: int = 0) -> int:
     """The int32 one step's attention plans stage at most (`_GStaging`'s n32): FlashInfer's plans and the rows;
     attn512's items, orders and groups (`kernels.attn512`); our sliding kernel's tables (`window_split_keys`,
     `kernels.attn_window`; 0: FlashInfer's); the image spans' FlashInfer plan (`span_tokens`: the step's tokens, 0
     without images); the MTP drafter's FlashInfer plan and attn512's rows and items (at most 9/5 of a wave and a
-    margin)."""
+    margin); the last layer's plan of the kept tokens, its rows and their indices (`kept`: the most a step keeps, 0
+    without it)."""
     from ...kernels.attn512 import Attn512
     from ...kernels.attn_window import WindowAttention
 
@@ -305,31 +320,37 @@ def attention_staging(slots: int, budget: int, heads: int, full_kv_heads: int, s
         n32 += 4 * (span_tokens + 2)
     if mtp:
         n32 += 8 * (slots + 1) + 4 * (slots + 4 * 1024)
+    if kept:
+        n32 += Attn512.staging_bound(slots, kept, heads // full_kv_heads, full_kv_heads) + 4 * slots + kept
     return n32
 
 
-class GemmaRunner(Runner):
+class GemmaRunner(CudaRunnerBase):
+    # The last layer on the kept rows (the module docstring) where it keeps every row's bits; False: the full forward
+    # always (tests, set before `configure`)
+    kept_rows = True
+
     def __init__(self, model_dir: str | Path, *, device: str = "cuda", dtype: torch.dtype | None = None,
                  attention: str = "auto", max_num_seqs: int = 64, max_num_batched_tokens: int = 2048,
                  max_model_len: int | None = None, memory_utilization: float = 0.9, memory_gb: float | None = None,
                  check: bool = False, graphs: bool = True, fused_ops: bool = True,
                  decode_buckets: list[int] | None = None, token_buckets: list[int] | None = None,
                  grammar: bool = True, vision: VisionOptions | None = None, vision_buckets: list[int] | None = None,
-                 fp8_gemm: str = "auto", fp8_cold_prefill: str = "reuse", mtp_k: int = 0,
+                 fp8_gemm: str = "auto", fp8_cold_prefill: str = "fp8", mtp_k: int = 0,
                  assistant: str | Path | None = None, draft_vocab: int = 0,
                  sparse_head: bool = False, sparse_head_rows: int = 1024, draft_universe: bool = False,
-                 draft_query_next: bool = False, pdl: bool = False, always_split: bool = False,
+                 draft_query_next: bool = False, pdl: bool = False,
                  attn512_split_keys: int = 0, attn512_prefill: tuple[int, int] | None = None,
                  head_fixed_m: bool = False, encode_per_image: bool = False, window_split_keys: int = 0,
                  batch_invariant: bool = False, sync_check: str | None = None, memory_history: str | None = None,
                  logprobs: bool = False, penalties: bool = False, draft_counts: tuple[int, ...] = (),
-                 kv_cache_dtype: str = "auto"):
+                 kv_cache_dtype: str = "auto", draft_overrides: bool = False):
         """`mtp_k` > 0 drafts that many tokens per step with the MTP `assistant` (its checkpoint directory;
         `draft_vocab`: its head, `runner.cuda.draft_head`). `sparse_head`, `sparse_head_rows`,
         `draft_universe`: the grammar-aware heads (`runner.cuda.heads`; with `grammar` only, the universe with MTP).
         `draft_query_next`: the assistant's queries at RoPE position p + 1 instead of p (the module docstring). `pdl`:
-        programmatic dependent launch. `always_split` (with `grammar`): every step runs as a forward and a
-        sampling, masked or not, and only those graphs are captured. `attn512_split_keys`: the full layers' fixed
+        programmatic dependent launch. `grammar`: MASKED rows (structured output); every step then runs as a forward and
+        a sampling, masked or not, and only those graphs are captured. `attn512_split_keys`: the full layers' fixed
         split's base for decode rows (`kernels.attn512`; 0: the wave split), `attn512_prefill` its prefill rows' (whole
         up to that many keys, base; None: `attn512.PREFILL_FROM`, `PREFILL_KEYS`). `head_fixed_m`: the sparse head's
         GEMM at one M for every step (its `max_num_seqs` × (1 + k) rows). `encode_per_image`: one tower call per image
@@ -343,9 +364,9 @@ class GemmaRunner(Runner):
         admissions with penalties and a logit bias (`runner.cuda.penalties`). `draft_counts`: the counts below k a plan
         may verify and draft (`Capabilities.draft_counts`; decode graphs and attention backends for each).
         `kv_cache_dtype`: auto, the runner's dtype for every layer's KV; fp8, the full layers' in FP8 E4M3 at scale
-        1.0 (`_Arena`; a BF16 runner and an `attention_k_eq_v` checkpoint)."""
-        if always_split and not grammar:
-            raise ValueError("always-split graphs need the grammar masks' split (structured output)")
+        1.0 (`_Arena`; a BF16 runner and an `attention_k_eq_v` checkpoint). `draft_overrides`: the grammar's forced
+        tokens written over the assistant's drafts from the table the engine learns (`runner.cuda.overrides`; MTP and
+        `grammar`)."""
         self.device = torch.device(device)
         self.cuda = self.device.type == "cuda"
         if self.cuda:
@@ -383,7 +404,6 @@ class GemmaRunner(Runner):
         self.counts = tuple(sorted({int(c) for c in draft_counts}))  # below k; k is always one
         self.draft_next = draft_query_next and mtp_k > 0
         self.grammar = grammar
-        self.always_split = always_split
         self.attn512_split_keys = attn512_split_keys
         from ...kernels.attn512 import PREFILL_FROM, PREFILL_KEYS
 
@@ -417,14 +437,20 @@ class GemmaRunner(Runner):
         # before any capture (the graphs keep the launches they captured); a CPU runner leaves the library alone
         self.pdl = ops.set_pdl(pdl and kernels) if self.cuda else False
         self.stats: dict[str, Any] = {"kernels": kbuild.stats.get("state", "unused") if self.cuda else "cpu",
-                                      "pdl": self.pdl, "always_split": always_split}
+                                      "pdl": self.pdl}
         if self.cuda and attention == "flashinfer" and not kernels:
             raise RuntimeError("Gemma 4's full attention on CUDA is our attn512 kernel: it needs "
                                "dev.runner.cuda.fused_ops (or dev.runner.cuda.attention torch)")
         self.use_graphs = graphs and kernels and self.attn_kind == "flashinfer"
+        if draft_overrides and not (mtp_k and grammar):
+            raise ValueError("draft overrides need the assistant's drafts (speculative.num_speculative_tokens) and "
+                             "grammar masks (structured output)")
+        self.ov = DraftOverrides(self.device, mtp_k) if draft_overrides else None
+        if self.ov is not None:
+            self.ov.kernel = kernels and overrides.FORM == "kernel"
         # A plan with explicit rows drafts a count below k too (`Capabilities.mixed_draft_counts`): eagerly, or on the
-        # token buckets' sampling graphs, captured at each count when every step is split (the fused ones draft k)
-        self.mixed_counts = bool(self.counts) and (not self.use_graphs or (grammar and always_split))
+        # token buckets' sampling graphs, captured at each count with grammar masks (every step split; fused: k)
+        self.mixed_counts = bool(self.counts) and (not self.use_graphs or grammar)
         self._sync = sync_checks.make(sync_check, cuda=self.cuda, check=check, reference=(
             "the torch references (dev.runner.cuda.fused_ops off)" if not kernels else
             "torch attention" if self.attn_kind != "flashinfer" else "the torch FP8 GEMM" if fp8_gemm == "torch" else
@@ -487,6 +513,8 @@ class GemmaRunner(Runner):
         self.fp8.log_setup()
         if gs.heads is not None:
             log.info(gs.describe())
+        if self.ov is not None:
+            log.info(self.ov.describe())
         # Images (`runner.cuda.images`): spans attend bidirectionally in the sliding layers when the checkpoint says so
         self.mm = vision is not None
         self.bidi = self.mm and cfg.bidirectional == "vision"
@@ -498,6 +526,7 @@ class GemmaRunner(Runner):
             log.info(self.img.describe(self.use_graphs))
         self.copy_stream = torch.cuda.Stream(self.device) if self.cuda else None
         self.logits_hook: Callable[[LogitsChunk], None] | None = None
+        self.kept_steps = 0  # steps planned with the last layer on the kept rows (`_plan_kept`)
         self._caps: Capabilities | None = None
         self._ready = False
         self._allocated = False
@@ -540,7 +569,7 @@ class GemmaRunner(Runner):
                 sample_step_ms=self.stats.get("sample_step_ms", 0.0),
                 launch_step_ms=self.stats.get("launch_step_ms", 0.0), batch_invariant=self.inv,
                 logprobs=self.logprobs, penalties=self.penalties, draft_counts=self.counts,
-                mixed_draft_counts=self.mixed_counts)
+                mixed_draft_counts=self.mixed_counts, draft_overrides=self.ov.n if self.ov is not None else 0)
         return self._caps
 
     def attention_counters(self) -> AttentionCounters:
@@ -757,10 +786,13 @@ class GemmaRunner(Runner):
             cap_i += (STOP_W + 2) * slots + 8 * slots
         if self.logprobs:  # the LOGPROBS samples' indices
             cap_i += smax + LP_CHUNK
+        why = self._full_last_layer()
+        kmax = 0 if why else pc.max_num_seqs * L  # the most tokens a step keeps: each row's 1 + k at most
+        self.stats["last_layer"] = why or "kept rows"
         n32 = attention_staging(slots, pc.max_num_batched_tokens, cfg.num_heads, cfg.full_kv_heads,
                                 cfg.sliding_kv_heads, L, self.window,
                                 self.window_split_keys if self.attn_kind == "flashinfer" else 0,
-                                tmax if self.mm else 0, bool(self.k))
+                                tmax if self.mm else 0, bool(self.k), kmax)
         cap_f, cap_b = 3 * slots, 0
         if self.penalties:  # the device tables (`runner.cuda.penalties`), and what a step stages for them
             self.tables.pen = PenaltyTables(slots, cfg.vocab_size, dev)
@@ -769,10 +801,13 @@ class GemmaRunner(Runner):
         self._staging = [_GStaging(dev, cap_i, cap_f, slots, self.static.size, self.static.out.numel(), n32=n32,
                                    px_bytes=self.img.px_bytes if self.mm else 0, cap_b=cap_b) for _ in range(2)]
         self.gs.allocate(pc.max_num_seqs * L)
+        if self.ov is not None:
+            self.ov.allocate(slots)
         self.lp = LogprobsPass(smax, cfg.vocab_size, self.gs.rows if self.gs.sparse else 0, dev) \
             if self.logprobs else None
         workspace = None  # FlashInfer's float workspace, shared by its instances and the tower's attention
         self._attn_v: dict[int, tuple[Any, Any]] = {}  # the attention backends of each count below k (`_attn`)
+        self.attn_k: Any = None  # the last layer's plan of the kept tokens (`_forward_kept`)
         if self.attn_kind == "flashinfer":
             from ...kernels.attn512 import Attn512
             from ...kernels.attn_window import WindowAttention
@@ -803,6 +838,13 @@ class GemmaRunner(Runner):
                                        max_rows=pc.max_num_seqs, qo_per_row=L, split_keys=self.attn512_split_keys,
                                        max_kv=self.max_model_len + L, prefill_from=whole, prefill_keys=pkeys)
             self.stats.update(attn512_resident=self.attn_f.resident, attn512_split_keys=self.attn512_split_keys)
+            if kmax:  # the last layer on the kept rows: its own tables, the partials shared; its persistent output
+                self.attn_k = Attn512(self.pools, self.rotary, cfg.num_heads, cfg.full_kv_heads, cfg.full_rope_angles,
+                                      dev, max_tokens=kmax, max_rows=pc.max_num_seqs, qo_per_row=L,
+                                      split_keys=self.attn512_split_keys, max_kv=self.max_model_len + L,
+                                      share=self.attn_f, prefill_from=whole, prefill_keys=pkeys)
+                self._kept_idx = [torch.zeros(kmax, dtype=torch.int32, device=dev) for _ in range(2)]
+                self._kept_out = torch.zeros((tmax, cfg.hidden_size), dtype=dt, device=dev)
             # The other counts' decode graphs (`draft_counts`): their rows' 1 + v queries, each width's own plans
             # (a decode bucket's tables are static), the k-wide instances' split partials shared; graphs only, so no
             # eager tables (eager and break steps plan on the k-wide ones)
@@ -822,8 +864,8 @@ class GemmaRunner(Runner):
                              split_keys=self.attn512_split_keys, max_kv=self.max_model_len + L, share=self.attn_f,
                              prefill_from=whole, prefill_keys=pkeys, graph_only=True)
                 self._attn_v[v] = (aw, af)
-            log.info("attn512: %d CTAs resident at once (%d an SM)", self.attn_f.resident,
-                     self.attn_f.resident // self.attn_f.sms)
+            log.info("attn512: %d CTAs resident at once (%d an SM); the last layer on %s", self.attn_f.resident,
+                     self.attn_f.resident // self.attn_f.sms, self.stats["last_layer"])
             if self.k:  # the drafter's: one query per sample row, over the target's last sliding and full layers
                 self.attn_dw: Any = FlashInferWindowAttention(self.pools, cfg.num_heads, cfg.sliding_kv_heads,
                                                               cfg.sliding_head_dim, dt, dev, self.window,
@@ -868,10 +910,13 @@ class GemmaRunner(Runner):
         self._pool = None
         for name in ("pools", "arena", "tables", "rotary", "_staging", "attn_w", "attn_f", "attn_wb", "attn_dw",
                      "attn_df", "_arange_pages", "_vocab_ids", "_last_end", "static", "_bctx", "_dbctx", "_t_kv",
-                     "_t_named", "_d_kv", "_d_named", "_t_wb", "_d_wb", "_attn_v"):
+                     "_t_named", "_d_kv", "_d_named", "_t_wb", "_d_wb", "_attn_v", "attn_k", "_kept_idx",
+                     "_kept_out"):
             self.__dict__.pop(name, None)
         self.lp = None
         self.gs.release()
+        if self.ov is not None:
+            self.ov.release()
         if self.img is not None:
             self.img.release()
         self._allocated = False
@@ -889,9 +934,6 @@ class GemmaRunner(Runner):
         self._last_end = None
         for st in self._staging:
             st.handle = None
-
-    def reset(self) -> None:
-        self._reset_tables()
 
     # -- internal plans (profile, warm-up, capture) -------------------------------------------------------------
 
@@ -1045,9 +1087,6 @@ class GemmaRunner(Runner):
         b.add_explicit_row(slot, self._synthetic_tokens(slot, 3, seq_len), seq_len, SAMPLE)
         return b.finish(step)
 
-    def _synthetic_tokens(self, slot: int, n: int, start: int = 0) -> np.ndarray:
-        return ((np.arange(start, start + n, dtype=np.int64) * 7919 + slot) % self.cfg.vocab_size).astype(np.int32)
-
     def _decode_plan(self, b: PlanBuilder, step: int, slots: list[int], masked: bool = False, v: int | None = None,
                      d: int | None = None) -> StepPlan:
         b.begin()
@@ -1055,39 +1094,6 @@ class GemmaRunner(Runner):
         if d is not None and d < self.k:
             b.draft_n = d
         return b.finish(step)
-
-    def _run(self, plans: list[Callable[[], StepPlan]], lead: bool = False,
-             heads: list[Heads] = (), launch_ms: list[float] | None = None,
-             lead_cycles: int = _LEAD_CYCLES) -> list[StepResult]:
-        """Internal steps (profile, warm-up): masks of every token, sampled on the heads `heads` names per masked step
-        in order (NO_HEADS after), with the sparse head's ids those of the first tokens: no counter or universe moves.
-        `lead`: a device sleep of `lead_cycles` before each, so its device time excludes the host's; `launch_ms`
-        collects each `launch_forward`'s host time."""
-        prev, hook = None, self.logits_hook
-        self.logits_hook = None
-        out: list[StepResult] = []
-        it = iter(heads)
-        try:
-            for make in plans:
-                plan = make()
-                if lead and self.cuda:
-                    torch.cuda._sleep(lead_cycles)
-                t = time.perf_counter()
-                h = self.launch_forward(plan, _internal=True)
-                if launch_ms is not None:
-                    launch_ms.append((time.perf_counter() - t) * 1e3)
-                if prev is not None:
-                    out.append(self.wait(prev))
-                n = h.split[3].n_masks if h.split is not None else 0
-                if n:
-                    self.gs.mask_np[h.parity][:n] = -1
-                self.launch_sample(h, n, _heads=next(it, NO_HEADS) if n else None)
-                prev = h
-            if prev is not None:
-                out.append(self.wait(prev))
-        finally:
-            self.logits_hook = hook
-        return out
 
     # -- CUDA graph capture -----------------------------------------------------------------------------------
 
@@ -1098,7 +1104,7 @@ class GemmaRunner(Runner):
         pc = self.pc
         b = self._builder()
         torch.cuda.synchronize()
-        naming = dict(grammar=self.grammar, always_split=self.always_split, variants=self.gs.variants)
+        naming = dict(grammar=self.grammar, variants=self.gs.variants)
         warm_libraries(self.device)  # cuBLAS's handle before the first capture
         with no_gc(), torch.cuda.stream(stream):
             for t in sorted(self.token_buckets, reverse=True):
@@ -1129,11 +1135,6 @@ class GemmaRunner(Runner):
                                               for v in (self.k, *self.counts)}
             self.stats["graphs"]["total"] = len(self._graphs)
 
-    def _capture_one(self, key: tuple[str, int, int, int], make: Callable[[], StepPlan]) -> None:
-        self._reset_tables()
-        h = self.launch_forward(make(), _internal=True, _capture=key)
-        self.wait(h)
-
     def _decode_capture_plan(self, b: PlanBuilder, n: int, v: int | None = None, d: int | None = None) -> StepPlan:
         """Slots 1..n admitted and sampled at a short context, sharing arena pages from 1 on (their full pages, then
         their window pages: contents do not matter for a capture); a decode plan of n rows verifying v drafts and
@@ -1158,138 +1159,6 @@ class GemmaRunner(Runner):
 
     # -- the step path -----------------------------------------------------------------------------------------
 
-    def launch_forward(self, plan: StepPlan, _internal: bool = False,
-                       _capture: tuple[str, int, int, int] | None = None) -> _Handle:
-        """The step's forward (`Runner.launch_forward`), under the sync check unless internal (warm-up, capture)."""
-        if self._sync is None or _internal:
-            return self._launch_forward(plan, _internal, _capture)
-        with self._sync.launch():
-            return self._launch_forward(plan, _internal, _capture)
-
-    @torch.inference_mode()
-    def _launch_forward(self, plan: StepPlan, _internal: bool = False,
-                        _capture: tuple[str, int, int, int] | None = None) -> _Handle:
-        if not (self._ready or _internal):
-            raise RuntimeError("configure() first")
-        if not self.k and plan.sched_n_draft.any():
-            raise PlanError(f"step {plan.step_id}: drafts to verify, but MTP is off")
-        if len(plan.fold_slot):
-            raise PlanError(f"step {plan.step_id}: FOLD for an attention-only model (its MTP rollback is a truncation)")
-        st = self._staging[self._flip]
-        h = _Handle()
-        h.parity, h.step_id, h.stage, h.internal = self._flip, plan.step_id, st, _internal
-        h.observe = self.draft_head is not None and self.draft_head.reduced and not _internal
-        self._flip ^= 1
-        if st.handle is not None and st.handle.result is None:
-            log.warning("staging buffer reused before wait() of step %d", st.handle.step_id)
-            sync_checks.blocked(f"launch_forward: the staging buffer of step {st.handle.step_id} reused before its "
-                                "wait()")
-            self.wait(st.handle)
-        st.handle = h
-        st.reset()
-        h.events = [torch.cuda.Event(enable_timing=True) for _ in range(5)] if self.cuda else \
-            [_CpuEvent() for _ in range(5)]
-        h.prev_end = self._last_end
-        h.result = None
-        h.fwd_end = h.plan_events = None
-        fx = self._stage_effects(plan, st)
-        enc = self.img.stage(plan, st, _internal) if len(plan.enc_key) else None
-        lay = self._layout(plan, st)
-        split = split_step(lay.n_masks, lay.n, self.always_split) and _capture is None
-        if _capture is not None:
-            kind, size = parse_graph_name(_capture[0])[0], _capture[1]
-        else:
-            kind, size = self._mode(lay, split)
-        if lay.n:
-            self._stage_static(lay, st, size, kind)
-        # The step's device work starts at its upload, the host's layout and staging before it: when the device waits
-        # for them, `wait` counts that time idle before the step, not busy
-        h.events[0].record()
-        st.upload(self.static if lay.n else None)
-        self._apply_effects(fx, st)
-        h.enc_events = None
-        if enc is not None:  # ENCODE: after the copies, before the body (stream order)
-            h.enc_events = [torch.cuda.Event(enable_timing=True) for _ in range(2)] if self.cuda else \
-                [_CpuEvent() for _ in range(2)]
-            h.enc_events[0].record()
-            self.img.encode(plan, st, enc, self.use_graphs)
-            h.enc_events[1].record()
-        if h.observe:  # a re-ranked draft head, gathered before this step's body (stream order)
-            self.draft_head.apply()
-        h.n_sched, h.n_sample, h.s_plan_rows = lay.n, lay.n_sample, lay.s_plan_rows
-        h.lp = lay.lp
-        # The explicit rows that do not sample (their rows in the layout, and in the plan): `wait` reads their NaN
-        # flags (the module docstring)
-        chk = np.flatnonzero(lay.r_kind == _NO_SAMPLE) if lay.n else _EMPTY
-        h.checks = (chk, lay.order[chk]) if len(chk) else None
-        h.split = None
-        h.mtp_rows = None
-        if lay.n_mtp:  # resolved at wait(): the device advance of each verify row
-            sr = np.flatnonzero(lay.r_kind[lay.c_row] == _VERIFY)
-            slots = lay.r_slot[lay.c_row[sr]]
-            h.mtp_rows = (sr, slots, self.mirror.epoch[slots].copy())
-        if lay.n:
-            with plan_bracket(h, self.cuda and _capture is None):
-                meta = self._row_meta(lay, st, h.parity, kind, size)
-            if _capture is not None:
-                self._capture(_capture, meta, lay)
-            elif split:
-                ctx = self._part(kind, size, meta, lay, plan.step_id, "fwd")
-                h.split = (kind, size, meta, lay, ctx)
-                h.events[1].record()
-                h.fwd_end = h.events[1] if self.cuda else None  # `forward_pending`
-                return h
-            elif kind == "eager":
-                self._eager(meta, lay, plan.step_id)
-            else:
-                g = self._graphs[self._key(kind, size, lay)]
-                if kind == "break":
-                    self._bctx.meta = meta
-                    if self.k:
-                        self._dbctx.meta = meta.drafter
-                g.replay()
-            self._logprobs(h, lay, NO_HEADS)
-        self._outputs(h, lay)
-        return h
-
-    def _outputs(self, h: _Handle, lay: _Layout, split: bool = False) -> None:
-        ev, st = h.events, h.stage
-        copy = lay.n_sample or h.checks is not None  # sampled tokens, or the NaN flags of rows that do not sample
-        if copy:
-            st.dout.copy_(self.static.out)
-        if not split:
-            ev[1].record()
-            ev[2].record()
-        ev[3].record()
-        if copy:
-            if self.cuda:
-                self.copy_stream.wait_event(ev[3])
-                with torch.cuda.stream(self.copy_stream):
-                    st.tok.copy_(st.dout, non_blocking=True)
-                    if h.lp is not None:
-                        self.lp.copy_out(h.parity, h.lp[2])
-                ev[4].record(self.copy_stream)
-            else:
-                st.tok.copy_(st.dout)
-                if h.lp is not None:
-                    self.lp.copy_out(h.parity, h.lp[2])
-        self._last_end = ev[3]
-
-    def _part(self, kind: str, size: int, meta: Gemma4Meta, lay: _Layout, step_id: int, part: str,
-              ctx: Gemma4Context | None = None, heads: Heads = NO_HEADS) -> Gemma4Context | None:
-        if kind == "eager":
-            if part == "fwd":
-                return self._eager(meta, lay, step_id, part="fwd")
-            t, st, rp, cr = self._sizes("eager", lay.T, lay)
-            self._body(ctx, t, st, rp, cr, "eager", lay, part="smp", dctx=self._drafter_ctx(meta), heads=heads)
-            return ctx
-        if kind == "break":
-            self._bctx.meta = meta
-            if self.k:
-                self._dbctx.meta = meta.drafter
-        self._graphs[self._key(graph_name(kind, part, heads), size, lay, part)].replay()
-        return None
-
     def _key(self, name: str, size: int, lay: _Layout, part: str = "all") -> tuple[str, int, int, int]:
         """A step's graph (`_graphs`): a decode graph at its (v, d), a split step's forward at d = k, a break graph at
         (k, d) (any v: `mtp_verify`; a d below k only on the split ones, `mixed_counts`)."""
@@ -1297,88 +1166,16 @@ class GemmaRunner(Runner):
             return name, size, lay.v, self.k if part == "fwd" else lay.dn
         return name, size, self.k, self.k if part == "fwd" else lay.dn
 
-    def mask_buffer(self, h: _Handle) -> np.ndarray:
-        if not self.grammar:
-            raise PlanError("this runner was built without grammar masks")
-        return self.gs.mask_buffer(h.parity)
+    def _refuse(self, plan: StepPlan) -> None:
+        """A plan this runner cannot run, refused before any staging: FOLD."""
+        if len(plan.fold_slot):
+            raise PlanError(f"step {plan.step_id}: FOLD for an attention-only model (its MTP rollback is a truncation)")
 
-    def launch_sample(self, h: _Handle, n_masks: int = 0, _heads: Heads | None = None) -> None:
-        """The step's sampling (`Runner.launch_sample`), under the sync check unless internal."""
-        if self._sync is None or h.internal:
-            return self._launch_sample(h, n_masks, _heads)
-        with self._sync.launch():
-            return self._launch_sample(h, n_masks, _heads)
-
-    @torch.inference_mode()
-    def _launch_sample(self, h: _Handle, n_masks: int = 0, _heads: Heads | None = None) -> None:
-        sp = h.split
-        if sp is None:
-            if n_masks:
-                raise PlanError(f"step {h.step_id}: {n_masks} masks for a step without MASKED rows")
-            if self.check:
-                check_mirror(self.tables, self.mirror, self.cuda)
-            return
-        kind, size, meta, lay, ctx = sp
-        h.split = None
-        if n_masks != lay.n_masks:
-            raise PlanError(f"step {h.step_id}: {n_masks} masks for MASKED rows that draw {lay.n_masks}")
-        heads = self.gs.choose(h.parity, n_masks, lay.constrained, internal=h.internal, internal_heads=_heads)
-        h.events[2].record()  # the sampling's device work starts here: the host's choice above is not device time
-        self.gs.upload(h.parity, n_masks, heads, self.copy_stream)
-        self.gs.install_universe(heads, h.internal)
-        self._part(kind, size, meta, lay, h.step_id, "smp", ctx, heads=heads)
-        self._logprobs(h, lay, heads)
-        self._outputs(h, lay, split=True)
-        if self.check:
-            check_mirror(self.tables, self.mirror, self.cuda)
-
-    def wait(self, h: _Handle) -> StepResult:
-        if h.result is not None:
-            return h.result
-        if h.split is not None:
-            raise RuntimeError(f"wait() of step {h.step_id} before its launch_sample()")
-        ev = h.events
-        if self.cuda:
-            (ev[4] if h.n_sample or h.checks is not None else ev[3]).synchronize()
-        L, k = self.L, self.k
-        tokens = np.full((h.n_sched, L), -1, np.int32)
-        n_out = np.zeros(h.n_sched, np.int32)
-        drafts = np.full((h.n_sched, k), -1, np.int32) if k else None
-        status = None
-        if h.n_sample:
-            n, s = h.n_sample, self.static.s
-            out = h.stage.ntok
-            nn = out[s * L:s * (L + 1)][:n] if k else np.ones(n, np.int64)
-            toks = np.where(np.arange(L)[None, :] < nn[:, None], out[:s * L].reshape(s, L)[:n], -1)  # −1 padding
-            st = out[s * (L + 1):s * (L + 2)][:n]
-            tokens[h.s_plan_rows] = toks
-            n_out[h.s_plan_rows] = nn
-            if k:
-                drafts[h.s_plan_rows] = out[s * (L + 2):s * (L + 2 + k)].reshape(s, k)[:n]
-            if st.any():
-                status = np.zeros(h.n_sched, np.uint32)
-                status[h.s_plan_rows] = st.astype(np.uint32)
-            if h.observe:  # the draft head's ranking counts the emitted tokens
-                self.draft_head.observe(toks[np.arange(L)[None, :] < nn[:, None]])
-            if h.mtp_rows is not None:  # the mirror's range closes: the device advanced each verify row by n_out
-                sr, slots, epochs = h.mtp_rows
-                m = self.mirror
-                live = m.admitted[slots] & (m.epoch[slots] == epochs)
-                sl = slots[live]
-                m.seq_len[sl] += nn[sr[live]] - 1
-                m.slack[sl] -= k
-        if h.checks is not None:  # the explicit rows that do not sample: their last token's final hidden state
-            rows, plan_rows = h.checks
-            o = self.static.s * (L + 2 + k)  # `_Static.out_nf`
-            bad = h.stage.ntok[o:o + self.static.s][rows] != 0
-            if bad.any():
-                if status is None:
-                    status = np.zeros(h.n_sched, np.uint32)
-                status[plan_rows[bad]] |= NONFINITE
-        lp = self.lp.result(h.parity, h.lp[0], L) if h.lp is not None else None
-        h.result = StepResult(tokens=tokens, n_out=n_out, status=status, drafts=drafts, logprobs=lp,
-                              **step_timing(h, self.cuda))
-        return h.result
+    def _nan_rows(self, lay: _Layout) -> tuple[np.ndarray, np.ndarray] | None:
+        """The explicit rows that do not sample (their rows in the layout, and in the plan): `wait` reads their NaN
+        flags (the module docstring)."""
+        chk = np.flatnonzero(lay.r_kind == _NO_SAMPLE) if lay.n else _EMPTY
+        return (chk, lay.order[chk]) if len(chk) else None
 
     def forward_pending(self, h: _Handle) -> bool:
         return forward_running(h)
@@ -1418,16 +1215,6 @@ class GemmaRunner(Runner):
             rp = min(size, self.S)
             return size, min(size, self.S * self.L), rp, rp
         return lay.T, lay.n_stok, lay.n, lay.n_sample
-
-    def _ids(self, t: int) -> torch.Tensor:
-        """The tokens' input ids: explicit tokens, or the slot's pending token and (MTP) drafts on device rows."""
-        s, tb = self.static, self.tables
-        slot, tok = s.slot[:t], s.tok[:t]
-        if self.k:
-            w = (-1 - tok).clamp(min=0)  # device tokens: −1 − (window index)
-            dev = torch.where(w == 0, tb.pending.index_select(0, slot), tb.drafts[slot, (w - 1).clamp(min=0)])
-            return torch.where(tok >= 0, tok, dev)
-        return torch.where(tok >= 0, tok, tb.pending.index_select(0, slot))
 
     def _positions(self, ctx: Gemma4Context, t: int) -> torch.Tensor:
         s, tb = self.static, self.tables
@@ -1472,8 +1259,9 @@ class GemmaRunner(Runner):
             sel = s.s_idx[:st]
             if mode == "decode":  # device rows: each samples, and its logits show a NaN
                 hidden = self.model(ids, ctx, select=sel, embeds=embeds)
-            else:  # every token's final hidden state: the logits hook's, and the rows' NaN flags (the module docstring)
-                full = self.model(ids, ctx, embeds=embeds)
+            else:  # the kept tokens' final hidden states (or every token's: the logits hook's), the rows' NaN flags
+                kept = hook is None and ctx.meta.kept is not None and kfp8.activation_quant()
+                full = self._forward_kept(ids, ctx, embeds, t) if kept else self.model(ids, ctx, embeds=embeds)
                 if hook is not None:
                     hook(full)
                 hidden = full.index_select(0, sel)  # what the model's `select` returns, bit for bit
@@ -1498,24 +1286,28 @@ class GemmaRunner(Runner):
             self._sample(hidden, spos, s.s_slot[:st], s.y[:st], s.y_st[:st], None, splan, mask=mask, sparse=heads[0],
                          terms=True, window=(s.tok, sel))
         a, _, _ = mtp_verify(s, tb, r_slot, rp, cr, st, v if mode == "decode" else k)
-        if cr:
-            self._draft(hidden, spos, a, st, cr, mode, lay, dctx, uni=heads[1], d=d)
+        if cr:  # the draft overrides on the grammar heads' steps only (`runner.cuda.overrides`)
+            self._draft(hidden, spos, a, st, cr, mode, lay, dctx, uni=heads[1], d=d,
+                        ov=self.ov is not None and (heads[0] or heads[1]))
 
     def _check_rows(self, full: torch.Tensor, rp: int) -> None:
-        """Each row's NaN flag (`_Static.out_nf`): 1 when its last token's final hidden state in `full` (every token's)
-        is not finite (padding rows, of no tokens: token 0's, never read); graph-safe."""
+        """Each row's NaN flag (`_Static.out_nf`): 1 when its last token's final hidden state in `full` (each row's
+        last token's at least: `_forward_kept`) is not finite (padding rows, of no tokens: token 0's, never read);
+        graph-safe."""
         s = self.static
         last = (s.r_start[:rp] + s.r_nq[:rp] - 1).clamp(min=0)
         s.out_nf[:rp].copy_(~torch.isfinite(full.index_select(0, last)).all(-1))
 
     def _draft(self, hidden: torch.Tensor, spos: torch.Tensor, a: torch.Tensor, st: int, cr: int, mode: str,
-               lay: _Layout | None, dctx: Gemma4Context, uni: bool = False, d: int | None = None) -> None:
+               lay: _Layout | None, dctx: Gemma4Context, uni: bool = False, d: int | None = None,
+               ov: bool = False) -> None:
         """The assistant's d drafts (default k; −1 for the rest, `sched.plan`) for every sample row (the module
         docstring), after the verification: from the
         target's hidden state at the row's last committed position p (sample token r_s0 + a: window index a of a verify
         row, a SAMPLE row's one) and the token after it (now pending); draft j fills p + 2 + j and is sampled with that
         position's noise (`_sample` keys qpos + 1). `uni`: the assistant scores the grammar's universe only
-        (`runner.cuda.heads`)."""
+        (`runner.cuda.heads`). `ov`: each draft, the last included, takes the forced-token table's override before the
+        next draft step reads it (`runner.cuda.overrides`)."""
         s, tb, k = self.static, self.tables, self.k
         c_row, c_slot = s.c_row[:cr], s.c_slot[:cr]
         src = (s.r_s0.index_select(0, c_row) + a.index_select(0, c_row)).clamp(max=max(st - 1, 0))
@@ -1535,9 +1327,13 @@ class GemmaRunner(Runner):
         x, hb = self.assistant(self.model.embed(tok), h, dctx)
         self._sample(x, p + 1, c_slot, s.drafts[0, :cr], s.d_st[:cr], None, dplan, draft=True, uni=uni)
         d = k if d is None else d
+        if ov:
+            self.ov.apply(s, a, st, cr, 0, d)
         for j in range(1, d):
             x, hb = self.assistant(self.model.embed(s.drafts[j - 1, :cr]), hb, dctx)
             self._sample(x, p + 1 + j, c_slot, s.drafts[j, :cr], s.d_st[:cr], None, dplan, draft=True, uni=uni)
+            if ov:
+                self.ov.apply(s, a, st, cr, j, d)
         if d < k:  # the static buffer holds an earlier step's drafts there (another slot's): never verified
             s.drafts[d:, :cr] = -1
         dr = s.drafts[:, :cr].t()
@@ -1584,23 +1380,12 @@ class GemmaRunner(Runner):
         draw(logits, ids, padded, cuda=self.cuda, tables=self.tables, slots=slots, qpos=qpos, out=out, status=status,
              pending=pending, plan=splan, mask=mask, vocab_ids=self._vocab_ids, terms=terms, window=window)
 
-    def _logprobs(self, h: _Handle, lay: _Layout, heads: Heads) -> None:
-        """The step's LOGPROBS samples' values, after its sampling on `heads`, from the logits it read
-        (`runner.cuda.logprobs`)."""
-        if h.lp is not None:
-            s = self.static
-            self.lp.step(h.lp, h.parity, h.stage, s.y if self.k else s.out_tok[:, 0],
-                         self.gs.sp_src if heads[0] else None, (self.gs.mask_src, s.s_mask) if lay.n_masks else None)
-
     def _sparse_logits(self, hidden: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         """[n, rows] fp32: `GrammarSampling.sparse_logits` with Gemma's head GEMM (`models.gemma4.model.linear`) and
         BF16 softcap, as `Gemma4ForCausalLM.logits` scores every token; graph-safe. On CUDA with `fused_ops`, n up to
         `models.gemma4.model.SMALL_M` and no `head_fixed_m`: both heads run our small-M kernel, so the masked choice is
         exactly the dense head's. `out`: the logprobs' buffer (`GrammarSampling.sparse_logits`)."""
         return self.gs.sparse_logits(hidden, out)
-
-    def head_counters(self) -> HeadCounters:
-        return self.gs.counters()
 
     def _eager(self, meta: Gemma4Meta, lay: _Layout, step_id: int, part: str = "all") -> Gemma4Context:
         ctx = Gemma4Context(meta, self.attn_w, self.attn_f, self.rotary, self.pools)
@@ -1617,6 +1402,17 @@ class GemmaRunner(Runner):
         with self.fp8.activations(t, lay.n_precise):  # the PRECISE rows' tokens (last) with BF16 activations
             self._body(ctx, t, st, rp, cr, "eager", lay, hook=hook, part=part, dctx=self._drafter_ctx(meta))
         return ctx
+
+    def _break_ctx(self, meta: Gemma4Meta) -> None:
+        """A breakable graph's step metadata, in the contexts its eager breaks read (the drafter's under MTP)."""
+        self._bctx.meta = meta
+        if self.k:
+            self._dbctx.meta = meta.drafter
+
+    def _eager_sample(self, ctx: Gemma4Context, meta: Gemma4Meta, lay: _Layout, heads: Heads) -> None:
+        """A split step's sampling part, eagerly, with the drafter's context."""
+        t, st, rp, cr = self._sizes("eager", lay.T, lay)
+        self._body(ctx, t, st, rp, cr, "eager", lay, part="smp", dctx=self._drafter_ctx(meta), heads=heads)
 
     def _capture(self, key: tuple[str, int, int, int], meta: Gemma4Meta, lay: _Layout) -> None:
         name, size, v, d = key
@@ -1648,7 +1444,7 @@ class GemmaRunner(Runner):
 
     # -- host-side staging -------------------------------------------------------------------------------------
 
-    def _stage_effects(self, plan: StepPlan, st: _Staging) -> _Effects:
+    def _stage_effects(self, plan: StepPlan, st: _Staging, _internal: bool) -> _Effects:
         m, s_max = self.mirror, self.pc.max_num_seqs
         fx = _Effects()
         fx.terms = None
@@ -1659,12 +1455,10 @@ class GemmaRunner(Runner):
             raise PlanError(f"step {plan.step_id}: image inputs, but this runner has no vision tower")
         free, adm = plan.free_slot.astype(np.int64), plan.admit_slot.astype(np.int64)
         fx.n_free, fx.n_admit, fx.n_pages, fx.n_wpages = len(free), len(adm), len(plan.page_id), len(plan.wpage_id)
-        for what, a in (("FREE", free), ("ADMIT", adm)):  # a slot at most once per list (`CudaRunner._stage_effects`)
-            if len(a) > 1 and len(set(a.tolist())) != len(a):
-                raise PlanError(f"step {plan.step_id}: a slot appears twice in {what}: {a.tolist()}")
+        for what, a in (("FREE", free), ("ADMIT", adm)):  # a slot at most once per list (a FREE and an ADMIT: reuse)
+            check_once(plan.step_id, what, a)
         if fx.n_free:
-            if (free < 1).any() or (free > s_max).any() or not m.admitted[free].all():
-                raise PlanError(f"step {plan.step_id}: FREE of a slot that is not admitted: {free.tolist()}")
+            check_free(plan.step_id, free, m.admitted, s_max)
             m.admitted[free] = m.sampled[free] = m.lp[free] = False
             m.held[free] = 0
             m.seq_len[free] = m.slack[free] = 0
@@ -1672,10 +1466,8 @@ class GemmaRunner(Runner):
             fx.o_free = st.put(free)
         if fx.n_admit:
             seq = plan.admit_seq_len.astype(np.int64)
-            if (adm < 1).any() or (adm > s_max).any() or m.admitted[adm].any():
-                raise PlanError(f"step {plan.step_id}: ADMIT into a slot in use: {adm.tolist()}")
-            if (seq < 0).any() or (seq >= self.pc.max_model_len).any():
-                raise PlanError(f"step {plan.step_id}: ADMIT with seq_len {seq.tolist()}")
+            check_admit(plan.step_id, adm, m.admitted, s_max)
+            check_admit_seq_len(plan.step_id, seq, self.pc.max_model_len)
             m.admitted[adm], m.sampled[adm], m.seq_len[adm] = True, False, seq
             m.held[adm] = 0
             m.slack[adm] = 0
@@ -1683,8 +1475,7 @@ class GemmaRunner(Runner):
             m.temperature[adm], m.top_p[adm] = plan.admit_temperature, plan.admit_top_p
             m.top_k[adm], m.min_p[adm] = plan.admit_top_k, plan.admit_min_p
             m.lp[adm] = (plan.admit_flags & ADMIT_LOGPROBS) != 0
-            if self.lp is None and m.lp[adm].any():
-                raise PlanError(f"step {plan.step_id}: ADMIT_LOGPROBS, but this runner was built without logprobs")
+            check_admit_logprobs(plan.step_id, self.lp is not None, m.lp, adm)
             fx.terms = stage_terms(plan, st, adm, seq, m, self.tables.pen, self.pc.max_model_len)
             fx.o_adm, fx.o_admseq = st.put(adm), st.put(seq)
             fx.o_topk = st.put(plan.admit_top_k)
@@ -1720,8 +1511,7 @@ class GemmaRunner(Runner):
         if fx.n_kvc:
             kv = np.concatenate([plan.kv_copy_src, plan.wkv_copy_src, plan.kv_copy_dst,
                                  plan.wkv_copy_dst]).astype(np.int64)
-            if (kv < 1).any() or (kv >= n_arena).any():
-                raise PlanError(f"step {plan.step_id}: KV_COPY page out of range")
+            check_kv_copy(plan.step_id, kv, n_arena)
             fx.o_kvc = st.put(kv)
         fx.explicit = stage_explicit(plan, m, st, self.cfg.vocab_size) if self.penalties else None
         return fx
@@ -1778,23 +1568,9 @@ class GemmaRunner(Runner):
         if n == 0:
             lay.T = lay.n_dec = lay.n_dev = 0
             return lay
-        nq = plan.sched_n_query.astype(np.int64)
-        tok_off = plan.sched_tok_off.astype(np.int64)
-        dev = tok_off < 0
-        flags = plan.sched_flags
-        sample_rows = (flags & SAMPLE) != 0
-        zero = (flags & STATE_ZERO) != 0
         pc, step = self.pc, plan.step_id
-        if n > pc.max_num_seqs or (slots < 1).any() or (slots > pc.max_num_seqs).any() or \
-                not m.admitted[slots].all():
-            raise PlanError(f"step {step}: SCHED rows for slots that are not admitted: {slots.tolist()}")
-        if n > 1 and len(set(slots.tolist())) != n:
-            raise PlanError(f"step {step}: a slot appears twice in SCHED")
-        t_total = int(nq.sum())
-        if (nq < 1).any() or t_total > pc.max_num_batched_tokens:
-            raise PlanError(f"step {step}: {t_total} query tokens (budget {pc.max_num_batched_tokens})")
-        seq = m.seq_len[slots]
-        slack = m.slack[slots]
+        rows = sched_rows(plan, slots, m, pc)
+        nq, tok_off, dev, flags, sample_rows, zero, t_total, seq, slack = rows
         # MTP: the drafts the device rows verify (v, one count for all) and those the SAMPLE rows make (d), each k or
         # one of `draft_counts` (`sched.plan`); a plan with explicit rows drafts k unless `mixed_counts`
         lay.v = lay.dn = k
@@ -1812,32 +1588,16 @@ class GemmaRunner(Runner):
                     (plan.sched_n_draft[dev] != v).any():
                 raise PlanError(f"step {step}: device-input rows need n_query {L}, n_draft {v}, pos0 -1 and no "
                                 "STATE_ZERO")
-            if not m.sampled[slots[dev]].all():
-                raise PlanError(f"step {step}: device input before a SAMPLE step of the admission")
+            check_device_input(step, slots, dev, m.sampled)
             if k and (m.held[slots[dev]] < v).any():
                 raise PlanError(f"step {step}: device-input rows verify {v} drafts; their slots hold "
                                 f"{m.held[slots[dev]].tolist()}")
-        ex = ~dev
-        if ex.any():
-            if (plan.sched_pos0[ex] != seq[ex]).any() or (slack[ex] != 0).any():
-                raise PlanError(f"step {step}: pos0 {plan.sched_pos0[ex].tolist()} != seq_len {seq[ex].tolist()} "
-                                "(or explicit tokens while a decode step of the slot is in flight)")
-            if (zero[ex] != (seq[ex] == 0)).any():
-                raise PlanError(f"step {step}: STATE_ZERO must be set exactly on the chunk at position 0")
-            if (tok_off[ex] + nq[ex] > len(plan.tokens)).any():
-                raise PlanError(f"step {step}: explicit tokens out of range")
-            if (plan.sched_n_draft[ex] != 0).any():
-                raise PlanError(f"step {step}: drafts on an explicit row")
+        check_explicit_rows(plan, rows)
         kv_len = seq + slack + nq  # the upper bound (exact without MTP)
-        if int(np.where(dev, seq + 1, seq + nq).max()) > pc.max_model_len:
-            raise PlanError(f"step {step}: positions beyond max_model_len {pc.max_model_len}")
+        check_positions(step, rows, pc.max_model_len)
         precise = (flags & PRECISE) != 0
         if precise.any():
-            if not self.fp8.precise:
-                raise PlanError(f"step {step}: PRECISE rows, but this runner computes none (no block-FP8 "
-                                "projections, or runner.cuda.fp8_cold_prefill fp8)")
-            if (precise & dev).any():
-                raise PlanError(f"step {step}: PRECISE on a device-input row")
+            check_precise(step, precise, dev, self.fp8.precise)
             lay.n_precise = int(nq[precise].sum())
         # Row order: device rows, then (without MTP) explicit 1-token rows, then the other rows, then PRECISE rows
         # (their tokens last: `kernels.fp8.precise_rows`)
@@ -1860,8 +1620,7 @@ class GemmaRunner(Runner):
             j = np.arange(t_total - n_dtok)
             ex_idx = np.repeat(tok_off[ex_rows] - ex_starts, ex_nq) + j
             ex_tok = plan.tokens[ex_idx]
-            if int(ex_tok.min()) < 0 or int(ex_tok.max()) >= self.cfg.vocab_size:
-                raise PlanError(f"step {step}: token out of vocabulary")
+            check_vocab(step, ex_tok, self.cfg.vocab_size)
             tok_in[n_dtok:] = ex_tok
         if self.mm:  # each token's encoder row (−1: its token's embedding)
             lay.emb = np.full(t_total, -1, np.int64)
@@ -1884,10 +1643,7 @@ class GemmaRunner(Runner):
         lay.r_s0, lay.r_kind = r_s0, r_kind
         masked = (flags & MASKED) != 0
         if masked.any():  # grammar masks: in plan order, 1 + k per verify row, 1 per other SAMPLE row (runner.base)
-            if not self.grammar:
-                raise PlanError(f"step {step}: MASKED rows, but this runner was built without grammar masks")
-            if (masked & ~sample_rows).any():
-                raise PlanError(f"step {step}: MASKED on a row without SAMPLE")
+            check_masked(step, masked, sample_rows, self.grammar)
             per = np.where(masked, np.where(dev & (k > 0), L, 1), 0)
             moff = np.cumsum(per) - per
             lay.n_masks = int(per.sum())
@@ -1900,8 +1656,8 @@ class GemmaRunner(Runner):
         if self.lp is not None:  # LOGPROBS rows: 1 + k samples each under MTP (`runner.cuda.logprobs`)
             lay.lp = self.lp.layout(plan, sample_rows | dev, m.lp[slots], order, c_row, r_s0, lay.n_stok, self.L,
                                     st)  # 1 + k columns a row (`runner.base`), a narrower row's last ones unused
-        elif (flags & LOGPROBS).any():
-            raise PlanError(f"step {step}: LOGPROBS rows, but this runner was built without logprobs")
+        else:
+            check_no_logprobs(step, flags)
         if not self.cuda:  # the reference's sampling plans, per logits width (the grammar heads': their rows)
             lay.splan = host_plan(m, lay.s_slot, self.cfg.vocab_size)
             if self.gs.sparse and lay.constrained:
@@ -2069,6 +1825,100 @@ class GemmaRunner(Runner):
             dev = (st.put(d_slot), st.put(d_wlo), st.put(npg[:m]), st.put(indptr))
         lay.dst = (o_dwb, rows, kvw, lb, npg, indptr, dev)
 
+    # -- the last layer on the kept rows (the module docstring) -----------------------------------------------------
+
+    def _full_last_layer(self) -> str | None:
+        """Why the last layer runs over every token in every step (None: on the kept rows where a step allows)."""
+        from ...models.fp8 import Fp8Linear
+
+        if not self.kept_rows:
+            return "every row (switched off)"
+        if self.attn_kind != "flashinfer":
+            return "every row (the reference attention)"
+        if not self.attn512_split_keys:
+            return "every row (the wave split)"
+        last = self.model.layers[-1]
+        a = last.self_attn
+        if a.kind != FULL or not a.k_eq_v:
+            return "every row (not a full k_eq_v layer)"
+        if not all(isinstance(m, Fp8Linear) for m in (a.qkv_proj, a.o_proj, last.mlp.gate_up_proj,
+                                                        last.mlp.down_proj)):
+            return "every row (BF16 projections)"
+        if any(backend != "cutlass" for _, _, backend, _ in kfp8.table()):
+            return "every row (FP8 GEMMs off CUTLASS)"
+        return None
+
+    def _plan_kept(self, meta: Gemma4Meta, lay: _Layout, st: _Staging, parity: int, uncertain: bool) -> None:
+        """The kept tokens (each row's suffix: a verify row's window, else its last token) and the last layer's second
+        attn512 plan of them: each row with its kept queries at its own KV length, the same first `n_dev` decode rows,
+        so each query keeps its fixed split; under MTP the true lengths from the target's plan (`_fix_target`). Into
+        `meta.kept`."""
+        n, starts, nq = lay.n, lay.starts, lay.r_nq
+        nk = np.where(lay.r_kind == _VERIFY, nq, np.minimum(nq, 1))
+        k0 = np.cumsum(nk) - nk
+        tk = int(k0[-1] + nk[-1])
+        idx = (np.repeat(starts + nq - nk - k0, nk) + np.arange(tk)).astype(np.int32)
+        rows = lay.full_rows.copy()
+        rows[:, 1], rows[:, 2] = k0, nk
+        km = Gemma4Meta(num_tokens=tk, positions=None, f_page=None, f_off=None, w_page=None, w_off=None, n_rows=n,
+                        row_start_host=k0, row_nq_host=nk, row_kv_len_host=lay.r_kv, row_slot_host=lay.r_slot,
+                        row_wlo_host=lay.wlo, page_table=meta.page_table)
+        self.attn_k.plan(km, parity=parity, rows=rows, stage=st.put32, fixed_rows=lay.n_dev, lb=lay.r_kv_lb)
+        if uncertain:
+            km.full_plan[0][:n, 3].copy_(meta.full_plan[0][:n, 3])
+        dev = self._kept_idx[parity][:tk]
+        dev.copy_(st.put32(idx), non_blocking=True)
+        meta.kept = (km, tk, dev)
+        self.kept_steps += 1
+
+    def _forward_kept(self, ids: torch.Tensor, ctx: Gemma4Context, embeds: torch.Tensor | None,
+                      t: int) -> torch.Tensor:
+        """`self.model(ids, ctx, embeds=embeds)` with the last layer on the kept tokens (`meta.kept`, the module
+        docstring): [t, hidden], the kept rows' final hidden states, the other rows an earlier step's values or zeros
+        (read only as padding). In a breakable graph the kept part is an eager break."""
+        from ...models.common import weak_view
+        from ...models.gemma4.model import project
+
+        model = self.model
+        layer = model.layers[-1]
+        attn, mlp = layer.self_attn, layer.mlp
+        x, residual = model.run_layers(ids, ctx, embeds, stop=len(model.layers) - 1)  # FP8 activations: a QuantAct
+        w, ws = attn.qkv_proj.weight, attn.qkv_proj.weight_scale
+        qs, ks, g = attn.q_size, attn.kv_size, kfp8.GROUP
+        k = kfp8.gemm(x, w[qs:qs + ks], ws[qs // g:(qs + ks) // g])  # every token's k part, its V into the pages
+        m0 = ctx.meta
+        gops.qkv_store(k, heads=0, kv_heads=attn.hkv, head_dim=attn.d, k_eq_v=True, q_w=attn.q_norm.weight,
+                       k_w=attn.k_norm.weight, eps=attn.eps, positions=m0.positions, cos_cache=self.rotary.cos[FULL],
+                       sin_cache=self.rotary.sin[FULL], kv_layer=self.pools.fkv[attn.index], kv_page=m0.f_page,
+                       kv_off=m0.f_off)
+        full = self._kept_out[:t]
+        wv = weak_view if ctx.capture is not None else (lambda z: z)  # a replay's meta has no positions
+        xq, xs, res, pos = wv(x.q), wv(x.s), wv(residual), wv(m0.positions)
+
+        def run() -> None:
+            km, tk, idx = ctx.meta.kept
+            xk = kfp8.QuantAct(xq.index_select(0, idx), xs.index_select(1, idx))
+            q = gops.q_rope(kfp8.gemm(xk, w[:qs], ws[:qs // g]), heads=attn.h, head_dim=attn.d,
+                            q_w=attn.q_norm.weight, eps=attn.eps, positions=pos.index_select(0, idx),
+                            cos_cache=self.rotary.cos[FULL], sin_cache=self.rotary.sin[FULL])
+            o = torch.empty_like(q)
+            self.attn_k.run(km, attn, q, o)
+            o = o.view(tk, -1)
+            if attn.out_fp8 and kfp8.activation_quant():
+                o = ops.quant_fp8(o)
+            sw = gops.sandwich_quant if mlp.in_fp8 and kfp8.activation_quant() else gops.sandwich
+            r, h = sw(project(attn.o_proj, o), res.index_select(0, idx), layer.post_attention_layernorm.weight,
+                      layer.pre_feedforward_layernorm.weight, layer.eps)
+            _, y = gops.sandwich(mlp(h), r, layer.post_feedforward_layernorm.weight, model.norm.weight, layer.eps,
+                                 scalar=layer.layer_scalar)
+            full.index_put_((idx,), y)
+
+        if ctx.capture is not None:
+            ctx.capture.eager(run)
+        else:
+            run()
+        return full
+
     def _row_meta(self, lay: _Layout, st: _Staging, parity: int, kind: str, size: int) -> Gemma4Meta:
         n = lay.n
         tb = self.tables
@@ -2127,6 +1977,11 @@ class GemmaRunner(Runner):
                          lb=lay.r_kv_lb)
         if uncertain:  # eagerly, after the plans' copies (stream order), before the body
             self._fix_target(meta, n, self.static.r_slot[:n])
+        # the last layer on the kept rows: every breakable graph's (captured so), an eager step's unless it holds
+        # PRECISE rows or BF16 activations or a logits hook reads every row (the module docstring)
+        if self.attn_k is not None and (kind == "break" or (
+                self.logits_hook is None and not self.fp8.precise_step(lay.n_precise) and kfp8.activation_quant())):
+            self._plan_kept(meta, lay, st, parity, uncertain)
         if lay.spans is not None and self.attn_wb is not None:  # the span queries' second plan, without the causal mask
             _, a, e, o_q, n_q, o_slot, o_wlo, o_nwp, o_ip, kv_w, n_wp, indptr, _ = lay.spans
             k = len(a)
@@ -2157,11 +2012,23 @@ class GemmaRunner(Runner):
             kvw[:n] = kv_w
             lb = kvw.copy()
             lb[:n] = lay.r_kv_lb - lay.wlo * ps
-            npg = (kvw + ps - 1) // ps
-            indptr = np.concatenate([[0], np.cumsum(npg)])
-            attn_w.plan_graph(meta, rows=rows, parity=parity, qo_indptr=st.put32(np.arange(rows + 1) * L),
-                              kv_indptr=st.put32(indptr), last_page_len=st.put32(kvw - (npg - 1) * ps),
-                              kv_lens=st.put32(kvw), max_q=L, lb=lb if (lb < kvw).any() else None)
+            qo_indptr = st.put32(np.arange(rows + 1) * L)
+
+            def plan(lb: np.ndarray | None, waited: bool = False) -> None:
+                npg = (kvw + ps - 1) // ps
+                indptr = np.concatenate([[0], np.cumsum(npg)])
+                attn_w.plan_graph(meta, rows=rows, parity=parity, qo_indptr=qo_indptr, kv_indptr=st.put32(indptr),
+                                  last_page_len=st.put32(kvw - (npg - 1) * ps), kv_lens=st.put32(kvw), max_q=L, lb=lb,
+                                  waited=waited)
+
+            from ...kernels.flashinfer import UnfitPlan
+
+            try:
+                plan(lb if (lb < kvw).any() else None)
+            except UnfitPlan:  # no safe split for these bounds (short contexts reach it): the exact lengths
+                kvw[:n] = exact_kv_lens(self.tables.seq_len, self.static.r_slot[:n], L, lay.r_kv_lb,
+                                        lay.r_kv) - lay.wlo * ps
+                plan(None, waited=True)
             attn_w.g_first[:rows].copy_(st.i(lay.g_first, rows))
         attn_f.plan_graph(meta, bucket=rows, rows=full, stage=st.put32, real=n, lb=lay.r_kv_lb)
 
@@ -2207,7 +2074,3 @@ class GemmaRunner(Runner):
             self.attn_df.plan(dm, parity=parity, rows=full, stage=st.put32)
         return dm
 
-    def shutdown(self) -> None:
-        if self._allocated:
-            self._release()
-        self._ready = False

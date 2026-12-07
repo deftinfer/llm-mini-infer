@@ -480,7 +480,7 @@ def bench_arms(args: argparse.Namespace) -> dict:
     pipe = Pipe(base.RESULTS / f".loop-stderr-{os.getpid()}.log")
     extra = {"images": {"enabled": True, "workers": args.workers},
              "observability": {"log_level": "info", "log_requests": True},
-             "server": {"num_frontends": 1}, "scheduler": {"max_num_seqs": max(64, args.streams + args.max_conc + 8)}}
+             "scheduler": {"max_num_seqs": max(64, args.streams + args.max_conc + 8)}}
     srv = base.Server(step_ms=args.step_ms, extra=extra, stderr=pipe.w)
     os.close(pipe.w)
     runs = []

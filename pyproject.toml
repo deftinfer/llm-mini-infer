@@ -1,6 +1,6 @@
 [project]
 name = "llm-mini-infer"
-version = "0.8.0"
+version = "0.9.0"
 description = "An LLM inference server for recent open models on NVIDIA GPUs, with an OpenAI-compatible API."
 readme = "README.md"
 license = "Apache-2.0"
@@ -84,6 +84,14 @@ image-checks = ["pytest>=9.1.1", "packaging>=26.3"]
 # CUDA 13.0 wheels from PyTorch's index)
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'",
                 "sys_platform == 'linux' and platform_machine == 'x86_64'"]
+# Workspace-wide build constraints to pin Hatchling's dependencies. Its tomli requirement applies only below Python 3.11.
+build-constraint-dependencies = [
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pluggy==1.7.0",
+    "tomlkit==0.15.3",
+    "trove-classifiers==2026.9.21.13",
+]
 # The GPU-validated stack (tests/data/image/, recorded from the image): five packages stay at the versions the GPU
 # suite ran on the image, and move together, in one GPU-validated step; what they constrain follows them.
 # tests/deploy/test_image_build.py checks every one the image installs against its freeze (tests/data/image/freeze.txt),

@@ -5,6 +5,9 @@ cache, preemption) against transformers' greedy generation."""
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import types
 from contextlib import nullcontext
 
@@ -15,10 +18,10 @@ import torch
 from llm_mini_infer.engine.core import EngineCore
 from llm_mini_infer.engine.messages import AddRequest, FinishReason
 from llm_mini_infer.models.gemma4.model import SLIDING
-from llm_mini_infer.runner.base import NONFINITE, PlanError
-from llm_mini_infer.sched.plan import SAMPLE, STATE_ZERO, PlanBuilder
+from llm_mini_infer.runner.base import NONFINITE
 from llm_mini_infer.sched.scheduler import Scheduler
 
+from ..support.paths import ROOT
 from ..support.tiny_gemma import (
     GREEDY,
     GDriver,
@@ -161,41 +164,16 @@ def test_the_warmup_resume_plans_keep_their_pages(fps, ps) -> None:
             assert np.array_equal(x, y) and getattr(x, "dtype", None) == getattr(y, "dtype", None), name
 
 
-def test_the_mirror_check_sees_device_tables_that_disagree(tiny) -> None:
-    """`check_mirror` (dev.runner.cuda.check, which this runner shares with Qwen's) after a step that samples slot 1
-    and admits slot 2 mid-prompt: a pending token for the slot that has not sampled, none for the one that has, or a
-    seq_len outside the host mirror's range each raise."""
-    from llm_mini_infer.runner.cuda.runner import check_mirror
-
-    pc = gemma_pools(budget=64, page_size=4)
-    r = gemma_cpu_runner(tiny, pc)
-    GDriver(r, pc, window=W).run([dict(rows=[(1, ids(20, 5), 0, True), (2, ids(10, 6), 0, False)],
-                                       admit=[(1, GREEDY), (2, GREEDY)])])
-    tb, m = r.tables, r.mirror
-    assert m.sampled[1] and not m.sampled[2] and m.admitted[1:3].all()
-    check_mirror(tb, m, r.cuda)
-    for table, slot, bad, what in ((tb.pending, 2, 5, "pending"), (tb.pending, 1, -1, "pending"),
-                                   (tb.seq_len, 1, 99, "seq_len")):
-        with torch.inference_mode():
-            good = int(table[slot])
-            table[slot] = bad
-        with pytest.raises(AssertionError, match=what):
-            check_mirror(tb, m, r.cuda)
-        with torch.inference_mode():
-            table[slot] = good
-    check_mirror(tb, m, r.cuda)
-
-
 def test_split_steps_with_masks_allowing_everything(tiny) -> None:
-    """The grammar split path (forward, then sampling under masks) gives the unsplit tokens when the masks allow
-    everything."""
+    """The grammar split path (forward, then sampling under masks) gives the unsplit tokens (a runner without grammar
+    masks) when the masks allow everything."""
     from llm_mini_infer.sched.plan import MASKED
 
     seq = ids(20, 5)
     outs = []
     for masked in (False, True):
         pc = gemma_pools(budget=64)
-        r = gemma_cpu_runner(tiny, pc)
+        r = gemma_cpu_runner(tiny, pc, grammar=masked)
         drv = GDriver(r, pc, window=W)
         toks = []
         prev = None
@@ -228,7 +206,7 @@ def test_rows_that_do_not_sample_report_nan(tiny, hook, masked) -> None:
     computes it, both report it; slot 2's prompt of 6 tokens samples as without the NaN, and slot 3's next token (a row
     the step orders first) reports nothing. With the table restored, the next step's rows report nothing (no flag
     lingers), and a runner that never saw the NaN reports nothing at all. `hook`: the logits hook's path; `masked`:
-    the SAMPLE rows take masks that allow everything (the split path)."""
+    the SAMPLE rows take masks that allow everything (the split path; else a runner without grammar masks, fused)."""
     a, b, c, d, e = ids(30, 11), ids(6, 12), ids(20, 13), ids(12, 14), ids(14, 15)
     steps = [dict(rows=[(1, a[:16], 0, False), (3, c[:7], 0, False), (5, e[:1], 0, False)],
                   admit=[(1, GREEDY), (3, GREEDY), (5, GREEDY)]),
@@ -238,7 +216,7 @@ def test_rows_that_do_not_sample_report_nan(tiny, hook, masked) -> None:
 
     def run(poison: bool) -> tuple[list, GDriver]:
         pc = gemma_pools(max_num_seqs=6, budget=64, page_size=4, num_pages=64)
-        drv = GDriver(gemma_cpu_runner(tiny, pc), pc, window=W)
+        drv = GDriver(gemma_cpu_runner(tiny, pc, grammar=masked), pc, window=W)
         if not hook:
             drv.r.logits_hook = None
         with poisoned_rope(drv.r, POISON) if poison else nullcontext():
@@ -294,7 +272,7 @@ def test_a_precise_piece_reports_nan(tiny_fp8) -> None:
 
     def run(poison: bool) -> list:
         pc = gemma_pools(budget=64, page_size=4)
-        drv = GDriver(gemma_cpu_runner(tiny_fp8, pc), pc, window=W)
+        drv = GDriver(gemma_cpu_runner(tiny_fp8, pc, fp8_cold_prefill="reuse"), pc, window=W)
         drv.r.logits_hook = None
         with poisoned_rope(drv.r, POISON) if poison else nullcontext():
             return drv.run(steps)
@@ -325,89 +303,6 @@ def test_fp8_rows_turn_nan_finite(tiny_fp8) -> None:
     nan, clean = run(True), run(False)
     assert all(r.status is None for r in nan + clean) and nan[1].n_out.tolist() == [1, 1]
     assert np.array_equal(nan[0].tokens, clean[0].tokens) and np.array_equal(nan[1].tokens[0], clean[1].tokens[0])
-
-
-# -- contract violations -----------------------------------------------------------------------------------------
-
-
-@pytest.fixture(scope="module")
-def runner(tiny):
-    return gemma_cpu_runner(tiny, gemma_pools(budget=64, page_size=4))
-
-
-def _configure(runner):
-    pc = gemma_pools(budget=64, page_size=4)
-    runner.configure(pc)
-    return pc
-
-
-def _launch(runner, pc, *builds) -> None:
-    """One plan per function in `builds`, in the engine's call order (launch N+1, wait N, sample N+1)."""
-    b = PlanBuilder(pc.max_num_seqs, pc.max_num_batched_tokens, pc.page_size, pc.max_model_len, 0, W,
-                    pc.window_page_size)
-    prev = None
-    for step, build in enumerate(builds, 1):
-        b.begin()
-        build(b)
-        h = runner.launch_forward(b.finish(step))
-        if prev is not None:
-            runner.wait(prev)
-        runner.launch_sample(h)
-        prev = h
-    if prev is not None:
-        runner.wait(prev)
-
-
-def _admit(b: PlanBuilder, slot: int, page: int) -> None:
-    """ADMIT with full page `page` and window pages `page` + 1 and + 2 (one arena: distinct ids across slots)."""
-    b.add_admit(slot, slot, 0, *GREEDY)
-    b.add_pages(slot, 0, [page])
-    b.add_wpages(slot, 0, [page + 1, page + 2])
-
-
-def _row(b: PlanBuilder, slot: int) -> None:
-    b.add_explicit_row(slot, np.arange(5, dtype=np.int32), 0, STATE_ZERO | SAMPLE)
-
-
-@pytest.mark.parametrize(("builds", "match"), [
-    # `seen[slots] += 1` counted a repeated index once, so the old check never saw a slot twice
-    pytest.param([lambda b: (_admit(b, 1, 1), _row(b, 1), _row(b, 1))],
-                 "a slot appears twice in SCHED", id="sched-slot-twice"),
-    # slot -1 wrapped to the last slot (4), whose page table took the entry
-    pytest.param([lambda b: (_admit(b, 1, 1), _admit(b, 4, 4), b.add_pages(-1, 1, [7]))],
-                 "full PAGES out of range or for a slot that is not admitted", id="full-pages-slot-minus-1"),
-    pytest.param([lambda b: (_admit(b, 1, 1), b.add_pages(5, 0, [7]))],
-                 "full PAGES out of range or for a slot that is not admitted", id="full-pages-slot-past-max"),
-    pytest.param([lambda b: (_admit(b, 1, 1), _admit(b, 4, 4), b.add_wpages(-1, 2, [7]))],
-                 "window PAGES out of range or for a slot that is not admitted", id="window-pages-slot-minus-1"),
-    pytest.param([lambda b: (_admit(b, 1, 1), b.add_wpages(5, 0, [7]))],
-                 "window PAGES out of range or for a slot that is not admitted", id="window-pages-slot-past-max"),
-    pytest.param([lambda b: _admit(b, 1, 1), lambda b: (b.add_free(1), b.add_free(1))],
-                 r"a slot appears twice in FREE: \[1, 1\]", id="free-twice"),
-    pytest.param([lambda b: (b.add_admit(1, 1, 0, *GREEDY), b.add_admit(1, 1, 0, *GREEDY), b.add_pages(1, 0, [1]))],
-                 r"a slot appears twice in ADMIT: \[1, 1\]", id="admit-twice"),
-])
-def test_repeated_or_out_of_range_slots_raise(runner, builds, match) -> None:
-    """A slot twice in SCHED, FREE or ADMIT, and a full or window PAGES entry for a slot outside 1..max_num_seqs each
-    raise PlanError."""
-    pc = _configure(runner)
-    with pytest.raises(PlanError, match=match):
-        _launch(runner, pc, *builds)
-    _configure(runner)
-
-
-@pytest.mark.parametrize("builds", [
-    pytest.param([lambda b: (_admit(b, 1, 1), _row(b, 1)),
-                  lambda b: (b.add_free(1), _admit(b, 1, 4), _row(b, 1))], id="free-and-admit-one-slot"),
-    pytest.param([lambda b: (_admit(b, 1, 1), _row(b, 1)),
-                  lambda b: (b.add_free(1), b.add_wpages(1, 0, [0]))], id="window-release-of-a-freed-slot"),
-])
-def test_slot_reuse_and_window_release_in_one_plan_pass(runner, builds) -> None:
-    """The checks are within one list: a FREE and an ADMIT of one slot in one plan pass, and so do window PAGES of
-    page id 0 (a release) for a slot the same plan FREEs."""
-    pc = _configure(runner)
-    _launch(runner, pc, *builds)
-    _configure(runner)
 
 
 # -- the engine end to end ----------------------------------------------------------------------------------------
@@ -449,7 +344,7 @@ def test_engine_with_window_cache_matches_transformers(tiny, budget) -> None:
     fin: dict[int, int] = {}
 
     def add(rid: int, prompt: list[int], n: int) -> None:
-        core.handle(AddRequest(rid=rid, frontend=0, prompt=np.asarray(prompt, np.int32), max_tokens=n,
+        core.handle(AddRequest(rid=rid, prompt=np.asarray(prompt, np.int32), max_tokens=n,
                                temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=rid, stop_token_ids=[]))
         outs[rid] = []
 
@@ -461,7 +356,7 @@ def test_engine_with_window_cache_matches_transformers(tiny, budget) -> None:
         turns += 1
         if rep is None:
             continue
-        for o in rep.outputs.values():
+        if (o := rep.outputs) is not None:
             off = 0
             for rid, k, f in zip(o.rids.tolist(), o.n_new.tolist(), o.finish.tolist()):
                 outs[rid].extend(o.tokens[off:off + k].tolist())
@@ -488,7 +383,7 @@ def test_step_rows_fit_a_request() -> None:
     """The profile's and the graph capture's full-budget steps (both CUDA runners): one row while a request can be that
     long, else rows a request can hold, at most max_num_seqs: a step budget past max_model_len as one row would not
     fit a slot's page table, and the runner would fail to start."""
-    from llm_mini_infer.runner.cuda.runner import step_rows
+    from llm_mini_infer.runner.cuda.step import step_rows
 
     assert step_rows(2048, 4096, 64) == [2048]
     assert step_rows(4096, 4096, 64) == [4096]  # still one row: a request can be max_model_len long
@@ -496,3 +391,26 @@ def test_step_rows_fit_a_request() -> None:
     assert rows == [2731, 2731, 2730] and sum(rows) == 8192 and max(rows) <= 4096 - 64
     assert step_rows(8192, 4096, 2) == [4032, 4032]  # no two requests fill it: the step two can fill
     assert all(sum(step_rows(t, 300, 64)) == t and max(step_rows(t, 300, 64)) <= 300 for t in range(1, 5000, 37))
+
+
+# In a fresh interpreter (this one has imported the Qwen runner for other tests): what `make_cuda_runner` loads
+FACTORY = """
+import sys
+from llm_mini_infer import config
+from llm_mini_infer.runner.cuda import make_cuda_runner
+over = {"model.path": sys.argv[1], "runner.kind": "cuda", "dev.runner.cuda.device": "cpu"}
+r = make_cuda_runner(config.derive(config.load(None, over)))
+qwen = ("llm_mini_infer.models.qwen3_5", "llm_mini_infer.runner.cuda.runner")
+print(type(r).__name__, *sorted(m for m in sys.modules if m.startswith(qwen)))
+"""
+
+
+def test_the_factory_builds_gemmas_runner_without_the_qwen_modules(tiny) -> None:
+    """A Gemma 4 server's runner, built by `make_cuda_runner`, loads no Qwen model module and not the Qwen runner: the
+    helpers both runners use are `runner.cuda.step`'s, and the factory imports the Qwen runner after its Gemma
+    branch."""
+    env = {k: v for k, v in os.environ.items() if k not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
+    p = subprocess.run([sys.executable, "-c", FACTORY, str(tiny)], cwd=ROOT, env=env, capture_output=True, text=True,
+                       timeout=300)
+    assert p.returncode == 0, p.stderr[-2000:]
+    assert p.stdout.split() == ["GemmaRunner"], p.stdout

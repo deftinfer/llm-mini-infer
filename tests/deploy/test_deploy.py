@@ -1,12 +1,14 @@
-"""The container: the entrypoint's preflight names the compose setting to fix before the server would fail later with
-a less helpful message; kernels prebuilt in the image are found beside the cache volume, and a lookup that finds none
-names why."""
+"""The container: the launcher's checks (`launcher.prepare`) name the compose setting to fix before the server would
+fail later with a less helpful message; kernels prebuilt in the image are found beside the cache volume, and a lookup
+that finds none names why."""
 
 from __future__ import annotations
 
+import pytest
 import yaml
 
-from llm_mini_infer import entrypoint
+from llm_mini_infer import launcher
+from llm_mini_infer.cli import serve_config
 from llm_mini_infer.kernels import build
 
 from ..support.fixtures import fresh_kernel_lookup, require_qwen
@@ -19,46 +21,54 @@ def write(tmp_path, **groups) -> str:
     return str(path)
 
 
-def test_preflight_names_the_missing_mount_and_accepts_a_good_config(tmp_path, monkeypatch) -> None:
+def prepare(path: str, extra: list[str]):
+    return launcher.prepare(serve_config(extra, path))
+
+
+def test_the_checks_name_the_missing_mount_and_accept_a_good_config(tmp_path, monkeypatch) -> None:
+    """A checkpoint without config.json, for either runner, or one that does not exist names the mount."""
     model = require_qwen()
-    for var in entrypoint.CACHES:
+    for var in launcher.CACHES:
         monkeypatch.setenv(var, str(tmp_path / "cache" / var))
     bad = write(tmp_path, model={"path": str(tmp_path / "nothing")})
-    problems = entrypoint.preflight(bad, [])
-    assert len(problems) == 1 and "LLM_MINI_INFER_MODEL_DIR" in problems[0]
+    with pytest.raises(ValueError, match=r"has no config\.json: .*LLM_MINI_INFER_MODEL_DIR"):
+        prepare(bad, [])
     good = write(tmp_path, model={"path": str(model)}, runner={"kind": "fake"})
-    assert entrypoint.preflight(good, ["--set", "dev.images.arena_mb=1"]) == []
-    assert entrypoint.preflight(good, ["--set=model.path=/absent"])[0].startswith("model.path /absent")
+    assert prepare(good, ["--set", "dev.images.arena_mb=1"]).model.path == str(model)
+    with pytest.raises(ValueError, match=r"model.path /absent has no config\.json"):
+        prepare(good, ["--set=model.path=/absent"])
+    (tmp_path / "no-config").mkdir()
+    with pytest.raises(ValueError, match=r"has no config\.json: .*LLM_MINI_INFER_MODEL_DIR"):
+        prepare(good, ["--set", f"model.path={tmp_path / 'no-config'}"])  # the fake runner's too
     # The extra arguments count as `llm-mini-infer serve` counts them: --model, --config and the other named flags too,
     # every --set last
-    assert entrypoint.preflight(bad, ["--model", str(model), "--set", "runner.kind=fake"]) == []
-    cfg = entrypoint.load(bad, ["--model", "/a", "--port", "1", "--set=model.path=/b", "--config", good])
+    assert prepare(bad, ["--model", str(model), "--set", "runner.kind=fake"]).runner.kind == "fake"
+    cfg = serve_config(["--model", "/a", "--port", "1", "--set=model.path=/b", "--config", good], bad)
     assert (cfg.model.path, cfg.server.port, cfg.runner.kind) == ("/b", 1, "fake")
 
 
-def test_preflight_warns_of_an_unwritable_cache_the_image_writes(tmp_path, monkeypatch, caplog) -> None:
+def test_the_checks_warn_of_an_unwritable_cache_the_image_writes(tmp_path, monkeypatch, caplog) -> None:
     """An unwritable JIT cache on the volume is a warning (it would not persist across starts); the kernel cache is
     none of those: the image prebuilds our kernels and never writes it."""
     import logging
 
     model = require_qwen()
-    for var in entrypoint.CACHES:
+    for var in launcher.CACHES:
         monkeypatch.setenv(var, str(tmp_path / "cache" / var))
     (tmp_path / "file").write_text("")
     monkeypatch.setenv("LLM_MINI_INFER_KERNEL_CACHE", str(tmp_path / "file" / "kernels"))  # mkdir fails
     good = write(tmp_path, model={"path": str(model)}, runner={"kind": "fake"})
-    with caplog.at_level(logging.WARNING, logger="llm_mini_infer.entrypoint"):
-        assert entrypoint.preflight(good, []) == []
+    with caplog.at_level(logging.WARNING, logger="llm_mini_infer.launcher"):
+        prepare(good, [])
         monkeypatch.setenv("FLASHINFER_WORKSPACE_BASE", str(tmp_path / "file" / "fi"))
-        assert entrypoint.preflight(good, []) == []
+        prepare(good, [])
     warned = [r.getMessage() for r in caplog.records]
     assert len(warned) == 1 and warned[0].startswith("FLASHINFER_WORKSPACE_BASE=") and "not writable" in warned[0]
 
 
-def test_preflight_fetches_a_drafter_given_by_repo_id_beside_a_mounted_checkpoint(tmp_path, monkeypatch) -> None:
-    """A mounted checkpoint with its assistant given by repo id (compose's example: Gemma 4 31B in FP8): the
-    preflight fetches the drafter as the launcher would (hub.resolve takes both), instead of refusing it as a
-    directory without config.json."""
+def test_the_checks_fetch_a_drafter_given_by_repo_id_beside_a_mounted_checkpoint(tmp_path, monkeypatch) -> None:
+    """A mounted checkpoint with its assistant given by repo id (compose's example: Gemma 4 31B in FP8): the checks
+    fetch the drafter (hub.resolve takes both), instead of refusing it as a directory without config.json."""
     from llm_mini_infer import hub
 
     from ..support.config_cases import _assistant, _gemma
@@ -70,14 +80,12 @@ def test_preflight_fetches_a_drafter_given_by_repo_id_beside_a_mounted_checkpoin
         fetched.append(repo)
         return str(assistant)
 
-    monkeypatch.setattr(hub, "_resolved", {})
-    monkeypatch.setattr(hub, "cache_dir", lambda: tmp_path / "hf")
     monkeypatch.setattr(hub, "download", download)
-    for var in entrypoint.CACHES:
+    for var in launcher.CACHES:
         monkeypatch.setenv(var, str(tmp_path / "cache" / var))
     cfg = write(tmp_path, model={"path": str(target)}, runner={"kind": "fake"},
                 speculative={"model": "google/gemma-4-31B-it-assistant"})
-    assert entrypoint.preflight(cfg, []) == []
+    assert prepare(cfg, []).speculative.model == str(assistant)
     assert fetched == ["google/gemma-4-31B-it-assistant"]
 
 
@@ -246,7 +254,8 @@ def test_the_image_config_leaves_the_workload_to_the_model_and_compose_outlasts_
     chart's values, the host check Job's --set or compose's command; tests/deploy/test_deploy_contract.py): the CUDA
     runner, the default, named explicitly (the fake runner answers with random tokens), seed 0 and guidance with compact
     JSON; the workload's settings left to their defaults (the model's context and image budget, the engine's images per
-    request, keep-alive and drain). Compose's stop period outlasts the drain."""
+    request, keep-alive and drain). Compose's stop period outlasts the drain, and its /tmp, where a killed server leaves
+    its sockets, is a tmpfs."""
 
     from llm_mini_infer import config as cfgmod
 
@@ -254,7 +263,7 @@ def test_the_image_config_leaves_the_workload_to_the_model_and_compose_outlasts_
     cfg = cfgmod.load(str(root / "deploy" / "config.yaml"), {})
     default = cfgmod.load(None, {})
     assert cfg.runner.kind == "cuda" and cfg.model.served_model_name is None
-    assert cfg.runner.cuda.fp8_cold_prefill == "reuse"  # the precise prefix's default, as the chart's
+    assert cfg.runner.cuda.fp8_cold_prefill == "fp8"  # the default, as the chart's
     im = cfg.images
     assert (im.min_pixels, im.max_pixels, im.max_soft_tokens, cfg.speculative.model) == (None, None, None, None)
     assert cfg.scheduler.seed == 0
@@ -264,13 +273,13 @@ def test_the_image_config_leaves_the_workload_to_the_model_and_compose_outlasts_
         assert getattr(cfg.server, key) == getattr(default.server, key), key
     compose = yaml.safe_load((root / "deploy" / "docker-compose.yaml").read_text())["services"]["llm-mini-infer"]
     assert int(compose["stop_grace_period"].rstrip("s")) >= cfg.server.drain_grace_s + cfg.server.drain_timeout_s + 15
-    assert compose["init"] is True and compose["restart"] == "unless-stopped"
+    assert compose["init"] is True and compose["restart"] == "unless-stopped" and "/tmp" in compose["tmpfs"]
     assert any(v.endswith(f":{cfg.model.path}:ro") for v in compose["volumes"])  # the checkpoint where it is read
 
 
 def test_the_entrypoints_lines_have_every_processs_format(tmp_path) -> None:
-    """The entrypoint logs as every process does (`logutil.setup_logging`): `LEVEL MM-DD HH:MM:SS.mmm [entrypoint]`,
-    milliseconds included (here a failed check, which exits 2)."""
+    """The entrypoint logs as every process does (`logutil.setup_logging`), as the launcher it becomes:
+    `LEVEL MM-DD HH:MM:SS.mmm [launcher]`, milliseconds included (here a missing configuration file, which exits 2)."""
     import os
     import re
     import subprocess
@@ -281,8 +290,10 @@ def test_the_entrypoints_lines_have_every_processs_format(tmp_path) -> None:
     p = subprocess.run([sys.executable, "-c", "from llm_mini_infer import entrypoint; entrypoint.main(['serve'])"],
                        env=env, capture_output=True, text=True, timeout=60)
     lines = p.stderr.splitlines()
-    assert p.returncode == 2 and lines, p.stderr[-2000:]
-    assert all(re.match(r"(INFO|WARNING|ERROR) \d\d-\d\d \d\d:\d\d:\d\d\.\d{3} \[entrypoint\] ", ln) for ln in lines)
+    assert p.returncode == 2 and len(lines) == 2, p.stderr[-2000:]  # the build's line, the refusal's
+    assert all(re.match(r"(INFO|WARNING|ERROR) \d\d-\d\d \d\d:\d\d:\d\d\.\d{3} \[launcher\] ", ln) for ln in lines)
+    assert lines[1].endswith(f"configuration {tmp_path / 'missing.yaml'}: [Errno 2] No such file or directory: "
+                             f"'{tmp_path / 'missing.yaml'}'")
 
 
 def test_every_value_the_chart_reads_is_declared() -> None:

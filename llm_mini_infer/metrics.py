@@ -11,11 +11,10 @@ the counter vLLM's API server takes from prometheus-fastapi-instrumentator, labe
 prometheus_client exposes vLLM's: its name with `_total` (`vllm:request_success` is `vllm:request_success_total`,
 which those dashboards query), unless the name already ends so.
 
-Request-level metrics are kept by each frontend process, and so are the per-step histograms it observes itself
+Request-level metrics are kept by the frontend process, and so are the per-step histograms it observes itself
 (`vllm:iteration_tokens_total`, `llm_mini_infer:engine_step_*`, the `vit` image stage), for the steps that sent it
-outputs (a step that sends none is in no frontend's). With more than one frontend, each scrape sees one frontend's
-share of them; the engine's gauges, counters and accumulated histograms (`llm_mini_infer:step_decode_rows`, ...) are
-the same everywhere.
+outputs (a step that sends none is in none of them); the engine's gauges, counters and accumulated histograms
+(`llm_mini_infer:step_decode_rows`, ...) come from the engine's statistics.
 """
 
 from __future__ import annotations
@@ -145,7 +144,7 @@ class Histogram(_Metric):
 
 
 class Metrics:
-    """All metrics one frontend process exports."""
+    """All metrics the frontend process exports."""
 
 
     def __init__(self, model_name: str, max_model_len: int, engine: str = "0"):
@@ -254,18 +253,30 @@ class Metrics:
                              "Windows the prefix cache holds (sliding-window models' checkpoints).", base)
         self.failed = Counter("llm_mini_infer:requests_failed_total",
                               "Requests failed by a non-finite result (their own, or a rolled-back write their hit "
-                              "used), an empty grammar mask or a token their grammar rejected.", base)
+                              "used), an empty grammar mask, or their grammar (grammar_errors_total).", base)
         # llm_mini_infer: FlashInfer's attention plans for MTP rows of uncertain KV length (`kernels.flashinfer`)
         self.attention_replans = Counter("llm_mini_infer:attention_replans_total",
                                          "FlashInfer attention plans made again with another KV split: the first "
                                          "split's chunk count could change with an MTP row's true KV length.", base)
         self.attention_plans_kept = Counter("llm_mini_infer:attention_plans_kept_total",
-                                            "Decode-graph attention plans kept although the true KV lengths could "
-                                            "change their chunk count (no safe split fit the captured grid): those "
-                                            "rows may attend wrongly.", base)
+                                            "Decode-graph attention plans for rows of several queries run although the "
+                                            "true KV lengths could change their chunk count (those rows could attend "
+                                            "wrongly). Stays 0: such a plan waits instead "
+                                            "(llm_mini_infer:attention_plans_waited_total).", base)
+        self.attention_plans_kept_exact = Counter("llm_mini_infer:attention_plans_kept_exact_total",
+                                                  "Decode-graph attention plans for rows of one query kept where no "
+                                                  "safe KV split fit the captured grid: exact at any true KV length "
+                                                  "(the drafter's rows).", base)
+        self.attention_plans_waited = Counter("llm_mini_infer:attention_plans_waited_total",
+                                              "Decode-graph attention plans for rows of several queries that fit no "
+                                              "safe KV split and were made again from the rows' exact KV lengths, "
+                                              "after a wait for the step in flight (correct; that step's launch "
+                                              "overlaps no step).", base)
         self.attention_plans_unsplit = Counter("llm_mini_infer:attention_plans_unsplit_total",
-                                               "Attention plans made without a KV split because the startup self-check "
-                                               "could not read FlashInfer's plan info (correct, slower).", base)
+                                               "Eager attention plans made without a KV split (correct, slower): the "
+                                               "startup self-check could not read FlashInfer's plan info, or no safe "
+                                               "KV chunk size was found for a plan, or the plan made again reported "
+                                               "another chunk size (a guard: not reached with FlashInfer 0.7.2).", base)
         self.vision_plan_waits = Counter("llm_mini_infer:vision_plan_waits_total",
                                          "Vision-tower attention plans that waited on the host for their page-locked "
                                          "buffer's last copy to run: more encoder calls in flight than the tower's "
@@ -325,50 +336,49 @@ class Metrics:
                                 "Runner (device) idle time while work was queued: CPU-induced idle.", base)
         self.gpu_sample = Counter("llm_mini_infer:gpu_sample_seconds_total",
                                   "Runner (device) time of the sampling part of steps split into a forward and a "
-                                  "sampling (grammar masks; every step with always-split graphs): part of busy.",
+                                  "sampling (every step, with structured output): part of busy.",
                                   base)
         self.boundary_wait = Counter("llm_mini_infer:boundary_wait_seconds_total",
                                      "Engine time polling for the end of the step in flight's forward before planning "
                                      "the next (engine.plan_at_boundary).", base)
         self.engine_phase = Counter("llm_mini_infer:engine_phase_seconds_total",
-                                    "Engine loop time by phase: poll (the frontends' messages, blocking idle "
+                                    "Engine loop time by phase: poll (the frontend's messages, blocking idle "
                                     "excluded), schedule (the next step's plan), launch_forward and launch_sample (the "
                                     "runner's host calls), wait (for the step in flight's results), process (those "
-                                    "results folded in), send (the outputs to the frontends), masks (grammar masks), "
+                                    "results folded in), send (the outputs to the frontend), masks (grammar masks), "
                                     "boundary (as llm_mini_infer:boundary_wait_seconds_total).", base,
                                     labels=("phase",))
         self.gc_seconds = Counter("llm_mini_infer:gc_seconds_total",
-                                  "Time in Python's garbage collector (gc.callbacks), by process (engine, or this "
+                                  "Time in Python's garbage collector (gc.callbacks), by process (engine, or the "
                                   "frontend) and generation.", base, labels=("process", "generation"))
         self.gc_collections = Counter("llm_mini_infer:gc_collections_total",
-                                      "Python garbage collections, by process (engine, or this frontend) and "
+                                      "Python garbage collections, by process (engine, or the frontend) and "
                                       "generation.", base, labels=("process", "generation"))
         self.engine_aborts = Counter("llm_mini_infer:engine_aborts_total",
                                      "Aborts that found a live request in the engine, by reason. Reasons are "
                                      "disconnect, stop, failed, and shutdown.", base, labels=("reason",))
         self.step_output_errors = Counter("llm_mini_infer:step_output_errors_total",
-                                          "Engine outputs whose statistics or pixel releases this frontend failed to "
+                                          "Engine outputs whose statistics or pixel releases the frontend failed to "
                                           "process, each logged, by part: stats, release. Their requests' tokens were "
                                           "delivered.", base, labels=("part",))
         # llm_mini_infer: images (architecture.md, "Images")
-        self.images = Counter("llm_mini_infer:images_total", "Images in the requests this frontend sent to the engine.",
+        self.images = Counter("llm_mini_infer:images_total", "Images in the requests the frontend sent to the engine.",
                               base)
         self.pool_restarts = Counter("llm_mini_infer:image_pool_restarts_total",
                                      "Image pool workers retired: died (a native decoder crash, an out-of-memory "
                                      "kill) or killed at the job deadline, respawned unless the pool was stopping "
-                                     "(one killed while it started at shutdown counts too): the same in every "
-                                     "frontend.", base)
+                                     "(one killed while it started at shutdown counts too).", base)
         self.pool_hangs = Counter("llm_mini_infer:image_pool_hangs_total",
                                   "Image pool workers the launcher killed for holding one image past the job deadline "
-                                  "(a decoder hang), each a restart too: the same in every frontend.",
+                                  "(a decoder hang), each a restart too.",
                                   base)
         self.pool_jobs_failed = Counter("llm_mini_infer:image_pool_jobs_failed_total",
                                         "Images whose pool worker stopped while decoding them (a crash, or past the "
-                                        "job deadline): each failed its request with a 400 (this frontend's).", base)
+                                        "job deadline): each failed its request with a 400.", base)
         self.pool_jobs_resent = Counter("llm_mini_infer:image_pool_jobs_resent_total",
                                         "Images re-sent because their pool worker stopped before it decoded them, "
                                         "to another worker or to its respawn, once: a second such "
-                                        "stop fails the image with a 503 (this frontend's).", base)
+                                        "stop fails the image with a 503.", base)
         self.image_stage = Histogram("llm_mini_infer:image_stage_seconds",
                                      "Image stages: fetch (all of a request's images), probe (header and sizing, "
                                      "per request), pool (decode and resize in the image pool, per image), "
@@ -395,7 +405,8 @@ class Metrics:
         self.grammar_mask_time = Counter("llm_mini_infer:grammar_mask_seconds_total",
                                          "Engine time filling grammar masks (hidden behind the forward).", base)
         self.grammar_errors = Counter("llm_mini_infer:grammar_errors_total",
-                                      "Requests failed by a token their grammar rejected (never expected).", base)
+                                      "Requests failed by their grammar: a token it rejected (never expected), or "
+                                      "its lexer at llguidance's limits, which a schema can reach.", base)
         self.grammar_end_waits = Counter("llm_mini_infer:grammar_end_waits_total",
                                          "Decode rows not planned because the request's row in flight could end its "
                                          "grammar (the device kept free for the next request).", base)
@@ -420,12 +431,13 @@ class Metrics:
                                               "Requests whose stopped grammar's EOS was left to the step in flight: "
                                               "no other request stayed in it.", base)
         self.backpressure_pauses = Counter("llm_mini_infer:frontend_backpressure_pauses_total",
-                                           "Times a frontend lagging behind its outputs had its admissions paused.",
+                                           "Times the frontend lagging behind its outputs had admissions paused.",
                                            base)
-        self.paused_frontends = Gauge("llm_mini_infer:frontends_paused", "Frontends whose admissions are paused.", base)
+        self.paused_frontends = Gauge("llm_mini_infer:frontends_paused", "1 while admissions are paused for the "
+                                      "frontend lagging behind its outputs, else 0.", base)
         self.backpressure_waits = Counter("llm_mini_infer:frontend_backpressure_waits_total",
                                           "Engine loop turns that blocked on the poll because its only work was the "
-                                          "waiting requests of paused frontends.", base)
+                                          "waiting requests while admissions were paused.", base)
         self.unauthorized = Counter("llm_mini_infer:unauthorized_requests_total",
                                     "Requests refused with 401: a missing or wrong API key.", base)
         # HTTP responses (`api.app.HttpTally`): http_requests_total, as prometheus-fastapi-instrumentator's, carries no

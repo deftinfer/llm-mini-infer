@@ -13,7 +13,7 @@ From them, tests check that the pinned stack's lock is the freeze's, that the ru
 
 ## Recording them
 
-When the stack changes (`pyproject.toml`'s pins, `CUDA_BASE`, `UBUNTU_SNAPSHOT` or the apt pins), the files are recorded again from the new image by serving it on a GPU. The first build needs them already, so write them by hand from the lock, the base and the previous record, and replace them after the build.
+When the stack changes (`pyproject.toml`'s pins, `CUDA_BASE`, `UBUNTU_SNAPSHOT` or the apt pins), the files are recorded again from the new image by serving it on a GPU. The first build needs them already, so write them by hand from the lock, the base and the previous record, and replace them after the build. Changes only to Hatchling's isolated build dependencies do not require a new record.
 
 ## The kernels' recorded bytes
 
@@ -21,5 +21,5 @@ The cache key and sha256 of each kernel library, as `KERNELS_SHA256` in `deploy/
 
 | library | cache key | sha256 (ARCHS=120) |
 |---|---|---|
-| `libllm_mini_infer_kernels.so` | `120-579def9338589866` | `57e2a33ef8b107cce4656c80c2ef42825099007b26a7b966ae5cf2cb3658421b` |
+| `libllm_mini_infer_kernels.so` | `120-79fcc7db25cc7840` | `8a5c64cb593d88d3248050753f0a2878151164e094b81ab78a0ec84d934d18eb` |
 | `libllm_mini_infer_cutlass.so` | `cutlass-120a-da5aebbd96ce381f` | `f3e7d12493d607e2d8887fd995c753278e450a5d47a450757d958cc7280d8d98` |

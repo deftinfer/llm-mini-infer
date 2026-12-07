@@ -3,7 +3,9 @@
 The grammar-sparse head samples a split step over the union of its mask rows [0, n_masks), so no row may hold what an
 earlier step left in the buffer, and the rows nobody reads should allow as little as they can. Each check fills the
 buffer with a sentinel before every call and compares each row returned with an oracle computed apart from the
-scheduler's code, from a deep copy of the row's matcher advanced along its drafts (`expected`):
+scheduler's code, from a matcher at the row's state advanced along its drafts (`expected`): on llguidance a fresh one
+fed the same tokens, never a copy of the row's (which would carry its mask cache: test_masks_after_drafts.py); on the
+fake grammar, which keeps no cache, a deep copy:
 - `mask`: the grammar's mask at the matcher's state, or after the drafts before it while each is one the grammar
   takes (and not an EOS);
 - `unread`: after a draft the grammar rejects, an EOS (without ignore_eos) or the grammar's end, which verification
@@ -32,7 +34,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from hypothesis import given
+from hypothesis import assume, given
 from hypothesis import strategies as st
 
 from llm_mini_infer.engine.messages import AddRequest
@@ -73,9 +75,11 @@ def mask_at(backend: Any, m: Any, words: int) -> np.ndarray:
     return out[0]
 
 
-def expected(sched: Scheduler, inf: Inflight, words: int) -> tuple[list[tuple[str, np.ndarray]], np.ndarray | None]:
+def expected(sched: Scheduler, inf: Inflight, words: int,
+             fresh: Any = None) -> tuple[list[tuple[str, np.ndarray]], np.ndarray | None]:
     """The masks `fill_masks` must return for a plan, in order, each with its case (module docstring), and
-    `Inflight.invalid`: from the scheduler's state between the plan and its masks, without its code."""
+    `Inflight.invalid`: from the scheduler's state between the plan and its masks, without its code. `fresh`: a
+    matcher's fresh equivalent (a new matcher fed the same tokens); without, a deep copy (the fake grammar's)."""
     k, backend, eos = sched.k, sched.grammars.backend, sched.grammars.eos
     vocab = backend.vocab_size
     only, ones = bits(words, [min(eos)]), np.full(words, -1, np.int32)
@@ -91,7 +95,7 @@ def expected(sched: Scheduler, inf: Inflight, words: int) -> tuple[list[tuple[st
         if req.matcher is None:
             rows += [("terminated", ones)] * n
             continue
-        m = req.matcher.deep_copy()
+        m = fresh(req.matcher) if fresh else req.matcher.deep_copy()
         mask = mask_at(backend, m, words)
         rows.append(("mask", mask))
         if n == 1:
@@ -114,11 +118,11 @@ def expected(sched: Scheduler, inf: Inflight, words: int) -> tuple[list[tuple[st
 
 
 def check_fill(sched: Scheduler, inf: Inflight, buf: np.ndarray, fill: Any = None,
-               seen: Counter | None = None, universe: int = 0) -> tuple[int, list[str]]:
+               seen: Counter | None = None, universe: int = 0, fresh: Any = None) -> tuple[int, list[str]]:
     """`fill_masks` (or `fill`, the method itself) into `buf`, prefilled with the sentinel; every mask it returns is the
     oracle's, and none past them is written. `universe`: no mask but an all-ones one allows a token at or above it
-    other than an EOS id (sparse fake grammars). Returns the masks' count and cases."""
-    rows, invalid = expected(sched, inf, buf.shape[1])
+    other than an EOS id (sparse fake grammars); `fresh` as `expected`'s. Returns the masks' count and cases."""
+    rows, invalid = expected(sched, inf, buf.shape[1], fresh)
     buf[:] = SENTINEL
     n = (fill or Scheduler.fill_masks)(sched, inf, buf)
     assert n == len(rows)
@@ -156,11 +160,11 @@ class Rig:
     """`fill_masks` over hand-set slots: what it reads of the scheduler (each slot's request, admission and drafts)
     as `process` leaves it between a plan and its masks, and the plan's rows."""
 
-    def __init__(self, grammars: Grammars, k: int = K, slots: int = 48):
+    def __init__(self, grammars: Grammars, k: int = K, slots: int = 48, fresh: Any = None):
         self.sched = Scheduler(max_num_seqs=slots, max_num_batched_tokens=1024, max_model_len=1024, page_size=16,
                                num_pages=64, num_state_slots=slots + 1, eos_token_ids=tuple(sorted(grammars.eos)),
                                mtp_k=k, grammars=grammars)
-        self.k = k
+        self.k, self.fresh = k, fresh  # `fresh`: the oracle's matchers (`expected`)
         self.rows: list[tuple[int, int, bool, bool]] = []  # (slot, aid, device, masked)
         self.cases: list[str] = []  # each row's masks, by hand: m(ask), u(nread), p(ast_eos), d(ead), t(erminated)
 
@@ -172,7 +176,7 @@ class Rig:
         s = self.sched
         slot = len(self.rows) + 1
         aid = 1000 + slot
-        msg = AddRequest(rid=slot, frontend=0, prompt=np.zeros(4, np.int32), max_tokens=64, temperature=0.0,
+        msg = AddRequest(rid=slot, prompt=np.zeros(4, np.int32), max_tokens=64, temperature=0.0,
                          top_p=1.0, top_k=0, min_p=0.0, seed=slot, stop_token_ids=[], ignore_eos=ignore_eos)
         req = Req(msg, slot, slot, 1024)
         req.matcher = matcher
@@ -195,7 +199,7 @@ class Rig:
                        masked=np.flatnonzero(masked))
         backend = self.sched.grammars.backend
         buf = np.zeros((len(slots) * (1 + self.k) + 3, (backend.vocab_size + 31) // 32), np.int32)
-        _, cases = check_fill(self.sched, inf, buf)
+        _, cases = check_fill(self.sched, inf, buf, fresh=self.fresh)
         letters = "".join(c[0] for c in cases)
         want = "".join(c for c, mk in zip(self.cases, masked, strict=True) if mk)
         assert letters == want, (letters, want)
@@ -432,10 +436,12 @@ def test_every_case_on_llguidance(gemma) -> None:
     g, compiled, ids = gemma
     words = (262144 + 31) // 32
     rng = np.random.default_rng(11)
+    made: dict[int, tuple[int, Any]] = {}  # each matcher `at` made (kept alive, so ids stay unique): its tokens
 
     def at(n: int) -> Any:
         m = g.matcher(compiled)
         assert m.consume_tokens(ids[:n])
+        made[id(m)] = (n, m)
         return m
 
     def no(m: Any) -> int:  # a token the state rejects (not the EOS)
@@ -450,7 +456,7 @@ def test_every_case_on_llguidance(gemma) -> None:
         return [*d[:j], no(at(n + j)), *d[j + 1:]]
 
     end = len(ids)
-    rig = Rig(g)
+    rig = Rig(g, fresh=lambda m: at(made[id(m)][0]))
     for n in (0, 1, 2, 10, 33, end - K):
         rig.row("mmmmmm", at(n), ids[n:n + K])
     for j in range(K):
@@ -561,3 +567,101 @@ def test_random_workloads_define_every_mask(w) -> None:
     for case in ("dead", "terminated", "unread", "past_eos"):
         if seen[case]:
             event(f"fill_masks: {case} masks")
+
+
+# -- draft overrides: the table learns at the masks it reads, and changes nothing else ---------------------------------
+
+
+@st.composite
+def override_workloads(draw):
+    """`workloads` under MTP, about two thirds of their grammars with forced runs (`spec`'s lead and tail: the first
+    positions and the last before `hi` allow one token, as a JSON document's opening key and its closing brace), for the
+    draft overrides' table (`sched.forced_table`) to learn."""
+    w = draw(workloads())
+    assume(w["mtp_k"] > 0)
+    for s in w["specs"]:
+        if s.grammar and draw(st.integers(0, 2)):
+            seed, lo, hi, *rest = (int(x) for x in s.grammar.split(":")[1:])
+            one_in, universe = rest[:2] if rest else (0, 0)
+            s.grammar = spec(seed, lo, hi, one_in, universe, lead=draw(st.integers(1, 6)),
+                             tail=draw(st.integers(0, min(3, hi))))
+    return w
+
+
+def staging_checks(h, seen: Counter) -> None:
+    """With the draft overrides on, every `fill_masks` of `h`'s scheduler: each staged row's context is its reply's last
+    CONTEXT tokens through the pending one (START before the reply; the fake's reply, `Harness.expected`, is known in
+    advance); each classified mask allowed one token exactly where the scheduler says so (its bits counted here); a row
+    that left or whose grammar terminated teaches nothing. Every key the table makes live was seen only at masks of one
+    token, with one token."""
+    from llm_mini_infer.sched import forced_table as ft
+
+    sc = h.sched
+    fill, observe = sc.fill_masks, sc.ftable.observe
+    history: dict[int, set[tuple[int, bool]]] = {}
+
+    def checked(inf: Inflight, buf: np.ndarray, ob=None) -> int:
+        n = fill(inf, buf, ob)
+        k = sc._v(inf) if sc.k else 0
+        off = 0
+        for mi, r in enumerate(inf.masked.tolist()):
+            slot = int(inf.slots[r])
+            width = 1 + k if k and inf.device[r] else 1
+            req = sc.slot_req[slot]
+            alive = req is not None and sc.aid[slot] == inf.aids[r] and req.matcher is not None
+            if not alive:
+                assert inf.ov_gid[mi] == 0 and inf.ov_read[mi] == 0
+            elif ob.ctx[slot, ft.CONTEXT]:
+                exp = h.expected(h.specs[req.rid])
+                q = int(sc.n_out[slot])
+                assert ob.ctx[slot, :ft.CONTEXT].tolist() == ([ft.START] * ft.CONTEXT + exp[:q])[-ft.CONTEXT:]
+                seen["staged"] += 1
+            for j in range(int(inf.ov_read[mi])):
+                one = int(unpack_mask(buf[off + j], h.vocab).sum()) == 1
+                assert bool(inf.ov_single[mi, j]) == one, (inf.step_id, mi, j)
+                seen["forced" if one else "choice"] += 1
+            off += width
+        assert off == n
+        return n
+
+    def recorded(keys: np.ndarray, tok: np.ndarray, forced: np.ndarray) -> None:
+        for kk, t, f in zip(keys.tolist(), tok.tolist(), forced.tolist()):
+            history.setdefault(kk, set()).add((t, f))
+        observe(keys, tok, forced)
+
+    sc.fill_masks, sc.ftable.observe = checked, recorded
+    h.history = history
+
+
+@fuzz_settings(60)
+@given(override_workloads())
+def test_draft_overrides_learn_forced_tokens_and_change_nothing(w) -> None:
+    """With the draft overrides on, a workload's plans and outputs are those with them off (the scheduler learns and
+    stages, and plans nothing differently), every staged context is its reply's last tokens, every classified mask is
+    what its bits say, and every live key's history is forced positions with one token."""
+    from ..support.harness import Harness
+    from ..support.workloads import VOCAB as WVOCAB
+
+    off = Harness(vocab=WVOCAB, **w)
+    off.run(check_every_turn=True)
+    on = Harness(vocab=WVOCAB, **w, draft_overrides=True)
+    seen: Counter = Counter()
+    staging_checks(on, seen)
+    on.run(check_every_turn=True)
+    on.check(failed_ok=True)
+    assert on.plans == off.plans
+    assert {r: (x.tokens, x.finish) for r, x in on.results.items()} == \
+        {r: (x.tokens, x.finish) for r, x in off.results.items()}
+    t = on.sched.ftable
+    for key, (tok, _) in t.live.items():
+        assert on.history[key] == {(tok, True)}, on.history[key]
+    for key, hist in on.history.items():
+        if len({x for x, _ in hist}) > 1 or not all(f for _, f in hist):
+            assert key not in t.live
+    for case in ("staged", "forced", "choice"):
+        if seen[case]:
+            event(f"draft overrides: {case}")
+    if t.live:
+        event("draft overrides: live keys")
+    if t.killed:
+        event("draft overrides: a key killed")

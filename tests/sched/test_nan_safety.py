@@ -223,7 +223,7 @@ def test_nan_in_a_non_final_chunk_leaves_the_cache(mode: str, how: str, report: 
 @pytest.mark.parametrize("report", [False, True])
 @pytest.mark.parametrize("mode", ["reuse", "window_reuse"])
 def test_nan_in_a_refine_leaves_the_cache(mode: str, report: bool) -> None:
-    """The refiner of a shared prefix (refine on reuse, the default policy) writes NaN in its PRECISE rows, which end
+    """The refiner of a shared prefix (`fp8_cold_prefill` reuse) writes NaN in its PRECISE rows, which end
     at the FP8 checkpoint it refines and never sample: its next chunk reports it (`report`: the PRECISE row itself, as
     Gemma 4's runner does). Its precise copy leaves the cache with it, and nothing else does: the next request refines
     the prefix's FP8 copy again at once, and the ones after it resume from that precise copy. A removal that took the
@@ -397,7 +397,7 @@ def test_the_page_an_mtp_admission_copies_below_its_hit_is_an_unverified_write(m
 
 @pytest.mark.parametrize("mode", ["reuse", "window_reuse"])
 def test_the_page_an_mtp_admission_copies_below_a_refined_hit_is_an_unverified_write(mode: str) -> None:
-    """The test above under refine on reuse (the default policy), where an FP8 continuation of a precise hit inserts
+    """The test above under `fp8_cold_prefill` reuse, where an FP8 continuation of a precise hit inserts
     into the prefix's FP8 copy, which keeps its pages (never the request's copy), unless that copy left the cache. E
     computes 40 tokens in chunks of 4 with a hint at 8, and R refines E's FP8 checkpoint there at once (`refine_after`
     0): R's PRECISE chunk [0, 4) writes NaN unseen. E is aborted mid-prefill, and its unverified writes, the prefix's
@@ -627,7 +627,7 @@ def test_the_tree_takes_a_verified_requests_pages_at_once(mode: str) -> None:
 
     def check():
         out = step()
-        r = s.reqs.get((0, 1))
+        r = s.reqs.get(1)
         if r is not None and r.slot and h.results[1].tokens and not seen:  # R decodes: its first sample is in
             path = s.cache.match(None, s._key(r), 1 << 62, 16).path
             seen.append([p for n in path if n.end <= 16 for p in n.pages] == r.pages[:16 // s.ps])

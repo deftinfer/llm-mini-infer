@@ -95,6 +95,7 @@ from typing import Any
 
 import numpy as np
 
+from ..sched.forced_table import CAPACITY, CONTEXT, MAX_DELTAS
 from ..sched.plan import (
     ADMIT_CONSTRAINED,
     ADMIT_LOGPROBS,
@@ -114,11 +115,13 @@ from .base import (
     NONFINITE,
     Capabilities,
     LogprobRows,
+    OverrideBuffer,
     PlanError,
     PoolConfig,
     Runner,
     StepResult,
 )
+from .cuda.plan_checks import check_overrides
 from .fake_checks import HASH_BASE, MASK64, FakeChecks, context_hash
 
 _U64 = np.uint64
@@ -313,7 +316,7 @@ class FakeRunner(FakeChecks, Runner):
                  nonfinite_once: Iterable[int] = (), batch_invariant: bool = False,
                  exact_cuts: Mapping[int, Iterable[int]] | None = None, full_checks: bool = False,
                  logprobs: bool = True, penalties: bool = True, draft_counts: Iterable[int] | None = None,
-                 mixed_draft_counts: bool = True):
+                 mixed_draft_counts: bool = True, draft_overrides: bool = False):
         self.vocab = vocab_size
         self.logprobs = logprobs  # takes LOGPROBS rows (module docstring)
         self.penalties = penalties  # takes penalised and biased admissions, and ignores their terms (module docstring)
@@ -330,6 +333,10 @@ class FakeRunner(FakeChecks, Runner):
                                           if 1 <= int(c) < mtp_k}))
         # ... and on plans with explicit rows too (`Capabilities.mixed_draft_counts`; False: those draft k)
         self.mixed_draft_counts = bool(mixed_draft_counts and self.draft_counts)
+        # Draft overrides (`Capabilities.draft_overrides`; MTP): the engine's late input, checked in strict mode and
+        # kept (`overrides`, the last step's), its drafts unchanged (this runner's tokens ignore what was drafted)
+        self.ov_n = CONTEXT if draft_overrides and mtp_k else 0
+        self.overrides: OverrideBuffer | None = None
         self.accept_p = accept_p
         self.grid = checkpoint_grid  # tests use a small grid to checkpoint short prompts
         self.has_state = state_slot_bytes > 0  # attention-only models resume from KV alone
@@ -345,7 +352,7 @@ class FakeRunner(FakeChecks, Runner):
                                   precise_rows=precise_rows, forward_end=sample_ms > 0,
                                   sample_step_ms=float(sample_ms), batch_invariant=batch_invariant,
                                   logprobs=logprobs, penalties=penalties, draft_counts=self.draft_counts,
-                                  mixed_draft_counts=self.mixed_draft_counts)
+                                  mixed_draft_counts=self.mixed_draft_counts, draft_overrides=self.ov_n)
         # Batch invariance on a GDN model (module docstring, Validation): every prefill cut a whole number of grids from
         # where the prompt's computation started, but at a SAMPLE row, a PRECISE row or one of `exact_cuts` (a
         # request's hints and image cuts, by seed; checked only when given)
@@ -422,6 +429,9 @@ class FakeRunner(FakeChecks, Runner):
         self.drafts = np.zeros((s, max(1, self.k)), np.int64)  # MTP: the drafts each slot's next decode row verifies
         self.drafts_n = np.zeros(s, np.int64)  # ... how many its last SAMPLE row made (0 since its ADMIT)
         self._masks = np.zeros((max(1, pools.max_num_seqs * (1 + self.k)), (self.vocab + 31) // 32), np.int32)
+        if self.ov_n:
+            self.overrides = OverrideBuffer(ctx=np.zeros((s, self.ov_n + 1), np.int64), n_deltas=np.zeros(1, np.int64),
+                                            deltas=np.zeros((MAX_DELTAS, 3), np.int64))
         self.next_img = np.full((s, 2), -1, np.int64)  # the previous chunk's look-ahead: (key, index), or (-1, -1)
         self.last_img = np.full((s, 2), -1, np.int64)  # (key, index) of the slot's last explicit token, (-1, -1): text
         self.enc_key = np.zeros(max(1, self.encoder_rows), np.int64)  # 0: never written
@@ -488,6 +498,9 @@ class FakeRunner(FakeChecks, Runner):
 
     def _apply_tables(self, plan: StepPlan) -> set[int]:
         nseq, n_states = self.pools.max_num_seqs, self.pools.num_state_slots
+        fold_slots = plan.fold_slot.tolist()
+        if self.k and len(set(fold_slots)) != len(fold_slots):
+            self._fail(plan, f"a slot appears twice in FOLD: {fold_slots}")
         for slot, n in zip(plan.fold_slot.tolist(), plan.fold_n.tolist()):
             if not self.k:
                 self._fail(plan, "FOLD without MTP")
@@ -884,12 +897,19 @@ class FakeRunner(FakeChecks, Runner):
     def mask_buffer(self, handle: _Handle) -> np.ndarray:
         return self._masks
 
+    def override_buffer(self, handle: _Handle) -> OverrideBuffer:
+        if self.overrides is None:
+            return super().override_buffer(handle)
+        return self.overrides
+
     def launch_sample(self, handle: _Handle, n_masks: int = 0) -> None:
         now = time.perf_counter()
         slots, pos0, nq, sample = handle.rows
         n = len(slots)
         if n_masks != handle.n_masks:
             raise PlanError(f"step {handle.step_id}: {n_masks} masks for MASKED rows that draw {handle.n_masks}")
+        if self.strict and n_masks and self.overrides is not None:
+            check_overrides(handle.step_id, self.overrides, self.vocab, CAPACITY, MAX_DELTAS)
         tokens = np.full((n, 1 + self.k), -1, np.int32)
         drafts = np.full((n, self.k), -1, np.int32) if self.k else None
         n_out = np.zeros(n, np.int32)
@@ -1034,7 +1054,8 @@ def load_model(seconds: float) -> None:
 
 def make_fake_runner(model_dir: str | Path, opts: Any, mtp_k: int = 0, encoder_rows: int = 0,
                      encoder_budget: int = 0, logprobs: bool = True, penalties: bool = True,
-                     draft_counts: Iterable[int] | None = None, kv_cache_dtype: str = "auto") -> FakeRunner:
+                     draft_counts: Iterable[int] | None = None, kv_cache_dtype: str = "auto",
+                     draft_overrides: bool = False) -> FakeRunner:
     """Build from the model's config.json (geometry at `kv_cache_dtype`), `dev.runner.fake` options, the MTP depth,
     (images) the encoder cache's rows and the encoder's budget, and whether it takes LOGPROBS rows and penalties."""
     if opts.load_s:
@@ -1057,4 +1078,4 @@ def make_fake_runner(model_dir: str | Path, opts: Any, mtp_k: int = 0, encoder_r
                       bidirectional_images=bool(geo.get("bidirectional_images")) and encoder_rows > 0,
                       draft_kv=not geo.get("window"),  # Gemma 4's drafter (its assistant) writes no KV
                       precise_rows=opts.precise_rows, batch_invariant=opts.batch_invariant, logprobs=logprobs,
-                      penalties=penalties, draft_counts=draft_counts)
+                      penalties=penalties, draft_counts=draft_counts, draft_overrides=draft_overrides)

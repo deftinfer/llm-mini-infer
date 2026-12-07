@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from vllm/v1/serial_utils.py of vLLM v0.30.0 (https://github.com/vllm-project/vllm), and changed for
 # llm-mini-infer.
-"""Wire format and ZMQ `ipc://` sockets of the engine's messages: the frontends' and the launcher's to it, its outputs
-to the frontends (architecture.md, "Frontend and engine messages").
+"""Wire format and ZMQ `ipc://` sockets of the engine's messages: the frontend's and the launcher's to it, its outputs
+to the frontend (architecture.md, "Frontend and engine messages").
 
 A msgpack-encoded msgspec Struct, with numpy arrays of `inline_threshold` bytes or more sent as separate frames that are
 read back with `np.frombuffer` (no copy on receipt); smaller arrays are inlined as raw msgpack extension bytes. Frames:
@@ -15,7 +15,7 @@ Arrays handed to `encode` must not be modified afterwards: ZMQ may still be send
 from __future__ import annotations
 
 import os
-import shutil
+import tempfile
 from collections.abc import Sequence
 from typing import Any
 
@@ -23,10 +23,13 @@ import msgspec
 import numpy as np
 import zmq
 
-from .. import leftovers
 from .messages import MESSAGE_TYPES
 
 _EXT_RAW = 1
+PREFIX = "llm-mini-infer-"  # a socket directory's name starts with it
+# A test hook, not a setting: the socket directories go to this root instead of /tmp, so that a test run keeps its
+# servers' directories in a folder of its own (tests/conftest.py)
+TEST_ROOT_ENV = "LLM_MINI_INFER_TEST_TMP"
 _TYPES_BY_BYTE = {v: k for k, v in MESSAGE_TYPES.items()}
 
 
@@ -91,38 +94,25 @@ class Decoder:
         raise TypeError(f"unknown msgpack extension {code}")
 
 
+def tmp_root() -> str:
+    """Where socket directories go: /tmp (or, without one, the system's temporary directory), or the tests' root. /tmp,
+    not $TMPDIR: macOS's and pytest's are too long for a socket's path (about 104 bytes)."""
+    return os.environ.get(TEST_ROOT_ENV) or ("/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir())
+
+
 def ipc_dir(base: str | None = None) -> str:
-    """A short private directory for the `ipc://` socket files (sun_path is limited to about 104 bytes), in /tmp
-    (`leftovers.tmp_root`) unless `base` names another."""
-    import tempfile
-
-    return tempfile.mkdtemp(prefix=leftovers.PREFIX, dir=base or leftovers.tmp_root())
-
-
-def locked_dir() -> tuple[str, int | None]:
-    """The launcher's socket directory: an `ipc_dir` with its lock file, locked (`leftovers`). Its path and the lock's
-    descriptor: close it once the directory is removed. On a filesystem that refuses flock
-    (`leftovers.refuses_flock`) the directory has no lock file and the descriptor is None, with a warning: no sweep
-    removes a directory without one, while this server lives or after a kill."""
-    path = ipc_dir()
-    lock = os.path.join(path, leftovers.LOCK_FILE)
-    try:
-        return path, leftovers.locked_file(lock)
-    except BaseException as exc:
-        if leftovers.refuses_flock(exc):  # `locked_file` removed what it made: no lock file
-            leftovers.warn_unlocked(lock, exc, "this server's socket directory has no lock file: if the server is "
-                                    "killed, no start removes the directory, which stays until it is removed by hand")
-            return path, None
-        shutil.rmtree(path, ignore_errors=True)
-        raise
+    """A short private directory (mode 0700) for the `ipc://` socket files, in `tmp_root()` unless `base` names
+    another. The launcher removes its own on every exit it lives through; a killed launcher's stays, a few socket
+    files and no data, until /tmp is cleaned or its container is replaced."""
+    return tempfile.mkdtemp(prefix=PREFIX, dir=base or tmp_root())
 
 
 def engine_input_addr(path: str) -> str:
     return f"ipc://{path}/engine.sock"
 
 
-def frontend_output_addr(path: str, index: int) -> str:
-    return f"ipc://{path}/frontend-{index}.sock"
+def frontend_output_addr(path: str) -> str:
+    return f"ipc://{path}/frontend.sock"
 
 
 def configure_socket(sock: zmq.Socket) -> None:

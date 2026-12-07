@@ -31,7 +31,7 @@ def stopped() -> Harness:
     s = h.sched
     running = [r for r in s.slot_req if r is not None]
     assert {r.rid for r in running} == {0, 1} and s.num_waiting == 2
-    assert s.decoding[s.reqs[(0, 0)].slot] and not s.decoding[s.reqs[(0, 1)].slot]
+    assert s.decoding[s.reqs[0].slot] and not s.decoding[s.reqs[1].slot]
     for full in (False, True):
         s.check_accounting(full)
     return h
@@ -42,7 +42,7 @@ def free_slot(s: Scheduler) -> int:
 
 
 def corrupt_decoding_left_to_prefill(s: Scheduler) -> None:
-    s.num_sched[s.reqs[(0, 0)].slot] -= 1
+    s.num_sched[s.reqs[0].slot] -= 1
 
 
 def corrupt_pending_on_a_free_slot(s: Scheduler) -> None:
@@ -50,7 +50,7 @@ def corrupt_pending_on_a_free_slot(s: Scheduler) -> None:
 
 
 def corrupt_inflight_while_prefilling(s: Scheduler) -> None:
-    s.dev_inflight[s.reqs[(0, 1)].slot] = 1
+    s.dev_inflight[s.reqs[1].slot] = 1
 
 
 def corrupt_a_free_slot_decoding(s: Scheduler) -> None:
@@ -72,7 +72,7 @@ def corrupt_masked_count(s: Scheduler) -> None:
 
 
 def corrupt_logprobs_count(s: Scheduler) -> None:
-    s.lp[s.reqs[(0, 0)].slot] = 2  # set without its count
+    s.lp[s.reqs[0].slot] = 2  # set without its count
 
 
 BOTH: dict[str, tuple[Callable[[Scheduler], None], str]] = {

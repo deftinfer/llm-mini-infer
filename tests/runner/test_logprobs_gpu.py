@@ -1,6 +1,6 @@
 """Logprobs on CUDA (`runner.cuda.logprobs`): the pass selects the CPU's tokens exactly (its keys are unique) with
 values up to the sums' order, on the dense and the sparse head, under masks and many ties, with no sync; and both
-runners on CUDA graphs (always split, the sparse head, MTP), under the suite's sync check at error: a request's tokens
+runners on CUDA graphs (split graphs, the sparse head, MTP), under the suite's sync check at error: a request's tokens
 are the same with logprobs and without, and its values transformers' fp32 ones up to a BF16 run's error."""
 
 from __future__ import annotations
@@ -153,7 +153,7 @@ def qwen_inv(tmp_path_factory):
 @pytest.mark.parametrize("k", [0, 3])
 @pytest.mark.parametrize("heads", ["dense", "sparse", "invariant"])
 def test_tokens_unchanged_with_logprobs_on_cuda_graphs(qwen_tiny, pair, request, kind, k, heads) -> None:  # noqa: F811
-    kw = dict(always_split=True, sparse_head=heads != "dense", draft_universe=heads != "dense" and k > 0, hook=False,
+    kw = dict(sparse_head=heads != "dense", draft_universe=heads != "dense" and k > 0, hook=False,
               **(INVARIANT[kind] if heads == "invariant" else {}))
     if kind == "qwen":
         model, make = qwen_tiny, lambda m, pc, **rk: qwen_cuda_runner(m, pc, True, **rk)

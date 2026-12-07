@@ -519,7 +519,7 @@ def test_the_request_takes_the_penalties_and_the_bias(tmp_path) -> None:
         if on:
             cfg.sampling_penalties = {"repetition_penalty": 1.05, "presence_penalty": 0.5, "frequency_penalty": 0.0}
         ipc_dir = ipc.ipc_dir()
-        app = App(cfg, 0, ipc_dir)
+        app = App(cfg, ipc_dir)
         try:
             if on:
                 add = add_of(app, {})
@@ -639,7 +639,7 @@ def test_mtp_stream_and_spec_decode_metrics(tmp_path) -> None:
                        srv.metric("llm_mini_infer:step_decode_rows_count"))
         assert rows == drafts and steps >= rows
         # FlashInfer's attention-plan counters (tests/api/test_attention_counters.py): 0, the fake plans none
-        for name in ("replans", "plans_kept", "plans_unsplit"):
+        for name in ("replans", "plans_kept", "plans_kept_exact", "plans_waited", "plans_unsplit"):
             assert srv.metric(f"llm_mini_infer:attention_{name}_total") == 0
         # per request: each line's verify steps and tokens; every token after the first is a verify step's here (no
         # grammar, no preemption), so they sum to the `vllm:spec_decode_*` counters, and their ratios fill the

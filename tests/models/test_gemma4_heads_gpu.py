@@ -56,6 +56,7 @@ def run_many(pair, k: int, graphs: bool, *, sparse: bool, universe: bool, n: int
         r.add(i, p, max_tokens=40, grammar=json_like(i), ignore_eos=False)
     r.run()
     assert r.sched.grammars.errors == 0
+    r.graph_keys = set(r.r._graphs)  # `shutdown` releases the graphs
     r.r.shutdown()
     return r
 
@@ -69,10 +70,10 @@ def test_the_heads_in_graphs_give_the_dense_heads_tokens(pair, k) -> None:
     heads = run_many(pair, k, True, sparse=True, universe=True)
     g = heads.r.stats["graphs"]
     assert g["sampling_variants"] == ["s", "q", "p"]
-    for kind in ("decode", "break"):
-        for b in g[kind]:
-            if (f"{kind}_f", b) in heads.r._graphs:
-                assert all((f"{kind}_{v}", b) in heads.r._graphs for v in "sqp"), (kind, b)
+    split = [(kind, b) for kind in ("decode", "break") for b in g[kind] if (f"{kind}_f", b, k, k) in heads.graph_keys]
+    assert split  # a graph's key: (name, bucket, v, d), the summary's at v = d = k (`GemmaRunner._key`)
+    for kind, b in split:
+        assert all((f"{kind}_{v}", b, k, k) in heads.graph_keys for v in "sqp"), (kind, b)
     c = heads.r.head_counters()
     assert c.sparse > 0 and c.dense_unconstrained == 0 and c.dense_over_cap == 0 and c.universe_steps > 0, c
     assert "decode" in heads.modes and "break" in heads.modes

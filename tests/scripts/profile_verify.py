@@ -1,16 +1,27 @@
 #!/usr/bin/env python3
-"""A verify step of Gemma 4 31B FP8 with its assistant (`--k` drafts, 5 by default) under structured output, profiled
-at a few decode rows on one GPU: where a decode step's time goes at low concurrency.
+"""A verify step of Gemma 4 31B FP8 with its assistant (k drafts, 5 by default) under structured output, profiled at a
+few decode rows on one GPU: where a decode step's time goes at low concurrency.
 
-The real scheduler and engine loop drive a `GemmaRunner` (`make_runner`: CUDA graphs, the KV arena in `--memory-gb`,
-which skips the memory profile and leaves the rest of the GPU's memory to Nsight Compute) with a grammar that allows
+The real scheduler and engine loop drive a `GemmaRunner` built as the server builds it (`build`: the configuration
+`config.derive` gives, `engine.process.build_runner`, the KV arena sized by `engine.startup`) with a grammar that allows
 every token (`AllowAll`: all-ones masks, never stops). Every decode row is MASKED, so every step splits into its
 forward graph (`decode_f`) and its sampling graph (`decode_s`), as every step under structured output does. The masks
 cost nothing here; under a real grammar llguidance fills 1 + k of them per row between the two graphs.
 
-**The grammar-aware heads** (`runner.cuda.heads`; architecture.md, "Grammar-aware heads"): `--sparse-head` and
-`--draft-universe` (both on by default, as the config derives them for Gemma 4 under structured output) pass to the
-runner. All-ones masks make every step's union the whole vocabulary, so under `AllowAll` both heads stand aside (the
+**The engine**: the runner and its KV arena are the server's for the checkpoint, batch invariance included, but for
+the harness's defaults (`DEFAULTS`): the arena in 16 GB (`dev.runner.cuda.memory_gb`, which skips the memory profile
+and leaves the rest of the GPU's memory to Nsight Compute), `model.max_model_len` 4,096, and no vision tower
+(`images.enabled` false: the requests are text). `--set GROUP.KEY=VALUE` (repeatable) sets their settings, as
+`llm-mini-infer serve --set` does: k (`speculative.num_speculative_tokens`; 0 without `--assistant`), the heads below,
+`dev.runner.cuda.pdl`, `dev.runner.cuda.batch_invariant` (its five runner switches together, as `make_cuda_runner` sets
+them), `scheduler.max_num_seqs`, `scheduler.max_num_batched_tokens`, `cache.enable_prefix_caching`. The scheduler is the
+harness's own (`Harness`): it takes the pools and prefix caching from the settings, and the scheduler's other settings
+do not reach it. The output's `config.engine` is the derived configuration with its reasons; `config` also keeps the
+runner's main settings at its top (`k`, `memory_gb`, `max_num_seqs`, `budget`, `max_model_len`, `fp8_gemm`, the heads,
+`pdl`, `batch_invariant`).
+**The grammar-aware heads** (`runner.cuda.heads`; architecture.md, "Grammar-aware heads"): `dev.runner.cuda.sparse_head`
+and `dev.speculative.draft_universe` (both on, as the config derives them for Gemma 4 under structured output) pass to
+the runner. All-ones masks make every step's union the whole vocabulary, so under `AllowAll` both heads stand aside (the
 dense head, and the assistant's whole head). `--grammar subset:<U>` gives every request a grammar whose every mask
 allows the same U tokens (`SubsetGrammar`: evenly spaced over the vocabulary, no EOS id), so each step's union and the
 draft universe are those U tokens: the sparse head scores those rows of the tied head, the assistant drafts over them.
@@ -38,7 +49,7 @@ measurement). Then:
   (NVML: mean, p10, p90; the power limit); also each step's split (`StepResult.gpu_sample_ns`: its forward and its
   sampling part) and the engine's host time a turn by phase (`engine.core.PHASES`: the scheduler, the launch...; not
   the poll and the send, which only the process loop runs), the numbers planning at the boundary rests on
-  (`--boundary` runs each turn that way; `--no-always-split` captures the fused graphs too). Then K more steps under
+  (`--boundary` runs each turn that way). Then K more steps under
   torch.profiler (CUPTI, which sees the kernels inside graph replays), between `torch.cuda.synchronize()` calls: per
   step the kernel time and count, the time and share of each category (`VERIFY_CATEGORIES`), the top 30 kernels, and
   every kernel's name, time and calls, so that the categories can be redone from the JSON (`other` lists the names no
@@ -55,8 +66,8 @@ decode steps): a step that does not is an error. It records each plan's shape an
 head its sampling took (sparse, or dense and why), its union, and whether its drafts scored the universe.
 
     python3 -m tests.scripts.profile_verify --model <FP8 dir> --assistant <assistant dir> --out verify.json \
-        [--rows 8,4] [--k 5] [--steps <K>] [--warm-s 10] [--mode torch|ncu] [--trace <dir>] \
-        [--grammar allow-all|subset:<U>] [--no-sparse-head] [--no-draft-universe]
+        [--rows 8,4] [--steps <K>] [--warm-s 10] [--mode torch|ncu] [--trace <dir>] \
+        [--grammar allow-all|subset:<U>] [--set dev.runner.cuda.sparse_head=false] [--set GROUP.KEY=VALUE ...]
 
 profile_tower.py imports the kernel categories, the CUPTI summary, the NVML sampler and the ncu window from here.
 """
@@ -256,7 +267,7 @@ def row_counts(spec: str, max_num_seqs: int) -> list[int]:
     except ValueError:
         raise ValueError(f"--rows {spec!r}: a comma list of row counts") from None
     if not 0 < rows[-1] <= rows[0] <= max_num_seqs:
-        raise ValueError(f"--rows must lie in 1..--max-num-seqs ({max_num_seqs})")
+        raise ValueError(f"--rows must lie in 1..scheduler.max_num_seqs ({max_num_seqs})")
     return rows
 
 
@@ -810,12 +821,15 @@ def eos_ids(model: Path) -> tuple[int, ...]:
 
 
 class Harness:
-    """The scheduler (window mode, prefix caching, MTP, the permissive grammar or `grammar`'s: `grammar_backend`) and
-    the engine loop over a runner, as `engine.process` builds them for a sliding-window model, in-process: requests by
-    rid, the tokens delivered to each, and each one's prompt tokens served from the cache."""
+    """The engine loop over a runner with the harness's own scheduler (window mode, prefix caching, MTP, the permissive
+    grammar or `grammar`'s: `grammar_backend`; not the server's `engine.startup.scheduler_args`: no precise prefix,
+    mixed-step bound or forced prefix, which decode steps on a shared prefix do not take), in-process: requests by rid,
+    the tokens delivered to each, and each one's prompt tokens served from the cache. With the runner's draft overrides
+    (`dev.speculative.draft_overrides`) it learns and stages them as the server does: under `subset:<U>` no mask allows
+    one token, so the table stays empty while every row stages its grammar's id, the override's whole cost."""
 
     def __init__(self, runner: Any, pc: Any, eos: tuple[int, ...] = (), grammar: str = "allow-all",
-                 boundary: bool = False):
+                 boundary: bool = False, prefix_caching: bool = True):
         self.runner, self.pc = runner, pc
         self.boundary = boundary  # each turn first polls until the step in flight's forward ends
         self.caps = caps = runner.capabilities()
@@ -827,8 +841,10 @@ class Harness:
             max_model_len=pc.max_model_len, page_size=pc.page_size, num_pages=pc.num_pages,
             num_state_slots=pc.num_state_slots, eos_token_ids=eos, steps_in_flight=caps.max_steps_in_flight,
             mtp_k=caps.mtp_depth, num_live_slots=pc.max_num_seqs if caps.window else None,
-            hybrid=caps.state_slot_bytes > 0, prefix_caching=True, checkpoint_grid=grid, grammars=self.grammars,
-            window=caps.window, window_page_size=pc.window_page_size, draft_kv=caps.draft_kv)
+            hybrid=caps.state_slot_bytes > 0, prefix_caching=prefix_caching, checkpoint_grid=grid,
+            grammars=self.grammars,
+            window=caps.window, window_page_size=pc.window_page_size, draft_kv=caps.draft_kv,
+            draft_overrides=caps.draft_overrides)
         self.core = EngineCore(self.sched, runner)
         self.got: dict[int, int] = {}
         self.cached: dict[int, int] = {}
@@ -840,7 +856,7 @@ class Harness:
     def add(self, prompt: np.ndarray, *, max_tokens: int, hints: tuple[int, ...] = ()) -> int:
         rid = self.rid
         self.rid += 1
-        self.core.handle(AddRequest(rid=rid, frontend=0, prompt=np.asarray(prompt, np.int32), max_tokens=max_tokens,
+        self.core.handle(AddRequest(rid=rid, prompt=np.asarray(prompt, np.int32), max_tokens=max_tokens,
                                     temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=1 + rid, stop_token_ids=[],
                                     ignore_eos=True, cache_hints=list(hints), grammar=GRAMMAR))
         self.got[rid] = 0
@@ -848,7 +864,7 @@ class Harness:
         return rid
 
     def abort(self, rids: list[int]) -> None:
-        self.core.handle(Abort(frontend=0, rids=list(rids)))
+        self.core.handle(Abort(rids=list(rids)))
         self.live = [r for r in self.live if r not in set(rids)]
 
     def step(self) -> Any:
@@ -856,7 +872,7 @@ class Harness:
             self.core.await_boundary(lambda: 0)
         rep = self.core.step()
         self.steps += 1
-        for fo in rep.outputs.values() if rep is not None else ():
+        if rep is not None and (fo := rep.outputs) is not None:
             for rid, cached in zip(fo.first_rids.tolist(), fo.first_cached.tolist()):
                 self.cached[rid] = cached
             for rid, n, fin in zip(fo.rids.tolist(), fo.n_new.tolist(), fo.finish.tolist()):
@@ -890,7 +906,7 @@ class Harness:
         """The live rows: KV length, tokens generated, prompt tokens served from the cache, the full pages they share
         from position 0, and the positions of each one's window that lie in the shared prefix's window."""
         s, w = self.sched, self.caps.window
-        reqs = [s.reqs[(0, r)] for r in self.live]
+        reqs = [s.reqs[r] for r in self.live]
         seq = [int(s.mirror[q.slot]) for q in reqs]
         pages = [list(q.pages) for q in reqs]
         common = 0
@@ -936,7 +952,7 @@ def warm(h: Harness, prompts: Prompts, n: int, seconds: float, *, min_steps: int
         sampler.phase = phase
     t0, steps, replaced, last = time.perf_counter(), 0, 0, 0
     while True:
-        short = [r for r in h.live if h.sched.reqs[(0, r)].max_out - h.got[r] < keep]
+        short = [r for r in h.live if h.sched.reqs[r].max_out - h.got[r] < keep]
         if short:
             h.abort(short)
         while len(h.live) < n:
@@ -970,7 +986,7 @@ def check_budget(h: Harness, steps: int, k: int) -> None:
     """Raises when a live row could reach max_tokens within `steps` steps (1 + k tokens each): it would leave the
     measured steps."""
     for r in h.live:
-        left = h.sched.reqs[(0, r)].max_out - h.got[r]
+        left = h.sched.reqs[r].max_out - h.got[r]
         if left < (steps + 2) * (1 + k):
             raise RuntimeError(f"request {r} has {left} tokens left, fewer than {steps} steps of {1 + k} may take: "
                                "raise --max-tokens or lower --steps")
@@ -1187,29 +1203,32 @@ def table(res: dict[str, Any], rows: list[int]) -> str:
 # -- the runner -------------------------------------------------------------------------------------------------------
 
 
-def make_runner(model: str, *, max_num_seqs: int, budget: int, max_model_len: int, memory_gb: float | None = None,
-                fp8_gemm: str = "auto", mtp_k: int = 0, assistant: str | None = None, **opts: Any):
-    """Gemma 4's `GemmaRunner` on CUDA with its KV arena sized as the engine sizes it (window pages of 16 positions,
-    full pages of as many bytes) in `memory_gb` (None: the free memory, profiled), configured; returns it and its
-    `PoolConfig`. `opts`: the GemmaRunner's switches (the grammar-aware heads, PDL, always-split graphs, the
-    batch-invariant parts), each passed only when not None (None: the runner's default)."""
-    from llm_mini_infer.cache.pools import size_arena
-    from llm_mini_infer.models.gemma4.model import is_gemma4
-    from llm_mini_infer.runner.base import PoolConfig
-    from llm_mini_infer.runner.cuda.gemma import GemmaRunner
+# The harness's settings where they differ from the server's (module docstring, The engine; `--set` overrides them)
+DEFAULTS: dict[str, Any] = {"dev.runner.cuda.memory_gb": 16.0, "model.max_model_len": 4096, "images.enabled": False}
 
-    if not is_gemma4(model):
-        raise ValueError(f"{model}: this harness profiles Gemma 4")
-    runner = GemmaRunner(model, device="cuda", max_num_seqs=max_num_seqs, max_num_batched_tokens=budget,
-                         max_model_len=max_model_len, memory_gb=memory_gb, fp8_gemm=fp8_gemm, mtp_k=mtp_k,
-                         assistant=assistant, **{k: v for k, v in opts.items() if v is not None})
-    caps = runner.capabilities()
-    ws = size_arena(memory_bytes=caps.memory_free_bytes, kv_bytes_per_token=caps.kv_bytes_per_token,
-                    window_kv_bytes_per_token=caps.window_kv_bytes_per_token, window=caps.window, window_page_size=16,
-                    max_num_seqs=max_num_seqs, max_model_len=max_model_len, max_num_batched_tokens=budget)
-    pc = PoolConfig(page_size=ws.page_size, num_pages=ws.num_pages, num_state_slots=max_num_seqs + 1,
-                    max_num_seqs=max_num_seqs, max_num_batched_tokens=budget, max_model_len=max_model_len,
-                    eos_token_ids=(), mtp_k=mtp_k, window_page_size=16)
+
+def engine_config(model: str | Path, assistant: str | Path | None, sets: dict[str, Any]) -> Any:
+    """The configuration the server derives for the checkpoint (`config.derive`) under `DEFAULTS` and `sets`."""
+    from llm_mini_infer import config
+
+    own = {"model.path": str(model), **({"speculative.model": str(assistant)} if assistant else {})}
+    clash = sorted(set(own) & set(sets))
+    if clash:
+        raise ValueError(f"--set {', '.join(clash)}: set by --model and --assistant")
+    return config.derive(config.load(None, {**DEFAULTS, **sets, **own}))
+
+
+def build(cfg: Any) -> tuple[Any, Any]:
+    """Gemma 4's runner as the server builds it from `cfg` (`build_runner`), its KV arena sized as the server sizes it
+    (`engine.startup.size_from`) and configured; returns it and its `PoolConfig`."""
+    from llm_mini_infer.engine.process import build_runner
+    from llm_mini_infer.engine.startup import size_from
+    from llm_mini_infer.models.gemma4.model import is_gemma4
+
+    if not is_gemma4(cfg.model.path):
+        raise ValueError(f"{cfg.model.path}: this harness profiles Gemma 4")
+    runner = build_runner(cfg)
+    pc = size_from(cfg, runner.capabilities()).pool
     runner.configure(pc)
     return runner, pc
 
@@ -1217,8 +1236,8 @@ def make_runner(model: str, *, max_num_seqs: int, budget: int, max_model_len: in
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--model", required=True, help="the FP8 checkpoint (RedHatAI/gemma-4-31B-it-FP8-block)")
-    ap.add_argument("--assistant", default=None, help="the MTP assistant (google/gemma-4-31B-it-assistant)")
-    ap.add_argument("--k", type=int, default=5, help="MTP drafts (0: MTP off; the engine's default with an assistant)")
+    ap.add_argument("--assistant", default=None,
+                    help="the MTP assistant (google/gemma-4-31B-it-assistant); without it k is 0 (MTP off)")
     ap.add_argument("--rows", default="8,4", help="decode rows to measure: a comma list (any order: measured "
                     "descending), e.g. 8,7,6,5,4,3,2,1")
     ap.add_argument("--prefix", type=int, default=2048, help="the shared system prompt's tokens")
@@ -1235,85 +1254,76 @@ def main() -> None:
     ap.add_argument("--mode", choices=("torch", "ncu", "none"), default="torch")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--trace", type=Path, default=None, help="also each window's Chrome trace, in this directory")
-    ap.add_argument("--memory-gb", type=float, default=16.0, help="the KV arena (skips the memory profile)")
-    ap.add_argument("--max-num-seqs", type=int, default=64)
-    ap.add_argument("--budget", type=int, default=2048, help="max_num_batched_tokens")
-    ap.add_argument("--max-model-len", type=int, default=4096)
-    ap.add_argument("--fp8-gemm", default="auto")
+    ap.add_argument("--set", action="append", default=[], metavar="GROUP.KEY=VALUE",
+                    help="a setting of the runner or its pools, as `llm-mini-infer serve --set` takes it (repeatable), "
+                         "over the harness's defaults: " + ", ".join(f"{k}={v}" for k, v in DEFAULTS.items()) +
+                         " (the scheduler is the harness's own: module docstring)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--grammar", type=grammar_spec, default="allow-all",
                     help="the requests' grammar: allow-all (all-ones masks) or subset:<U> (every mask the same U "
                          "tokens, no EOS: the grammar-aware heads at a union of U; module docstring)")
-    ap.add_argument("--sparse-head", action=argparse.BooleanOptionalAction, default=True,
-                    help="the grammar-sparse target head (dev.runner.cuda.sparse_head)")
-    ap.add_argument("--draft-universe", action=argparse.BooleanOptionalAction, default=True,
-                    help="the assistant's head over the grammar's universe (dev.speculative.draft_universe; with "
-                         "--k > 0)")
-    ap.add_argument("--pdl", action=argparse.BooleanOptionalAction, default=True,
-                    help="programmatic dependent launch (dev.runner.cuda.pdl; default on, as the server's)")
-    ap.add_argument("--always-split", action=argparse.BooleanOptionalAction, default=True,
-                    help="every step a forward and a sampling graph, no fused graphs captured (dev.runner.cuda."
-                         "always_split; default on, as the server's with structured output)")
-    ap.add_argument("--attn512-split-keys", type=int, default=0,
-                    help="the full layers' fixed split, keys a split (kernels/attn512.py; answer reproducibility; "
-                         "0: the wave split; the server's with dev.runner.cuda.batch_invariant: 256)")
-    ap.add_argument("--window-split-keys", type=int, default=0,
-                    help="the sliding layers on our kernel, a decode row split by that many keys "
-                         "(kernels/attn_window.py; 0: FlashInfer; the server's with dev.runner.cuda.batch_invariant: "
-                         "256)")
-    ap.add_argument("--head-fixed-m", action="store_true",
-                    help="the sparse head's GEMM at one M (answer reproducibility; the server's with "
-                         "dev.runner.cuda.batch_invariant)")
     ap.add_argument("--boundary", action=argparse.BooleanOptionalAction, default=False,
                     help="each turn first polls until the step in flight's forward ends (engine.plan_at_boundary; "
                          "default off)")
+    ap.add_argument("--override-form", choices=("kernel", "torch"), default="kernel",
+                    help="with dev.speculative.draft_overrides: the override's form on CUDA, one kernel a draft or "
+                         "torch ops (runner.cuda.overrides.FORM; default kernel)")
     args = ap.parse_args()
+    from llm_mini_infer.runner.cuda import overrides
+
+    overrides.FORM = args.override_form
     args.steps = args.steps or (3 if args.mode == "ncu" else 20)
-    if args.k and not args.assistant:
-        ap.error("--k > 0 needs --assistant")
+    from llm_mini_infer.config import parse_override
+
     try:
-        rows = row_counts(args.rows, args.max_num_seqs)
+        sets = dict(parse_override(o) for o in args.set)
+        cfg = engine_config(args.model, args.assistant, sets)
+        rows = row_counts(args.rows, cfg.scheduler.max_num_seqs)
     except ValueError as exc:
         ap.error(str(exc))
-    if args.prefix + args.tail + args.max_tokens + 3 * (1 + args.k) > args.max_model_len:
-        ap.error("--prefix + --tail + --max-tokens must leave room under --max-model-len")
+    k = cfg.speculative.num_speculative_tokens
+    if not k and args.assistant:
+        ap.error("speculative.num_speculative_tokens 0: leave out --assistant (MTP off)")
+    if args.prefix + args.tail + args.max_tokens + 3 * (1 + k) > cfg.model.max_model_len:
+        ap.error("--prefix + --tail + --max-tokens must leave room under model.max_model_len")
     # a row must not finish within the measured steps (`check_budget`): after its warm-up's keep (without --fresh,
     # at most half of max_tokens) or its fresh decode_before steps, 2 * steps + 4 steps of 1 + k tokens
-    need = (2 * args.steps + 4) * (1 + args.k)
-    least = need + (args.decode_before + 1) * (1 + args.k) if args.fresh else 2 * need
+    need = (2 * args.steps + 4) * (1 + k)
+    least = need + (args.decode_before + 1) * (1 + k) if args.fresh else 2 * need
     if args.max_tokens < least:
-        ap.error(f"--max-tokens {args.max_tokens} is too few for {args.steps} steps at k = {args.k}: at least {least}")
+        ap.error(f"--max-tokens {args.max_tokens} is too few for {args.steps} steps at k = {k}: at least {least}")
+    import msgspec
     import torch
 
     def log(msg: str) -> None:
         print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
     t0 = time.perf_counter()
-    runner, pc = make_runner(args.model, max_num_seqs=args.max_num_seqs, budget=args.budget,
-                             max_model_len=args.max_model_len, memory_gb=args.memory_gb, fp8_gemm=args.fp8_gemm,
-                             mtp_k=args.k, assistant=args.assistant if args.k else None, sparse_head=args.sparse_head,
-                             draft_universe=args.draft_universe, pdl=args.pdl,
-                             always_split=args.always_split, attn512_split_keys=args.attn512_split_keys,
-                             window_split_keys=args.window_split_keys, head_fixed_m=args.head_fixed_m)
+    runner, pc = build(cfg)
     log(f"runner ready in {time.perf_counter() - t0:.0f} s: {pc.num_pages} arena pages, graphs "
         f"{runner.stats.get('graphs')}; the sparse head {runner.stats.get('sparse_head', '-')}, the draft universe "
-        f"{runner.stats.get('draft_universe', '-')}; PDL {runner.stats.get('pdl', '-')}; always split "
-        f"{runner.stats.get('always_split', '-')}; planning at the boundary {args.boundary}; grammar {args.grammar}; "
-        f"attn512's fixed split {args.attn512_split_keys}, the window kernel's {args.window_split_keys}, the head at "
-        f"one M {args.head_fixed_m}")
+        f"{runner.stats.get('draft_universe', '-')}; PDL {runner.stats.get('pdl', '-')}; "
+        f"planning at the boundary {args.boundary}; grammar {args.grammar}; "
+        f"batch invariance {cfg.dev.runner.cuda.batch_invariant} (dev.runner.cuda.batch_invariant); k = {k}")
     if args.mode == "torch":
         init_cupti()
     sampler = PowerSampler(torch.cuda.current_device()).start() if args.mode != "ncu" else None
-    config = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()}
+    config = {key: (str(v) if isinstance(v, Path) else v) for key, v in vars(args).items()}
+    engine = {**msgspec.to_builtins(cfg), "reasons": dict(cfg.reasons)}
+    o, sc = cfg.dev.runner.cuda, cfg.scheduler
+    config.update(k=k, memory_gb=o.memory_gb, max_num_seqs=sc.max_num_seqs, budget=sc.max_num_batched_tokens,
+                  max_model_len=cfg.model.max_model_len, fp8_gemm=o.fp8_gemm, sparse_head=o.sparse_head,
+                  draft_universe=cfg.dev.speculative.draft_universe, pdl=o.pdl, batch_invariant=o.batch_invariant)
     config.update(rows=rows, versions=versions(), gpu=gpu_info(sampler or PowerSampler(torch.cuda.current_device())),
                   pools={"page_size": pc.page_size, "window_page_size": pc.window_page_size, "num_pages": pc.num_pages},
-                  runner=json.loads(json.dumps(runner.stats, default=str)))
-    h = Harness(runner, pc, eos=eos_ids(Path(args.model)), grammar=args.grammar, boundary=args.boundary)
+                  runner=json.loads(json.dumps(runner.stats, default=str)), engine=engine)
+    h = Harness(runner, pc, eos=eos_ids(Path(args.model)), grammar=args.grammar, boundary=args.boundary,
+                prefix_caching=cfg.cache.enable_prefix_caching)
     spy = StepSpy(runner)
     prompts = Prompts(args.prefix, args.tail, h.caps.vocab_size, seed=args.seed)
     res: dict[str, Any] = {}
     try:
-        profile(h, spy, prompts, rows=rows, k=args.k, steps=args.steps, warm_s=args.warm_s,
+        profile(h, spy, prompts, rows=rows, k=k, steps=args.steps, warm_s=args.warm_s,
                 min_warm_steps=args.min_warm_steps, decode_before=args.decode_before, max_tokens=args.max_tokens,
                 fresh=args.fresh, mode=args.mode, sampler=sampler, trace=args.trace, freeze_gc=True, log=log, out=res)
     except BaseException as exc:  # what was measured is written all the same, with the error

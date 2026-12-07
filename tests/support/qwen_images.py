@@ -11,7 +11,8 @@ import torch
 from llm_mini_infer.engine.core import EngineCore
 from llm_mini_infer.engine.messages import AddRequest, ImageRef
 from llm_mini_infer.runner.base import PoolConfig
-from llm_mini_infer.runner.cuda.runner import CudaRunner, VisionOptions
+from llm_mini_infer.runner.cuda.images import VisionOptions
+from llm_mini_infer.runner.cuda.runner import CudaRunner
 from llm_mini_infer.sched.scheduler import Scheduler
 from llm_mini_infer.vision import arena as px_arena
 from llm_mini_infer.vision.family import KEY_BASE
@@ -61,12 +62,10 @@ class Engine:
     """A CPU runner with images (`runner_kw`: more of its options), the scheduler and the engine loop; the logits hook
     keyed by (rid, position)."""
 
-    def __init__(self, path, tmp, *, budget: int = 128, k: int = 0, caching: bool = False, enc_rows: int = 256,
+    def __init__(self, path, *, budget: int = 128, k: int = 0, caching: bool = False, enc_rows: int = 256,
                  enc_budget: int = 64, max_num_seqs: int = 2, device: str = "cpu", **runner_kw):
-        self.arena_path = str(tmp / f"arena-{budget}-{k}-{caching}-{device}")
-        px_arena.remove(self.arena_path)
-        px_arena.create(self.arena_path, 1 << 22)
-        self.arena = px_arena.map_writable(self.arena_path)
+        self.handle = px_arena.create(1 << 22)
+        self.arena = px_arena.map_writable(self.handle)
         self.next_px = 0
         cuda = device == "cuda"
         self.runner = CudaRunner(path, device=device, dtype=torch.bfloat16 if cuda else torch.float32,
@@ -74,7 +73,7 @@ class Engine:
                                  check=True, mtp_k=k, memory_gb=1.0 if cuda else None,
                                  token_buckets=[8, 16] if cuda else None,
                                  vision=VisionOptions(encoder_rows=enc_rows, encoder_budget=enc_budget,
-                                                      arena=self.arena_path), **runner_kw)
+                                                      arena=self.handle), **runner_kw)
         nss = max_num_seqs + 1 + 6
         self.runner.configure(PoolConfig(page_size=4, num_pages=300, num_state_slots=nss, max_num_seqs=max_num_seqs,
                                          max_num_batched_tokens=budget, max_model_len=512, eos_token_ids=(),
@@ -116,19 +115,18 @@ class Engine:
                                  height=16 * im.gh, width=16 * im.gw, pixels=self.next_px))
             self.next_px += -(-n // 4096) * 4096
         self.out[rid] = []
-        self.core.handle(AddRequest(rid=rid, frontend=0, prompt=np.asarray(ids, np.int32), max_tokens=max_tokens,
+        self.core.handle(AddRequest(rid=rid, prompt=np.asarray(ids, np.int32), max_tokens=max_tokens,
                                     temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=100 + rid,
                                     stop_token_ids=[], ignore_eos=True, images=refs))
 
     def run(self) -> None:
         for _ in range(3000):
             report = self.core.step()
-            if report is not None:
-                for fo in report.outputs.values():
-                    off = 0
-                    for rid, n in zip(fo.rids.tolist(), fo.n_new.tolist()):
-                        self.out[rid].extend(fo.tokens[off:off + n].tolist())
-                        off += n
+            if report is not None and (fo := report.outputs) is not None:
+                off = 0
+                for rid, n in zip(fo.rids.tolist(), fo.n_new.tolist()):
+                    self.out[rid].extend(fo.tokens[off:off + n].tolist())
+                    off += n
             if not self.core.busy:
                 self.sched.check_accounting()
                 return

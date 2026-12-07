@@ -1,0 +1,199 @@
+{
+ "when": "2026-12",
+ "client": {
+  "host": "Linux-6.8.0-149-generic-x86_64-with-glibc2.39",
+  "python": "3.12.3"
+ },
+ "model": "RedHatAI/gemma-4-31B-it-FP8-block",
+ "workload": {
+  "name": "scene",
+  "mode": "synthetic",
+  "frames": "generated",
+  "sizes": {
+   "1280x720": "75%",
+   "720x1280": "25%"
+  },
+  "prompt_tokens": 2048,
+  "schema_name": "scene",
+  "schema_bytes": 2828,
+  "prompt_chars": 8812,
+  "max_tokens": 512
+ },
+ "stream": true,
+ "temperature": 0.0,
+ "ignore_eos": false,
+ "extra_body": {
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  }
+ },
+ "request_seeds": false,
+ "metrics": true,
+ "warmup_s": 10.0,
+ "duration_s": 60.0,
+ "seed": 0,
+ "requests": 5,
+ "warmup_requests": 0,
+ "first_index": 0,
+ "meta": {
+  "engine": "vllm",
+  "arm": "vllm",
+  "family": "A1",
+  "model": "RedHatAI/gemma-4-31B-it-FP8-block",
+  "k": 5,
+  "batch_invariant": false,
+  "unit": "vllm"
+ },
+ "loads": [
+  {
+   "load": "concurrency 1, 5 requests",
+   "concurrency": 1,
+   "requests": 5,
+   "measured": 5,
+   "ok": 5,
+   "dropped": 0,
+   "failed": 0,
+   "errors": {},
+   "finish": {
+    "stop": 5
+   },
+   "seconds": 7.56,
+   "offered_rps": 0.661,
+   "served_rps": 0.661,
+   "output_tokens_per_s": 119.3,
+   "e2e_ms": {
+    "n": 5,
+    "p50": 2173.8,
+    "p90": 2317.1,
+    "p99": 2317.1,
+    "mean": 1509.9,
+    "max": 2317.1
+   },
+   "ttft_ms": {
+    "n": 5,
+    "p50": 139.4,
+    "p90": 403.4,
+    "p99": 403.4,
+    "mean": 191.9,
+    "max": 403.4
+   },
+   "tpot_ms": {
+    "n": 5,
+    "p50": 7.52,
+    "p90": 10.97,
+    "p99": 10.97,
+    "mean": 8.68,
+    "max": 10.97
+   },
+   "reply_tokens": {
+    "n": 5,
+    "p50": 283.0,
+    "p90": 288.0,
+    "p99": 288.0,
+    "mean": 180.0,
+    "max": 288.0
+   },
+   "prompt_tokens": {
+    "n": 5,
+    "p50": 2349.0,
+    "p90": 2349.0,
+    "p99": 2349.0,
+    "mean": 2349.0,
+    "max": 2349.0
+   },
+   "in_flight": {
+    "mean": 1.0,
+    "p99": 1,
+    "max": 1
+   },
+   "cache_reported": 5,
+   "cache_hit_rate": 0.6975,
+   "uncached_tokens": {
+    "n": 5,
+    "p50": 301.0,
+    "p90": 2349.0,
+    "p99": 2349.0,
+    "mean": 711.0,
+    "max": 2349.0
+   },
+   "cache_by_turn": null,
+   "engine": {
+    "verify_steps": 217,
+    "accept": {
+     "drafts": 217,
+     "per_pos": [
+      0.862,
+      0.7,
+      0.59,
+      0.521,
+      0.461
+     ],
+     "tokens_per_verify": 4.134,
+     "verify_steps_per_request": 43.4
+    },
+    "gpu_idle_pct": null,
+    "head_steps": {},
+    "head_dense_reasons": {},
+    "sparse_share": null,
+    "union_tokens": null,
+    "draft_universe_tokens": null,
+    "draft_universe_steps": null,
+    "draft_universe_rebuilds": null,
+    "forced_requests": null,
+    "forced_tokens": null,
+    "eos_free_gated": null,
+    "requests_failed": null,
+    "grammar_errors": null,
+    "draft_overrides": null,
+    "draft_overrides_changed": null,
+    "draft_override_keys": null,
+    "draft_override_kills": null,
+    "generation_tokens": 902,
+    "forced_tokens_per_request": null,
+    "eos_free_finishes": null,
+    "plans_kept": 0,
+    "plans_kept_since_start": 0,
+    "plans_waited": null,
+    "plans_kept_exact": null
+   },
+   "spec": {
+    "series": "vllm:spec_decode_num_drafts_total",
+    "verify_steps": 217,
+    "requests": 5,
+    "completion_tokens_minus_one": 897,
+    "tokens_per_verify": 4.134,
+    "no_usage": 0
+   },
+   "answers": {
+    "0": ["cf16b926334b680c", 285, "stop"],
+    "1": ["2f2059f493efeb5b", 23, "stop"],
+    "2": ["9d4d860854c50fb1", 288, "stop"],
+    "3": ["c06d4d2ecc68376d", 283, "stop"],
+    "4": ["2f2059f493efeb5b", 23, "stop"]
+   },
+   "records": {
+    "window_s": [0.0107, 7.5705],
+    "index": [0, 1, 2, 3, 4],
+    "turn": [0, 0, 0, 0, 0],
+    "start_s": [0.0107, 2.3306, 2.7132, 5.0136, 7.1898],
+    "end_s": [2.3279, 2.7112, 5.0108, 7.1875, 7.5705],
+    "ttft_ms": [403.363, 139.142, 139.364, 137.928, 139.827],
+    "e2e_ms": [2317.085, 380.543, 2297.522, 2173.809, 380.669],
+    "tokens": [285, 23, 288, 283, 23],
+    "prompt_tokens": [2349, 2349, 2349, 2349, 2349],
+    "finish": ["stop", "stop", "stop", "stop", "stop"],
+    "ok": [true, true, true, true, true],
+    "measured": [true, true, true, true, true],
+    "json_ok": [true, true, true, true, true]
+   }
+  }
+ ],
+ "gpu": {
+  "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "power_limit_w": 600.0,
+  "power_max_w": 600.0,
+  "sm_clock_mhz": 2430.0,
+  "memory_mib": 97887.0,
+  "driver": "595.112.07"
+ }
+}

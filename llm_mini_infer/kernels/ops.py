@@ -4,72 +4,29 @@ sampler is CUDA only: its reference is `runner.cuda.sampler`).
 Each reference is the model's unfused torch computation, with its rounding points (models/qwen3_5/model.py): fp32
 intermediates, one rounding to the model dtype. The kernels round at the same points and only reduction orders differ,
 but for the GDN decode, verify and fold kernels, which keep the vendored decode kernel's arithmetic with fast exp
-(tests/kernels/test_kernels.py bounds each difference on a GPU). `enabled(False)` forces the references, also on CUDA,
-the sampler excepted (for A/B runs; the references sync where they need host values, so CUDA graphs require the
+(tests/kernels/test_kernels.py bounds each difference on a GPU). `launch.enabled(False)` forces the references, also on
+CUDA, the sampler excepted (for A/B runs; the references sync where they need host values, so CUDA graphs require the
 kernels).
 """
 
 from __future__ import annotations
 
-import ctypes
 from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
 
 from . import build
+from .launch import check as _check
+from .launch import enabled, pdl, set_pdl, use_kernels  # noqa: F401 (the switches, below)
+from .launch import p as _p
+from .launch import stream as _stream
+
+# The switches are `kernels.launch`'s, importable here too for one release: the CUDA runners and the tests call
+# `ops.enabled`, `ops.set_pdl` and `ops.pdl`
 
 if TYPE_CHECKING:
     from .fp8 import QuantAct
-
-_enabled = True
-_pdl = False  # the kernel library's PDL flag, mirrored for the launchers outside it (`set_pdl`: the CUTLASS GEMMs)
-
-
-def enabled(flag: bool | None = None) -> bool:
-    """Read or set whether CUDA tensors go to the kernels."""
-    global _enabled
-    if flag is not None:
-        _enabled = flag
-    return _enabled
-
-
-def use_kernels(t: torch.Tensor) -> bool:
-    return t.is_cuda and _enabled and build.load() is not None
-
-
-def _p(t: torch.Tensor | None) -> ctypes.c_void_p:
-    return ctypes.c_void_p(t.data_ptr() if t is not None else None)
-
-
-def _stream(t: torch.Tensor) -> ctypes.c_void_p:
-    return ctypes.c_void_p(torch.cuda.current_stream(t.device).cuda_stream)
-
-
-def _check(rc: int, name: str) -> None:
-    if rc != 0:
-        raise RuntimeError(f"{name} failed: {'unsupported shape' if rc == -1 else f'CUDA error {rc}'}")
-
-
-# -- launches ------------------------------------------------------------------------------------------------------
-
-
-def set_pdl(on: bool) -> bool:
-    """Programmatic dependent launch for the kernels that support it (csrc/common.cuh; docs/architecture.md, "CUDA
-    graphs"): one flag for the library, always off without the library. CUDA graphs keep the launches they captured,
-    so a runner sets it before capturing. Returns whether it is now on."""
-    global _pdl
-    lib = build.load()
-    if lib is None:
-        _pdl = False
-        return False
-    lib.lmk_set_pdl(1 if on else 0)
-    _pdl = bool(lib.lmk_get_pdl())
-    return _pdl
-
-
-def pdl() -> bool:
-    return _pdl
 
 
 # -- norms and activations -----------------------------------------------------------------------------------------
@@ -764,3 +721,21 @@ def sample(logits: torch.Tensor, *, row_slot: torch.Tensor, qpos: torch.Tensor, 
                                    _p(top_p), _p(top_k), _p(min_p), _p(seed), _p(out), _p(status), _p(pending),
                                    _p(ids), int(padded), _p(mask), mask.stride(0) if mask is not None else 0,
                                    _p(mask_row), *targs, _stream(logits)), "sample")
+
+
+# -- draft overrides -----------------------------------------------------------------------------------------------
+
+
+def draft_override(drafts: torch.Tensor, j: int, ctx: torch.Tensor, c_row: torch.Tensor, c_slot: torch.Tensor,
+                   r_s0: torch.Tensor, s_mask: torch.Tensor, acc: torch.Tensor, y: torch.Tensor, st: int,
+                   table: torch.Tensor, pw: torch.Tensor, gmul: int, g_const: int, count: torch.Tensor,
+                   cr: int) -> None:
+    """Draft j's override for the `cr` sample rows, in place in `drafts` [k, S] (CUDA only, graph-safe; the definition
+    and the torch form: `runner.cuda.overrides.DraftOverrides.apply_ref`, the keys `sched.forced_table`). `count`
+    int64 [2] counts the drafts overridden and those whose token changed."""
+    from ..sched import forced_table as ft
+
+    _check(build.load().lmk_draft_override(
+        _p(drafts), drafts.stride(0), j, _p(ctx), _p(c_row), _p(c_slot), _p(r_s0), _p(s_mask), _p(acc), _p(y), st,
+        _p(table), table.shape[0], ft.PROBES, ft.SHIFT, _p(pw), gmul, g_const, ctx.shape[1] - 1, _p(count), cr,
+        _stream(drafts)), "draft_override")

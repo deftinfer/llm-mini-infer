@@ -1,0 +1,78 @@
+{
+ "note": "A summary of the queue sampler's pages: each server's running, waiting and preemption counters (the vllm:num_requests_running, vllm:num_requests_waiting and vllm:num_preemptions_total series of its /metrics page), read every 5 s while a unit ran. The pages are not published. Per unit and load at 64 in flight: the samples inside the load, the mean and the largest count of requests running, the mean count waiting, the share of samples with any request waiting, and the preemptions over the load.",
+ "host": "h3",
+ "units": {
+  "qwen/A1/r1-vllm-1": {
+   "scene-c64": {
+    "samples": 36,
+    "running_mean": 48.5,
+    "running_max": 56,
+    "waiting_mean": 1.944,
+    "waiting_share": 0.6944,
+    "preemptions": 0
+   },
+   "chat-c64": {
+    "samples": 43,
+    "running_mean": 59.116,
+    "running_max": 64,
+    "waiting_mean": 0.0,
+    "waiting_share": 0.0,
+    "preemptions": 0
+   }
+  },
+  "qwen/A1/r1-vllm-2": {
+   "scene-c64": {
+    "samples": 41,
+    "running_mean": 48.732,
+    "running_max": 55,
+    "waiting_mean": 2.122,
+    "waiting_share": 0.6341,
+    "preemptions": 0
+   },
+   "chat-c64": {
+    "samples": 44,
+    "running_mean": 58.091,
+    "running_max": 64,
+    "waiting_mean": 0.0,
+    "waiting_share": 0.0,
+    "preemptions": 0
+   }
+  },
+  "qwen/A1/r1-ours-1": {
+   "scene-c64": {
+    "samples": 35,
+    "running_mean": 17.143,
+    "running_max": 22,
+    "waiting_mean": 38.6,
+    "waiting_share": 0.9429,
+    "preemptions": 0
+   },
+   "chat-c64": {
+    "samples": 42,
+    "running_mean": 56.262,
+    "running_max": 64,
+    "waiting_mean": 4.405,
+    "waiting_share": 0.881,
+    "preemptions": 0
+   }
+  },
+  "qwen/A1/r1-ours-2": {
+   "scene-c64": {
+    "samples": 34,
+    "running_mean": 18.324,
+    "running_max": 22,
+    "waiting_mean": 40.059,
+    "waiting_share": 1.0,
+    "preemptions": 0
+   },
+   "chat-c64": {
+    "samples": 43,
+    "running_mean": 54.14,
+    "running_max": 63,
+    "waiting_mean": 4.326,
+    "waiting_share": 0.8837,
+    "preemptions": 0
+   }
+  }
+ }
+}
