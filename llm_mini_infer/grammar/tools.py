@@ -22,14 +22,14 @@ calls"): llguidance's Lark (llguidance 1.9.1), compiled by the engine as any gra
 `additionalProperties`, `anyOf` and `oneOf` (both as `anyOf`), `$ref` into `$defs` (or `definitions`), the root's too
 (`parameters` itself must be an object schema). An object without `properties` and `additionalProperties` takes any keys
 with any values (a dict); with `properties`, an absent `additionalProperties` takes no other key, and true or a schema
-takes more keys after the named ones. Ignored: the annotations (`IGNORED`); an `allOf` of one schema reads as that
-schema. Accepted and not enforced (logged once per grammar): `NOT_ENFORCED`. Any other keyword, an empty `enum`, `anyOf`
-or `oneOf`, a type JSON does not have, a value of the wrong JSON type where a keyword takes one, a `$ref` that does not
-resolve, a `$ref` cycle that can produce no value, and a schema outside the subset's merging rule and caps
-(`grammar.bounds`, counted over all of a grammar's tools) are a `ToolSchemaError` (the API's 400). So is a grammar above
-`max_bytes`, counted as it is built. The checks take time linear in the schemas. Names and keys are JSON-escaped
-literals, so a tool's name cannot inject grammar. Special tokens (Gemma's) and Qwen's added tokens are written by id in
-rules (`<[48]>`), never in terminals.
+takes more keys at any position among the named ones. Ignored: the annotations (`IGNORED`); an `allOf` of one schema
+reads as that schema. Accepted and not enforced (logged once per grammar): `NOT_ENFORCED`. Any other keyword, an empty
+`enum`, `anyOf` or `oneOf`, a type JSON does not have, a value of the wrong JSON type where a keyword takes one, a
+`$ref` that does not resolve, a `$ref` cycle that can produce no value, and a schema outside the subset's merging rule
+and caps (`grammar.bounds`, counted over all of a grammar's tools) are a `ToolSchemaError` (the API's 400). So is a
+grammar above `max_bytes`, counted as it is built. The checks take time linear in the schemas. Names and keys are
+JSON-escaped literals, so a tool's name cannot inject grammar. Special tokens (Gemma's) and Qwen's added tokens are
+written by id in rules (`<[48]>`), never in terminals.
 """
 
 from __future__ import annotations
@@ -645,8 +645,8 @@ class _Gemma:
         return r.add(" | ".join(alts), "v")
 
     def obj(self, w: _Schema, s: dict, where: str) -> str:
-        """An object (with its braces): the named keys in the template's order, the required ones present, then more
-        keys when `additionalProperties` allows them; any keys with any values without either (`_open`)."""
+        """An object (with its braces): the named keys in the template's order, the required ones present, and more
+        keys in any gap when `additionalProperties` allows them; any keys with any values without either (`_open`)."""
         r = self.rules
         if _open(s):
             return r.add(f'"{{}}" | "{{" {self.any_key()} {self.any_value()} ("," {self.any_key()} '
@@ -661,15 +661,19 @@ class _Gemma:
                           "extra")
         items = [(k, self.value(w, props[k], f"{where}/properties/{k}"), k in required) for k in _key_order(props)]
         # a_i: the items from i on, each after a comma; b_i: the same with no comma before the first
-        a = f'("," {extra})*' if extra else ""
-        b = f"({extra} (\",\" {extra})*)?" if extra else ""
+        extras = r.add(f'("," {extra})*', "extras") if extra else ""
+        leading = r.add(f'({extra} {extras} ",")?', "leading") if extra else ""
+        a = extras
+        b = f"({extra} {extras})?" if extra else ""
+        after = f'{extras} ","' if extra else '","'
+        first = f"{leading} " if extra else ""
         for k, v, req in reversed(items):
             pair = f"{_lit(k + ':')} {v}"
             if req:
-                a, b = f'"," {pair} {a}'.strip(), f"{pair} {a}".strip()
+                a, b = f"{after} {pair} {a}".strip(), f"{first}{pair} {a}".strip()
             else:
-                a_new = f'("," {pair})? {a}'.strip()
-                b = f"({pair} {a} | {b})" if b else f"({pair} {a})?".strip()
+                a_new = f"({after} {pair})? {a}".strip()
+                b = f"({first}{pair} {a} | {b})" if b else f"({pair} {a})?".strip()
                 a = a_new
             a = r.add(a or '""', "seq")
             b = r.add(b or '""', "first")
