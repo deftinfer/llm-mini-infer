@@ -1,8 +1,9 @@
 """Time how long a server command takes to become ready and to answer its first request.
 
-Usable as a CLI and as a library. Each start launches the command in its own process group, polls the readiness path
-(`ready_s`), then sends one fixed chat request until it succeeds (`first_answer_s`, the headline: engines differ in
-what their readiness path means), and stops the server. Its shared process lifecycle helper uses the standard library.
+This CLI and library require a checkout of llm-mini-infer so the `llm_mini_infer` package can be imported. Each start
+launches the command in its own process group, polls the readiness path (`ready_s`), then sends one fixed chat request
+until it succeeds (`first_answer_s`, the headline: engines differ in what their readiness path means), and stops the
+server. The shared process-group helper itself has no third-party dependencies.
 
     python3 bench/load/startup.py --out report.json --model NAME [--base-url http://127.0.0.1:8000] \
         [--ready-path /health] [--starts 1] [--wipe DIR]... [--evict DIR]... [--hold] [--timeout 1800] \
@@ -29,8 +30,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from llm_mini_infer import server_process  # noqa: E402
-
-from llm_mini_infer import server_process
 
 POLL_S = 0.25
 # Seconds to wait after SIGINT, SIGTERM and SIGKILL, and for the port to come free.

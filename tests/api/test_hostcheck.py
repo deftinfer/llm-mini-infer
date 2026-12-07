@@ -18,6 +18,7 @@ import json
 import os
 import re
 import signal
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -671,10 +672,42 @@ def _running_group(pgid: int) -> list[int]:
     for proc in psutil.process_iter():
         try:
             if os.getpgid(proc.pid) == pgid:
-                pids.append(proc.pid)
+                if proc.status() != psutil.STATUS_ZOMBIE:
+                    pids.append(proc.pid)
         except (OSError, psutil.Error):
             pass
     return pids
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="no process groups on this platform")
+def test_stop_kills_a_leftover_group_member_without_the_gemma_fixture(tmp_path) -> None:
+    child = ("import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); "
+             "signal.signal(signal.SIGTERM, signal.SIG_IGN); print('child-ready', flush=True); time.sleep(120)")
+    launcher = ("import signal, subprocess, sys, time; "
+                "signal.signal(signal.SIGINT, lambda *_: sys.exit(0)); "
+                f"subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(120)")
+    proc = hostcheck.server_process.launch([sys.executable, "-c", launcher], stdout=-1)
+    pgid = proc.pid
+    srv = object.__new__(hostcheck.Server)
+    srv.proc, srv.log, srv._stopped = proc, (tmp_path / "server.log").open("w"), False
+    try:
+        assert proc.stdout.readline() == b"child-ready\n"
+        assert _running_group(pgid)
+        srv.stop(wait=1, kill_wait=1)
+        assert proc.returncode == 0
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and _running_group(pgid):
+            time.sleep(0.05)
+        assert _running_group(pgid) == []
+        assert srv.log.closed
+    finally:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                os.killpg(pgid, signal.SIGKILL)
+            proc.wait(timeout=10)
+        proc.stdout.close()
+        if not srv.log.closed:
+            srv.log.close()
 
 
 @needs_gemma

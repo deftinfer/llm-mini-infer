@@ -406,10 +406,41 @@ def _running_group(pgid: int) -> list[int]:
     for proc in psutil.process_iter():
         try:
             if os.getpgid(proc.pid) == pgid:
-                pids.append(proc.pid)
+                if proc.status() != psutil.STATUS_ZOMBIE:
+                    pids.append(proc.pid)
         except (OSError, psutil.Error):
             pass
     return pids
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="no process groups on this platform")
+def test_the_bench_server_stops_a_process_group_without_the_gemma_fixture(tmp_path) -> None:
+    child = ("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+             "print('child-ready', flush=True); time.sleep(120)")
+    launcher = ("import signal, subprocess, sys, time; "
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
+                f"subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(120)")
+    proc = server_run.server_process.launch([sys.executable, "-c", launcher], stdout=-1)
+    pgid = proc.pid
+    srv = object.__new__(server_run.Server)
+    srv.proc, srv.cfg_path, srv._stopped = proc, tmp_path / ".server-test.yaml", False
+    srv.cfg_path.write_text("server: {}")
+    try:
+        assert proc.stdout.readline() == b"child-ready\n"
+        assert _running_group(pgid)
+        srv.stop(wait=1, kill_wait=1)
+        assert proc.returncode == 0
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and _running_group(pgid):
+            time.sleep(0.05)
+        assert _running_group(pgid) == []
+        assert not srv.cfg_path.exists()
+    finally:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                os.killpg(pgid, signal.SIGKILL)
+            proc.wait(timeout=10)
+        proc.stdout.close()
 
 
 @needs_gemma
