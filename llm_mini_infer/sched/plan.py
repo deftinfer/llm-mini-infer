@@ -27,9 +27,9 @@ Struct-of-arrays numpy views, handed to the runner by reference. Sections and th
    `admit_bias_ids` [n, w] (distinct, ascending; w the plan's largest count, the rest zero) and `admit_bias_val`. The
    runner counts what follows itself: an explicit token at a position below `prompt_len` is a prompt token, any later
    one (a readmission's recomputed outputs, a forced prefix) and every sample it commits an output token.
-3. **PAGES** `page_slot/page_index/page_id` — set `row[slot][index] = page_id` (set semantics: writing an
-   existing entry replaces it). Page 0 is the null page. Rows of different slots may name the same page: shared
-   pages hold a cached prefix and are read-only.
+3. **PAGES** `page_slot/page_index/page_id` — set `row[slot][index] = page_id`. Each `(slot, index)` occurs at most
+   once in a plan; setting an existing table entry replaces it. Page 0 is the null page. Rows of different slots may
+   name the same page: shared pages hold a cached prefix and are read-only.
 4. **KV_COPY** `kv_copy_src/kv_copy_dst` — copy whole pages (every attention layer): copy-on-write of a shared
    partial last page, when a hit ends inside a page. Then **STATE_COPY** `state_copy_src/state_copy_dst` — copy whole
    state slots (conv and recurrent state of every linear-attention layer): a cached checkpoint into a live slot on a

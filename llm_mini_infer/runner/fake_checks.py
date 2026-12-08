@@ -40,6 +40,14 @@ def _first_diff(a: list, b: list) -> int:
 class FakeChecks:
     """The plan checks of `FakeRunner`; they report through its `_fail`."""
 
+    def _check_pages_once(self, plan: StepPlan, slots: np.ndarray, indices: np.ndarray,
+                          pool: str | None = None) -> None:
+        """One PAGES entry for each (slot, page index) pair in the pool."""
+        pairs = list(zip(slots.tolist(), indices.tolist()))
+        if len(set(pairs)) != len(pairs):
+            what = f"{pool} PAGES" if pool else "PAGES"
+            self._fail(plan, f"a (slot, page index) pair appears twice in {what}: {pairs}")
+
     def _check_terms(self, plan: StepPlan, i: int, seq_len: int) -> None:
         """ADMIT `i`'s penalties and logit bias (`sched.plan`): taken only by a runner with them, their arrays as wide
         as the vocabulary says, the bias ids distinct, ascending and in the vocabulary, the penalties finite (repetition

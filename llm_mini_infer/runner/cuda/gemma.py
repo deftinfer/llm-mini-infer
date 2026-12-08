@@ -121,6 +121,7 @@ from .plan_checks import (
     check_masked,
     check_no_logprobs,
     check_once,
+    check_pages_once,
     check_positions,
     check_precise,
     check_vocab,
@@ -1497,6 +1498,7 @@ class GemmaRunner(CudaRunnerBase):
             if not ok_slot.all() or (idx_a < 0).any() or (idx_a >= max_idx).any() or (id_a < lo).any() or \
                     (id_a >= n_arena).any():
                 raise PlanError(f"step {plan.step_id}: {pool} PAGES out of range or for a slot that is not admitted")
+            check_pages_once(plan.step_id, slot_a, idx_a, pool)
             keep = m.admitted[slot_a]  # a release of a slot this plan FREEs needs no write (plan.py)
             if pool == "full":  # each full page is `groups` sub-pages of the arena (`_Arena`)
                 sub_idx, sub_id = self.arena.expand(idx_a, id_a)
