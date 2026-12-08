@@ -512,6 +512,7 @@ def test_the_bench_server_notices_a_child_that_exited_and_waits_through_non_200s
     monkeypatch.setattr(server_run.time, "sleep", slept.append)
 
     class Live:
+        pid = 2_147_483_647
         returncode = None
 
         def poll(self):
