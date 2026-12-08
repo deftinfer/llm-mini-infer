@@ -153,6 +153,7 @@ class Server:
             self.cfg_path.unlink(missing_ok=True)
         self._stopped = True
 
+
 # -- load ---------------------------------------------------------------------------------------------------------
 
 def request_bytes(body: dict) -> bytes:

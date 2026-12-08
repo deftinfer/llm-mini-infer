@@ -238,7 +238,8 @@ class Server:
         raise RuntimeError(f"the server was not ready after {timeout:.0f} s{self.tail()}")
 
     def tail(self, lines: int = 60) -> str:
-        """Return the end of the server log for startup errors."""
+        """The end of the server's log, for an error: in a container its log may be on a volume nobody reads once the
+        container has ended (startup lines only: no request has run, and nothing logs a secret)."""
         last = server_process.log_tail(self.log_path, lines)
         if last is None:
             return f"; its log: {self.log_path}"
@@ -266,6 +267,7 @@ class Server:
         finally:
             self.log.close()
         self._stopped = True
+
 
 # -- 4a. Qwen3.8: closed loops -----------------------------------------------------------------------------------------
 

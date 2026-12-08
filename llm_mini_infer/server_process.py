@@ -48,7 +48,7 @@ def _signal_group(proc: subprocess.Popen, sig: int) -> None:
         os.killpg(proc.pid, sig)
     except ProcessLookupError:
         pass
-    except (AttributeError, PermissionError):
+    except PermissionError:
         with contextlib.suppress(OSError):
             proc.send_signal(sig)
 
@@ -65,7 +65,8 @@ def stop(
 
     The first signal and any escalation signals go to the launcher unless `signal_group_signals` is true. The final
     SIGKILL always goes to the whole process group. `waits` has one timeout for each signal, including that final
-    SIGKILL. Returns the name of the last signal sent, or None if the launcher had already exited.
+    SIGKILL. Every wait is bounded: a launcher that the final SIGKILL does not end within its wait is left unreaped.
+    Returns the name of the last signal sent, or None if the launcher had already exited.
     """
     signals = (first_signal, *escalation_signals, signal.SIGKILL)
     if len(waits) != len(signals):
@@ -90,10 +91,4 @@ def stop(
     # A launcher can exit cleanly and still leave workers in its process group.
     if not group_killed:
         _signal_group(proc, signal.SIGKILL)
-    if proc.poll() is None:
-        try:
-            proc.wait(timeout=waits[-1])
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
     return used
