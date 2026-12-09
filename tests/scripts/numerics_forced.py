@@ -66,8 +66,9 @@ index, the grammar's name and its forced prefix's length), the expanded prompt t
 **Forced runs** (`run`; `run_arm`) force every answer (`ForcedEach`: tests/support/forced.py's grammar, the reference's
 next token alone at every position, then its EOS, each request's forced prefix its own grammar's), greedy, each
 request's `max_tokens` its answer's length + 2. The drafts stay free: no draft universe (it would hold the reference's
-own tokens) and the drafter's whole head (`dev.speculative.draft_vocab` 0 unless set), so the in-engine acceptance is
-the drafter's on the reference. `--concurrency 1` runs each request alone; N keeps N in flight (a closed loop). Each
+own tokens), no draft overrides (every position is forced, so the table would draft the reference itself) and the
+drafter's whole head (`dev.speculative.draft_vocab` 0 unless set), so the in-engine acceptance is the drafter's on the
+reference. `--concurrency 1` runs each request alone; N keeps N in flight (a closed loop). Each
 request's capture goes
 to `<out>/<arm>/r<rid>.pt` (`torch.save`; tensors on the CPU), and `<out>/<arm>/run.json` holds the settings, the whole
 run's counters, each request's acceptance, its admissions (`admission`: the prompt tokens it resumed from the cache,
@@ -730,6 +731,7 @@ class Engine:
             "max_num_seqs": cfg.scheduler.max_num_seqs, "budget": cfg.scheduler.max_num_batched_tokens,
             "assistant": str(self.assistant) if self.assistant else None,
             "draft_vocab": cfg.dev.speculative.draft_vocab, "draft_universe": cfg.dev.speculative.draft_universe,
+            "draft_overrides": cfg.dev.speculative.draft_overrides,
             "kv_cache_dtype": cfg.cache.kv_cache_dtype, "page_size": s.ps,
             "window_page_size": cc.page_size if s.window else 0, "num_pages": cc.num_pages,
             "num_state_slots": cc.num_state_slots, "num_live_slots": s.states.n_live,
@@ -1495,9 +1497,9 @@ def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, sets: dict[str, A
     """One arm's forced run of the references (`refs`: refs.json's content or its path; module docstring): its captures
     to `<out>/<arm>/r<rid>.pt` and `<out>/<arm>/run.json` (`out` default: the references' folder). `sets`: the engine's
     settings (`--set`; `model.max_model_len` the references' unless set, `dev.speculative.draft_vocab` 0: the whole
-    head), always with free drafts (no draft universe) and the references' image budget. `taps` and `core_layers` (which
-    needs `taps`) run with graphs off (`dev.runner.cuda.graphs` false). `model`, `assistant`: other folders of the same
-    checkpoints. `hid_out`: where the final states
+    head), always with free drafts (no draft universe, no draft overrides) and the references' image budget. `taps`
+    and `core_layers` (which needs `taps`) run with graphs off (`dev.runner.cuda.graphs` false). `model`, `assistant`:
+    other folders of the same checkpoints. `hid_out`: where the final states
     come from (`Recorder`; None: `hid_out` with graphs, the forward's output eagerly). `kv_dtype`, `kv_scales`: the KV
     fake-quant (`KvFakeQuant`), its counters in run.json's `kv_fake_quant`. Returns run.json's content; raises after
     writing it when an output is not its reference."""
@@ -1525,7 +1527,8 @@ def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, sets: dict[str, A
     cfg = engine_config(model_dir, asst, switch, sets,
                         defaults={"model.max_model_len": refs.get("settings", {}).get("max_model_len", MAX_LEN),
                                   "dev.speculative.draft_vocab": 0},
-                        fixed={"dev.speculative.draft_universe": False, **budget})
+                        fixed={"dev.speculative.draft_universe": False, "dev.speculative.draft_overrides": False,
+                               **budget})
     graphs = bool(cfg.dev.runner.cuda.graphs)
     if taps and graphs:
         raise ValueError("taps and core layers need eager steps: --set dev.runner.cuda.graphs=false")

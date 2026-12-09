@@ -609,8 +609,9 @@ def test_the_gemma_load_end_to_end_on_the_fake_runner(tmp_path, monkeypatch, cap
     mode, with no reference to match (no GPU, so no power class): raw numbers, no verdict against a reference. Replies
     stop at 64 tokens and the seeds are fixed: the fake samples anywhere its grammar allows, and documents of 400-670
     tokens take 1.4-3.6 s on a busy host, which fills the 8 slots at 3 requests a second and drops arrivals. The
-    forced-token table is on (dev.speculative.draft_overrides): its counts come from /debug/engine, since /metrics has
-    none; the fake learns and stages the table but never overrides a draft."""
+    forced-token table is on by default here (dev.speculative.draft_overrides: Gemma 4's assistant, structured output,
+    batch invariance): its counts come from /debug/engine, since /metrics has none; the fake learns and stages the table
+    but never overrides a draft."""
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.setattr(hostcheck, "cpubench", lambda: {"python_loop_s": 0.2, "import_s": 2.0, "launch_us": 4.0})
     (tmp_path / "assistant").mkdir()
@@ -619,7 +620,7 @@ def test_the_gemma_load_end_to_end_on_the_fake_runner(tmp_path, monkeypatch, cap
     cfg = tmp_path / "config.yaml"
     cfg.write_text(json.dumps({
         "model": {"path": str(GEMMA), "max_model_len": 4096}, "runner": {"kind": "fake"},
-        "dev": {"runner": {"fake": {"step_ms": 0.5}}, "speculative": {"draft_overrides": True}},
+        "dev": {"runner": {"fake": {"step_ms": 0.5}}},
         "scheduler": {"seed": 0}, "images": {"max_per_request": 1, "workers": 2},
         "structured_output": {"backend": "guidance", "disable_any_whitespace": True},
         "speculative": {"model": str(tmp_path / "assistant")}}))

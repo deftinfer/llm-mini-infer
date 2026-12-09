@@ -21,14 +21,16 @@ runner's main settings at its top (`k`, `memory_gb`, `max_num_seqs`, `budget`, `
 `pdl`, `batch_invariant`).
 **The grammar-aware heads** (`runner.cuda.heads`; architecture.md, "Grammar-aware heads"): `dev.runner.cuda.sparse_head`
 and `dev.speculative.draft_universe` (both on, as the config derives them for Gemma 4 under structured output) pass to
-the runner. All-ones masks make every step's union the whole vocabulary, so under `AllowAll` both heads stand aside (the
-dense head, and the assistant's whole head). `--grammar subset:<U>` gives every request a grammar whose every mask
-allows the same U tokens (`SubsetGrammar`: evenly spaced over the vocabulary, no EOS id), so each step's union and the
-draft universe are those U tokens: the sparse head scores those rows of the tied head, the assistant drafts over them.
-Both heads have static shapes (the graphs'): every sparse step gathers and multiplies `dev.runner.cuda.sparse_head_rows`
-rows, the union's ids padded, so U moves the cost little as long as it fits them (above, the step is dense: `over_cap`).
-The sampling graph is then the heads' variant (`decode_q`, `decode_p`, `decode_u`); the spy records which head each
-measured step took, and a window whose steps took more than one is an error.
+the runner, and so does `dev.speculative.draft_overrides` (on by default there too: the harness learns and stages the
+table, `Harness`). All-ones masks make every step's union the whole vocabulary, so under `AllowAll` both heads stand
+aside (the dense head, and the assistant's whole head). `--grammar subset:<U>` gives every request a grammar whose every
+mask allows the same U tokens (`SubsetGrammar`: evenly spaced over the vocabulary, no EOS id), so each step's union and
+the draft universe are those U tokens: the sparse head scores those rows of the tied head, the assistant drafts over
+them. Both heads have static shapes (the graphs'): every sparse step gathers and multiplies
+`dev.runner.cuda.sparse_head_rows` rows, the union's ids padded, so U moves the cost little as long as it fits them
+(above, the step is dense: `over_cap`). The sampling graph is then the heads' variant (`decode_q`, `decode_p`,
+`decode_u`); the spy records which head each measured step took, and a window whose steps took more than one is an
+error.
 
 **Requests:** one random "system prompt" of `--prefix` tokens (a long shared system prompt) and a random tail of
 `--tail` tokens per request (256 by default: an image's soft tokens and the template around them, as text ids: a
