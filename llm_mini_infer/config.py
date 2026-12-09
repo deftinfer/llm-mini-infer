@@ -325,8 +325,8 @@ class DevSpeculativeConfig(_Group):
     # [] none. A deeper count's plans with prefill rows can cross a token bucket where a shallower one's do not, which
     # the policy's decode-only times miss (`sched.draft_counts`), so a cap is fitted to a card and a load: [24, 5] at
     # k = 7 over 1, 2, 3 and 5 for Gemma 4 31B FP8 on one RTX PRO 6000 at 600 W under the bench's scene load
-    # (bench/reports/adaptive-drafts/), where a step carrying one arrival's prefill (about 290 tokens) passes token
-    # bucket 512 from 29 rows at 7 and stays in it to 37 rows at 5
+    # (bench/reports/adaptive-drafts/, draft overrides off), where a step carrying one arrival's prefill (about 290
+    # tokens) passes token bucket 512 from 29 rows at 7 and stays in it to 37 rows at 5
     adaptive_cap: list[int] = []
     # Tests: a schedule of counts (each 1 to k) cycled over the plans with decode rows, instead of the policy
     count_schedule: list[int] | None = None
