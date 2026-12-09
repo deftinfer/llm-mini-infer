@@ -1,4 +1,4 @@
-"""The server's version, and the engine marker every response carries (README.md, "The API").
+"""The server's version, and the engine marker every response carries (docs/api.md, "Responses").
 
 In a mixed fleet (several engines behind one router or split), each response says which engine made it:
 - `system_fingerprint` in every chat completion and every streamed chunk: `llm-mini-infer-<version>`;

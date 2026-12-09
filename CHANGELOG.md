@@ -83,8 +83,8 @@ Known limits:
 This is the first public release of llm-mini-infer. It is an LLM inference server for Gemma 4 31B and Qwen3.8 27B. It runs on one NVIDIA SM120 GPU, such as the RTX PRO 6000 Blackwell. It ships as a container image with prebuilt kernels and as a Helm chart. The [README](README.md#quickstart) has the quickstart.
 
 For a client (the HTTP API):
-- Chat completions, streamed or not, follow vLLM v0.33.0's chat API for the features that the README lists. See [The API](README.md#the-api) and [vLLM compatibility](docs/vllm-compatibility.md), which lists the deviations.
-- Image parts take a base64 data URI, or an `http(s)` URL when `images.allow_urls` is on. The server refuses a URL that names a private address. See [The API](README.md#the-api) and [Access](docs/operations.md#access).
+- Chat completions, streamed or not, follow vLLM v0.33.0's chat API for the features that the API page lists. See [The API](docs/api.md) and [vLLM compatibility](docs/vllm-compatibility.md), which lists the deviations.
+- Image parts take a base64 data URI, or an `http(s)` URL when `images.allow_urls` is on. The server refuses a URL that names a private address. See [The API](docs/api.md#requests) and [Access](docs/operations.md#access).
 - `response_format` takes a JSON schema, and the output follows it. A schema outside the supported subset gets a 400. See [Structured output](docs/vllm-compatibility.md#structured-output).
 - Tool calls work on Gemma 4 and Qwen3.8: `tools`, `tool_choice`, tool results, and call arguments that stream in pieces. See [Tool calls](docs/vllm-compatibility.md#tool-calls).
 - A reasoning parser returns the thought in `reasoning`, and `reasoning_effort` and `include_reasoning` control it. Qwen3.8 thinks by default, as its chat template does, and `reasoning_effort: "none"` turns thinking off. See [Reasoning](docs/architecture.md#reasoning).
