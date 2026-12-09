@@ -859,10 +859,11 @@ def in_flight(events: list[tuple[float, int]], t0: float, t1: float) -> dict[str
 
 
 # The forced-token table's counts over a window (dev.speculative.draft_overrides): the drafts it overrode, of them those
-# whose token it changed, its live keys at the end and the keys it killed. /metrics does not export them (anyone may
-# read it, and each count shows whether a reply's last tokens had occurred in other requests' replies): /debug/engine
-# has them
-TABLE_COUNTS = ("draft_overrides", "draft_overrides_changed", "draft_override_keys", "draft_override_kills")
+# whose token it changed, its live keys at the end, the keys it killed, its refusals of a key for lack of a slot, the
+# dead keys it forgot and the live keys it aged out. /metrics does not export them (anyone may read it, and each count
+# shows whether a reply's last tokens had occurred in other requests' replies): /debug/engine has them
+TABLE_COUNTS = ("draft_overrides", "draft_overrides_changed", "draft_override_keys", "draft_override_kills",
+                "draft_override_refusals", "draft_override_forgotten", "draft_override_aged")
 
 
 def engine_delta(a: dict[str, float], b: dict[str, float], completed: int) -> dict[str, Any]:
@@ -946,10 +947,8 @@ def table_delta(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str,
     setting off or without both."""
     if not (a and b and b.get("draft_overrides_on")):
         return dict.fromkeys(TABLE_COUNTS)
-    return {"draft_overrides": b["draft_overrides"] - a["draft_overrides"],
-            "draft_overrides_changed": b["draft_overrides_changed"] - a["draft_overrides_changed"],
-            "draft_override_keys": b["draft_override_keys"],
-            "draft_override_kills": b["draft_override_kills"] - a["draft_override_kills"]}
+    return {k: (b[k] if k == "draft_override_keys" else b[k] - a[k]) if k in a and k in b else None  # None: not kept
+            for k in TABLE_COUNTS}
 
 
 def union_sizes(a: dict[str, float], b: dict[str, float]) -> dict[str, Any] | None:
