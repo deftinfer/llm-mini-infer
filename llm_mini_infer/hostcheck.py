@@ -1001,12 +1001,15 @@ def power_class(power_limit: float | None) -> int | None:
 
 def run_labels(report: dict[str, Any], info: dict[str, Any], inputs: Inputs | None, max_tokens: int) -> dict[str, Any]:
     """What a reference is matched against (`matching_reference`): the GPU, its power class, the model and the drafter
-    as given (a repo id, or a path), k, and the workload with the server's image budget."""
+    as given (a repo id, or a path), k, and the workload with the server's image budget and whether it drafts the
+    grammar's forced tokens (`dev.speculative.draft_overrides`, which raises tokens a verify step: a reference measured
+    with it off is not one with it on)."""
     g = (report["gpu"].get("gpus") or [{}])[0]
     cfg = info.get("config") or {}
     d = report.get("drafter") or {}
     workload = dict(inputs.workload) if inputs else {}
     workload["max_soft_tokens"] = (cfg.get("images") or {}).get("max_soft_tokens")
+    workload["draft_overrides"] = ((cfg.get("dev") or {}).get("speculative") or {}).get("draft_overrides")
     if workload.get("mode") == "mounted":
         workload["max_tokens"] = max_tokens
     return {"gpu": g.get("name"), "card_w": power_class(g.get("power_limit_w")),

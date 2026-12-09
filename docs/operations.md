@@ -265,7 +265,7 @@ docker run --rm --gpus all --init -v llm-mini-infer-cache:/cache -e HF_TOKEN \
     --set model.path=RedHatAI/gemma-4-31B-it-FP8-block --set speculative.model=google/gemma-4-31B-it-assistant
 ```
 
-It measures the GPU and the host (`--no-server` stops there), the server's start twice (a warm start over 60 s is `SLOW`), and load: Gemma 4's image requests with a JSON schema at 2 and 4 requests/s, at most 32 and 64 in flight, extras dropped (`--rates`, `--slots`). The synthetic workload is a scene task: a landscape or portrait test-pattern image, a generated prompt and strict schema (`--prompt-tokens`, `--tall-share`). Verdicts need a reference (`llm_mini_infer/hostcheck_references.json`) naming the run's GPU, power limit, model, drafter and workload; else the report has raw numbers.
+It measures the GPU and the host (`--no-server` stops there), the server's start twice (a warm start over 60 s is `SLOW`), and load: Gemma 4's image requests with a JSON schema at 2 and 4 requests/s, at most 32 and 64 in flight, extras dropped (`--rates`, `--slots`). The synthetic workload is a scene task: a landscape or portrait test-pattern image, a generated prompt and strict schema (`--prompt-tokens`, `--tall-share`). Verdicts need a reference (`llm_mini_infer/hostcheck_references.json`) naming the run's GPU, power limit, model, drafter and workload, and whether `dev.speculative.draft_overrides` is on (it raises tokens a verify step); else the report has raw numbers.
 
 For your own workload, give `--inputs DIR`, a mounted directory (layout in `--help`). `frames/` needs about 1,000 JPEG images at the defaults, and `reference.json` is the `as_reference` of a healthy host's report. `deploy/helm/examples/` has a Job for Kubernetes.
 
