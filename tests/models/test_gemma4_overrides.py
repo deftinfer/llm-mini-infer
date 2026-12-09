@@ -200,6 +200,30 @@ def test_grammars_keep_their_own_keys_and_a_contradicted_key_dies(pair) -> None:
     assert r.out[20] == [*c, EOS]
 
 
+def test_salts_keep_their_own_keys(pair) -> None:
+    """Requests with one grammar and different `cache_salt` values never share a key: a pass under a salt teaches that
+    salt's keys alone, so a pass under another salt, under none or under "" drafts as with an empty table (no
+    override), and a second pass under the first salt finds every key; the outputs are the reference."""
+    ref = ref_of(40, 30)
+    r = forced_run(pair, {0: ref}, ov=True, caching=False)
+    t = r.sched.ftable
+
+    def go(rid: int, salt: str | None) -> int:
+        o0 = r.r.head_counters().overrides
+        r.add(rid, seq(9, 1), max_tokens=60, grammar="forced:0", ignore_eos=False, cache_salt=salt)
+        r.run()
+        assert r.out[rid] == [*ref, EOS]
+        return r.r.head_counters().overrides - o0
+
+    assert go(10, "a") == 0
+    per = len(t.live)
+    assert per == len(ref) - 2 and t.killed == 0
+    assert [go(11, "b"), go(12, None), go(13, "")] == [0, 0, 0]
+    assert len(t.live) == 4 * per and t.killed == 0  # four salts' keys, none shared
+    assert go(14, "a") >= 3 * K
+    assert len(t.live) == 4 * per and t.killed == 0
+
+
 def test_the_device_table_follows_through_a_cap_on_changes(pair, monkeypatch) -> None:
     """With at most 2 table changes a step (the rest wait for the next steps), every change reaches the device in
     order: after the traffic, the device's table is the host's, and no step sent more than 2."""
@@ -232,6 +256,26 @@ def test_the_device_table_follows_through_a_cap_on_changes(pair, monkeypatch) ->
 
 
 # -- the host table and the device's form, alone -------------------------------------------------------------------
+
+
+def test_a_grammars_id_folds_its_salt_and_is_never_zero(monkeypatch) -> None:
+    """No salt keeps the grammar's own id (main's before salts, fixed here); a salt gives another id, "" one of its own,
+    and the salt's length keeps a salt and a text apart where their bytes run together; an id is never 0."""
+    assert ft.grammar_id("forced:0") == ft.grammar_id("forced:0", None) == 6771150239253883509
+    ids = [ft.grammar_id("forced:0", s) for s in (None, "", "a", "b", "forced:0")]
+    assert len(set(ids)) == len(ids)
+    assert len({ft.grammar_id("bc", "a"), ft.grammar_id("c", "ab"), ft.grammar_id("abc", ""),
+                ft.grammar_id("abc")}) == 4
+
+    class Zero:  # a hash of 0
+        def __init__(self, *a, **kw) -> None:
+            pass
+
+        def digest(self) -> bytes:
+            return bytes(8)
+
+    monkeypatch.setattr(ft.hashlib, "blake2b", Zero)
+    assert ft.grammar_id("x") == ft.grammar_id("x", "s") == 1
 
 
 def test_the_hash_is_horners_sum_with_int64_wraparound() -> None:

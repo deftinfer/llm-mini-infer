@@ -303,7 +303,7 @@ class Req:
         # `_seq_tokens` reads both
         self.out_chunks: list[np.ndarray] = []
         self.n_out = 0
-        self.gid = 0  # its grammar's id in the draft overrides' keys (`sched.forced_table.grammar_id`; 0: not yet)
+        self.gid = 0  # its grammar's and salt's id in the draft overrides' keys (`forced_table.grammar_id`; 0: not yet)
         self.num_preemptions = 0
         self.t_admit_ns = 0
         self.t_launch_ns = 0
@@ -2285,8 +2285,8 @@ class Scheduler:
         return off
 
     def _gid(self, req: Req) -> int:
-        if not req.gid:
-            req.gid = grammar_id(req.grammar)
+        if not req.gid:  # its grammar's text and its cache_salt: two salts never share a key
+            req.gid = grammar_id(req.grammar, req.ns)
         return req.gid
 
     def _stage_overrides(self, inf: Inflight, buf: np.ndarray, ob: Any, o_off: np.ndarray, o_read: np.ndarray,

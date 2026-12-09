@@ -7,10 +7,11 @@ reads (`Scheduler.fill_masks`), so it learns, per grammar, "after these `CONTEXT
 one token, this one, every time". The device then writes that token over a draft whose context hits a live key, inside
 the draft chain (`runner.cuda.overrides`). Verification is unchanged: a wrong override costs acceptance, never a token.
 
-- **Keys.** A key is the grammar (`grammar_id`, a hash of its text: grammars compile again into new objects after an
-  eviction) and the `CONTEXT` reply tokens before the position, padded with `START` before the reply's first token (the
-  prompt is not part of it). `hashes` folds them into one int64 with the same arithmetic as the device (int64
-  wraparound, an arithmetic shift for the slot), so the host and the device agree bit for bit.
+- **Keys.** A key is the grammar (`grammar_id`, a hash of its text, since grammars compile again into new objects
+  after an eviction, and of the request's `cache_salt`, so that two salts never share a key) and the `CONTEXT` reply
+  tokens before the position, padded with `START` before the reply's first token (the prompt is not part of it).
+  `hashes` folds them into one int64 with the same arithmetic as the device (int64 wraparound, an arithmetic shift for
+  the slot), so the host and the device agree bit for bit.
 - **Live and dead.** A key is live once it was seen at a forced position, while every sighting was forced with the same
   token; a sighting at a mask with a choice (more than one token, or the EOS alone: a grammar's end) or with another
   token kills it, and a dead key never revives while it is remembered. Key 0 (an empty slot's) is never learned. Only
@@ -62,10 +63,18 @@ def powers(n: int = CONTEXT) -> tuple[np.ndarray, int]:
             _i64(pow(MUL, n + 1, 1 << 64)))
 
 
-def grammar_id(text: str) -> int:
-    """The grammar's id in the keys: 64 bits of its text's BLAKE2b, never 0 (0: no override)."""
-    g = int.from_bytes(hashlib.blake2b(text.encode(), digest_size=8).digest(), "little", signed=True)
-    return g or 1
+def grammar_id(text: str, salt: str | None = None) -> int:
+    """The grammar's id in the keys, never 0 (0: no override): 64 bits of BLAKE2b over its text alone for a request
+    without a `cache_salt`, else over the salt's length, the salt and the text under a personalization of its own, so
+    that two salts never share an id, nor a salt the unsalted id, and `""` is a salt of its own (as in the prefix
+    cache's namespaces)."""
+    if salt is None:
+        d = hashlib.blake2b(text.encode(), digest_size=8).digest()
+    else:
+        b = salt.encode()
+        d = hashlib.blake2b(len(b).to_bytes(8, "little") + b + text.encode(), digest_size=8,
+                            person=b"cache_salt").digest()
+    return int.from_bytes(d, "little", signed=True) or 1
 
 
 def hashes(ctx: np.ndarray, gid: np.ndarray | int) -> np.ndarray:
