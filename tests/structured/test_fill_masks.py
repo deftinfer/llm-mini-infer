@@ -624,10 +624,10 @@ def staging_checks(h, seen: Counter) -> None:
         assert off == n
         return n
 
-    def recorded(keys: np.ndarray, tok: np.ndarray, forced: np.ndarray) -> None:
+    def recorded(keys: np.ndarray, tok: np.ndarray, forced: np.ndarray, step: int) -> None:
         for kk, t, f in zip(keys.tolist(), tok.tolist(), forced.tolist()):
             history.setdefault(kk, set()).add((t, f))
-        observe(keys, tok, forced)
+        observe(keys, tok, forced, step)
 
     sc.fill_masks, sc.ftable.observe = checked, recorded
     h.history = history

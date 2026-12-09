@@ -47,7 +47,7 @@ def through_the_engine(monkeypatch, counters: HeadCounters | None, **harness) ->
     h = Harness(specs=[], **harness)
     if h.sched.ftable is not None:
         keys = np.array([1 << 41, 2 << 41, 2 << 41], np.int64)
-        h.sched.ftable.observe(keys, np.array([7, 8, 9]), np.array([True, True, True]))
+        h.sched.ftable.observe(keys, np.array([7, 8, 9]), np.array([True, True, True]), 1)
     if counters is not None:
         monkeypatch.setattr(h.runner, "head_counters", lambda: counters)
     path = ipc.ipc_dir()

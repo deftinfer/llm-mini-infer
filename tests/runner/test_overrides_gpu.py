@@ -52,7 +52,7 @@ def step_case(rng: np.random.Generator, k: int, cr: int, slots: int, vocab: int 
             win = (seqv + nxt[:j])[-ft.CONTEXT:]
             if rng.random() < 0.6:  # taught, now and then under another grammar's id (a miss)
                 gg = g if not g or rng.random() < 0.85 else int(gids[(gids.tolist().index(g) + 1) % 3])
-                host.observe(ft.hashes(np.array([win], np.int64), gg), np.array([nxt[j]]), np.array([True]))
+                host.observe(ft.hashes(np.array([win], np.int64), gg), np.array([nxt[j]]), np.array([True]), 1)
     return dict(st=st, r_s0=r_s0, c_slot=c_slot, c_row=c_row, ctx=ctx, s_mask=s_mask, a=a, y=y, drafts=drafts,
                 deltas=host.deltas(1 << 20))
 

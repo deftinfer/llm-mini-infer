@@ -121,7 +121,8 @@ def test_staged_contexts_are_the_replies_last_tokens(pair) -> None:
     row), through preemptions with a step in flight (the held row's tokens) and readmissions, one of them where the
     readmitted reply's length is just past a ring row, beside a request without a grammar and one whose grammar ended
     under ignore_eos (staged with grammar id 0). The oracle is the forced grammar's own position: its reference's
-    first n tokens are the reply."""
+    first n tokens are the reply. A step whose held rows are delivered learns them with its other rows, in one call
+    of the table's `observe` (its ageing spares every key the step sights)."""
     from llm_mini_infer.sched.scheduler import RUNNING
 
     refs = {i: ref_of(10 + i, 300 - 20 * i) for i in range(3)}
@@ -148,6 +149,18 @@ def test_staged_contexts_are_the_replies_last_tokens(pair) -> None:
         return n
 
     r.sched.fill_masks = check
+    observe, deliver, steps, held = r.sched.ftable.observe, r.sched._deliver_held, [], [0]
+
+    def observed(h, tok, forced, step):
+        steps.append(step)
+        return observe(h, tok, forced, step)
+
+    def delivered(*a):
+        n = deliver(*a)
+        held[0] += n
+        return n
+
+    r.sched.ftable.observe, r.sched._deliver_held = observed, delivered
     plan, turn, done = r.sched._schedule, [0], set()
 
     def preempting(plan=plan):  # a preemption with a step in flight, twice at a reply just past a ring row
@@ -173,6 +186,7 @@ def test_staged_contexts_are_the_replies_last_tokens(pair) -> None:
     assert r.out[0] == refs[0] + [EOS] and r.out[1] == refs[1] + [EOS] and r.out[2][:len(refs[2])] == refs[2]
     assert r.sched.num_preemptions >= 3 and len(done) >= 3, (r.sched.num_preemptions, done)
     assert seen["rows"] > 100 and seen["cross"] > 0 and seen["gated"] > 0, seen
+    assert held[0] > 0 and len(steps) == len(set(steps)), (held, len(steps), len(set(steps)))  # one call a step
 
 
 def test_grammars_keep_their_own_keys_and_a_contradicted_key_dies(pair) -> None:
@@ -255,6 +269,21 @@ def test_the_device_table_follows_through_a_cap_on_changes(pair, monkeypatch) ->
     assert sum(sent) >= t.learned - len(t.pending)
 
 
+def test_the_tables_clock_is_the_step_id(pair) -> None:
+    """The table learns each step's positions at that step's id (the ageing's clock): rising, from the first step."""
+    ref = ref_of(41, 20)
+    r = forced_run(pair, {0: ref}, ov=True, caching=False)
+    observe, steps = r.sched.ftable.observe, []
+
+    def clocked(h, tok, forced, step):
+        steps.append(step)
+        return observe(h, tok, forced, step)
+
+    r.sched.ftable.observe = clocked
+    passes(r, seq(9, 1), "forced:0", 2, 40)
+    assert steps == sorted(steps) and 0 < steps[0] < steps[-1] <= r.sched.step_id and len(set(steps)) > 10
+
+
 # -- the host table and the device's form, alone -------------------------------------------------------------------
 
 
@@ -297,33 +326,33 @@ def test_the_hash_is_horners_sum_with_int64_wraparound() -> None:
 def test_the_table_learns_kills_coalesces_and_forgets() -> None:
     t = ft.ForcedTable(capacity=16, max_dead=3)
     h = np.array([1 << 41, 2 << 41, 3 << 41], np.int64)
-    t.observe(h[:2], np.array([7, 8]), np.array([True, True]))
+    t.observe(h[:2], np.array([7, 8]), np.array([True, True]), 1)
     assert t.lookup(h).tolist() == [7, 8, -1] and t.learned == 2
-    t.observe(h[:1], np.array([9]), np.array([True]))  # another token: dead
-    t.observe(h[1:3], np.array([8, 5]), np.array([False, True]))  # a choice: dead; a new key
+    t.observe(h[:1], np.array([9]), np.array([True]), 1)  # another token: dead
+    t.observe(h[1:3], np.array([8, 5]), np.array([False, True]), 1)  # a choice: dead; a new key
     assert t.lookup(h).tolist() == [-1, -1, 5] and t.killed == 2
     d = t.deltas(2)
     assert d[:, 1].tolist() == [0, 0] and d[:, 2].tolist() == [-1, -1]  # clears first; learned-then-killed: clears only
     assert t.deltas().tolist() == [[6, 3 << 41, 5]] and not t.pending  # its base slot: bits 40 up
-    t.observe(h[2:], np.array([6]), np.array([True]))
-    t.observe(h[2:], np.array([6]), np.array([True]))  # it stays dead
+    t.observe(h[2:], np.array([6]), np.array([True]), 1)
+    t.observe(h[2:], np.array([6]), np.array([True]), 1)  # it stays dead
     assert t.lookup(h[2:]).tolist() == [-1]
     for x in range(4, 8):  # the oldest dead keys are forgotten, and may be learned again
-        t.observe(np.array([x << 41], np.int64), np.array([1]), np.array([False]))
+        t.observe(np.array([x << 41], np.int64), np.array([1]), np.array([False]), 1)
     assert t.forgotten > 0 and int(h[0]) not in t.dead
-    t.observe(h[:1], np.array([4]), np.array([True]))
+    t.observe(h[:1], np.array([4]), np.array([True]), 1)
     assert t.lookup(h[:1]).tolist() == [4]
     full = ft.ForcedTable(capacity=8)  # one base slot: PROBES - 1 room past slot 0's skip, then full
     keys = [(x << 3) | (1 << 40) for x in range(8)]
     for x in keys:
-        full.observe(np.array([x], np.int64), np.array([1]), np.array([True]))
+        full.observe(np.array([x], np.int64), np.array([1]), np.array([True]), 1)
     assert full.learned == ft.PROBES
     refused = [x for x in keys if x not in full.live]
     assert full.full == len(refused) and set(full.refused) == set(refused)
-    full.observe(np.array(refused[:1], np.int64), np.array([2]), np.array([True]))  # another token: dead
+    full.observe(np.array(refused[:1], np.int64), np.array([2]), np.array([True]), 1)  # another token: dead
     assert refused[0] in full.dead and refused[0] not in full.refused
     t0 = ft.ForcedTable()
-    t0.observe(np.array([0], np.int64), np.array([5]), np.array([True]))  # an empty slot's key: never learned
+    t0.observe(np.array([0], np.int64), np.array([5]), np.array([True]), 1)  # an empty slot's key: never learned
     assert not t0.live and not t0.pending and not t0.dead
 
 
@@ -334,17 +363,99 @@ def test_the_oldest_dead_and_refused_keys_are_forgotten_first_at_the_bound() -> 
     t = ft.ForcedTable(capacity=16, max_dead=3)
     keys = [x << 41 for x in range(1, 7)]
     for k in keys:  # each seen at a choice: dead
-        t.observe(np.array([k], np.int64), np.array([1]), np.array([False]))
+        t.observe(np.array([k], np.int64), np.array([1]), np.array([False]), 1)
     assert list(t.dead) == keys[3:] and t.forgotten == 3
-    t.observe(np.array(keys[:2], np.int64), np.array([5, 5]), np.array([True, True]))  # forgotten: learned again
-    t.observe(np.array(keys[3:], np.int64), np.array([5, 5, 5]), np.array([True, True, True]))  # remembered: dead
+    t.observe(np.array(keys[:2], np.int64), np.array([5, 5]), np.array([True, True]), 1)  # forgotten: learned again
+    t.observe(np.array(keys[3:], np.int64), np.array([5, 5, 5]), np.array([True, True, True]), 1)  # remembered: dead
     assert t.lookup(np.array(keys, np.int64)).tolist() == [5, 5, -1, -1, -1, -1] and list(t.dead) == keys[3:]
     full = ft.ForcedTable(capacity=8, max_dead=2)
     same = [(x << 3) | (1 << 40) for x in range(1, 8)]  # one base slot: the first PROBES are learned, then refused
     for k in same:
-        full.observe(np.array([k], np.int64), np.array([2]), np.array([True]))
+        full.observe(np.array([k], np.int64), np.array([2]), np.array([True]), 1)
     assert list(full.live) == same[:ft.PROBES] and full.full == len(same) - ft.PROBES
     assert list(full.refused.items()) == [(k, 2) for k in same[-2:]] and not full.dead
+
+
+def one_window(n: int) -> list[int]:
+    """n keys whose probe window, in an 8-slot table, is slots 1 to 4 (base slot 1)."""
+    return [(x << 3) | (1 << 40) for x in range(1, n + 1)]
+
+
+def see(t: ft.ForcedTable, keys: list[int], tok: int, step: int, forced: bool = True) -> None:
+    t.observe(np.array(keys, np.int64), np.full(len(keys), tok), np.full(len(keys), forced), step)
+
+
+def test_a_full_window_ages_its_stalest_key_and_the_aged_key_may_come_back() -> None:
+    """A key whose probe slots are all taken takes the slot of the key seen longest ago once that key has gone `age`
+    steps unseen (a forced sighting with its token renews it); before that the new key is refused, as without ageing.
+    The aged key moves to `refused` with its token, neither dead nor counted as killed: a forced sighting with its
+    token learns it again (where a slot is free or stale), one with another token or at a choice buries it. The device
+    gets one row for the slot: the new key over the old."""
+    t = ft.ForcedTable(capacity=8, age=10)
+    k = one_window(7)
+    for i in range(4):  # slots 1 to 4, learned at 1, 2, 3 and 4
+        see(t, k[i:i + 1], 2, 1 + i)
+    t.deltas()
+    see(t, k[:1], 2, 9)  # renewed
+    see(t, k[4:5], 5, 11)  # the stalest, k1 (seen at 2), unseen for 9 steps: refused
+    assert (t.full, t.aged) == (1, 0) and t.refused[k[4]] == 5
+    see(t, k[4:5], 5, 12)  # k1 unseen for 10 steps: k4 takes its slot
+    assert k[1] not in t.live and t.refused[k[1]] == 2 and k[1] not in t.dead and k[4] not in t.refused
+    assert (t.aged, t.killed, t.full, t.learned) == (1, 0, 1, 5)
+    assert t.deltas().tolist() == [[2, k[4], 5]]
+    see(t, k[1:2], 2, 13)  # its token: learned again, in the slot of k2 (seen at 3), now the stalest
+    assert t.lookup(np.array(k[1:3], np.int64)).tolist() == [2, -1] and t.refused[k[2]] == 2 and t.aged == 2
+    see(t, k[2:3], 7, 14)  # an aged key with another token: buried, not killed
+    assert k[2] in t.dead and k[2] not in t.refused and t.killed == 0
+    see(t, k[5:6], 5, 15)  # k3 (seen at 4) ages
+    see(t, k[3:4], 2, 16, forced=False)  # an aged key at a choice: buried
+    assert k[3] in t.dead and k[3] not in t.refused and (t.aged, t.killed) == (3, 0)
+    see(t, k[6:7], 5, 17)  # every key seen within 10 steps: refused
+    assert t.full == 2 and k[6] in t.refused and len(t.live) == 4
+
+
+def test_ageing_spares_the_steps_own_keys_and_waits_for_an_install(monkeypatch) -> None:
+    """A stale key sighted anywhere in the same step is not aged, even after the new key in the step's order; and while
+    a step's install of changes waits (`MAX_DELTAS`), nothing ages: the new key is refused until the device has taken
+    them."""
+    t = ft.ForcedTable(capacity=8, age=10)
+    k = one_window(5)
+    for i in range(4):
+        see(t, k[i:i + 1], 2, 1)
+    t.deltas()
+    t.observe(np.array([k[4], k[0], k[1], k[2]], np.int64), np.array([5, 2, 2, 2]), np.full(4, True), 20)
+    assert t.aged == 1 and t.refused[k[3]] == 2 and all(x in t.live for x in [*k[:3], k[4]])
+    monkeypatch.setattr(ft, "MAX_DELTAS", 4)
+    t = ft.ForcedTable(capacity=8, age=10)
+    for i in range(4):
+        see(t, k[i:i + 1], 2, 1)
+    see(t, k[4:5], 5, 20)  # 4 changes wait
+    assert (t.full, t.aged) == (1, 0)
+    t.deltas()
+    see(t, k[4:5], 5, 21)
+    assert (t.full, t.aged) == (1, 1)
+
+
+def test_a_table_with_room_ages_nothing() -> None:
+    """Ageing acts only on a key whose probe slots are all taken: random traffic (keys renewed, killed at a choice or by
+    another token, refused, forgotten) gives step for step the same changes, live keys and counts at any `age` as with
+    ageing off, on a table with room; and on a small full one whose keys never go `age` steps unseen."""
+    rng = np.random.default_rng(3)
+    for cap, n_keys, ages in ((1 << 16, 3000, (0, 1, 50)), (64, 400, (0, 10 ** 9))):
+        pool = rng.integers(1, 1 << 62, n_keys)
+        tabs = [ft.ForcedTable(capacity=cap, max_dead=256, age=a) for a in ages]
+        for step in range(1, 301):
+            i = np.minimum(rng.zipf(1.3, 24) - 1, n_keys - 1)
+            h, tok = pool[i], (pool[i] % 7).astype(np.int64)
+            tok[rng.random(24) < 0.02] += 1  # another token now and then
+            forced = rng.random(24) < 0.9
+            c = int(rng.integers(1, 9)) if step % 3 else 1 << 20  # the changes a step installs
+            out = []
+            for t in tabs:
+                t.observe(h, tok, forced, step)
+                out.append((t.deltas(c).tolist(), dict(t.live), (t.learned, t.killed, t.full, t.forgotten, t.aged)))
+            assert all(o == out[0] for o in out[1:]), (cap, step)
+        assert tabs[0].learned > 100 and tabs[-1].aged == 0 and (cap > 64 or tabs[0].full > 0)
 
 
 def test_the_override_is_the_host_tables_answer() -> None:
@@ -376,7 +487,7 @@ def test_the_override_is_the_host_tables_answer() -> None:
             if slot == 1 and j == 2:
                 continue
             key = np.array([full[len(seqv) + j - n:len(seqv) + j]], np.int64)
-            host.observe(ft.hashes(key, gid), np.array([cont[j]]), np.array([True]))
+            host.observe(ft.hashes(key, gid), np.array([cont[j]]), np.array([True]), 1)
     d = host.deltas(1 << 20)
     ov.table.index_copy_(0, torch.as_tensor(d[:, 0]), torch.as_tensor(d[:, 1:]))
     for slot, ctx, *_r, g in rows:

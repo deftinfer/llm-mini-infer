@@ -2357,7 +2357,7 @@ class Scheduler:
                        np.take_along_axis(tk, np.maximum(e - CONTEXT, 0), axis=1))
         tok = tk[np.arange(total), ii]
         forced = inf.ov_single[pos[rr], ii] & ~np.isin(tok, self._geos)
-        self.ftable.observe(hashes(ctx, gid[rr]), tok, forced)
+        self.ftable.observe(hashes(ctx, gid[rr]), tok, forced, inf.step_id)
 
     # -- images -----------------------------------------------------------------------------------------------
 
@@ -2857,15 +2857,18 @@ class Scheduler:
                 self._fail(self.slot_req[slot], rollback=False)
             valid = self.aid[slots] == inf.aids
         dropped = inf.sample & ~valid
+        held: list[int] = []  # the rows `_deliver_held` delivered, for the draft overrides' table
         if dropped.any():
             n_drop = int(dropped.sum())
             if self._held:
-                n_drop -= self._deliver_held(inf, tokens, n_out, valid, bad, nan, gpu_busy_ns, logprobs)
+                n_drop -= self._deliver_held(inf, tokens, n_out, valid, bad, nan, gpu_busy_ns, logprobs, held)
             self.dropped_samples += n_drop
         if bad_aids or self._removed:
             self._mark_nocache()
-        if inf.ov_pos is not None:  # draft overrides: the table learns from the masks verification read
-            self._learn(inf, np.flatnonzero(valid & inf.sample), tokens, n_out)
+        if inf.ov_pos is not None:  # draft overrides: the table learns from the masks verification read, the held
+            # rows' first, in one `observe` a step (its ageing spares the keys the step sights)
+            rows = np.flatnonzero(valid & inf.sample)
+            self._learn(inf, np.concatenate([np.asarray(held, np.int64), rows]) if held else rows, tokens, n_out)
         live = slots[valid]
         if len(live):
             waiting_first = live[~self.has_first[live]]
@@ -3123,13 +3126,15 @@ class Scheduler:
         return cut, finish, ended
 
     def _deliver_held(self, inf: Inflight, tokens: np.ndarray, n_out: np.ndarray, valid: np.ndarray,
-                      bad: np.ndarray | None, nan: np.ndarray | None, gpu_busy_ns: int, logprobs: Any = None) -> int:
+                      bad: np.ndarray | None, nan: np.ndarray | None, gpu_busy_ns: int, logprobs: Any = None,
+                      learn: list[int] | None = None) -> int:
         """Samples of requests preempted while this step was in flight (module docstring): append them to the waiting
         request up to a finish (which finishes it), and queue its output row; they verify its unverified writes. A
         NONFINITE row's samples are dropped: its writes were rolled back, its unverified writes are removed, and the
         readmission recomputes. An empty mask's sample (an invalid token) is dropped too. A delivered verify row counts
         as a running request's does (`_count_verify`, the request's verify rows), and its logprobs go with its tokens
-        (`logprobs`). Returns the rows delivered."""
+        (`logprobs`); with draft overrides, each delivered row goes into `learn` (the table learns them with the step's
+        other rows: `process`). Returns the rows delivered."""
         delivered = 0
         for i in np.flatnonzero(inf.sample & ~valid).tolist():
             req = self._held.pop(int(inf.aids[i]), None)
@@ -3145,8 +3150,8 @@ class Scheduler:
                 continue
             delivered += 1
             self._settle_unverified(req, Unverified.KEEP)
-            if inf.ov_pos is not None:  # draft overrides: its context was staged with its masks (`fill_masks`)
-                self._learn(inf, np.array([i]), tokens, n_out)
+            if inf.ov_pos is not None and learn is not None:  # draft overrides: its context was staged with its
+                learn.append(i)  # masks (`fill_masks`); learned with the step's other rows
             n = max(1, int(n_out[i]))
             row = tokens[i:i + 1, :n]  # its tokens up to its first finish (`_finish_at`, as a running row's)
             m = row.shape[1]

@@ -18,10 +18,18 @@ the draft chain (`runner.cuda.overrides`). Verification is unchanged: a wrong ov
   the masks verification read teach: those before each committed token (`observe`).
 - **The device table** holds the live keys in `CAPACITY` slots of (key, token), open addressing over `PROBES`
   consecutive slots from the key's base slot; slot 0 is never used (a gated row probes it, `runner.cuda.overrides`),
-  and an empty slot is (0, −1). A live key whose probe slots are all taken is not learned (`full`; logged once) but
-  remembered with its token (`refused`, as many as dead keys), so a later sighting with another token kills it; it is
-  tried again at its next sighting. Dead keys are remembered up to `MAX_DEAD`, the oldest forgotten first
-  (`forgotten`): a forgotten key can be learned again, which costs acceptance at worst.
+  and an empty slot is (0, −1). A live key whose probe slots are all taken is not learned (`full` counts each such
+  refusal; logged once) but remembered with its token (`refused`, as many as dead keys), so a later sighting with
+  another token kills it; it is tried again at its next sighting. Dead keys are remembered up to `MAX_DEAD`, the oldest
+  forgotten first (`forgotten`; refused keys past the same bound are dropped uncounted): a forgotten key can be learned
+  again, which costs acceptance at worst.
+- **Ageing.** Each slot keeps the step its key was last seen (learned, or sighted forced with its token; the clock is
+  the scheduler's step id). A key that finds its probe slots all taken takes the slot of the stalest of their keys if
+  that key has gone unseen for at least `AGE` steps and is not sighted in the same step, while fewer than a step's
+  install of changes wait (`aged`); the aged key moves to `refused` with its token, under its rules: not buried, so a
+  later forced sighting with its token learns it again and a contradiction buries it. Nothing ages while a key finds a
+  free slot, so a server whose live keys fit is unchanged; one that sees many grammars (or many salts) keeps
+  learning.
 - **Changes** reach the device as (slot, key, token) rows (`deltas`): one row per changed slot, its last state (a key
   learned and killed in one step leaves only the clear), clears first, at most a cap per step; the rest wait for the
   next install."""
@@ -43,6 +51,7 @@ PROBES = 4  # consecutive slots a key may occupy, from its base slot
 SHIFT = 40  # the base slot is the hash's bits from SHIFT up
 MAX_DELTAS = 256  # table changes one step installs (the rest wait)
 MAX_DEAD = 1 << 16  # dead keys remembered
+AGE = 1024  # steps a live key may go unseen before a key with no free probe slot may take its slot (0: never)
 EMPTY = -1  # an empty slot's token
 
 
@@ -93,27 +102,37 @@ def base_slot(h: np.ndarray | int, capacity: int = CAPACITY) -> np.ndarray | int
 
 class ForcedTable:
     """The host's table (module docstring): `observe` learns from committed tokens at the masks before them, `deltas`
-    hands the device its changes. Counters are cumulative: `learned` keys made live, `killed` live keys killed,
-    `full` live keys refused for lack of a probe slot, `forgotten` dead keys forgotten."""
+    hands the device its changes. Counters are cumulative: `learned` keys made live, `killed` live keys killed, `full`
+    refusals of a live key for lack of a probe slot (events: a key refused at each of its sightings counts each),
+    `aged` live keys whose slot went to a new key after `age` steps unseen (0: never), `forgotten` dead keys
+    forgotten."""
 
-    def __init__(self, capacity: int = CAPACITY, max_dead: int = MAX_DEAD):
+    def __init__(self, capacity: int = CAPACITY, max_dead: int = MAX_DEAD, age: int = AGE):
         if capacity & (capacity - 1) or capacity < 2 * PROBES:
             raise ValueError(f"capacity {capacity}: a power of two of at least {2 * PROBES}")
-        self.capacity, self.max_dead = capacity, max_dead
+        self.capacity, self.max_dead, self.age = capacity, max_dead, age
         self.live: dict[int, tuple[int, int]] = {}  # key -> (token, slot)
-        # the dead keys, and the live ones refused a probe slot (key -> its token), each up to max_dead in insertion
-        # order, the oldest forgotten first: an OrderedDict pops its first entry in constant time, where a dict finds
-        # it by scanning past the entries deleted since it last resized
+        # the dead keys, and the live ones refused a probe slot or aged out (key -> its token), each up to max_dead in
+        # insertion order, the oldest forgotten first: an OrderedDict pops its first entry in constant time, where a
+        # dict finds it by scanning past the entries deleted since it last resized
         self.dead: OrderedDict[int, None] = OrderedDict()
         self.refused: OrderedDict[int, int] = OrderedDict()
-        self.keys = np.zeros(capacity, np.int64)  # the slots' keys as the device will hold them (0: empty)
+        # per slot, as the device will hold them: its key (0: empty), and the step that key was last seen (learned,
+        # or sighted forced with its token); lists, since the probes read them one element at a time
+        self.keys = [0] * capacity
+        self.seen = [0] * capacity
         self.pending: dict[int, tuple[int, int]] = {}  # slot -> (key, token): changes not yet installed
-        self.learned = self.killed = self.full = self.forgotten = 0
+        self.learned = self.killed = self.full = self.forgotten = self.aged = 0
+        self._step, self._call, self._in_call = 0, (), None  # the observe in progress: its step and keys
 
-    def observe(self, h: np.ndarray, tok: np.ndarray, forced: np.ndarray) -> None:
-        """Positions in order: key `h`, the committed token `tok`, and whether its mask allowed that token alone."""
-        live, dead, refused = self.live, self.dead, self.refused
-        for k, t, f in zip(h.tolist(), tok.tolist(), forced.tolist()):
+    def observe(self, h: np.ndarray, tok: np.ndarray, forced: np.ndarray, step: int) -> None:
+        """Positions in order: key `h`, the committed token `tok`, and whether its mask allowed that token alone; all
+        at step `step` (the scheduler's step id: the ageing's clock, never decreasing), one call a step (`Scheduler`
+        learns a step's rows together), so that the ageing spares every key the step sights."""
+        live, dead, refused, seen = self.live, self.dead, self.refused, self.seen
+        hl = h.tolist()
+        self._step, self._call, self._in_call = step, hl, None
+        for k, t, f in zip(hl, tok.tolist(), forced.tolist()):
             if k in dead or not k:  # key 0 is an empty slot's: never learned (the device never hits it either)
                 continue
             cur = live.get(k)
@@ -126,28 +145,63 @@ class ForcedTable:
                         self._learn(k, t)
                 elif cur[0] != t:
                     self._kill(k)
+                else:
+                    seen[cur[1]] = step
             elif cur is not None:
                 self._kill(k)
             else:
                 refused.pop(k, None)
                 self._bury(k)
+        self._call, self._in_call = (), None
 
     def _learn(self, k: int, t: int) -> None:
-        base, cap = base_slot(k, self.capacity), self.capacity
+        m, keys = self.capacity - 1, self.keys
+        base = k >> SHIFT & m  # `base_slot` (Python's shift is arithmetic too)
         for p in range(PROBES):
-            s = (base + p) & (cap - 1)
-            if s and not self.keys[s]:
-                self.keys[s] = k
-                self.pending[s] = (k, t)
-                self.live[k] = (t, s)
-                self.refused.pop(k, None)
-                self.learned += 1
-                return
+            s = (base + p) & m
+            if s and not keys[s]:
+                return self._take(s, k, t)
+        v = self._stalest(base)
+        if v:  # every probe slot taken: the stalest key's, unseen for `age` steps, takes the new key (`aged`)
+            old = keys[v]
+            tok = self.live.pop(old)[0]
+            self.aged += 1
+            self._take(v, k, t)
+            self.refused[old] = tok  # under refused's rules: not buried, not counted as killed
+            self._bound_refused()
+            return
         if not self.full:
-            log.warning("draft overrides: the forced-token table refused a live key: its probe slots are taken (%d "
-                        "slots, %d live keys; logged once)", cap, len(self.live))
+            log.warning("draft overrides: the forced-token table refused a live key: its probe slots are taken and "
+                        "none could age (keys age after %d steps unseen, 0: never; not while a step's changes wait) "
+                        "(%d slots, %d live keys; logged once)", self.age, m + 1, len(self.live))
         self.full += 1
         self.refused[k] = t
+        self._bound_refused()
+
+    def _stalest(self, base: int) -> int:
+        """The probe slot (from `base`) whose key the new one may take: the one seen longest ago, at least `age` steps
+        before this step and not among this step's keys (the first probe on a tie); none (0) with ageing off or while
+        a step's install of changes waits (`MAX_DELTAS`: ageing never builds a backlog)."""
+        if not self.age or len(self.pending) >= MAX_DELTAS:
+            return 0
+        m, seen, keys, v, lim = self.capacity - 1, self.seen, self.keys, 0, self._step - self.age
+        for p in range(PROBES):
+            s = (base + p) & m
+            if s and seen[s] <= lim and (not v or seen[s] < seen[v]):
+                if self._in_call is None:
+                    self._in_call = set(self._call)
+                if keys[s] not in self._in_call:
+                    v = s
+        return v
+
+    def _take(self, s: int, k: int, t: int) -> None:
+        self.keys[s], self.seen[s] = k, self._step
+        self.pending[s] = (k, t)
+        self.live[k] = (t, s)
+        self.refused.pop(k, None)
+        self.learned += 1
+
+    def _bound_refused(self) -> None:
         if len(self.refused) > self.max_dead:
             self.refused.popitem(last=False)
 
