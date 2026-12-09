@@ -6,7 +6,7 @@ What llm-mini-infer's HTTP API accepts, refuses and returns. The [README](../REA
 
 `POST /v1/chat/completions` accepts:
 - `messages` with the roles `system`, `developer`, `user`, `assistant` and `tool`. Content is a string, or `text` and `image_url` parts: a base64 data URI, or an `http(s)` URL when `images.allow_urls` is on (private addresses refused: [access](operations.md#access)).
-- `model` (another name than the served one is a 404), `max_tokens` or `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop` (up to 16), `stop_token_ids` (up to 16 distinct), `ignore_eos`, `stream`, `stream_options.include_usage`.
+- `model` (a name that is none of the served names is a 404), `max_tokens` or `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop` (up to 16), `stop_token_ids` (up to 16 distinct), `ignore_eos`, `stream`, `stream_options.include_usage`.
 - `response_format`: `text`, `json_object`, or `json_schema` (`name`, `description`, `schema`, `strict`). llguidance enforces the schema, with or without `strict`.
 - `tools` (function tools), `tool_choice` (`none`, `auto`, `required` or a named function) and `parallel_tool_calls`, with `tool_calls.parser` on ([tool calls](architecture.md#tool-calls)).
 - `reasoning_effort` (`none` to `max`) and `include_reasoning`, with `reasoning.parser` on: the thought comes back as `reasoning` ([reasoning](architecture.md#reasoning)).

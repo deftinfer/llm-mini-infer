@@ -93,7 +93,7 @@ The GPU is SM120. A GeForce RTX 50 card (at most 32 GB) is too small for these c
 | Endpoint | |
 |---|---|
 | `POST /v1/chat/completions` | chat completions, streamed (server-sent events) or not |
-| `GET /v1/models` | the served model |
+| `GET /v1/models` | the served model, under each of its names |
 | `POST /tokenize`, `POST /detokenize` | a prompt or chat messages to token ids, and back, in vLLM's shapes |
 | `GET /health` (also `/ready`), `GET /live` | readiness and liveness ([health](docs/operations.md#health-drain-and-restarts)) |
 | `GET /metrics` | Prometheus metrics, with vLLM's names ([metrics](docs/operations.md#metrics)) |

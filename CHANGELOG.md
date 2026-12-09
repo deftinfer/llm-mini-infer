@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+Added:
+- `model.served_model_name` takes a name or a list of names, and `--served-model-name` takes one or more, as in vLLM: a request may name any of them, `/v1/models` lists each, and responses and metrics carry the first ([settings](docs/operations.md#settings)).
+
 ## 0.9.0
 
 This release makes answers reproducible by default in more cases, fixes three defects under speculative decoding and structured output, and makes a deployment simpler. Batch invariance is now on by default for Gemma 4 at any context, and for Qwen3.8 with an FP8 checkpoint up to a context of 32,768. With batch invariance and an FP8 checkpoint, a request's answer by default no longer depends on whether its prefix was computed cold or resumed from the prefix cache, within the limits that [Batch invariance](docs/architecture.md#batch-invariance) lists. The three defects are in 0.8.0 too, and their entries under Fixed say what a 0.8.0 server can do. A deployment no longer sizes `/dev/shm`, and the image and `llm-mini-infer serve` share one start path. Two operator settings are retired, and a few dev settings and metrics are removed: [Upgrading from 0.8.0](docs/operations.md#upgrading-from-080) says what to check.
