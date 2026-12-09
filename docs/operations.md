@@ -232,7 +232,7 @@ The supervisor's grace period (`docker stop -t`, `stop_grace_period`, `terminati
 
 ### The prefix cache
 
-The prefix cache is on by default ([architecture.md](architecture.md#the-cache)). A `cache_salt` separates the encoder cache too: one image under two salts is encoded twice.
+The prefix cache is on by default ([architecture.md](architecture.md#the-cache)). A `cache_salt` separates the encoder cache too: one image under two salts is encoded twice. It also separates the keys of `dev.speculative.draft_overrides`' forced-token table.
 
 The server sizes the pools at startup from the free memory, and logs them. The log warns when the KV pool holds fewer than `max_num_seqs` requests of `model.max_model_len` tokens (Gemma 4's KV arena: of 4,096 tokens). `llm_mini_infer:page_waits_total` and `vllm:num_preemptions_total` show the effect.
 
