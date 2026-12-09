@@ -46,8 +46,9 @@ from llm_mini_infer.sched.scheduler import Inflight, Req, Scheduler, eos_only
 from ..support.catalog_schema import DOC
 from ..support.catalog_schema import PATH as CATALOG_SCHEMA
 from ..support.fake_grammar import FakeGrammar, spec
-from ..support.fuzzing import event, fuzz_settings
+from ..support.fuzzing import campaign_settings, event, fuzz_settings, saved_on_failure
 from ..support.harness import EOS, Spec
+from ..support.override_cases import run_override_workload
 from ..support.paths import MODELS_DIR
 from ..support.structured_cases import run as run_structured
 from ..support.structured_cases import run_structured_workload, structured_workloads
@@ -576,7 +577,8 @@ def test_random_workloads_define_every_mask(w) -> None:
 def override_workloads(draw):
     """`workloads` under MTP, about two thirds of their grammars with forced runs (`spec`'s lead and tail: the first
     positions and the last before `hi` allow one token, as a JSON document's opening key and its closing brace), for the
-    draft overrides' table (`sched.forced_table`) to learn."""
+    draft overrides' table (`sched.forced_table`) to learn; now and then a small table (`table`: its slots and the
+    steps after which a key ages), which refuses and ages keys."""
     w = draw(workloads())
     assume(w["mtp_k"] > 0)
     for s in w["specs"]:
@@ -585,83 +587,18 @@ def override_workloads(draw):
             one_in, universe = rest[:2] if rest else (0, 0)
             s.grammar = spec(seed, lo, hi, one_in, universe, lead=draw(st.integers(1, 6)),
                              tail=draw(st.integers(0, min(3, hi))))
+    w["table"] = draw(st.sampled_from([None, None, (8, 1), (16, 3), (64, 8)]))
     return w
 
 
-def staging_checks(h, seen: Counter) -> None:
-    """With the draft overrides on, every `fill_masks` of `h`'s scheduler: each staged row's context is its reply's last
-    CONTEXT tokens through the pending one (START before the reply; the fake's reply, `Harness.expected`, is known in
-    advance); each classified mask allowed one token exactly where the scheduler says so (its bits counted here); a row
-    that left or whose grammar terminated teaches nothing. Every key the table makes live was seen only at masks of one
-    token, with one token."""
-    from llm_mini_infer.sched import forced_table as ft
-
-    sc = h.sched
-    fill, observe = sc.fill_masks, sc.ftable.observe
-    history: dict[int, set[tuple[int, bool]]] = {}
-
-    def checked(inf: Inflight, buf: np.ndarray, ob=None) -> int:
-        n = fill(inf, buf, ob)
-        k = sc._v(inf) if sc.k else 0
-        off = 0
-        for mi, r in enumerate(inf.masked.tolist()):
-            slot = int(inf.slots[r])
-            width = 1 + k if k and inf.device[r] else 1
-            req = sc.slot_req[slot]
-            alive = req is not None and sc.aid[slot] == inf.aids[r] and req.matcher is not None
-            if not alive:
-                assert inf.ov_gid[mi] == 0 and inf.ov_read[mi] == 0
-            elif ob.ctx[slot, ft.CONTEXT]:
-                exp = h.expected(h.specs[req.rid])
-                q = int(sc.n_out[slot])
-                assert ob.ctx[slot, :ft.CONTEXT].tolist() == ([ft.START] * ft.CONTEXT + exp[:q])[-ft.CONTEXT:]
-                seen["staged"] += 1
-            for j in range(int(inf.ov_read[mi])):
-                one = int(unpack_mask(buf[off + j], h.vocab).sum()) == 1
-                assert bool(inf.ov_single[mi, j]) == one, (inf.step_id, mi, j)
-                seen["forced" if one else "choice"] += 1
-            off += width
-        assert off == n
-        return n
-
-    def recorded(keys: np.ndarray, tok: np.ndarray, forced: np.ndarray, step: int) -> None:
-        for kk, t, f in zip(keys.tolist(), tok.tolist(), forced.tolist()):
-            history.setdefault(kk, set()).add((t, f))
-        observe(keys, tok, forced, step)
-
-    sc.fill_masks, sc.ftable.observe = checked, recorded
-    h.history = history
-
-
-@fuzz_settings(60)
+@campaign_settings(60)
 @given(override_workloads())
 def test_draft_overrides_learn_forced_tokens_and_change_nothing(w) -> None:
     """With the draft overrides on, a workload's plans and outputs are those with them off (the scheduler learns and
     stages, and plans nothing differently), every staged context is its reply's last tokens, every classified mask is
-    what its bits say, and every live key's history is forced positions with one token."""
-    from ..support.harness import Harness
-    from ..support.workloads import VOCAB as WVOCAB
-
-    off = Harness(vocab=WVOCAB, **w)
-    off.run(check_every_turn=True)
-    on = Harness(vocab=WVOCAB, **w, draft_overrides=True)
-    seen: Counter = Counter()
-    staging_checks(on, seen)
-    on.run(check_every_turn=True)
-    on.check(failed_ok=True)
-    assert on.plans == off.plans
-    assert {r: (x.tokens, x.finish) for r, x in on.results.items()} == \
-        {r: (x.tokens, x.finish) for r, x in off.results.items()}
-    t = on.sched.ftable
-    for key, (tok, _) in t.live.items():
-        assert on.history[key] == {(tok, True)}, on.history[key]
-    for key, hist in on.history.items():
-        if len({x for x, _ in hist}) > 1 or not all(f for _, f in hist):
-            assert key not in t.live
-    for case in ("staged", "forced", "choice"):
-        if seen[case]:
-            event(f"draft overrides: {case}")
-    if t.live:
-        event("draft overrides: live keys")
-    if t.killed:
-        event("draft overrides: a key killed")
+    what its bits say, and every live key's history is forced positions with one token (`override_cases`). The fake
+    runner stages the table but never applies an override to a draft: this suite checks the scheduler's bookkeeping,
+    not an override's effect (the CPU and GPU runners' tests do: tests/models/test_gemma4_overrides.py,
+    tests/runner/test_overrides_gpu.py)."""
+    with saved_on_failure("draft_overrides", w):
+        run_override_workload(w)

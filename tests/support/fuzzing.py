@@ -168,6 +168,8 @@ def run_example(suite: str, example: Any) -> None:
         from .logprob_workload import run_logprobs_workload as run
     elif suite == "nan":
         from .nan_cases import run_nan_workload as run
+    elif suite == "draft_overrides":
+        from .override_cases import run_override_workload as run
     elif suite in ("structured_window", "structured_hybrid", "structured_window_counts", "structured_hybrid_counts"):
         from .forced_cases import run_switches_workload as run
     elif suite in ("window_mtp", "arena_mtp", "arena_mtp_counts", "gemma_images_mtp"):
