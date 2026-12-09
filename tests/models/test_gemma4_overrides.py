@@ -8,8 +8,10 @@ the tiny assistant is random, so without the table almost no draft is accepted. 
 change; the table's tokens replace the drafts where their key is live, the chain's last draft included; the staged
 context is the reply's last tokens through the pending one, across the forced prefix, the ring's rows, a preemption
 with a step in flight and its readmission, a request without a grammar and one past its grammar's end; grammars keep
-their own keys; a key the traffic contradicts dies and its override stops; the device's table follows the host's
-through a cap on the changes a step installs."""
+their own keys, and so do `cache_salt` values; a key the traffic contradicts dies and its override stops; the device's
+table follows the host's through a cap on the changes a step installs; every draft count below k (adaptive drafts)
+drafts the table's tokens. The host table alone: its hash, its life cycle and its ageing (a full probe window gives the
+stalest key's slot to a new key)."""
 
 from __future__ import annotations
 
@@ -39,12 +41,16 @@ def forced_run(pair, refs: dict[int, list[int]], *, ov: bool, **kw) -> Run:
     r = Run(pair, K, grammars=Grammars(Forced(VOCAB, EOS, refs, forced=2)), sparse_head=True, draft_universe=True,
             draft_overrides=ov, forced_prefix=True, **kw)
     r.drafted = []  # each step's SAMPLE rows: (rid, its drafts)
+    r.drafted_at = []  # ... and (rid, the reply index its first draft is for, the step's draft count, its drafts)
     process = r.sched.process
 
     def spy(inf, tokens, n_out, gpu_busy_ns, status=None, drafts=None, *a, **kw2):
         if drafts is not None:
             for i in np.flatnonzero(inf.sample & (r.sched.aid[inf.slots] == inf.aids)).tolist():
-                r.drafted.append((r.sched.slot_req[int(inf.slots[i])].rid, np.asarray(drafts[i]).tolist()))
+                slot = int(inf.slots[i])
+                rid, d = r.sched.slot_req[slot].rid, np.asarray(drafts[i]).tolist()
+                r.drafted.append((rid, d))
+                r.drafted_at.append((rid, int(r.sched.n_out[slot]) + int(n_out[i]), r.sched._d(inf), d))
         return process(inf, tokens, n_out, gpu_busy_ns, status, drafts, *a, **kw2)
 
     r.sched.process = spy
@@ -89,6 +95,30 @@ def test_a_learned_table_drafts_the_forced_tokens_and_changes_no_output(pair) ->
     assert len(t.live) == len(ref) - 2 and t.killed == 0 and len(t.dead) == 1
     c0 = off.r.head_counters()
     assert c0.overrides == 0 and off.sched.ftable is None and off.r.ov is None
+
+
+@pytest.mark.parametrize("schedule", [(3, 2, 1), ()])
+def test_every_draft_count_drafts_the_tables_tokens(pair, schedule) -> None:
+    """With draft counts below k (counts 1 and 2 at k = 3: a descending schedule, which drafts every count in turn
+    since a count above what the rows hold is a raise that drafts k; and `dev.speculative.adaptive`'s policy where the
+    schedule is empty), a second pass drafts the reference's tokens at every taught position whatever the step's
+    count, the last draft of each count's chain included, and −1 past the count; the outputs are the setting off's,
+    the reference."""
+    ref = ref_of(60, 40)
+    kw = dict(caching=False, draft_counts=(1, 2), count_schedule=schedule, adaptive=not schedule)
+    off = forced_run(pair, {0: ref}, ov=False, **kw)
+    on = forced_run(pair, {0: ref}, ov=True, **kw).check_drafts()
+    passes(off, seq(9, 1), "forced:0", 2, 60)
+    passes(on, seq(9, 1), "forced:0", 2, 60)
+    assert on.out == off.out and on.out[11] == [*ref, EOS]
+    full, checked = [*ref, EOS], {}
+    for rid, at, d, dr in on.drafted_at:
+        want = full[at:at + d]
+        if rid == 11 and len(want) == d and EOS not in want:
+            assert dr[:d] == want and all(x == -1 for x in dr[d:]), (at, d, dr, want)
+            checked[d] = checked.get(d, 0) + 1
+    assert sum(checked.values()) >= 6 and (set(checked) == {1, 2, 3} if schedule else min(checked) < K), checked
+    assert on.r.head_counters().overrides >= sum(d * n for d, n in checked.items())
 
 
 def test_choice_positions_never_change_an_output(pair) -> None:
