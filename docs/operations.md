@@ -1,6 +1,6 @@
 # Operations
 
-This document tells how to deploy, configure and monitor llm-mini-infer's image. [architecture.md](architecture.md) tells how the engine works, and the [README](../README.md#the-api) gives the API. [vllm-compatibility.md](vllm-compatibility.md) gives the vLLM names, rules and settings that the server follows, and where it differs.
+This document tells how to deploy, configure and monitor llm-mini-infer's image. [architecture.md](architecture.md) tells how the engine works, and [api.md](api.md) gives the API. [vllm-compatibility.md](vllm-compatibility.md) gives the vLLM names, rules and settings that the server follows, and where it differs.
 
 A server is one container on one GPU: the launcher (the main process, which supervises the others), the engine, the HTTP frontend and the image pool, which decodes images ([architecture.md](architecture.md#processes)).
 

@@ -176,7 +176,7 @@ A hybrid model can resume only where a state checkpoint exists, and a sliding-wi
 
 ### Cache hints
 
-`cache_control` is an extension of the chat API, in Anthropic's shape ([the API](../README.md#the-api)).
+`cache_control` is an extension of the chat API, in Anthropic's shape ([the API](api.md#requests)).
 
 - Without hints, a hybrid or sliding-window model resumes only at a checkpoint that a prefill's end, a branch point, a decode or a finish wrote. A hint adds an exact checkpoint at the end of the marked message, so the next request that shares that message resumes right after it. Off the chunk's grid, the scheduler ends the chunk there.
 - The end of a message is found by rendering the conversation up to it. For templates that cannot render that prefix alone, a probe user turn is appended and the message ends at the special token that opens it. A hint that does not fall on a token boundary of the prompt is ignored. Of more than 4 hints (Anthropic's limit), the deepest 4 count.
@@ -372,7 +372,7 @@ So with an FP8 checkpoint and no PRECISE rows (the default), on steps the sparse
 - uvicorn with uvloop and httptools, binding the socket itself (`SO_REUSEPORT`). The application is raw ASGI: no FastAPI or pydantic on the request path.
 - Requests are decoded and validated with msgspec Structs: an unknown field is a 400.
 - **Server-sent events** are byte templates: a fixed prefix and suffix around the msgspec-encoded text. One event per engine step, so the tokens of one speculative step travel together. The first chunk carries the role only.
-- The API is the OpenAI chat API with the extension fields of vLLM's server ([vLLM compatibility](vllm-compatibility.md)); the [README](../README.md#the-api) lists what it honours and refuses. Several choices per request (`n` above 1, `best_of`, beam search) are not planned.
+- The API is the OpenAI chat API with the extension fields of vLLM's server ([vLLM compatibility](vllm-compatibility.md)); [api.md](api.md) lists what it honours and refuses. Several choices per request (`n` above 1, `best_of`, beam search) are not planned.
 
 ### Rendering and tokenizing
 

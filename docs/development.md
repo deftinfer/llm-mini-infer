@@ -29,7 +29,7 @@ tests/             the CPU and GPU suites, a folder per subsystem: sched/, struc
 bench/             benchmarks (bench/README.md)
 deploy/            the image (Dockerfile), its configuration, docker compose, the Helm chart
 tools/             pinned command-line tools (fetch_tools.py) ([Tools](#tools))
-docs/              architecture.md, operations.md, development.md, vllm-compatibility.md, benchmarks.md
+docs/              architecture.md, operations.md, api.md, development.md, vllm-compatibility.md, benchmarks.md
 .github/           CI (workflows/ci.yml, scripts/), the image (workflows/image.yml), the issue form (ISSUE_TEMPLATE/),
                    the pull request template, Dependabot (dependabot.yml)
 results/           every tool's output (git-ignored)
