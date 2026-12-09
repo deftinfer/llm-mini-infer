@@ -43,7 +43,9 @@ class ModelConfig(_Group):
     # Face cache first (llm_mini_infer.hub; the token from HF_TOKEN)
     path: str = ""
     revision: str | None = None  # a repo id's branch, tag or commit; default: main
-    served_model_name: str | list[str] | None = None  # default: the path or repo ID as given
+    # A name or a list of them, the first is the one responses carry; default: the path as given, a repo id included
+    # (vLLM's rule)
+    served_model_name: str | list[str] | None = None
     tokenizer: str | None = None  # directory with tokenizer.json; default: the model directory
     # Default: config.json's smallest position limit (8192 if none); a derived one is lowered to what the KV pool holds.
     # A set one past that limit is refused

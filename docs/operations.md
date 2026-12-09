@@ -34,11 +34,7 @@ curl -s localhost:8000/health               # {"status":"ok","ready":true}
 docker stop -t 60 llm-mini-infer                  # the default of 10 s cuts the drain short
 ```
 
-A mounted checkpoint's served name is its path, unless `model.served_model_name` is set.
-Use a single name, a YAML list such as `served_model_name: [primary, alternate]`, or the CLI form
-`--served-model-name primary alternate`. Clients can send any listed name as `model`. The server
-lists each distinct alias in `/v1/models`, and uses the first name for the response's `model` field
-and metrics. The effective config in `/server_info` retains the configured string or list.
+A mounted checkpoint's served name is its path, unless `model.served_model_name` is set. It takes one name or a YAML list (`served_model_name: [primary, alternate]`), and `--served-model-name primary alternate` gives the same list. A client may send any listed name as `model`; `/v1/models` lists each, and the responses' `model` and the metrics' `model_name` carry the first.
 
 ### docker compose
 
@@ -51,7 +47,7 @@ export LLM_MINI_INFER_API_KEY=$(openssl rand -hex 16)               # compose pa
 docker compose -f deploy/docker-compose.yaml up -d
 ```
 
-Put the model's settings (the served name, the drafter) in the file's `command:`, as `--set` arguments after `serve`. Compose's volume is `<project>_llm-mini-infer-cache`, not `docker run`'s `llm-mini-infer-cache`. For several GPUs, run one project per GPU (`-p`, `LLM_MINI_INFER_PORT`, `device_ids`).
+Put the model's settings (the served names, the drafter) in the file's `command:`, as `--set` arguments after `serve`. Compose's volume is `<project>_llm-mini-infer-cache`, not `docker run`'s `llm-mini-infer-cache`. For several GPUs, run one project per GPU (`-p`, `LLM_MINI_INFER_PORT`, `device_ids`).
 
 ### Kubernetes
 
@@ -93,7 +89,7 @@ The [changelog](../CHANGELOG.md) lists every change. An operator of a 0.8.0 serv
 ### How settings are given
 
 - A YAML file of what differs from the defaults: `llm-mini-infer serve --config <file>`. The image's entrypoint gives it `$LLM_MINI_INFER_CONFIG`.
-- `--set group.key=value`, repeatable, the value parsed as YAML. A few flags too (`--model`, `--max-model-len`, `--port`, ...: `llm-mini-infer serve --help`).
+- `--set group.key=value`, repeatable, the value parsed as YAML: a list is `--set 'model.served_model_name=[a,b]'` (`a,b` is one name). A few flags too (`--model`, `--max-model-len`, `--port`, ...: `llm-mini-infer serve --help`).
 - Environment variables for secrets and paths ([below](#environment-variables)).
 
 Every setting has a default: a constant, or a value derived from the model's files, the GPU's memory or the CPU quota. The startup log (`effective configuration:`) and `GET /server_info` give every value with its reason. Invalid YAML, an unknown key, a wrong type or a dev setting outside `dev.` stops the load, and the container exits 2. An operator setting retired after 0.8.0 still loads at its old default, with a warning, through 0.9.x ([upgrading](#upgrading-from-080)); a removed dev setting, or a removed value of one, stops the load.
@@ -119,7 +115,7 @@ A deployment sets the rest with `--set`, the chart's `config`, or a file mounted
 | setting | default | what it does |
 |---|---|---|
 | `model.path` | (required) | a checkpoint directory, or a Hugging Face repo id |
-| `model.served_model_name` | the path as given | one name or a list of accepted aliases; first is canonical |
+| `model.served_model_name` | the path as given | the name that clients send as `model`, or a list of names; responses and metrics carry the first |
 | `model.max_model_len` | `config.json`'s position limit (8,192 if none) | the context. A derived value is lowered, with a warning, to what the KV pool holds. A set value past the position limit, or that does not fit, stops the startup, naming what fits |
 | `model.chat_template_kwargs` | `{}` | defaults for the chat template's variables |
 | `sampling.temperature`, `top_p`, `top_k`, `min_p` | `generation_config.json`'s, else 1.0, 1.0, 0 (off), 0.0 | defaults for the fields that a request leaves out (the file's penalties too, with `server.penalties`) |
@@ -282,7 +278,7 @@ The report and the server logs go to `/cache/hostcheck/`. The exit status is 0 w
 | `configuration: model.path ... has no config.json` | no checkpoint at `model.path`: mount one there, or give a Hugging Face repo id |
 | `configuration ...: invalid configuration: ...` | a wrong key or value in the file or a `--set`; the message names it |
 | `... Gemma 4 sizes images by images.max_soft_tokens ...` | pixel bounds on Gemma 4: set `images.max_soft_tokens` |
-| clients get 404 ``The model `X` does not exist. Valid aliases: ...`` | the client's name is not the served name (`model.served_model_name`) |
+| clients get 404 ``The model `X` does not exist. Valid aliases: ...`` | the client's name is none of the served names (`model.served_model_name`) |
 | clients get 401 | no `Authorization: Bearer` key, or the wrong one, on a path other than the probes' and `/metrics` |
 | `model <repo id> (revision ...): RepositoryNotFoundError ...` | the repo id, the revision or `HF_TOKEN`; offline, a missing snapshot |
 | `the Hugging Face cache ... is not writable` | a download into a cache volume that is missing, read-only, or another user's |

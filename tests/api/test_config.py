@@ -1329,7 +1329,7 @@ def test_served_model_name_rejects_empty_alias_lists(aliases) -> None:
         config.load(None, {"model.served_model_name": aliases})
 
 
-def test_serve_model_name_accepts_one_or_more_cli_names() -> None:
+def test_served_model_name_accepts_one_or_more_cli_names() -> None:
     from argparse import ArgumentParser
 
     from llm_mini_infer import cli
