@@ -4,8 +4,8 @@ V plane (`csrc/attn512.cu`; the reference is `models.gemma4.backend.TorchFullAtt
 **Planning** (`Attn512.plan`, on the host from the step's planned lengths: under MTP each decode row's upper bound,
 below). A row is (slot, first token, n_query, KV length after the step); a work item is (row, tile of 16 query rows, KV
 head, split), and a group the items of one (row, tile, KV head). The plan copies its row, item and group tables to the
-device in stream order, from the runner's page-locked staging (two parities, as FlashInfer's plans: a step is planned
-while the one before may still be queued).
+device in stream order, from the runner's page-locked staging (two parities: a step is planned while the one
+before may still be queued).
 
 **The split** (`choose_splits`: the wave split). A launch with fewer groups than the GPU holds CTAs at once splits each
 group's keys, so more of them run: as many splits as fill one wave of resident CTAs, floor(resident / groups)

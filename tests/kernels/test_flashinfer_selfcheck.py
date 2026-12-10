@@ -191,15 +191,37 @@ def test_a_plan_that_waits_for_its_buffer_is_counted(monkeypatch) -> None:
     monkeypatch.setattr(sync_check, "blocked", reported.append)
     attn = graph_attn(4, 188, fl.FlashInferAttention, QWEN_HQ, QWEN_HKV)
     w = Wrapper()
+    events = w._pin_memory_copy_events
     args = (_i32([0, 4]), _i32([0, 9]), None, _i32([1]), QWEN_HQ, QWEN_HKV, 256, PS)
-    w._pin_memory_copy_events[0].done = False
+    events[0].done = False  # the next buffer's copy is still queued
     attn._plan(w, *args, causal=True)
     assert attn.buffer_waits == 1 and len(reported) == 1 and "FlashInferAttention._plan" in reported[0]
-    assert w._pin_memory_copy_events[0].syncs == 1 and w._pin_buffer_idx == 1
-    for _ in range(3):  # each buffer's copy has run
+    assert events[0].syncs == 1 and w._pin_buffer_idx == 1
+    events[0].done = False  # the copy of the plan just made is queued
+    attn._plan(w, *args, causal=True)  # the other buffer's copy ran: a queued copy of the first buffer does not count
+    assert attn.buffer_waits == 1 and len(reported) == 1
+    for e in events:  # each buffer's copy has run
+        e.done = True
+    for _ in range(3):
         attn._plan(w, *args, causal=True)
     assert attn.buffer_waits == 1 and len(reported) == 1
-    assert [e.syncs for e in w._pin_memory_copy_events] == [1, 0] and w._pin_buffer_idx == 4
+    assert [e.syncs for e in events] == [1, 0] and w._pin_buffer_idx == 5
+
+
+def test_plans_made_through_plan_safely_are_counted(monkeypatch) -> None:
+    """A decode graph's plan, made through `plan_graph` and `_plan_safely`, goes through `_plan`: with the next buffer's
+    copy still queued it counts once (`buffer_waits`) and is reported to the sync check once."""
+    from llm_mini_infer.runner.cuda import sync_check
+
+    reported: list[str] = []
+    monkeypatch.setattr(sync_check, "blocked", reported.append)
+    attn = qwen_attn("target", 188)
+    lb, ub = qwen_bounds("target", np.full(8, 3), np.zeros(8, np.int64), 8)
+    w = plan_bucket(attn, 8, 4, lb, ub)
+    assert attn.buffer_waits == 0 and not reported
+    w._pin_memory_copy_events[w._pin_buffer_idx % 2].done = False
+    plan_bucket(attn, 8, 4, lb, ub)
+    assert attn.buffer_waits == 1 and len(reported) == 1
 
 
 def stub_checks(monkeypatch, info: list[str | None], lengths) -> list[str]:
@@ -536,6 +558,34 @@ def test_the_real_classes_set_what_the_model_instances_set(monkeypatch) -> None:
                                           qo_per_row=4, upper_bounds=True)
     assert window.split_items == 23 and window.graph_wrapper(16)._max_total_num_rows == 1088
     assert window.graph_wrapper(24)._max_total_num_rows is None and window.kept_exact == window.waited == 0
+
+
+def test_the_real_constructor_refuses_a_wrapper_without_two_buffers(monkeypatch) -> None:
+    """`FlashInferAttention.__init__` runs `check_buffers` on its wrapper: a wrapper of one buffer (0.7.2's: no buffers
+    list, no events) is refused, naming the double buffering; 0.7.7's constructs."""
+    import sys
+
+    class Current(Pinned):
+        def __init__(self, *args: Any, **kw: Any):
+            super().__init__(fl.INT_WORKSPACE_BYTES)
+
+    class OneBuffer:
+        def __init__(self, *args: Any, **kw: Any):
+            self._pin_memory_int_workspace_buffer = torch.zeros(fl.INT_WORKSPACE_BYTES, dtype=torch.uint8)
+
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, pin_memory=False, **kw: empty(*a, **kw))
+    monkeypatch.setattr(fl, "WORKSPACE_BYTES", 64)
+    monkeypatch.setattr(fl, "INT_WORKSPACE_BYTES", 64)
+    monkeypatch.setattr(fl, "versions", lambda: {"flashinfer": "0.7.2"})
+    pools, cpu = types.SimpleNamespace(page_size=PS), torch.device("cpu")
+    for cls, ok in ((Current, True), (OneBuffer, False)):
+        monkeypatch.setitem(sys.modules, "flashinfer", types.SimpleNamespace(BatchPrefillWithPagedKVCacheWrapper=cls))
+        if ok:
+            assert len(fl.FlashInferAttention(pools, QWEN_HQ, QWEN_HKV, 256, torch.bfloat16, cpu).wrappers) == 2
+        else:
+            with pytest.raises(RuntimeError, match="double-buffer"):
+                fl.FlashInferAttention(pools, QWEN_HQ, QWEN_HKV, 256, torch.bfloat16, cpu)
 
 
 # -- Qwen3.8's full attention: the base class at 24 query and 4 KV heads, k = 3 ---------------------------------------

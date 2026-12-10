@@ -470,7 +470,9 @@ def test_a_nan_stays_in_its_packed_sequence(key) -> None:
         first, second = _gdn_seq(n, 900 + n), _gdn_seq(100, 950 + n)
         second[key] = second[key].clone()
         second[key][0] = float("nan")
-        got, alone = _gdn_call([first, second])[0], _gdn_call([first])[0]
+        got, nan = _gdn_call([first, second])
+        alone = _gdn_call([first])[0]
+        assert not torch.isfinite(nan[0]).all(), (key, n, "the NaN reaches its own sequence")
         assert torch.isfinite(got[0]).all() and torch.isfinite(got[1]).all(), (key, n)
         assert _same(got[0], alone[0]) and _same(got[1], alone[1]), (key, n)
 
@@ -489,7 +491,7 @@ def test_gdn_prefill_takes_the_per_sequence_route(monkeypatch) -> None:
     import flashinfer.gdn_prefill as fg
 
     # an upgrade that drops the route's pin fails here by name, not with a TypeError at the first prefill
-    assert {"use_cp", "state_indices"} <= set(inspect.signature(fg.chunk_gated_delta_rule).parameters)
+    assert {"use_cp", "state_indices", "backend"} <= set(inspect.signature(fg.chunk_gated_delta_rule).parameters)
     calls: list[dict] = []
     orig = fg.chunk_gated_delta_rule
 

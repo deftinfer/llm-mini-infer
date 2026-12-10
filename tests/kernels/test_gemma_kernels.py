@@ -1264,7 +1264,7 @@ def test_flashinfer_window_planned_for_upper_bounds(qo, spread) -> None:
     indptr = np.concatenate([[0], np.cumsum(n_wp)])
     p32 = lambda a_: torch.from_numpy(np.asarray(a_, np.int32)).pin_memory()  # noqa: E731
     dev = lambda a_: torch.as_tensor(np.asarray(a_, np.int64), device=DEV)  # noqa: E731
-    plan = dict(parity=0, qo_indptr=p32(np.arange(n + 1) * qo), kv_indptr=p32(indptr),
+    plan = dict(qo_indptr=p32(np.arange(n + 1) * qo), kv_indptr=p32(indptr),
                 last_page_len=p32(kv_w - (n_wp - 1) * ps), kv_lens=p32(kv_w), max_q=qo, lb=lb - wlo * ps)
 
     def meta_at(true: np.ndarray) -> Gemma4Meta:
@@ -1292,7 +1292,7 @@ def test_flashinfer_window_planned_for_upper_bounds(qo, spread) -> None:
         m = meta_at(ub)
         m.fix_len, m.kv_named_dev = True, named
         named.copy_(torch.as_tensor(true - wlo * ps))
-        att.plan(m, kv_indices=idx, **plan)
+        att.plan(m, parity=0, kv_indices=idx, **plan)
         att.run(m, layer, q, got)
         check(true)
     gm = meta_at(ub)

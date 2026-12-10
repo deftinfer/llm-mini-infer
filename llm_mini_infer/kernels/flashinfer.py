@@ -19,8 +19,8 @@ rows' exact lengths, which the runner reads from the device ("When no chunk size
 step N+1 is planned while step N may still be queued. Each wrapper owns two such buffers and alternates them at every
 `plan()` (FlashInfer 0.7.6 on, flashinfer-ai/flashinfer#7157): before it reuses one whose copy is still queued, it waits
 for that copy on the host, so no plan is overwritten before its copy runs. A wrapper planned again before its plan two
-calls back has reached the device (a decode bucket planned twice in a step and again in the next) makes the host wait:
-`_plan` counts those plans (`buffer_waits`) and reports them to the sync check. The wrappers share one device int
+calls back has reached the device makes the host wait (a decode bucket planned twice in a step and again in the next
+can): `_plan` counts those plans (`buffer_waits`) and reports them to the sync check. The wrappers share one device int
 workspace and one float workspace, which only stream-ordered copies and kernels touch. The MTP drafter's attention (the
 runner's `chain_attn`, Gemma 4's `attn_dw`) is a second instance with its own int workspace, planned in the same step.
 `check_buffers` refuses a wrapper without the two buffers at construction: its plans made ahead would overwrite each
@@ -80,8 +80,8 @@ Qwen3.8 27B's heads, one sequence of 2,048 tokens takes 0.217 ms against 0.184, 
 (`gdn_segments`), each starting from the states the call before left in the pool; a checkpoint is its segment's final
 state. The cuts lie at multiples of 64 from the row's start, where the route computes the same chunks as one call.
 FlashInfer's checkpointing variant (the state every 64 tokens of every row) is not taken: up to 0.7.2 its outputs and
-states moved between identical packed calls on SM120 (fixed in 0.7.3, flashinfer-ai/flashinfer#7785), and the cut rows
-give the same bits.
+states moved between identical packed calls on SM120 (fixed in 0.7.3, flashinfer-ai/flashinfer#7785), and cutting rows
+gives the same bits as one call over the row.
 
 **Batch invariance** (docs/architecture.md, "Batch invariance") takes the same calls:
 tests/kernels/test_qwen_kernels_gpu.py fails on an upgrade that breaks the route's invariance. A NaN in a sequence's
