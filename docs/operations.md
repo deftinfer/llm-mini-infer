@@ -18,7 +18,7 @@ Before the server starts, `serve` checks the configuration, the model (a mounted
 
 ### The image's model limit
 
-The image's FlashInfer modules cover only the attention of Gemma 4 31B and Qwen3.8 27B (`FLASHINFER_AOT` in `deploy/Dockerfile`). The image has no nvcc, so it cannot build other modules, or its kernels for another GPU: on a GPU other than SM120, it fails at startup. A missing FlashInfer module fails with `MissingJITCacheError` (the image sets `FLASHINFER_DISABLE_JIT=1`). Another model family needs a new image ([development.md](development.md#building-the-image)).
+The image's FlashInfer modules cover only the attention of Gemma 4 31B and Qwen3.8 27B (`FLASHINFER_AOT` in `deploy/Dockerfile`). The image has no nvcc, so it cannot build other modules, or its kernels for another GPU: on a GPU other than SM120, it fails at startup. A missing FlashInfer module fails with `MissingJITCacheError` (the image sets `FLASHINFER_DISABLE_JIT=1`, and `FLASHINFER_CUTE_DSL_DISABLE_CACHE=1` so that FlashInfer's CuTe DSL kernels, Qwen3.8's GDN prefill, compile in the process at startup). Another model family needs a new image ([development.md](development.md#building-the-image)).
 
 ### docker run
 

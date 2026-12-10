@@ -24,7 +24,7 @@ ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.5@sha256:32a7bb39b496babbd997b0a39a4d66c1
 # The GPU-validated stack the image keeps (its label): the five Python packages pyproject pins (torch with its CUDA
 # libraries, FlashInfer, llguidance, tokenizers, Pillow) at the versions the GPU suite and the image's comparison
 # runs; tests/data/image/ records the image's freeze, apt list and inventory on it
-ARG STACK="torch==2.14.1+cu130 flashinfer-python==0.7.2 llguidance==1.9.1 tokenizers==0.23.3 pillow==13.0.0"
+ARG STACK="torch==2.14.1+cu130 flashinfer-python==0.7.7 llguidance==1.9.1 tokenizers==0.23.3 pillow==13.0.0"
 # Ubuntu's archive at a fixed time, its security updates included: the os and kernels stages install their Ubuntu
 # packages from it at pinned versions (tests/data/image/apt.txt and toolchain.json); the image's apt source names it,
 # where the notices find the GPL and LGPL packages' sources
@@ -248,6 +248,10 @@ ENV VIRTUAL_ENV=/opt/venv \
 # FlashInfer never builds a module here: one that the image lacks fails with its MissingJITCacheError ("JIT
 # compilation is disabled"), not with an nvcc or ninja error. Any non-empty value turns the JIT off, "0" too
 ENV FLASHINFER_DISABLE_JIT=1
+# FlashInfer's CuTe DSL kernels (Qwen3.8's GDN prefill) compile in the process at startup, as with FlashInfer 0.7.2,
+# into CuTe DSL's own cache: from 0.7.5 FlashInfer keeps them in its JIT cache instead, which the switch above refuses
+# to fill (MissingJITCacheError at the first GDN prefill)
+ENV FLASHINFER_CUTE_DSL_DISABLE_CACHE=1
 # --link: each layer stands alone, so a rebuild neither unpacks the venv under it nor misses on a change above it.
 # No nvcc or ptxas: our kernels' keys take nvcc's version from the build's record beside them (llm_mini_infer/kernels/
 # build.py), and FlashInfer's import, which asks `nvcc --version` where nvcc exists (an SM 12.x GPU visible), then

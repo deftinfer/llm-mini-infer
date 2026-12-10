@@ -23,24 +23,24 @@ constraints = [
     { name = "cuda-python", specifier = "==13.4.4" },
     { name = "cuda-tile", specifier = "==1.6.0" },
     { name = "cuda-toolkit", specifier = "==13.0.3.0" },
-    { name = "flashinfer-cubin", specifier = "==0.7.2", index = "https://flashinfer.ai/whl" },
-    { name = "flashinfer-jit-cache", specifier = "==0.7.2", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm100a", specifier = "==0.7.2", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm103a", specifier = "==0.7.2", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm120f", specifier = "==0.7.2", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm80", specifier = "==0.7.2", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm89", specifier = "==0.7.2", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm90a", specifier = "==0.7.2", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-python", specifier = "==0.7.2" },
+    { name = "flashinfer-cubin", specifier = "==0.7.7", index = "https://flashinfer.ai/whl" },
+    { name = "flashinfer-jit-cache", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm100a", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm103a", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm120f", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm80", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm89", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm90a", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-python", specifier = "==0.7.7" },
     { name = "llguidance", specifier = "==1.9.1" },
-    { name = "nccl-extensions", specifier = "==0.1.0" },
+    { name = "nccl-extensions", specifier = "==0.3.0" },
     { name = "nccl4py", specifier = "==0.6.0" },
     { name = "nvidia-cublas", specifier = "==13.1.1.3" },
     { name = "nvidia-cuda-cupti", specifier = "==13.0.85" },
     { name = "nvidia-cuda-nvrtc", specifier = "==13.0.88" },
     { name = "nvidia-cuda-runtime", specifier = "==13.0.96" },
     { name = "nvidia-cudnn-cu13", specifier = "==9.24.0.43" },
-    { name = "nvidia-cudnn-frontend", specifier = "==1.31.0" },
+    { name = "nvidia-cudnn-frontend", specifier = "==1.35.0" },
     { name = "nvidia-cufft", specifier = "==12.0.0.61" },
     { name = "nvidia-cufile", specifier = "==1.15.1.6" },
     { name = "nvidia-curand", specifier = "==10.4.0.35" },
@@ -465,15 +465,15 @@ wheels = [
 
 [[package]]
 name = "flashinfer-cubin"
-version = "0.7.2"
+version = "0.7.7"
 source = { registry = "https://flashinfer.ai/whl" }
 wheels = [
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.2/flashinfer_cubin-0.7.2-py3-none-any.whl", hash = "sha256:31704fa5b2562d459d34c67cee9e80e0abb96c82f89943d542276d5a92c88079" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_cubin-0.7.7-py3-none-any.whl", hash = "sha256:713a28645f6ca3a46fd7b78311a1a432aef63e80b59caf71a4c7166443be4a33" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache"
-version = "0.7.2+cu130"
+version = "0.7.7+cu130"
 source = { registry = "https://flashinfer.ai/whl/cu130" }
 dependencies = [
     { name = "flashinfer-jit-cache-sm100a" },
@@ -484,60 +484,60 @@ dependencies = [
     { name = "flashinfer-jit-cache-sm90a" },
 ]
 wheels = [
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.2/flashinfer_jit_cache-0.7.2+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:9d17680be42818709696dcf8273c9f3f62e42636caf9b3b4a358e443e8216c20" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache-0.7.7+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:7dc8f5fef8f61542f12314684107b61909dcf271e749879133d1ccd135736e9c" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache-sm100a"
-version = "0.7.2+cu130"
+version = "0.7.7+cu130"
 source = { registry = "https://flashinfer.ai/whl/cu130" }
 wheels = [
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.2/flashinfer_jit_cache_sm100a-0.7.2+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:59c41aacab91631a169035348db5899f63e4483b474c39cbec7901d86df49bca" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm100a-0.7.7+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:084012e7a4929dc8433619d9cd35c114f9fc274f731b81eaefcca83844803432" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache-sm103a"
-version = "0.7.2+cu130"
+version = "0.7.7+cu130"
 source = { registry = "https://flashinfer.ai/whl/cu130" }
 wheels = [
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.2/flashinfer_jit_cache_sm103a-0.7.2+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:e05791dcadad995d2582928f2d0fb290fb6741bdc972d297503339cd9d0384e3" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm103a-0.7.7+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:de6df71158d66249edf6b3a0b63518eed55531d3aade8620cc64f0e4205017f1" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache-sm120f"
-version = "0.7.2+cu130"
+version = "0.7.7+cu130"
 source = { registry = "https://flashinfer.ai/whl/cu130" }
 wheels = [
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.2/flashinfer_jit_cache_sm120f-0.7.2+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:e2334f441c993f5c97b027f502214ab763d0e5314ceef325576e993d80a0bfdd" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm120f-0.7.7+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:fc3b7c02fa94c8dfe63b84e491298aa2d5b1ca72aaafe40440984ce7a640ef21" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache-sm80"
-version = "0.7.2+cu130"
+version = "0.7.7+cu130"
 source = { registry = "https://flashinfer.ai/whl/cu130" }
 wheels = [
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.2/flashinfer_jit_cache_sm80-0.7.2+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:0125b404c6a07ae715af021e9a6ee811584f84950f69a98811b4db1a2531e9aa" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm80-0.7.7+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:17b4ecaf15c4167a4102e8c403ea4ae2fa48b07de7974c00054eca5dce3a26c0" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache-sm89"
-version = "0.7.2+cu130"
+version = "0.7.7+cu130"
 source = { registry = "https://flashinfer.ai/whl/cu130" }
 wheels = [
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.2/flashinfer_jit_cache_sm89-0.7.2+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:2e7fb41f49b8ad0c1a8cd298ecf3cb2f95db4c7cb389b72de2be4b8bfe61f646" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm89-0.7.7+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:0cdc8cb122541b86abc60482d99252ac719ea28eb850109d403dc67eb7701d7d" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache-sm90a"
-version = "0.7.2+cu130"
+version = "0.7.7+cu130"
 source = { registry = "https://flashinfer.ai/whl/cu130" }
 wheels = [
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.2/flashinfer_jit_cache_sm90a-0.7.2+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:538e4f534c45493eba6783ea825c6d6c1d383c2d751f339ceedb78ed7deffa04" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm90a-0.7.7+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:2d484adbca8c7cc55dcffc116fca89cfc8eb02899125bad63d59dd4343b67896" },
 ]
 
 [[package]]
 name = "flashinfer-python"
-version = "0.7.2"
+version = "0.7.7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "apache-tvm-ffi" },
@@ -545,6 +545,7 @@ dependencies = [
     { name = "cuda-python" },
     { name = "cuda-tile" },
     { name = "einops" },
+    { name = "filelock" },
     { name = "nccl-extensions" },
     { name = "nccl4py" },
     { name = "ninja" },
@@ -553,14 +554,15 @@ dependencies = [
     { name = "nvidia-cutlass-dsl" },
     { name = "nvidia-ml-py" },
     { name = "packaging" },
+    { name = "portalocker" },
     { name = "requests" },
     { name = "tabulate" },
     { name = "torch", version = "2.14.1+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" } },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/99/6a/98196fdb0de49e3b7f2b51352d38308aa7ae39656a36d482e767b126d922/flashinfer_python-0.7.2.tar.gz", hash = "sha256:31646a6c1a9a5268056ddd31f377fbb57adf0f68ba6c7714a3a3f348bd1d1454", size = 54382644, upload-time = "2026-10-15T20:55:39.607Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/43/2a/5acb2b77431b5689fdb712ddfc68c396ca4dc3bd7df5e869e8a85728a658/flashinfer_python-0.7.7.tar.gz", hash = "sha256:f3165eb22eb688b10fce0e2c5755c8b263ad31dc1e7bba2b8475d89fe34cbf02", size = 112805093, upload-time = "2026-12-10T03:19:37.547Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/04/7c/6d46e4f529186472929c4b05d006a39ef14649dcf7c8d5c98eed59a27f1d/flashinfer_python-0.7.2-py3-none-any.whl", hash = "sha256:770550a0aa92b2f10e6c9a1f048dd43713f0f3bb6a12710186fcf8e4e9c99bd8", size = 65195219, upload-time = "2026-10-15T20:55:34.71Z" },
+    { url = "https://files.pythonhosted.org/packages/56/b7/2d543221aebca705dafd99594ece26881cd722416510ec19b666dfe1bf49/flashinfer_python-0.7.7-py3-none-any.whl", hash = "sha256:9ff70a41185f5840157d26898638d60fd4173b960b47c43f3e6f6c4ebfc10531", size = 103679130, upload-time = "2026-12-10T03:19:32.717Z" },
 ]
 
 [[package]]
@@ -899,9 +901,9 @@ requires-dist = [
     { name = "aiohttp", marker = "extra == 'images'", specifier = ">=3.14.5" },
     { name = "blake3", specifier = ">=1.0.11" },
     { name = "dill", marker = "extra == 'image'", specifier = ">=0.4.1" },
-    { name = "flashinfer-cubin", marker = "sys_platform == 'linux' and extra == 'cuda'", specifier = ">=0.7.2", index = "https://flashinfer.ai/whl" },
-    { name = "flashinfer-jit-cache", marker = "sys_platform == 'linux' and extra == 'cuda'", specifier = ">=0.7.2", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-python", marker = "sys_platform == 'linux' and extra == 'cuda'", specifier = ">=0.7.2" },
+    { name = "flashinfer-cubin", marker = "sys_platform == 'linux' and extra == 'cuda'", specifier = ">=0.7.7", index = "https://flashinfer.ai/whl" },
+    { name = "flashinfer-jit-cache", marker = "sys_platform == 'linux' and extra == 'cuda'", specifier = ">=0.7.7", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-python", marker = "sys_platform == 'linux' and extra == 'cuda'", specifier = ">=0.7.7" },
     { name = "httptools", specifier = ">=0.9.0" },
     { name = "huggingface-hub", specifier = ">=2.2.0" },
     { name = "jinja2", specifier = ">=3.1.6" },
@@ -1107,7 +1109,7 @@ wheels = [
 
 [[package]]
 name = "nccl-extensions"
-version = "0.1.0"
+version = "0.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cuda-core" },
@@ -1117,10 +1119,10 @@ dependencies = [
     { name = "packaging" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f3/3c/b043c1f8ca2766d48e30e9cc5a0d65d51aef77e3a8d18dbbaa95fd5386e2/nccl_extensions-0.1.0-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:54d46bee108f0bc18cdc35dbe17bba6452d6a38a270fa5e8ccde03267460fa87", size = 22589285, upload-time = "2026-09-02T15:38:53.213Z" },
-    { url = "https://files.pythonhosted.org/packages/5b/66/0f0a3fe84ffdf6ddfb13c01a036ea370519204820cc8c53303f479c43a09/nccl_extensions-0.1.0-cp313-cp313-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:3328dc1cfeed0ddf37caac00be8c49b3e4f727dce0e7980f8831696165619a4f", size = 22564580, upload-time = "2026-09-02T15:39:32.862Z" },
-    { url = "https://files.pythonhosted.org/packages/d9/3d/2af7630a67b2c2d96e4ad520a3a04957e92b66dbc0c886520aa96b7b5c57/nccl_extensions-0.1.0-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:28f2513696bd03453857db32a5f6144631f874efb23b5fede4c6218e6026d6b1", size = 22531955, upload-time = "2026-09-02T15:40:20.373Z" },
-    { url = "https://files.pythonhosted.org/packages/e2/af/3a54416ac5e5ec08254195216e9708b8e91371d436e5c5459348400fdb98/nccl_extensions-0.1.0-cp314-cp314t-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:647f28b3a7a7d5c5c40cc7db544ed7ff362ac091b28e806de93c6215d2af45fe", size = 22546859, upload-time = "2026-09-02T15:41:02.116Z" },
+    { url = "https://files.pythonhosted.org/packages/42/a2/5bf26c39f4bce5c6fb21c3f1f45f159653b98a9bd2042dbf8e5184e16f34/nccl_extensions-0.3.0-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:b1b11e145b96726987a0c39fc3ebad81b969881412063df126503acf9516c87a", size = 26965339, upload-time = "2026-12-05T02:41:39.333Z" },
+    { url = "https://files.pythonhosted.org/packages/42/cd/5ec5649915b12fd4072087f25fa247279e864dbbfd6a4bc214c7e3d0abaa/nccl_extensions-0.3.0-cp313-cp313-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:6f7f67f865af50bbec657cd946aaba03f191839d329cbefd123d83759bfe1733", size = 26946551, upload-time = "2026-12-05T02:42:23.13Z" },
+    { url = "https://files.pythonhosted.org/packages/98/2d/698cdae76bfcdb56b783e774821a059834ff4d0d3952d5b5a3e40f0e16ea/nccl_extensions-0.3.0-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9de381a61febea035f5ecd0e2ccf3f8ecca47e3014d3c59fceda476c5c046584", size = 26910769, upload-time = "2026-12-05T02:43:06.498Z" },
+    { url = "https://files.pythonhosted.org/packages/01/cd/fe57ec11c34114b18589c45d5433a1f575dff6b516d84c8a29ac08e050fa/nccl_extensions-0.3.0-cp314-cp314t-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:74236f7c74849c6204acbf183371b2743188c576fdb75e0f41903b6c16488ae8", size = 26914588, upload-time = "2026-12-05T02:43:49.6Z" },
 ]
 
 [[package]]
@@ -1239,17 +1241,17 @@ wheels = [
 
 [[package]]
 name = "nvidia-cudnn-frontend"
-version = "1.31.0"
+version = "1.35.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "apache-tvm-ffi" },
     { name = "nvidia-cutlass-dsl", extra = ["cu13"] },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cb/24/8ec9de1fd9ea95e1c1cb9e6e2d3a5547aa9c5ece1136d650ffce1bb5d8c5/nvidia_cudnn_frontend-1.31.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:3171f102254136418f24b4470dfa5419f34b03d9d792a4b773cf65c7a37e6bf8", size = 10159344, upload-time = "2026-10-08T18:06:15.766Z" },
-    { url = "https://files.pythonhosted.org/packages/59/44/8bccef95102ed1b536b05aaf9a4b6d1c3bd51cbe98a31a9718efa5ce15ed/nvidia_cudnn_frontend-1.31.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:8095ca4f3bc86e44e5da16584e951a0c33030962d9f647baa20cc1a848188b68", size = 10159077, upload-time = "2026-10-08T18:07:20.362Z" },
-    { url = "https://files.pythonhosted.org/packages/35/f5/890417a7317704edcfc260ab3186af15417e30d7f27942ca9cba1cf9f64c/nvidia_cudnn_frontend-1.31.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9f9ca9fd86103057bb80d40f848090a3dd2d39758596b0555f024b90f062009b", size = 10160864, upload-time = "2026-10-08T18:08:28.143Z" },
-    { url = "https://files.pythonhosted.org/packages/6b/66/a2f2aadd6d0c5e8afa333c4fa5daf5e3007c484e228be5c16c196ff41b2f/nvidia_cudnn_frontend-1.31.0-cp314-cp314t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:640205cc0eab9df478e3c46a068bf0fe407ef185a2614e710c0d4f9f64c4efc0", size = 10154698, upload-time = "2026-10-08T18:09:34.655Z" },
+    { url = "https://files.pythonhosted.org/packages/aa/b2/37e28bcca23475d7da633530701d577ed764ade5036f03bcabecaf820ff7/nvidia_cudnn_frontend-1.35.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:eed03fe9550ea4dd8b6413c6b412b22a9ec4a4c4f9cd5aacccd7626b34e12318", size = 30209542, upload-time = "2026-12-10T01:15:37.785Z" },
+    { url = "https://files.pythonhosted.org/packages/0e/9d/9a76f814811b4d24eaa68c7f8ded535e416fd1ee12811b80d3d1da0501f9/nvidia_cudnn_frontend-1.35.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:d9f278a4fabbfc210da51b6dd2f032d46e8d66b53495e6189cfa13d64bc493be", size = 30209618, upload-time = "2026-12-10T01:17:04.237Z" },
+    { url = "https://files.pythonhosted.org/packages/2f/cf/1d7df99f7b3c8a043bccd349e8236af88afc48d844a9a7156917d662f760/nvidia_cudnn_frontend-1.35.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:5260341422ae39e24a1e3c7fc752c8533b8b755f0288349473bf18cca1f90f9e", size = 30210485, upload-time = "2026-12-10T01:18:36.212Z" },
+    { url = "https://files.pythonhosted.org/packages/fb/07/08f333a1d03f45730d4db3158c7fd9caed7475b17bda091ca8e4c88f831e/nvidia_cudnn_frontend-1.35.0-cp314-cp314t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:23829ba2c35e408499eb5ca103edec5579bcb2adab97833ca52d95c08d4239de", size = 30212934, upload-time = "2026-12-10T01:20:22.674Z" },
 ]
 
 [[package]]
@@ -1485,6 +1487,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/bf/db/7fc19e6f2dc92a966727031389fc2e08b558f0f25eb7403c1119ad4713cd/pluggy-1.7.0.tar.gz", hash = "sha256:d1eaa46ebb595891b860ab086b4d09c8588af65ebd4361b8e8f4bb8920b90ba8", size = 123304, upload-time = "2026-10-15T09:50:58.343Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl", hash = "sha256:7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec", size = 27082, upload-time = "2026-10-15T09:50:56.808Z" },
+]
+
+[[package]]
+name = "portalocker"
+version = "4.4.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/7f/d9/586fb0510fdfbd95a86f9d5c5046463aca41a55f6573d1a5a082a62e0acb/portalocker-4.4.2.tar.gz", hash = "sha256:7ac85bb2aa3c7873bf2ac72586fc6154afa4671ac786994a16617a6b7ccb3e5e", size = 310698, upload-time = "2026-10-28T00:24:58.214Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e8/43/bca094221a0f9f592fe1e982d090a92075aa302ecaa92c94cc6268a39b2c/portalocker-4.4.2-py3-none-any.whl", hash = "sha256:e661b91af34fc1806740f8e0e42990fe55cd85cbae55675ac48a400a9656a51b", size = 129702, upload-time = "2026-10-28T00:24:56.625Z" },
 ]
 
 [[package]]
