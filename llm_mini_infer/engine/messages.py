@@ -98,8 +98,8 @@ class Shutdown(_Msg):
 
 # A checkpoint's source (`RadixCache.attach`), in EngineStats.ckpts_taken, ckpt_resumes and ckpts_evicted order: a
 # prefill's end, a branch point, a client's hint, a decode interval, a request leaving (finished or aborted), a refine,
-# a preempted request's donation
-CHECKPOINT_SOURCES = ("prefill", "branch", "hint", "decode", "finish", "refine", "preempt")
+# a preempted request's donation, the deepest fork on a prefill's path (where other cached paths leave it)
+CHECKPOINT_SOURCES = ("prefill", "branch", "hint", "decode", "finish", "refine", "preempt", "fork")
 # Abort.reason, EngineStats.aborts order: the client left, a stop string ended the request in the frontend, the
 # frontend failed it (the engine stopped, a drain timed out), or the engine shut down
 ABORT_REASONS = ("disconnect", "stop", "failed", "shutdown")

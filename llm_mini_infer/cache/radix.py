@@ -211,6 +211,7 @@ class Match:
     pending: int = 0  # a deeper hit written by the plan being built: usable from the next plan
     path: list[Node] = field(default_factory=list)  # nodes walked, root excluded; the last may match partially
     held: int = 0  # kv_len within the limit: what the tree holds for the key
+    fork: int = 0  # the end of the deepest node within the limit that the key passes whole and that has 2+ children
     # [hit, held) by cause (module docstring, Lost tokens): (cause, end) in order, each from the previous one's end
     lost: tuple[tuple[str, int], ...] = ()
 
@@ -434,6 +435,8 @@ class RadixCache:
                 break
             pos += n
             node = child
+            if len(child.children) > 1 and child.end <= limit:
+                m.fork = child.end  # other cached paths leave the key here (`Scheduler._targets`' fork)
             if child.ckpt and child.end <= limit and (forbid is None or not forbid(child.end)):
                 if usable and child.ckpt_ready < step:
                     best_ckpt = (child.end, child)
@@ -469,6 +472,18 @@ class RadixCache:
         if old.end != m.hit:
             m.node = self._split(old, m.hit)
             m.path.insert(m.path.index(old), m.node)
+
+    @staticmethod
+    def deepest_ckpt(path: list[Node], pos: int, forbid: Callable[[int], bool] | None = None) -> int:
+        """The deepest end at or above key position `pos` of a node on `path` that holds a checkpoint, written or being
+        written, live or demoted, unless `forbid` names its position; 0 if none."""
+        best = 0
+        for node in path:
+            if node.end > pos:
+                break
+            if node.ckpt and (forbid is None or not forbid(node.end)):
+                best = node.end
+        return best
 
     @staticmethod
     def node_covering(path: list[Node], pos: int) -> Node | None:
