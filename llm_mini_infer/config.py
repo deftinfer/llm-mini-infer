@@ -333,9 +333,10 @@ class DevSpeculativeConfig(_Group):
     # Drafts at the grammar's forced positions (architecture.md, "Speculative decoding"): the host learns, per grammar,
     # the token a mask allowed alone after the last 4 reply tokens, and the device writes it over the assistant's draft
     # wherever those 4 tokens recur under the same grammar (`sched.forced_table`, `runner.cuda.overrides`); outputs
-    # unchanged. Gemma 4's assistant with structured output and a grammar-aware head. The table is shared by every
-    # request with the same grammar; its counts are /debug/engine's, not /metrics', but the acceptance counters and
-    # response times still reflect it, so a server whose clients must not learn of each other's replies keeps it off
+    # unchanged. Gemma 4's assistant with structured output and a grammar-aware head. The table is keyed by the grammar
+    # and the request's cache_salt: requests with the same grammar and salt (or none) share it; its counts are
+    # /debug/engine's, not /metrics', but the acceptance counters and response times still reflect it, so a server
+    # whose clients must not learn of each other's replies gives each its own cache_salt or keeps it off
     draft_overrides: bool = False
 
 

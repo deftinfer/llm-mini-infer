@@ -185,13 +185,17 @@ class EngineStats(_Msg):
     draft_universe_rebuilds: int = 0
     # draft overrides at the grammar's forced positions (`dev.speculative.draft_overrides`, `_on`): the drafts the
     # table's token replaced and of them those it changed (the runner's `HeadCounters`), the table's live keys now (a
-    # gauge) and the keys it killed (cumulative; `sched.forced_table`); /debug/engine's only: a frontend exports none
-    # of them to /metrics (`EngineClient._on_stats`)
+    # gauge), and cumulative: the keys it killed, its refusals of a key for lack of a probe slot (events), the dead
+    # keys it forgot and the live keys it aged out (`sched.forced_table`); /debug/engine's only: a frontend exports
+    # none of them to /metrics (`EngineClient._on_stats`)
     draft_overrides_on: bool = False
     draft_overrides: int = 0
     draft_overrides_changed: int = 0
     draft_override_keys: int = 0
     draft_override_kills: int = 0
+    draft_override_refusals: int = 0
+    draft_override_forgotten: int = 0
+    draft_override_aged: int = 0
     # images (cumulative)
     encoder_images: int = 0  # images encoded (encoder cache misses)
     encoder_tokens: int = 0  # embeddings computed

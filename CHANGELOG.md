@@ -4,6 +4,10 @@
 
 Added:
 - `model.served_model_name` takes a name or a list of names, and `--served-model-name` takes one or more, as in vLLM: a request may name any of them, `/v1/models` lists each, and responses and metrics carry the first ([settings](docs/operations.md#settings)).
+- `/debug/engine`'s stats count, for `dev.speculative.draft_overrides`, the times a key found no slot in the forced-token table (`draft_override_refusals`), the dead keys it forgot (`draft_override_forgotten`) and the live keys that gave their slot to a new key (`draft_override_aged`). The host check's report reads them with the table's other counts.
+
+Changed:
+- `dev.speculative.draft_overrides` keys its forced-token table by the request's `cache_salt` as well as the grammar, so requests with different salts share no key, as they share no cached prompt. Requests without a salt keep the keys they had. A key that finds its 4 slots taken now takes the slot of the one the traffic has shown least recently, if that was at least 1,024 steps ago, so a server that sees many grammars or salts keeps learning. In 0.9.0 such a key was refused until traffic contradicted a key in its slots, often never. See [Speculative decoding](docs/architecture.md#speculative-decoding).
 
 ## 0.9.0
 

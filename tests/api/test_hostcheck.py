@@ -303,17 +303,23 @@ def test_the_engines_window_from_its_metrics() -> None:
 
 
 def test_the_forced_token_tables_window_from_the_engines_stats() -> None:
-    """The table's counts over a window from two of /debug/engine's `stats`: the drafts overridden, those changed and
-    the kills as differences, the live keys at the end; all None with the setting off or a snapshot missing."""
+    """The table's counts over a window from two of /debug/engine's `stats`: the drafts overridden, those changed, the
+    kills, refusals, forgotten and aged keys as differences, the live keys at the end; all None with the setting off or
+    a snapshot missing, and one count None where a snapshot lacks it (a server from before it was kept)."""
     a = dict(draft_overrides_on=True, draft_overrides=10, draft_overrides_changed=4, draft_override_keys=300,
-             draft_override_kills=2)
+             draft_override_kills=2, draft_override_refusals=5, draft_override_forgotten=0, draft_override_aged=7)
     b = {**a, "draft_overrides": 80, "draft_overrides_changed": 64, "draft_override_keys": 420,
-         "draft_override_kills": 3}
+         "draft_override_kills": 3, "draft_override_refusals": 9, "draft_override_forgotten": 1,
+         "draft_override_aged": 17}
     assert hostcheck.table_delta(a, b) == {"draft_overrides": 70, "draft_overrides_changed": 60,
-                                           "draft_override_keys": 420, "draft_override_kills": 1}
+                                           "draft_override_keys": 420, "draft_override_kills": 1,
+                                           "draft_override_refusals": 4, "draft_override_forgotten": 1,
+                                           "draft_override_aged": 10}
     off = {**b, "draft_overrides_on": False}
     for x, y in ((a, off), (None, b), (a, None)):
         assert hostcheck.table_delta(x, y) == dict.fromkeys(hostcheck.TABLE_COUNTS)
+    older = {k: v for k, v in a.items() if k != "draft_override_aged"}
+    assert hostcheck.table_delta(older, b)["draft_override_aged"] is None
 
 
 def test_ttft_comes_from_the_servers_request_log(tmp_path) -> None:
@@ -636,8 +642,8 @@ def test_the_gemma_load_end_to_end_on_the_fake_runner(tmp_path, monkeypatch, cap
         assert ld["wide"]["e2e_ms"]["n"] + ld["tall"]["e2e_ms"]["n"] == ld["e2e_ms"]["n"]
         assert ld["engine"]["accept"]["drafts"] > 0 and len(ld["engine"]["accept"]["per_pos"]) == 5
         assert ld["engine"]["plans_kept_since_start"] == 0 and ld["verdicts"]["plans_kept"] == "ok"
-        table = [ld["engine"][k] for k in hostcheck.TABLE_COUNTS]  # overrides, changed, live keys, kills
-        assert table[:2] == [0, 0] and table[2] > 0 and table[3] >= 0, table
+        table = [ld["engine"][k] for k in hostcheck.TABLE_COUNTS]  # overrides, changed, live keys, kills, ...
+        assert table[:2] == [0, 0] and table[2] > 0 and all(x >= 0 for x in table[3:]), table
         assert ld["verdicts"]["e2e"] == ld["verdicts"]["accept"] == "no reference"
         # each answer's digest by its image (16 hex digits), the load's images only: never an answer's text
         assert len(ld["answers"]) >= ld["e2e_ms"]["n"] and all(re.fullmatch("[0-9a-f]{16}", d)
