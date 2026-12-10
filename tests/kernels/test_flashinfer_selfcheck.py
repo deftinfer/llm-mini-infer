@@ -1,10 +1,11 @@
 """The FlashInfer self-check's reading of the plan info (`kernels/flashinfer.py`), against stand-in wrappers on CPU:
-FlashInfer's layout (0.6.18's and 0.7.2's) passes; a moved chunk-size offset, a missing split flag or a missing plan
-argument are reported (the runner then plans uncertain lengths without a split). Then the rules a split plan for
-uncertain lengths follows, at k = 3 and 5, and a sweep of the sliding layers' decode-graph plans under MTP (k up to 7,
-verify and drafter rows, every decode bucket up to 64 rows) against a model of FlashInfer's CUDA-graph planner
-(`graph_plan`). tests/kernels/test_flashinfer_lengths.py runs the real FlashInfer on a GPU, and checks the model against
-it."""
+FlashInfer 0.7.7's layout (the plan info reads the same from 0.6.18) passes; a moved chunk-size offset, a missing split
+flag, a missing plan argument or plans that do not alternate the wrapper's two page-locked buffers are reported (the
+runner then plans uncertain lengths without a split). `check_buffers` refuses a wrapper without the two buffers, and
+`_plan` counts the plans that wait for one. Then the rules a split plan for uncertain lengths follows, at k = 3 and 5,
+and a sweep of the sliding layers' decode-graph plans under MTP (k up to 7, verify and drafter rows, every decode bucket
+up to 64 rows) against a model of FlashInfer's CUDA-graph planner (`graph_plan`).
+tests/kernels/test_flashinfer_lengths.py runs the real FlashInfer on a GPU, and checks the model against it."""
 
 from __future__ import annotations
 
@@ -35,14 +36,65 @@ from ..support.flashinfer_plan import (
 )
 
 
-class Wrapper:
-    """FlashInfer's plan() (0.6.18 to 0.7.2): a 15-entry plan info, the work items (query tiles times chunks) at 0, the
-    query tile at 3, the split flag at 14, the chunk size (tokens) written into the page-locked buffer at the offset
-    entry 9 names. `layout` shifts things to simulate another version."""
+class Event:
+    """A stand-in for `torch.cuda.Event`: complete until a test says otherwise (`done`), as CUDA's is before its first
+    record and as a copy on the CPU is once queued. `synchronize` is the host's wait: it counts in `syncs`."""
 
-    def __init__(self, layout: str = "0.6.18"):
+    def __init__(self) -> None:
+        self.done, self.records, self.syncs = True, 0, 0
+
+    def query(self) -> bool:
+        return self.done
+
+    def synchronize(self) -> None:
+        self.syncs += 1
+        self.done = True
+
+    def record(self) -> None:
+        self.records += 1
+
+
+class Pinned:
+    """FlashInfer 0.7.7's double buffering of a wrapper's plans (flashinfer-ai/flashinfer#7157): two page-locked
+    buffers of `size` bytes, an event for each and the index of the next. `take` is what plan() does before the
+    planner writes: wait on the host for the next buffer's last copy, point `_pin_memory_int_workspace_buffer` at it;
+    `planned` after its copy is queued: record the event, advance the index. `pinning` simulates another version: "one
+    buffer" (0.7.2's: every plan into the buffer the caller set, the index never advances) and "no alternation" (the
+    index advances, every plan takes the first buffer)."""
+
+    def __init__(self, size: int = 4096, pinning: str = "0.7.7"):
+        self.pinning = pinning
+        self._pin_memory_int_workspace_buffers = [torch.zeros(size, dtype=torch.uint8) for _ in range(2)]
+        self._pin_memory_copy_events = [Event(), Event()]
+        self._pin_buffer_idx = 0
+        self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[0]
+
+    def take(self) -> torch.Tensor:
+        if self.pinning == "one buffer":
+            return self._pin_memory_int_workspace_buffer
+        i = self._pin_buffer_idx % 2
+        if not self._pin_memory_copy_events[i].query():
+            self._pin_memory_copy_events[i].synchronize()
+        self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[
+            0 if self.pinning == "no alternation" else i]
+        return self._pin_memory_int_workspace_buffer
+
+    def planned(self) -> None:
+        if self.pinning == "one buffer":
+            return
+        self._pin_memory_copy_events[self._pin_buffer_idx % 2].record()
+        self._pin_buffer_idx += 1
+
+
+class Wrapper(Pinned):
+    """FlashInfer's plan() (0.7.7; the plan info reads the same from 0.6.18): a 15-entry plan info, the work items
+    (query tiles times chunks) at 0, the query tile at 3, the split flag at 14, the chunk size (tokens) written at the
+    offset entry 9 names into the page-locked buffer the plan takes (`Pinned`). `layout` shifts things to simulate
+    another version."""
+
+    def __init__(self, layout: str = "0.7.7", size: int = 4096, pinning: str = "0.7.7"):
+        super().__init__(size, pinning)
         self.layout = layout
-        self._pin_memory_int_workspace_buffer = None
         self._plan_info = None
 
     def plan(self, qo_indptr, kv_indptr, kv_indices, last_page_len, hq, hkv, d, page_size, causal=False,
@@ -53,7 +105,8 @@ class Wrapper:
         chunk = pages if disable_split_kv or not fixed_split_size else fixed_split_size
         split = int(not disable_split_kv and chunk < pages)
         off = 48
-        self._pin_memory_int_workspace_buffer[off:off + 4].view(torch.int32)[0] = chunk * page_size
+        self.take()[off:off + 4].view(torch.int32)[0] = chunk * page_size
+        self.planned()
         tile = 16 if int(qo_indptr[-1]) * hq // hkv <= 16 else 64
         info[0] = -(-int(qo_indptr[-1]) * hq // hkv // tile) * -(-pages // chunk)
         info[3], info[9], info[14] = tile, off, split
@@ -80,8 +133,7 @@ class OldWrapper(Wrapper):
 
 def attn_with(wrapper: Wrapper):
     return types.SimpleNamespace(wrappers=[wrapper], pools=types.SimpleNamespace(page_size=16), qo_per_row=4,
-                                 int_workspace=torch.zeros(8, dtype=torch.uint8),
-                                 pinned=[torch.zeros(4096, dtype=torch.uint8)], hq=8, hkv=2, d=128,
+                                 int_workspace=torch.zeros(8, dtype=torch.uint8), hq=8, hkv=2, d=128,
                                  dtype=torch.bfloat16)
 
 
@@ -91,7 +143,7 @@ def unpinned(monkeypatch) -> None:
     monkeypatch.setattr(fl, "_pinned32", lambda a: torch.as_tensor(np.asarray(a, np.int32)))
 
 
-def test_the_0_6_18_layout_passes() -> None:
+def test_the_0_7_7_layout_passes() -> None:
     assert fl.check_plan_info(attn_with(Wrapper())) is None
 
 
@@ -104,6 +156,52 @@ def test_other_layouts_are_reported() -> None:
     assert "disable_split_kv" in fl.check_plan_info(attn_with(OldWrapper()))
 
 
+def test_plans_that_do_not_alternate_their_buffers_are_reported() -> None:
+    """A wrapper that plans into one buffer (0.7.2's), one that advances its index but always takes the first buffer,
+    and one whose two buffers are one: the chunk size `_plan_safely` reads would not be the plan's."""
+    for pinning in ("one buffer", "no alternation"):
+        assert fl.check_plan_info(attn_with(Wrapper(pinning=pinning))) == \
+            "a plan did not take the next of the wrapper's two page-locked buffers", pinning
+    w = Wrapper()
+    w._pin_memory_int_workspace_buffers[1] = w._pin_memory_int_workspace_buffers[0]
+    assert fl.check_plan_info(attn_with(w)) == "two plans in a row used the same page-locked buffer"
+
+
+def test_check_buffers_refuses_a_wrapper_without_two_buffers(monkeypatch) -> None:
+    """`check_buffers` passes 0.7.7's wrapper, and refuses, naming 0.7.7, one without the two buffers (0.7.2's), without
+    their events, with one buffer twice, or with buffers smaller than the int workspace."""
+    monkeypatch.setattr(fl, "versions", lambda: {"flashinfer": "0.7.2"})
+    full = fl.INT_WORKSPACE_BYTES
+    fl.check_buffers(Wrapper(size=full))
+    old, no_events, twice = Wrapper(size=full), Wrapper(size=full), Wrapper(size=full)
+    del old._pin_memory_int_workspace_buffers
+    del no_events._pin_memory_copy_events
+    twice._pin_memory_int_workspace_buffers[1] = twice._pin_memory_int_workspace_buffers[0][:]
+    for w in (old, no_events, twice, Wrapper(size=full - 1)):
+        with pytest.raises(RuntimeError, match=r"FlashInfer 0\.7\.2: .* use flashinfer-python 0\.7\.7"):
+            fl.check_buffers(w)
+
+
+def test_a_plan_that_waits_for_its_buffer_is_counted(monkeypatch) -> None:
+    """`_plan` counts a plan whose next buffer's last copy has not run (`buffer_waits`) and reports it to the sync
+    check, before FlashInfer waits for it on the host; a plan into a buffer whose copy ran is not counted."""
+    from llm_mini_infer.runner.cuda import sync_check
+
+    reported: list[str] = []
+    monkeypatch.setattr(sync_check, "blocked", reported.append)
+    attn = graph_attn(4, 188, fl.FlashInferAttention, QWEN_HQ, QWEN_HKV)
+    w = Wrapper()
+    args = (_i32([0, 4]), _i32([0, 9]), None, _i32([1]), QWEN_HQ, QWEN_HKV, 256, PS)
+    w._pin_memory_copy_events[0].done = False
+    attn._plan(w, *args, causal=True)
+    assert attn.buffer_waits == 1 and len(reported) == 1 and "FlashInferAttention._plan" in reported[0]
+    assert w._pin_memory_copy_events[0].syncs == 1 and w._pin_buffer_idx == 1
+    for _ in range(3):  # each buffer's copy has run
+        attn._plan(w, *args, causal=True)
+    assert attn.buffer_waits == 1 and len(reported) == 1
+    assert [e.syncs for e in w._pin_memory_copy_events] == [1, 0] and w._pin_buffer_idx == 4
+
+
 def stub_checks(monkeypatch, info: list[str | None], lengths) -> list[str]:
     """`self_check` over stand-in checks: the plan info's findings in call order, the length check's per caller
     (`lengths(attn)`). Returns the checks' calls."""
@@ -111,7 +209,7 @@ def stub_checks(monkeypatch, info: list[str | None], lengths) -> list[str]:
     found = iter(info)
     monkeypatch.setattr(fl, "_checked", {})
     monkeypatch.setattr(fl, "_plan_info_ok", True)
-    monkeypatch.setattr(fl, "versions", lambda: {"flashinfer": "0.7.2"})
+    monkeypatch.setattr(fl, "versions", lambda: {"flashinfer": "0.7.7"})
     monkeypatch.setattr(fl, "check_plan_info", lambda attn: runs.append("info") or next(found))
     monkeypatch.setattr(fl, "check_lengths", lambda attn, kv_dtype: runs.append("lengths") or lengths(attn))
     return runs
@@ -140,7 +238,7 @@ def test_a_graph_caller_is_checked_after_a_graphless_one(monkeypatch) -> None:
     runs = stub_checks(monkeypatch, [None, "the chunk size moved"],
                        lambda attn: "a wrapper's buffer is not its own" if attn.max_rows else None)
     first = fl.self_check(plain, torch.bfloat16)
-    assert first == {"flashinfer": "0.7.2", "plan_info": "ok", "lengths": "ok"}
+    assert first == {"flashinfer": "0.7.7", "plan_info": "ok", "lengths": "ok"}
     first["lengths"] = "changed by its caller"
     assert fl.self_check(plain, torch.bfloat16)["lengths"] == "ok"  # a copy each time
     for _ in range(2):
@@ -230,18 +328,18 @@ def test_a_graph_keeps_its_split_within_its_grid_at_k_5() -> None:
     assert fl.safe_chunk_pages(lb, ub, 16, 65, keep_split=True, max_work=49, tiles=1, **lay) == 63
 
 
-# -- FlashInfer's CUDA-graph plan on CPU (0.6.18 to 0.7.2) -------------------------------------------------------------
+# -- FlashInfer's CUDA-graph plan on CPU (0.7.7) -----------------------------------------------------------------------
 
 
-class GraphWrapper:
+class GraphWrapper(Pinned):
     """A CUDA-graph wrapper whose plan() is `graph_plan` on a GPU of `sms` SMs: the plan info, the chunk size in the
-    page-locked buffer (as `Wrapper`), the row bound and the refusals as FlashInfer's; `plans` records every
-    plan."""
+    page-locked buffer the plan takes (as `Wrapper`), the row bound and the refusals as FlashInfer's; `plans` records
+    every plan."""
 
     def __init__(self, sms: int, *args: Any, **bufs: Any):
+        super().__init__(64)
         self.sms = sms
         self._max_total_num_rows: int | None = None
-        self._pin_memory_int_workspace_buffer = None
         self._plan_info: list[int] | None = None
         self.plans: list[GraphPlan] = []
         self.pages: list[np.ndarray] = []  # each plan's pages per row
@@ -257,7 +355,8 @@ class GraphWrapper:
                        hq=hq, hkv=hkv, ps=page_size)
         assert p.work <= p.padded, f"FlashInfer refuses {p.work} work items in a grid of {p.padded}: {p}"
         off = 48
-        self._pin_memory_int_workspace_buffer[off:off + 4].view(torch.int32)[0] = p.chunk * page_size
+        self.take()[off:off + 4].view(torch.int32)[0] = p.chunk * page_size
+        self.planned()
         info = [0] * fl._PLAN_INFO_LEN
         info[fl._PLAN_PADDED], info[fl._PLAN_CTA_TILE_Q] = p.padded, p.tile
         info[fl._PLAN_CHUNK_SIZE_OFFSET], info[fl._PLAN_SPLIT_KV] = off, int(p.split)
@@ -276,8 +375,7 @@ def graph_attn(qo: int, sms: int, cls: type = fl.FlashInferWindowAttention, hq: 
     a.pools, a.hq, a.hkv, a.d, a.dtype = types.SimpleNamespace(page_size=PS), hq, hkv, 256, torch.bfloat16
     a.window, a.scale, a.qo_per_row = W, 1.0, qo
     a.workspace, a.int_workspace = None, torch.zeros(8, dtype=torch.uint8)
-    a.pinned = [torch.zeros(64, dtype=torch.uint8) for _ in range(2)]
-    a.replans = a.kept = a.kept_exact = a.waited = a.unsplit = 0
+    a.replans = a.kept = a.kept_exact = a.waited = a.unsplit = a.buffer_waits = 0
     a.g_qo = a.g_kv_indptr = a.g_last = a.g_kv_indices = torch.zeros(QWEN_BUCKETS[-1] + 1, dtype=torch.int32)
     a.g_wrappers, a.split_items = {}, 2 * sms // hkv if upper_bounds else 0
     a._cls = functools.partial(GraphWrapper, sms)
@@ -304,7 +402,7 @@ def plan_bucket(attn: Any, rows: int, qo: int, lb: np.ndarray, ub: np.ndarray, t
 
     def plan(kv: np.ndarray, lb: np.ndarray | None, waited: bool = False) -> None:
         npg = -(-kv // PS)
-        attn.plan_graph(None, rows=rows, parity=0, qo_indptr=i32(np.arange(rows + 1) * qo),
+        attn.plan_graph(None, rows=rows, qo_indptr=i32(np.arange(rows + 1) * qo),
                         kv_indptr=i32(np.concatenate([[0], np.cumsum(npg)])), last_page_len=i32(kv - (npg - 1) * PS),
                         kv_lens=i32(kv), max_q=qo, lb=lb, waited=waited)
 
@@ -409,8 +507,9 @@ def test_the_real_classes_set_what_the_model_instances_set(monkeypatch) -> None:
     and in the window class; the counters start at 0."""
     import sys
 
-    class Stub:
+    class Stub(Pinned):
         def __init__(self, *args: Any, **kw: Any):
+            super().__init__(fl.INT_WORKSPACE_BYTES)
             self._max_total_num_rows = None
 
     empty = torch.empty
@@ -426,7 +525,8 @@ def test_the_real_classes_set_what_the_model_instances_set(monkeypatch) -> None:
         return fl.FlashInferAttention(pools, QWEN_HQ, QWEN_HKV, 256, torch.bfloat16, cpu, **kw)
 
     target = qwen(max_rows=64, max_pages=8, qo_per_row=4, upper_bounds=True)
-    assert (target.replans, target.kept, target.kept_exact, target.waited, target.unsplit) == (0,) * 5
+    assert (target.replans, target.kept, target.kept_exact, target.waited, target.unsplit, target.buffer_waits) == \
+        (0,) * 6
     assert target.split_items == 94
     assert [target.graph_wrapper(rows)._max_total_num_rows for rows in (1, 32, 48, 64)] == [None, None, 1046, 1387]
     for other in (qwen(max_rows=64, max_pages=8), qwen(qo_per_row=4, upper_bounds=True)):  # the chain's; no graphs
@@ -620,9 +720,7 @@ def test_an_eager_plan_without_a_safe_chunk_drops_the_split(monkeypatch) -> None
             super().plan(*args, **kw, fixed_split_size=fixed + moved if fixed else 8)
 
     attn = graph_attn(4, 188, fl.FlashInferAttention, QWEN_HQ, QWEN_HKV)
-    attn.pinned = [torch.zeros(4096, dtype=torch.uint8) for _ in range(2)]
     w = Eager()
-    w._pin_memory_int_workspace_buffer = attn.pinned[0]
     i32 = lambda a: torch.as_tensor(np.asarray(a, np.int32))  # noqa: E731
     lb, ub = np.asarray([126, 300]), np.asarray([129, 303])
     args = (i32([0, 4, 8]), i32([0, 9, 28]), None, i32([1, 15]), QWEN_HQ, QWEN_HKV, 256, PS)
@@ -631,7 +729,7 @@ def test_an_eager_plan_without_a_safe_chunk_drops_the_split(monkeypatch) -> None
         attn.replans = attn.unsplit = 0
         if none_safe:
             monkeypatch.setattr(fl, "safe_chunk_pages", lambda *a, **kw: None)
-        attn._plan_safely(w, 0, lb, ub, *args, causal=True)
+        attn._plan_safely(w, lb, ub, *args, causal=True)
         if moved or none_safe:
             assert calls[-1].get("disable_split_kv") and attn.unsplit == 1, (moved, none_safe, calls)
             assert attn.replans == (0 if none_safe else 1)

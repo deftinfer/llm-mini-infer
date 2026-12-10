@@ -1820,7 +1820,7 @@ class CudaRunner(CudaRunnerBase):
         lo[:m] = lb
         n_pages = (kv + ps - 1) // ps
         indptr = np.concatenate([[0], np.cumsum(n_pages)])
-        args = dict(parity=parity, qo_indptr=st.put32(np.arange(rows + 1)), kv_indptr=st.put32(indptr),
+        args = dict(qo_indptr=st.put32(np.arange(rows + 1)), kv_indptr=st.put32(indptr),
                     last_page_len=st.put32(kv - (n_pages - 1) * ps), kv_lens=st.put32(kv), max_q=1, lb=lo)
         if kind == "decode":
             self.chain_attn.plan_graph(cmeta, rows=rows, **args)
@@ -1829,7 +1829,7 @@ class CudaRunner(CudaRunnerBase):
 
             kv_indices = page_indices(self.tables.page_table, st.i(o_slot, m), st.i(o_pages, m),
                                       st.i(o_indptr, m + 1), max_pages, total, self._arange_pages)
-            self.chain_attn.plan(cmeta, kv_indices=kv_indices, **args)
+            self.chain_attn.plan(cmeta, parity=parity, kv_indices=kv_indices, **args)
         return cmeta
 
     def _plan_decode_graph(self, meta: StepMeta, lay: _Layout, st: _Staging, parity: int, rows: int) -> None:
@@ -1852,7 +1852,7 @@ class CudaRunner(CudaRunnerBase):
         def plan(lb: np.ndarray | None, waited: bool = False) -> None:
             n_pages = (kv + ps - 1) // ps
             indptr = np.concatenate([[0], np.cumsum(n_pages)])
-            self.attn.plan_graph(meta, rows=rows, parity=parity, qo_indptr=qo_indptr, kv_indptr=st.put32(indptr),
+            self.attn.plan_graph(meta, rows=rows, qo_indptr=qo_indptr, kv_indptr=st.put32(indptr),
                                  last_page_len=st.put32(kv - (n_pages - 1) * ps), kv_lens=st.put32(kv), max_q=L, lb=lb,
                                  waited=waited)
 

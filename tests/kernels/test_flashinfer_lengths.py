@@ -142,7 +142,7 @@ def test_true_lengths_in_a_cuda_graph() -> None:
         n_pages = (ub_now + ps - 1) // ps
         indptr = np.concatenate([[0], np.cumsum(n_pages)])
         pin = lambda a: torch.as_tensor(np.asarray(a, np.int32)).pin_memory()  # noqa: E731
-        return attn.plan_graph(None, rows=rows, parity=0, qo_indptr=pin(np.arange(rows + 1) * qo),
+        return attn.plan_graph(None, rows=rows, qo_indptr=pin(np.arange(rows + 1) * qo),
                                kv_indptr=pin(indptr), last_page_len=pin(ub_now - (n_pages - 1) * ps),
                                kv_lens=pin(ub_now), max_q=qo, lb=lb_now)
 
@@ -339,7 +339,7 @@ def test_decode_graph_plans_keep_the_captured_split(rows, k, role) -> None:
     def plan(ub: np.ndarray, lb: np.ndarray | None):
         npg = (ub + ps - 1) // ps
         indptr = np.concatenate([[0], np.cumsum(npg)])
-        return attn.plan_graph(None, rows=rows, parity=0, qo_indptr=_pin(np.arange(rows + 1) * qo),
+        return attn.plan_graph(None, rows=rows, qo_indptr=_pin(np.arange(rows + 1) * qo),
                                kv_indptr=_pin(indptr), last_page_len=_pin(ub - (npg - 1) * ps), kv_lens=_pin(ub),
                                max_q=qo, lb=lb)
 
@@ -465,9 +465,10 @@ def test_the_chunk_count_rule_matches_the_kernel(qo, window) -> None:
                 else:
                     assert err < 4e-2, (c, r, int(true[r]), int(ub[r]), bool(dropped[r]), err)
                     seen["kept"] += 1
-    # FlashInfer 0.7.2 reserves ceil(padded batch * query tile / group size) partial rows per plan and refuses a plan
-    # that needs more ("Buffer overflow"). Measured: this happens at chunks of 1 page with 64-query tiles (qo = 12), in
-    # some draws only. Chunks of 2 pages and more fit every draw, so the sweep cannot skip them without failing here.
+    # FlashInfer (measured on 0.7.2; the planner is the same to 0.7.7) reserves ceil(padded batch * query tile / group
+    # size) partial rows per plan and refuses a plan that needs more ("Buffer overflow"). Measured: this happens at
+    # chunks of 1 page with 64-query tiles (qo = 12), in some draws only. Chunks of 2 pages and more fit every draw, so
+    # the sweep cannot skip them without failing here.
     assert all(n == draws for c, n in planned.items() if c >= 2), planned
     assert planned[1] >= 1, planned
     assert seen["kept"] > 500
@@ -475,7 +476,7 @@ def test_the_chunk_count_rule_matches_the_kernel(qo, window) -> None:
         assert seen["dropped"] >= 3 and seen["dropped wrong"] >= 0.9 * seen["dropped"], seen
 
 
-# PrefillPlanInfo::ToVector()'s, as `fl._PLAN_*` (0.6.18 to 0.7.2; read for split plans, which have both)
+# PrefillPlanInfo::ToVector()'s, as `fl._PLAN_*` (0.6.18 to 0.7.7; read for split plans, which have both)
 _PLAN_MERGE_INDPTR_OFFSET, _PLAN_VALID_MASK_OFFSET = 7, 12
 
 
@@ -663,7 +664,7 @@ def _qwen_graph(rows: int, qo: int, max_pages: int, upper_bounds: bool):
 
     def plan(kv_lens: np.ndarray, lb: np.ndarray | None, waited: bool = False):
         npg = (kv_lens + ps - 1) // ps
-        return attn.plan_graph(None, rows=rows, parity=0, qo_indptr=_pin(np.arange(rows + 1) * qo),
+        return attn.plan_graph(None, rows=rows, qo_indptr=_pin(np.arange(rows + 1) * qo),
                                kv_indptr=_pin(np.concatenate([[0], np.cumsum(npg)])),
                                last_page_len=_pin(kv_lens - (npg - 1) * ps), kv_lens=_pin(kv_lens), max_q=qo, lb=lb,
                                waited=waited)

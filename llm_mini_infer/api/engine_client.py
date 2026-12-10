@@ -624,6 +624,7 @@ class EngineClient:
         m.attention_plans_waited.set_total(s.attention_plans_waited)
         m.attention_plans_unsplit.set_total(s.attention_plans_unsplit)
         m.vision_plan_waits.set_total(s.vision_plan_waits)
+        m.attention_plan_buffer_waits.set_total(s.attention_plan_buffer_waits)
         head_steps = m.grammar_head_steps  # the grammar-aware heads: zeros from a runner without them
         head_steps.set_total(s.grammar_head_sparse, "sparse", "union")
         head_steps.set_total(s.grammar_head_dense_off, "dense", "off")

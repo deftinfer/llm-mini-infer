@@ -499,6 +499,7 @@ def test_gdn_prefill_takes_the_per_sequence_route(monkeypatch) -> None:
     alone = _gdn_call([rows[2]])[0]
     assert _same(alone[0], first[2][0]) and _same(alone[1], first[2][1]), "alone"
     assert calls and all(kw.get("use_cp") is False and "state_checkpoints" not in kw for kw in calls)
+    assert all(kw.get("backend") == "flashinfer" for kw in calls)
     assert all(kw["state_indices"] is not None and kw["initial_state"] is kw["output_state"] for kw in calls)
 
 
