@@ -47,9 +47,9 @@ def agree(got: dict[int, list[int]], want: dict[int, list[int]], ref: dict[int, 
     return same
 
 
-def run_many(pair, k: int, graphs: bool, *, sparse: bool, universe: bool, n: int = 24):
+def run_many(pair, k: int, graphs: bool, *, sparse: bool, universe: bool, n: int = 24, **runner_kw):
     r = gpu_run(pair, k, graphs=graphs, max_num_seqs=32, budget=256, num_pages=2048,
-                grammars=Grammars(FakeGrammar(VOCAB, (EOS,))), sparse_head=sparse, draft_universe=universe)
+                grammars=Grammars(FakeGrammar(VOCAB, (EOS,))), sparse_head=sparse, draft_universe=universe, **runner_kw)
     r.add(0, MANY[0], max_tokens=40, grammar=json_like(0), ignore_eos=False)  # the first computes the prefix
     r.run()
     for i, p in enumerate(MANY[1:n], 1):
@@ -83,10 +83,16 @@ def test_the_heads_in_graphs_give_the_dense_heads_tokens(pair, k) -> None:
     assert agree(heads.out, dense.out, ref, prompts) > 0.8 * n
 
 
+# Batch invariance's runner switches (test_logprobs_gpu's for Gemma 4, without images)
+INVARIANT = dict(batch_invariant=True, head_fixed_m=True, window_split_keys=16, attn512_split_keys=0)
+
+
 def test_the_heads_graphs_give_their_eager_tokens(pair) -> None:
-    """With the heads on, the graphs give the eager run's tokens (the same heads, both ways) up to a near tie."""
-    eager = run_many(pair, 3, False, sparse=True, universe=True, n=12)
-    graphs = run_many(pair, 3, True, sparse=True, universe=True, n=12)
+    """With the heads on, the graphs give the eager run's tokens (the same heads, both ways) up to a near tie. With
+    batch invariance: the target's sliding layers then run our window kernel both ways, so where the runs part does not
+    hang on the last bits of FlashInfer's attention, whose eager plans and graph plans split the keys otherwise."""
+    eager = run_many(pair, 3, False, sparse=True, universe=True, n=12, **INVARIANT)
+    graphs = run_many(pair, 3, True, sparse=True, universe=True, n=12, **INVARIANT)
     assert "decode" not in eager.modes and graphs.modes.count("decode") > 5
     assert eager.r.head_counters().sparse > 0 and graphs.r.head_counters().sparse > 0
     prompts = MANY[:12]
