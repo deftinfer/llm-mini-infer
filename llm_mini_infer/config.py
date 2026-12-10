@@ -325,19 +325,21 @@ class DevSpeculativeConfig(_Group):
     # [] none. A deeper count's plans with prefill rows can cross a token bucket where a shallower one's do not, which
     # the policy's decode-only times miss (`sched.draft_counts`), so a cap is fitted to a card and a load: [24, 5] at
     # k = 7 over 1, 2, 3 and 5 for Gemma 4 31B FP8 on one RTX PRO 6000 at 600 W under the bench's scene load
-    # (bench/reports/adaptive-drafts/), where a step carrying one arrival's prefill (about 290 tokens) passes token
-    # bucket 512 from 29 rows at 7 and stays in it to 37 rows at 5
+    # (bench/reports/adaptive-drafts/, draft overrides off), where a step carrying one arrival's prefill (about 290
+    # tokens) passes token bucket 512 from 29 rows at 7 and stays in it to 37 rows at 5
     adaptive_cap: list[int] = []
     # Tests: a schedule of counts (each 1 to k) cycled over the plans with decode rows, instead of the policy
     count_schedule: list[int] | None = None
     # Drafts at the grammar's forced positions (architecture.md, "Speculative decoding"): the host learns, per grammar,
     # the token a mask allowed alone after the last 4 reply tokens, and the device writes it over the assistant's draft
-    # wherever those 4 tokens recur under the same grammar (`sched.forced_table`, `runner.cuda.overrides`); outputs
-    # unchanged. Gemma 4's assistant with structured output and a grammar-aware head. The table is keyed by the grammar
-    # and the request's cache_salt: requests with the same grammar and salt (or none) share it; its counts are
-    # /debug/engine's, not /metrics', but the acceptance counters and response times still reflect it, so a server
-    # whose clients must not learn of each other's replies gives each its own cache_salt or keeps it off
-    draft_overrides: bool = False
+    # wherever those 4 tokens recur under the same grammar (`sched.forced_table`, `runner.cuda.overrides`). It changes
+    # acceptance, never the token the target samples on a step the sparse head serves (batch invariance). Gemma 4's
+    # assistant with structured output and a grammar-aware head. The table is keyed by the grammar and the request's
+    # cache_salt: requests with the same grammar and salt (or none) share it; its counts are /debug/engine's, not
+    # /metrics', but the acceptance counters and response times still reflect it, so a server whose clients must not
+    # learn of each other's replies gives each its own cache_salt or sets this false. Default: on with Gemma 4's
+    # assistant, structured output, a grammar-aware head and batch invariance
+    draft_overrides: bool | None = None
 
 
 class DevImageConfig(_Group):
@@ -838,6 +840,7 @@ def derive(cfg: Config) -> Config:
     _derive_heads(cfg, hf, assistant, reasons)
     _derive_grammar_tokens(cfg, reasons)
     _derive_kernels(cfg, hf, reasons)
+    _derive_draft_overrides(cfg, hf, assistant, reasons)
     _derive_kv_cache_dtype(cfg, text, gemma, reasons)
     cfg.reasons = reasons
     return cfg
@@ -1097,6 +1100,32 @@ def _derive_heads(cfg: Config, hf: dict[str, Any], assistant: bool, reasons: dic
                          "4's assistant, speculative.model, or the checkpoint's MTP layer)")
     if dsp.draft_query_next and not (gemma and assistant):
         raise ValueError("dev.speculative.draft_query_next: Gemma 4's assistant only (speculative.model)")
+
+
+def _derive_draft_overrides(cfg: Config, hf: dict[str, Any], assistant: bool, reasons: dict[str, str]) -> None:
+    """The default of `dev.speculative.draft_overrides` (its comment in `DevSpeculativeConfig`), after batch invariance
+    (`_derive_kernels`): on where every condition holds, the first one missing in its reason otherwise; alike for the
+    fake runner, which learns and stages the table but never overrides a draft. Set true, it is refused without
+    drafts, structured output, a grammar-aware head, or (on CUDA) Gemma 4's assistant, and taken without batch
+    invariance, where an override's change of acceptance moves the target's rounding."""
+    o, sp, so, dsp = cfg.dev.runner.cuda, cfg.speculative, cfg.structured_output, cfg.dev.speculative
+    gemma = hf.get("model_type") in GEMMA4_TYPES or (hf.get("text_config") or {}).get("model_type") in GEMMA4_TYPES
+    drafts = bool(sp.num_speculative_tokens)
+    heads = bool(o.sparse_head or dsp.draft_universe)  # the device overrides on the steps a grammar head serves only
+    if dsp.draft_overrides is None:
+        why = ("no drafts (speculative.num_speculative_tokens 0)" if not drafts else
+               "structured output is off" if not so.enabled else
+               "no grammar-aware head (dev.runner.cuda.sparse_head and dev.speculative.draft_universe off)"
+               if not heads else
+               "not Gemma 4's assistant (speculative.model)" if not (gemma and assistant) else
+               "batch invariance is off (dev.runner.cuda.batch_invariant): an override's change of acceptance would "
+               "move the target's rounding" if not o.batch_invariant else "")
+        dsp.draft_overrides = not why
+        reasons["dev.speculative.draft_overrides"] = (
+            "on: Gemma 4's assistant, structured output, a grammar-aware head and batch invariance; the grammar's "
+            "forced tokens are drafted from a table the server learns, per grammar and cache_salt" if not why else
+            f"off: {why}")
+        return
     if dsp.draft_overrides:
         if not drafts:
             raise ValueError("dev.speculative.draft_overrides: needs drafts (speculative.num_speculative_tokens > 0)")
@@ -1104,7 +1133,7 @@ def _derive_heads(cfg: Config, hf: dict[str, Any], assistant: bool, reasons: dic
             raise ValueError("dev.speculative.draft_overrides: Gemma 4's assistant only (speculative.model)")
         if not so.enabled:
             raise ValueError("dev.speculative.draft_overrides: needs structured output (structured_output.enabled)")
-        if not (o.sparse_head or dsp.draft_universe):  # the device overrides on the steps a grammar head serves only
+        if not heads:
             raise ValueError("dev.speculative.draft_overrides: needs a grammar-aware head, dev.runner.cuda.sparse_head "
                              "or dev.speculative.draft_universe (both on by default with structured output)")
 

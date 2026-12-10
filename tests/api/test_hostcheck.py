@@ -458,17 +458,21 @@ def test_every_packaged_load_reference_names_its_workloads_version() -> None:
 
 
 def test_the_packaged_load_reference_is_what_a_default_run_measures() -> None:
-    """The packaged entry's labels are a default synthetic run's on its GPU, model and drafter (Gemma 4's own image
-    budget, 280): a change to the workload's defaults without a new version fails here, not silently in the field."""
+    """The packaged entries' labels are default synthetic runs' on their GPU, model and drafter (Gemma 4's own image
+    budget, 280): a change to the workload's defaults without a new version fails here, not silently in the field.
+    The first was measured with `dev.speculative.draft_overrides` off, the second with it on (the default now): a
+    run gets the one its setting names."""
     _, refs = hostcheck.packaged_references()
-    ref = refs[0]
+    assert [ref["workload"]["draft_overrides"] for ref in refs] == [False, True]
     inputs = hostcheck.synthetic_inputs(lambda t: len(t.split()), synthetic.PROMPT_TOKENS, synthetic.TALL_SHARE)
-    report = {"gpu": {"gpus": [{"name": ref["gpu"], "power_limit_w": ref["card_w"]}]},
-              "drafter": {"model": ref["drafter"], "k": ref["k"]}}
-    info = {"config": {"model_source": ref["model"], "images": {"max_soft_tokens": 280}}}
-    labels = hostcheck.run_labels(report, info, inputs, max_tokens=1024)
-    assert labels["workload"] == ref["workload"]
-    assert hostcheck.matching_reference(refs, labels) is ref
+    for ref in refs:
+        report = {"gpu": {"gpus": [{"name": ref["gpu"], "power_limit_w": ref["card_w"]}]},
+                  "drafter": {"model": ref["drafter"], "k": ref["k"]}}
+        info = {"config": {"model_source": ref["model"], "images": {"max_soft_tokens": 280},
+                           "dev": {"speculative": {"draft_overrides": ref["workload"]["draft_overrides"]}}}}
+        labels = hostcheck.run_labels(report, info, inputs, max_tokens=1024)
+        assert labels["workload"] == ref["workload"]
+        assert hostcheck.matching_reference(refs, labels) is ref
 
 def streaming_server(status: int):
     """A local HTTP server in a thread: a streamed body (or `status`), the Authorization header recorded."""
@@ -609,8 +613,9 @@ def test_the_gemma_load_end_to_end_on_the_fake_runner(tmp_path, monkeypatch, cap
     mode, with no reference to match (no GPU, so no power class): raw numbers, no verdict against a reference. Replies
     stop at 64 tokens and the seeds are fixed: the fake samples anywhere its grammar allows, and documents of 400-670
     tokens take 1.4-3.6 s on a busy host, which fills the 8 slots at 3 requests a second and drops arrivals. The
-    forced-token table is on (dev.speculative.draft_overrides): its counts come from /debug/engine, since /metrics has
-    none; the fake learns and stages the table but never overrides a draft."""
+    forced-token table is on by default here (dev.speculative.draft_overrides: Gemma 4's assistant, structured output,
+    batch invariance): its counts come from /debug/engine, since /metrics has none; the fake learns and stages the table
+    but never overrides a draft."""
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.setattr(hostcheck, "cpubench", lambda: {"python_loop_s": 0.2, "import_s": 2.0, "launch_us": 4.0})
     (tmp_path / "assistant").mkdir()
@@ -619,7 +624,7 @@ def test_the_gemma_load_end_to_end_on_the_fake_runner(tmp_path, monkeypatch, cap
     cfg = tmp_path / "config.yaml"
     cfg.write_text(json.dumps({
         "model": {"path": str(GEMMA), "max_model_len": 4096}, "runner": {"kind": "fake"},
-        "dev": {"runner": {"fake": {"step_ms": 0.5}}, "speculative": {"draft_overrides": True}},
+        "dev": {"runner": {"fake": {"step_ms": 0.5}}},
         "scheduler": {"seed": 0}, "images": {"max_per_request": 1, "workers": 2},
         "structured_output": {"backend": "guidance", "disable_any_whitespace": True},
         "speculative": {"model": str(tmp_path / "assistant")}}))
@@ -633,7 +638,7 @@ def test_the_gemma_load_end_to_end_on_the_fake_runner(tmp_path, monkeypatch, cap
     assert run_["model"] == str(GEMMA) and run_["k"] == 5 and run_["workload"] == {
         "mode": "synthetic", "version": synthetic.WORKLOAD_VERSION, "prompt_tokens": synthetic.PROMPT_TOKENS,
         "tall_share": synthetic.TALL_SHARE,
-        "max_soft_tokens": 280}
+        "max_soft_tokens": 280, "draft_overrides": True}
     assert set(r["as_reference"]["loads"]) == {"3", "6"}
     assert r["drafter"]["ok"] and r["drafter"]["k"] == 5, r["drafter"]
     for ld in r["loads"]:

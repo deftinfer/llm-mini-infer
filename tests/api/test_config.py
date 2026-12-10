@@ -243,8 +243,30 @@ def test_the_grammar_heads_switches(tmp_path) -> None:
             derive(model, **{"dev.speculative.draft_query_next": True})
     with pytest.raises(ValueError, match="1-65,536 tokens"):
         derive(target, **{"dev.runner.cuda.sparse_head_rows": 0})
-    # draft overrides at the grammar's forced positions: Gemma 4's assistant, structured output
-    ov = {"dev.speculative.draft_overrides": True}
+    # draft overrides at the grammar's forced positions: on by default with Gemma 4's assistant, structured output, a
+    # grammar-aware head and batch invariance, off with its first missing condition named; false turns it off
+    a = {"speculative.model": str(asst)}
+    cfg = derive(target, **so, **a)
+    assert cfg.dev.speculative.draft_overrides is True and cfg.dev.runner.cuda.batch_invariant
+    assert cfg.reasons["dev.speculative.draft_overrides"].startswith(
+        "on: Gemma 4's assistant, structured output, a grammar-aware head and batch invariance")
+    for model, kw, why in (
+            (target, {**a, "speculative.num_speculative_tokens": 0}, "no drafts"),
+            (target, a, "structured output is off"),
+            (target, {**so, **a, "dev.runner.cuda.sparse_head": False, "dev.speculative.draft_universe": False},
+             "no grammar-aware head"),
+            (qwen, so, "not Gemma 4's assistant"), (target, so, "no drafts"),
+            (target, {**so, **a, "dev.runner.cuda.batch_invariant": False}, "batch invariance is off"),
+            (target, {**so, **a, "runner.kind": "fake", "dev.runner.cuda.batch_invariant": False},
+             "batch invariance is off")):
+        cfg = derive(model, **kw)
+        assert cfg.dev.speculative.draft_overrides is False, (model, kw)
+        assert cfg.reasons["dev.speculative.draft_overrides"].startswith(f"off: {why}"), cfg.reasons
+    assert derive(target, **so, **a, **{"runner.kind": "fake"}).dev.speculative.draft_overrides is True  # as on CUDA
+    cfg = derive(target, **so, **a, **{"dev.speculative.draft_overrides": False})
+    assert cfg.dev.speculative.draft_overrides is False and "dev.speculative.draft_overrides" not in cfg.reasons
+    ov = {"dev.speculative.draft_overrides": True}  # set true: taken without batch invariance, refused without the rest
+    assert derive(target, **so, **ov, **a, **{"dev.runner.cuda.batch_invariant": False}).dev.speculative.draft_overrides
     assert derive(target, **so, **ov, **{"speculative.model": str(asst)}).dev.speculative.draft_overrides
     with pytest.raises(ValueError, match="draft_overrides: needs structured output"):
         derive(target, **ov, **{"speculative.model": str(asst)})

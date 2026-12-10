@@ -12,7 +12,7 @@ What llm-mini-infer's HTTP API accepts, refuses and returns. The [README](../REA
 - `reasoning_effort` (`none` to `max`) and `include_reasoning`, with `reasoning.parser` on: the thought comes back as `reasoning` ([reasoning](architecture.md#reasoning)).
 - `logprobs` and `top_logprobs` (0 to 20) with `server.logprobs: true` (off by default: a 400), with vLLM's checks, messages and values ([Sampling](architecture.md#sampling)).
 - `frequency_penalty`, `presence_penalty`, `repetition_penalty` and `logit_bias` with `server.penalties: true` (off by default: a 400), with vLLM's semantics and checks ([Sampling](architecture.md#sampling)).
-- The extension fields of vLLM's server: `chat_template_kwargs`, `add_generation_prompt`, `skip_special_tokens`, `include_stop_str_in_output`, `return_token_ids`, `cache_salt` (requests with different salts share no cached prompts, image embeddings or forced-token table keys), and `priority` (`scheduler.policy: priority` uses it).
+- The extension fields of vLLM's server: `chat_template_kwargs`, `add_generation_prompt`, `skip_special_tokens`, `include_stop_str_in_output`, `return_token_ids`, `cache_salt` (requests with different salts share no cached prompts, image embeddings or forced-token table keys; requests without one share them), and `priority` (`scheduler.policy: priority` uses it).
 - `cache_control: {"type": "ephemeral"}` on a message or its last part, in Anthropic's shape ([cache hints](architecture.md#cache-hints)).
 
 `max_tokens` is a cap: the output stops where the context ends.
