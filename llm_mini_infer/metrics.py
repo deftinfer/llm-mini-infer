@@ -205,7 +205,8 @@ class Metrics:
         self.ckpts_taken = Counter("llm_mini_infer:checkpoints_total",
                                    "Checkpoints created, by source (prefill end, branch point, client hint, decode "
                                    "interval, finish: a request leaving, finished or aborted; refine: a cached prefix "
-                                   "recomputed with BF16 activations; preempt: a preempted request's donation).", base,
+                                   "recomputed with BF16 activations; preempt: a preempted request's donation; fork: "
+                                   "the deepest fork on a prefill's path, where other cached prompts leave it).", base,
                                    labels=("source",))
         self.ckpt_resumes = Counter("llm_mini_infer:checkpoint_resumes_total",
                                     "Admissions resumed from a checkpoint, in either namespace, by the checkpoint's "

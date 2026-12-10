@@ -324,10 +324,10 @@ class Req:
         self.waits = 0
         self.decode_ckpt: tuple[Node, int, int] | None = None  # latest decode checkpoint: (node, slot, step)
         # What its deeper checkpoints supersede (`Scheduler._supersede`): the checkpoint this admission resumed from,
-        # and the end-of-prefill and branch checkpoints it took, each (node, slot, step); whether it continues where an
-        # earlier request stopped (it resumed from a finish, preemption or decode checkpoint, or its key runs through a
-        # cached path's whole last node); the checkpoints it demoted (undone if it fails); and the checkpoint its last
-        # preemption left
+        # and the end-of-prefill, branch and fork checkpoints it took, each (node, slot, step); whether it continues
+        # where an earlier request stopped (it resumed from a finish, preemption or decode checkpoint, or its key runs
+        # through a cached path's whole last node); the checkpoints it demoted (undone if it fails); and the checkpoint
+        # its last preemption left
         self.resumed: tuple[Node, int, int] | None = None
         self.own_ckpts: list[tuple[Node, int, int]] = []
         self.continues = False
@@ -497,7 +497,7 @@ REFINE_MIN = 256
 PRECISE_MODES = ("reuse", "bf16", "fp8")
 # The sources of the checkpoints a request's deeper checkpoint may demote (`Scheduler._supersede`): a conversation's
 # own states. A client's hint and a refine's end stay live
-DEMOTABLE = frozenset(CHECKPOINT_SOURCES.index(s) for s in ("prefill", "branch", "decode", "finish", "preempt"))
+DEMOTABLE = frozenset(CHECKPOINT_SOURCES.index(s) for s in ("prefill", "branch", "fork", "decode", "finish", "preempt"))
 # ... and those a request continues from, where an earlier request stopped (`Req.continues`)
 CONTINUED = frozenset(CHECKPOINT_SOURCES.index(s) for s in ("decode", "finish", "preempt"))
 PREFILL, PREEMPT = CHECKPOINT_SOURCES.index("prefill"), CHECKPOINT_SOURCES.index("preempt")
@@ -1801,7 +1801,13 @@ class Scheduler:
             if self.window:  # its window's pages are read below, after `_ensure_pages` (which evicts windows)
                 cache.pin_checkpoint(use.node)
         req.refine = refine
-        req.targets = self._targets(req, hit, max(m.kv_len, pm.kv_len), total)
+        fork = max(m.fork, pm.fork)
+        if fork > hit and self.hybrid and \
+                max(cache.deepest_ckpt(x.path, fork, forbid) for x in (m, pm)) > fork - self.grid:
+            # A checkpoint lies less than a grid below the fork in either namespace, live, demoted or being written:
+            # the hit itself, or one the hit passes over (a refiner's or a short resume's precise start lies below it)
+            fork = 0
+        req.targets = self._targets(req, hit, max(m.kv_len, pm.kv_len), total, fork)
 
         def give_up(result: Admit) -> Admit:  # not admitted: the hit and the images' reservation go
             if hit:
@@ -2634,18 +2640,22 @@ class Scheduler:
         self.ckpts_taken["branch"] += 1
         return True
 
-    def _targets(self, req: Req, hit: int, kv_len: int, total: int) -> list[tuple[int, str]]:
+    def _targets(self, req: Req, hit: int, kv_len: int, total: int, fork: int = 0) -> list[tuple[int, str]]:
         """Desired checkpoint positions of this prefill (architecture.md, "Checkpoints": the end of a prompt, a branch
-        point, a client hint), with their source: (position, "prefill" | "branch" | "hint" | "refine"). Hints and a
-        refiner's target (`req.refine`, the FP8 checkpoint it recomputes: its PRECISE rows end there) are exact;
-        `_cache_chunk` places the others."""
+        point, a client hint), with their source: (position, "prefill" | "branch" | "fork" | "hint" | "refine"). Hints
+        and a refiner's target (`req.refine`, the FP8 checkpoint it recomputes: its PRECISE rows end there) are exact;
+        `_cache_chunk` places the others. `fork`: the deepest fork on the request's path in either namespace
+        (`Match.fork`), as `kv_len` is its deeper match: a resume takes the deeper hit of the two."""
         if not self.hybrid or self.cache is None:
             return []
         out: dict[int, str] = {}
         # The desired positions, unrounded: `_grid_point` places each on the grid of the chunk that contains it, within
         # G − 1 below. Rounding them to the absolute grid first would put the end-of-prefill checkpoint up to 2(G − 1)
-        # below total − 1 after a resume from an off-grid hit.
-        for c, src in ((total - 1, "prefill"), (min(kv_len, total - 1), "branch")):
+        # below total − 1 after a resume from an off-grid hit. Two branch points: where the request leaves the cached
+        # paths (its insert makes a fork there), and the deepest fork it passes, where other cached paths leave it.
+        # When an eviction took the checkpoint at that fork and kept the KV, a request whose own earlier copy is cached
+        # matches past the fork, and the fork's target puts the checkpoint back for the requests that branch there.
+        for c, src in ((total - 1, "prefill"), (min(kv_len, total - 1), "branch"), (fork, "fork")):
             if c > hit:
                 out.setdefault(c, src)
         for h in req.hints:
@@ -2759,6 +2769,7 @@ class Scheduler:
         if cache.kept_dups != before:
             req.dup, req.dup_swaps = True, cache.swaps
         self._relock(req, deep)
+        fork = 0
         for d, src in req.targets:
             if d <= start:
                 continue
@@ -2777,25 +2788,36 @@ class Scheduler:
                 c = self._ckpt_pos(req, c, start, end, d)
             if c <= start:
                 continue  # within G − 1 above the chunk's start, which is a checkpoint (the hit, a hint, or above)
-            node = cache.node_ending_at(deep, c)
-            if node.ckpt:
+            if src == "fork":
+                fork = c  # after the chunk's other targets: where none of them lands, and never in place of one
                 continue
-            if self.window:  # a window of the request's own pages: nothing to copy, no plan record
-                cache.attach(node, self._make_window(req, c), step, aid, src, on_precise=req.base_precise)
-                self.ckpts_taken[src] += 1
-            else:
-                dst = cache.alloc_checkpoint(step)
-                if not dst:
-                    self.ckpts_skipped += 1
-                    continue
-                cache.attach(node, dst, step, aid, src, on_precise=req.base_precise)
-                self.builder.add_ckpt(row, c - start, dst)
-                self.ckpts_taken[src] += 1
-            if src in ("prefill", "branch"):
-                req.own_ckpts.append((node, node.ckpt, step))
-            if req.unv >= 0:
-                req.unv_ckpts.append((node, node.ckpt, step))
-            self._supersede(req, node)  # a deeper checkpoint of its own: the ones above it are superseded
+            self._take_ckpt(req, deep, c, src, row, start, step, aid)
+        if fork:
+            self._take_ckpt(req, deep, fork, "fork", row, start, step, aid)
+
+    def _take_ckpt(self, req: Req, deep: Node, c: int, src: str, row: int, start: int, step: int, aid: int) -> None:
+        """A checkpoint at c of the chunk at `row` from `start`, inserted up to `deep` (`_cache_chunk`), unless the
+        node ending there holds one (pending, demoted or forbidden alike)."""
+        cache = self.cache
+        node = cache.node_ending_at(deep, c)
+        if node.ckpt:
+            return
+        if self.window:  # a window of the request's own pages: nothing to copy, no plan record
+            cache.attach(node, self._make_window(req, c), step, aid, src, on_precise=req.base_precise)
+            self.ckpts_taken[src] += 1
+        else:
+            dst = cache.alloc_checkpoint(step)
+            if not dst:
+                self.ckpts_skipped += 1
+                return
+            cache.attach(node, dst, step, aid, src, on_precise=req.base_precise)
+            self.builder.add_ckpt(row, c - start, dst)
+            self.ckpts_taken[src] += 1
+        if src in ("prefill", "branch", "fork"):
+            req.own_ckpts.append((node, node.ckpt, step))
+        if req.unv >= 0:
+            req.unv_ckpts.append((node, node.ckpt, step))
+        self._supersede(req, node)  # a deeper checkpoint of its own: the ones above it are superseded
 
     def _relock(self, req: Req, node: Node) -> None:
         """Lock `node`, the deepest the request holds in its namespace (the FP8 one: `lock`; the precise prefix's:
@@ -3643,17 +3665,17 @@ class Scheduler:
         return True
 
     def _supersede(self, req: Req, deep: Node) -> list[Node]:
-        """`req` left a checkpoint at `deep` on its path: an end-of-prefill or branch checkpoint as its chunk is planned
-        (`_cache_chunk`), a decode checkpoint (`_decode_ckpts_done`), or the one at the end of what it computed at its
-        finish or preemption (`_keep`). Demote the checkpoints of its conversation that `deep` supersedes
+        """`req` left a checkpoint at `deep` on its path: an end-of-prefill, branch or fork checkpoint as its chunk is
+        planned (`_cache_chunk`), a decode checkpoint (`_decode_ckpts_done`), or the one at the end of what it computed
+        at its finish or preemption (`_keep`). Demote the checkpoints of its conversation that `deep` supersedes
         (architecture.md, "Eviction"), so that they are evicted before any live one. They are the checkpoint it resumed
-        from, its end-of-prefill and branch checkpoints and its latest decode checkpoint, each if its node still holds
-        it and lies above `deep` on its path in its FP8 namespace, unless another request may still want it: one that
-        another request resumed from since it was attached (the one it resumed from: more than once), one a client hint
-        or a refine took, one below which the tree forks before any deeper checkpoint (a shared prefix, a branch point:
-        `RadixCache.forks`), another request's preemption checkpoint, and its own end-of-prefill checkpoints unless it
-        continues where an earlier request stopped (`Req.continues`): a first request's may be the prefix that its
-        siblings resume from, and nothing shows that yet. Returns the checkpoints demoted."""
+        from, its end-of-prefill, branch and fork checkpoints and its latest decode checkpoint, each if its node still
+        holds it and lies above `deep` on its path in its FP8 namespace, unless another request may still want it: one
+        that another request resumed from since it was attached (the one it resumed from: more than once), one a client
+        hint or a refine took, one below which the tree forks before any deeper checkpoint (a shared prefix, a branch
+        point: `RadixCache.forks`), another request's preemption checkpoint, and its own end-of-prefill checkpoints
+        unless it continues where an earlier request stopped (`Req.continues`): a first request's may be the prefix that
+        its siblings resume from, and nothing shows that yet. Returns the checkpoints demoted."""
         cache = self.cache
         if not self.demote or deep.ns != req.ns:
             return []
