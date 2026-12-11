@@ -68,10 +68,6 @@ also depends on the slot's ADMIT rope offset, so a wrong offset changes the outp
 on the GPU: a page named by both kinds at once raises, and in strict mode a page written as one kind loses what it held
 as the other.
 
-**PRECISE rows** (`precise_rows`). The fake tracks which states and (strict mode) KV positions PRECISE rows computed
-from a precise start. A PRECISE row that continues an imprecise state, or reads KV that no PRECISE row wrote, raises
-`PlanError`; tests check that the cache's precise namespace holds only precise pages and checkpoints.
-
 **Validation.** Every plan is checked against the slot tables the fake keeps, and any violation raises `PlanError`:
 `pos0` equal to the device `seq_len`; device input only after a SAMPLE step of the same admission; pages covering every
 position written; no slot twice in SCHED; the token budget; slot and state-slot ownership; copies and checkpoints into
@@ -104,7 +100,6 @@ from ..sched.plan import (
     FOLD_ALL,
     LOGPROBS,
     MASKED,
-    PRECISE,
     STATE_ZERO,
     StepPlan,
     reserve_positions,
@@ -311,7 +306,7 @@ class FakeRunner(FakeChecks, Runner):
                  wait_mode: str = "spin", checkpoint_grid: int = CKPT_GRID, mtp_k: int = 0, accept_p: float = 0.8,
                  encoder_rows: int = 0, encoder_budget: int = 0, window: int = 0,
                  window_kv_bytes_per_token: int = 0, bidirectional_images: bool = False, draft_kv: bool = True,
-                 precise_rows: bool = False, nonfinite_write_at: Mapping[int, Iterable[int]] | None = None,
+                 nonfinite_write_at: Mapping[int, Iterable[int]] | None = None,
                  report_unsampled: bool = False, mask_empty_at: Mapping[int, Iterable[int]] | None = None,
                  nonfinite_once: Iterable[int] = (), batch_invariant: bool = False,
                  exact_cuts: Mapping[int, Iterable[int]] | None = None, full_checks: bool = False,
@@ -321,7 +316,6 @@ class FakeRunner(FakeChecks, Runner):
         self.logprobs = logprobs  # takes LOGPROBS rows (module docstring)
         self.penalties = penalties  # takes penalised and biased admissions, and ignores their terms (module docstring)
         self.full_checks = full_checks  # the reference implementations of the SCHED and KV checks (Validation)
-        self.precise_rows = precise_rows  # takes PRECISE rows (the precise prefix; module docstring)
         self.draft_kv = draft_kv  # MTP: the drafter writes KV of its own (module docstring)
         self.window = window
         self.bidi = bidirectional_images
@@ -349,12 +343,12 @@ class FakeRunner(FakeChecks, Runner):
                                   encoder_budget=self.encoder_budget, grammar_masks=True, window=window,
                                   window_kv_bytes_per_token=window_kv_bytes_per_token if window else 0,
                                   bidirectional_images=bidirectional_images, draft_kv=draft_kv,
-                                  precise_rows=precise_rows, forward_end=sample_ms > 0,
+                                  forward_end=sample_ms > 0,
                                   sample_step_ms=float(sample_ms), batch_invariant=batch_invariant,
                                   logprobs=logprobs, penalties=penalties, draft_counts=self.draft_counts,
                                   mixed_draft_counts=self.mixed_draft_counts, draft_overrides=self.ov_n)
         # Batch invariance on a GDN model (module docstring, Validation): every prefill cut a whole number of grids from
-        # where the prompt's computation started, but at a SAMPLE row, a PRECISE row or one of `exact_cuts` (a
+        # where the prompt's computation started, but at a SAMPLE row or one of `exact_cuts` (a
         # request's hints and image cuts, by seed; checked only when given)
         self.aligned = batch_invariant and state_slot_bytes > 0 and not window and exact_cuts is not None
         self.exact_cuts = {int(s): {int(p) for p in ps} for s, ps in (exact_cuts or {}).items()}
@@ -405,7 +399,6 @@ class FakeRunner(FakeChecks, Runner):
         self.fp_len = np.full(n_states, -1, np.int64)  # -1: holds no state
         self.fp_hash = np.zeros(n_states, _U64)
         self.fp_bad = np.zeros(n_states, bool)
-        self.fp_prec = np.zeros(n_states, bool)  # the state was computed by PRECISE rows alone, from position 0
         self.page_users = np.zeros(pools.num_pages, np.int32)  # admitted rows naming each page
         if self.window:  # the window pages' table and users, over the arena's ids
             if not pools.window_page_size:
@@ -425,7 +418,7 @@ class FakeRunner(FakeChecks, Runner):
         self.rope_off = np.zeros(s, np.int64)  # ADMIT's M-RoPE offset
         self.constrained = np.zeros(s, bool)  # ADMIT_CONSTRAINED: the request has a grammar (MASKED rows allowed)
         self.lp_slot = np.zeros(s, bool)  # ADMIT_LOGPROBS: the request asks for logprobs (LOGPROBS rows allowed)
-        self.anchor = np.zeros(s, np.int64)  # prefill grid start (`aligned`): the hit, an exact cut, a PRECISE end
+        self.anchor = np.zeros(s, np.int64)  # prefill grid start (`aligned`): the hit, an exact cut
         self.drafts = np.zeros((s, max(1, self.k)), np.int64)  # MTP: the drafts each slot's next decode row verifies
         self.drafts_n = np.zeros(s, np.int64)  # ... how many its last SAMPLE row made (0 since its ADMIT)
         self._masks = np.zeros((max(1, pools.max_num_seqs * (1 + self.k)), (self.vocab + 31) // 32), np.int32)
@@ -448,17 +441,15 @@ class FakeRunner(FakeChecks, Runner):
         if self.strict:
             self.kv = np.full((pools.num_pages, pools.page_size), -1, np.int64)
             self.kv_bad = np.zeros((pools.num_pages, pools.page_size), bool)
-            self.kv_prec = np.zeros((pools.num_pages, pools.page_size), bool)  # written by a PRECISE row
             if self.window:
                 self.wkv = np.full((pools.num_pages, self.wps), -1, np.int64)
                 self.wkv_bad = np.zeros((pools.num_pages, self.wps), bool)
-                self.wkv_prec = np.zeros((pools.num_pages, self.wps), bool)
             self.kv_img = np.full((pools.num_pages, pools.page_size), -1, np.int64)  # image token index, -1: text
             self.history: list[list[int]] = [[] for _ in range(s)]
             self.img_hist: list[list[int]] = [[] for _ in range(s)]
             # `_check_kv` reads and writes them through flat views (one index, page × page size + offset, for every
             # array of a kind), with each position's page index and offset precomputed
-            names = ("kv", "kv_bad", "kv_prec", "kv_img") + (("wkv", "wkv_bad", "wkv_prec") if self.window else ())
+            names = ("kv", "kv_bad", "kv_img") + (("wkv", "wkv_bad") if self.window else ())
             self.flat = {a: getattr(self, a).reshape(-1) for a in names}
             self._pdiv, self._pmod = np.divmod(np.arange(self.max_pages_per_seq * self.ps), self.ps)
             if self.window:
@@ -488,13 +479,12 @@ class FakeRunner(FakeChecks, Runner):
         ss = int(self.state_slot[slot])
         h, ln = context_hash(self.rec_tok[slot][:n], int(self.fp_hash[ss])), self.fp_len[ss] + n
         bad = bool(self.fp_bad[ss] or (n and self.rec_bad[slot]))
-        prec = bool(self.fp_prec[ss]) and not n  # a decode row's commit is never PRECISE
         if dst is None:
-            self.fp_hash[ss], self.fp_len[ss], self.fp_bad[ss], self.fp_prec[ss] = h, ln, bad, prec
+            self.fp_hash[ss], self.fp_len[ss], self.fp_bad[ss] = h, ln, bad
             self.rec_tok[slot] = self.rec_tok[slot][n:]
             self.fold_n[slot] -= n
         else:
-            self.fp_hash[dst], self.fp_len[dst], self.fp_bad[dst], self.fp_prec[dst] = h, ln, bad, prec
+            self.fp_hash[dst], self.fp_len[dst], self.fp_bad[dst] = h, ln, bad
 
     def _apply_tables(self, plan: StepPlan) -> set[int]:
         nseq, n_states = self.pools.max_num_seqs, self.pools.num_state_slots
@@ -613,7 +603,6 @@ class FakeRunner(FakeChecks, Runner):
                 self._become(dst, 1)
                 self.kv[dst] = self.kv[src].copy()
                 self.kv_bad[dst] = self.kv_bad[src].copy()
-                self.kv_prec[dst] = self.kv_prec[src].copy()
                 self.kv_img[dst] = self.kv_img[src].copy()
             self.counts["kv_copy"] += len(dst)
         if len(plan.wkv_copy_src):
@@ -631,7 +620,6 @@ class FakeRunner(FakeChecks, Runner):
                 self._become(dst, 2)
                 self.wkv[dst] = self.wkv[src].copy()
                 self.wkv_bad[dst] = self.wkv_bad[src].copy()
-                self.wkv_prec[dst] = self.wkv_prec[src].copy()
             self.counts["kv_copy"] += len(dst)
         if len(plan.state_copy_src):
             src, dst = plan.state_copy_src.astype(np.int64), plan.state_copy_dst.astype(np.int64)
@@ -646,8 +634,8 @@ class FakeRunner(FakeChecks, Runner):
                 if owner and owner not in admitted_now:
                     self._fail(plan, f"STATE_COPY into state slot {d}, the live state of running slot {owner}")
             # gather, then scatter: every source is read before any destination is written
-            self.fp_len[dst], self.fp_hash[dst], self.fp_bad[dst], self.fp_prec[dst] = (
-                self.fp_len[src].copy(), self.fp_hash[src].copy(), self.fp_bad[src].copy(), self.fp_prec[src].copy())
+            self.fp_len[dst], self.fp_hash[dst], self.fp_bad[dst] = (
+                self.fp_len[src].copy(), self.fp_hash[src].copy(), self.fp_bad[src].copy())
             self.counts["state_copy"] += len(dst)
         if len(plan.enc_key):
             self._encode(plan)
@@ -799,14 +787,6 @@ class FakeRunner(FakeChecks, Runner):
             explicit = [i for i in range(n) if offl[i] >= 0]
             decode = [] if self.k else [i for i in range(n) if offl[i] < 0]  # decode rows without MTP
             zero = (plan.sched_flags & STATE_ZERO) != 0
-            precise = (plan.sched_flags & PRECISE) != 0
-            # PRECISE rows continue a precise state: position 0, or one PRECISE rows computed from there (the BF16
-            # prefix); without recurrent state the KV they read is checked instead (`_check_kv`)
-            start_prec = zero | self.fp_prec[live]
-            if self.has_state and (precise & ~start_prec).any():
-                i = int(np.flatnonzero(precise & ~start_prec)[0])
-                self._fail(plan, f"slot {int(slots[i])}: a PRECISE row continues a state that is not precise")
-            row_prec = precise & start_prec
             bad = h.bad
             bad[:] = np.where(zero, False, self.fp_bad[live])  # NaNs in the state a row starts from
             if self.strict:  # before any fingerprint moves: a resumed slot's state is checked against its KV
@@ -818,7 +798,7 @@ class FakeRunner(FakeChecks, Runner):
                         if len(plan.tok_emb):
                             e = plan.tok_emb[a:b_]
                             img = np.where(e >= 0, self.enc_idx[np.maximum(e, 0)], -1)
-                    if self._check_kv(plan, sl[i], p0l[i], nql[i], toks, img=img, precise=bool(precise[i])):
+                    if self._check_kv(plan, sl[i], p0l[i], nql[i], toks, img=img):
                         bad[i] = True
             draft_bad = None
             if resumed is not None:  # the first row of a resumed admission rewrites the drafter's KV at pos0 − 1 from
@@ -846,7 +826,6 @@ class FakeRunner(FakeChecks, Runner):
                 self.fp_hash[ss] = (int(self.fp_hash[ss]) * HASH_BASE + int(self.pending[sl[i]]) + 1) & MASK64
                 self.fp_len[ss] += 1
                 self.fp_bad[ss] = bad[i]
-                self.fp_prec[ss] = False
             for i in explicit:
                 ss, p0, q = int(live[i]), p0l[i], nql[i]
                 toks = self._eff[offl[i]:offl[i] + q]
@@ -854,11 +833,9 @@ class FakeRunner(FakeChecks, Runner):
                 for off, d in ck_by_row.get(i, ()):
                     if 0 < off < q:
                         self.fp_len[d], self.fp_hash[d], self.fp_bad[d] = p0 + off, self._extend(h0, toks[:off]), bad[i]
-                        self.fp_prec[d] = row_prec[i]
                 self.fp_hash[ss] = self._extend(h0, toks)
                 self.fp_len[ss] = p0 + q
                 self.fp_bad[ss] = bad[i]
-                self.fp_prec[ss] = row_prec[i]
             if self.strict and (bad & ~mtp).any():  # NaNs spread to the KV the row wrote
                 for i in np.flatnonzero(bad & ~mtp).tolist():
                     self._poison_kv(sl[i], p0l[i], nql[i])
@@ -873,7 +850,6 @@ class FakeRunner(FakeChecks, Runner):
                         self._fail(plan, "an MTP decode row checkpoints only at the end of the step")
                     if off == nql[i]:
                         self.fp_len[d], self.fp_hash[d], self.fp_bad[d] = self.fp_len[ss], self.fp_hash[ss], bad[i]
-                        self.fp_prec[d] = self.fp_prec[ss]
                     elif off == CKPT_END_OF_STEP:
                         h.end_ckpts.append((ss, d, sl[i] if mtp[i] else 0))
         start = max(now, self._stream_end)
@@ -998,7 +974,6 @@ class FakeRunner(FakeChecks, Runner):
                     self._fold(slot, int(self.fold_n[slot]), d)
                 else:
                     self.fp_len[d], self.fp_hash[d], self.fp_bad[d] = self.fp_len[ss], self.fp_hash[ss], self.fp_bad[ss]
-                    self.fp_prec[d] = self.fp_prec[ss]
         start = max(now, handle.fwd_end)
         handle.idle_inside = start - handle.fwd_end
         handle.deadline = start + self.sample_s
@@ -1074,5 +1049,5 @@ def make_fake_runner(model_dir: str | Path, opts: Any, mtp_k: int = 0, encoder_r
                       window=geo.get("window", 0), window_kv_bytes_per_token=geo.get("window_kv_bytes_per_token", 0),
                       bidirectional_images=bool(geo.get("bidirectional_images")) and encoder_rows > 0,
                       draft_kv=not geo.get("window"),  # Gemma 4's drafter (its assistant) writes no KV
-                      precise_rows=opts.precise_rows, batch_invariant=opts.batch_invariant, logprobs=logprobs,
+                      batch_invariant=opts.batch_invariant, logprobs=logprobs,
                       penalties=penalties, draft_counts=draft_counts, draft_overrides=draft_overrides)

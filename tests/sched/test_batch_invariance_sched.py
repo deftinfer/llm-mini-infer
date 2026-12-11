@@ -1,6 +1,6 @@
 """The scheduler's side of batch invariance (`Scheduler.batch_invariant`; architecture.md, "Batch invariance"): on a
 GDN model every prefill chunk is a whole number of grids from where its prompt's computation started (its hit, or the
-last exact cut: a hint, a refine's end, an image the step cannot have), which the strict fake checks on every plan; on
+last exact cut: a hint, an image the step cannot have), which the strict fake checks on every plan; on
 every model a final chunk takes its forced prefix whole, as many tokens as the request alone decides. Outputs are the
 sampled path's either way (the harness predicts them)."""
 

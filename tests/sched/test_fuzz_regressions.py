@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from ..support.fuzzing import REGRESSIONS, load_example, run_example
+from ..support.fuzzing import PRECISE_KEYS, REGRESSIONS, load_example, run_example
 
 
 @pytest.mark.parametrize("path", sorted(REGRESSIONS.glob("*.json")), ids=lambda p: p.stem)
@@ -14,28 +14,30 @@ def test_saved_fuzz_failure(path) -> None:
     run_example(suite, example)
 
 
-def test_a_saved_workload_naming_an_unsupported_refine_option(tmp_path) -> None:
-    """Refines step in fixed pieces in mixed steps only: a saved `reuse` workload naming `bound` or `exclusive` is
-    refused (its refines would replay otherwise); a `bf16` one replays as it ran (neither option acts outside a reuse
-    refine), its piece unset when the room check would refuse it; the supported values load and are dropped."""
+def test_a_saved_workload_naming_the_precise_prefix(tmp_path) -> None:
+    """The precise prefix is removed (`PRECISE_KEYS`): a saved workload that ran on the FP8 path loads without its
+    settings, as none of them acted there, and is the workload saved without them; one that ran the precise prefix, or
+    one of its suites, is refused, as its plans would not replay."""
     import json
 
-    base = json.loads((REGRESSIONS / "precise-nan-fp8-continuation.json").read_text())  # bf16, max_tokens 16, 2 seqs
-    assert base["example"]["precise"] == "bf16"
-    cases = [("bf16", {"refine_chunking": "fixed", "refine_steps": "mixed"}, None),
-             ("bf16", {"refine_chunking": "bound", "refine_steps": "exclusive", "refine_chunk_tokens": 16}, 0),
-             ("reuse", {"refine_steps": "exclusive"}, "refine_steps 'exclusive' is not supported"),
-             ("reuse", {"refine_chunking": "bound"}, "refine_chunking 'bound' is not supported")]
-    for i, (precise, keys, want) in enumerate(cases):
+    path0 = REGRESSIONS / "nan-split-off-node-of-a-final-chunk.json"
+    base = json.loads(path0.read_text())
+    old = {"precise": "fp8", "refine_after": 0, "refine_min": 0, "precise_cost": 2.5, "precise_cap": 4,
+           "refine_chunk_tokens": 16, "refine_chunking": "bound", "refine_steps": "exclusive"}
+    cases = [("nan", old, None), ("nan", {**old, "precise": "bf16"}, "precise 'bf16': the precise prefix is removed"),
+             ("nan", {"precise": "reuse"}, "precise 'reuse': the precise prefix is removed"),
+             ("precise", {}, "the precise suite went with the precise prefix"),
+             ("window_precise", {"precise": "fp8"}, "the window_precise suite went with the precise prefix")]
+    for i, (suite, keys, want) in enumerate(cases):
         data = json.loads(json.dumps(base))
-        data["example"].update(keys, precise=precise)
+        data["suite"] = suite
+        data["example"].update(keys)
         path = tmp_path / f"{i}.json"
         path.write_text(json.dumps(data))
-        if isinstance(want, str):
+        if want is not None:
             with pytest.raises(ValueError, match=want):
                 load_example(path)
             continue
-        suite, example = load_example(path)
-        assert "refine_chunking" not in example and "refine_steps" not in example
-        assert example.get("refine_chunk_tokens", 0) == (want if want is not None else 0)
-        run_example(suite, example)
+        got, example = load_example(path)
+        assert got == "nan" and not set(PRECISE_KEYS) & set(example)
+        assert example == load_example(path0)[1]

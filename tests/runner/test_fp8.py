@@ -12,7 +12,6 @@ from safetensors.torch import load_file
 
 from llm_mini_infer.kernels import build, fp8, ops
 from llm_mini_infer.models.qwen3_5.model import Fp8Linear, Qwen35Config, build_model, map_weight_name
-from llm_mini_infer.runner.base import PlanError
 
 from ..support.fixtures import fresh_kernel_lookup, require_qwen, simulated_cuda
 from ..support.tiny_qwen import GREEDY, Driver, Row, Step, cpu_runner, hf_logits, make_tiny_fp8_model, pools
@@ -307,76 +306,23 @@ def test_tiny_fp8_chunked_prefill_and_decode_equal_single_shot(tiny_fp8) -> None
     assert [int(full.logits[(1, 59 + i)].argmax()) for i in range(len(gen))] == gen
 
 
-def test_precise_rows_run_without_activation_quantization(tiny_fp8) -> None:
-    """PRECISE rows (the precise prefix, per row): such a row multiplies BF16 activations with the dequantized
-    weights, so its logits are transformers' on the dequantized weights; the next chunk, not PRECISE, is quantized
-    again; a runner with the precise prefix off (fp8_cold_prefill fp8) refuses PRECISE rows."""
-    fp8_dir, deq_dir = tiny_fp8
-    seq = _ids(70, seed=3)
-    ref = hf_logits(deq_dir, seq)
-
-    def run(precise: bool, mode: str = "reuse") -> torch.Tensor:
-        pc = pools(budget=128)
-        drv = Driver(cpu_runner(fp8_dir, pc, fp8_cold_prefill=mode), pc)
-        drv.run([Step(rows=[Row(1, seq[:40], 0, sample=False, precise=precise)], admit=[(1, 1, GREEDY)]),
-                 Step(rows=[Row(1, seq[40:], 40)])])
-        assert fp8.activation_quant()  # the mode ends with the step
-        return torch.stack([drv.logits[(1, p)] for p in range(len(seq))])
-
-    pre, quant = run(True), run(False)
-    assert (pre[:40] - ref[:40]).abs().max().item() < 1e-4  # the PRECISE chunk: no activation quantization
-    assert (quant[:40] - ref[:40]).abs().max().item() > 1e-2  # an FP8 row quantizes it
-    assert (pre[40:] - ref[40:]).abs().max().item() > 1e-2  # the next chunk is quantized again
-    with pytest.raises(PlanError, match="PRECISE"):
-        run(True, mode="fp8")
-
-
-def test_a_step_mixes_precise_and_fp8_rows(tiny_fp8) -> None:
-    """Per-row precision: in one step, a PRECISE row (planned first; the runner orders it last) takes BF16 activations
-    and the FP8 rows the FP8 path, each as it would without the other: the FP8 row's logits are those of the same step
-    without the PRECISE flag (SiLU-and-mul's fused quantization included, `fp8.SplitAct`), the PRECISE row's are
-    transformers' on the dequantized weights."""
-    fp8_dir, deq_dir = tiny_fp8
-    a, b = _ids(40, seed=4), _ids(30, seed=6)
-
-    def run(precise: bool) -> Driver:
-        pc = pools(budget=128)
-        drv = Driver(cpu_runner(fp8_dir, pc, fp8_cold_prefill="reuse"), pc)
-        drv.run([Step(rows=[Row(2, b, 0, precise=precise), Row(1, a, 0)], admit=[(1, 1, GREEDY), (2, 2, GREEDY)])])
-        return drv
-
-    mixed, plain = run(True), run(False)
-    fa_mixed = torch.stack([mixed.logits[(1, p)] for p in range(40)])
-    fa_plain = torch.stack([plain.logits[(1, p)] for p in range(40)])
-    assert (fa_mixed - fa_plain).abs().max().item() < 1e-5
-    pb = torch.stack([mixed.logits[(2, p)] for p in range(30)])
-    assert (pb - hf_logits(deq_dir, b)).abs().max().item() < 1e-4
-    qb = torch.stack([plain.logits[(2, p)] for p in range(30)])
-    assert (qb - hf_logits(deq_dir, b)).abs().max().item() > 1e-2
-
-
-def test_split_activations_reach_each_rows_path(tiny_fp8) -> None:
-    """`fp8.precise_rows(t, first)`: an Fp8Linear given t rows sends rows [0, first) through the FP8 path (quantized
-    there) and [first, t) through the BF16 path; activations of other sizes keep the FP8 path."""
+def test_bf16_activations_send_every_row_through_the_bf16_path(tiny_fp8) -> None:
+    """`fp8.bf16_activations`: an Fp8Linear sends every row of an input of any size through the BF16 path
+    (`fp8.bf16_rows` counts them all), which differs from the FP8 path it takes outside."""
     fp8_dir, _ = tiny_fp8
     model = build_model(fp8_dir, torch.device("cpu"), torch.float32)
     lin = next(m for m in model.modules() if isinstance(m, Fp8Linear))
     torch.manual_seed(2)
     x = torch.randn(7, lin.in_features)
-    # each path's reference on the same rows: a GEMM's sums can depend on M (x86 BLAS blocks by it)
-    fp8_first, fp8_five = lin(x[:4]), lin(x[:5])
+    fp8_rows = lin(x)
+    assert fp8.bf16_rows(7) == 0
     with fp8.bf16_activations():
-        bf16_last = lin(x[4:])
-    assert not torch.equal(lin(x[4:]), bf16_last)  # the two paths differ
-    with fp8.precise_rows(7, 4):
-        assert not fp8.activation_quant() and fp8.bf16_rows(7) == 3 and fp8.bf16_rows(5) == 0
-        y = lin(x)
-        z = lin(x[:5])  # another size: FP8
-        with pytest.raises(ValueError, match="rows that take BF16"):
-            lin(fp8.quant_ref(x))
+        assert fp8.bf16_rows(7) == 7 and fp8.bf16_rows(5) == 5
+        y, z = lin(x), lin(x[:5])
     assert fp8.activation_quant()
-    assert torch.equal(y[:4], fp8_first) and torch.equal(y[4:], bf16_last)
-    assert torch.equal(z, fp8_five)
+    assert not torch.equal(y, fp8_rows)  # the two paths differ
+    assert torch.equal(y, fp8.linear_bf16(x, lin.weight, lin.weight_scale, lin.out_dtype))
+    assert torch.equal(z, fp8.linear_bf16(x[:5], lin.weight, lin.weight_scale, lin.out_dtype))
 
 
 def test_bf16_activations_switch_restores_and_refuses_quantized_inputs(tiny_fp8) -> None:
@@ -497,33 +443,3 @@ def test_a_cuda_runner_refuses_fp32_with_our_kernels(tiny_fp8, monkeypatch) -> N
     monkeypatch.setattr(runner, "build_model", lambda *args, **kw: pytest.fail("the weights started loading"))
     with pytest.raises(ValueError, match=r"needs dev\.runner\.cuda\.fused_ops false"):
         runner.CudaRunner(tiny_fp8[0], device="cuda", memory_gb=1.0, dtype=torch.float32)
-
-
-@pytest.mark.gpu
-@pytest.mark.cutlass(reason="needs a CUDA GPU, the kernel library and the CUTLASS library")
-def test_a_mixed_steps_fp8_rows_keep_their_bits_on_cuda(tiny_fp8) -> None:
-    """On CUDA (eager), a step holding an FP8 row and a PRECISE row gives the FP8 row's logits bit for bit as the same
-    step without the PRECISE flag (its quantization, GEMMs and attention are its own), and the PRECISE row's logits are
-    closer to transformers on the dequantized weights than the FP8 path's."""
-    from llm_mini_infer.runner.cuda.runner import CudaRunner
-
-    fp8_dir, deq_dir = tiny_fp8
-    a, b = _ids(40, seed=4), _ids(30, seed=6)
-
-    def run(precise: bool) -> Driver:
-        pc = pools(budget=128)
-        r = CudaRunner(fp8_dir, device="cuda", max_num_seqs=pc.max_num_seqs,
-                       max_num_batched_tokens=pc.max_num_batched_tokens, max_model_len=pc.max_model_len,
-                       memory_gb=1.0, check=True, graphs=False, fp8_cold_prefill="reuse")
-        r.configure(pc)
-        drv = Driver(r, pc)
-        drv.run([Step(rows=[Row(1, a, 0), Row(2, b, 0, precise=precise)], admit=[(1, 1, GREEDY), (2, 2, GREEDY)])])
-        r.shutdown()
-        return drv
-
-    mixed, plain = run(True), run(False)
-    assert all(torch.equal(mixed.logits[(1, p)], plain.logits[(1, p)]) for p in range(40))
-    ref = hf_logits(deq_dir, b)
-    pb = torch.stack([mixed.logits[(2, p)] for p in range(30)]).float()
-    qb = torch.stack([plain.logits[(2, p)] for p in range(30)]).float()
-    assert (pb - ref).abs().mean().item() < 0.5 * (qb - ref).abs().mean().item()

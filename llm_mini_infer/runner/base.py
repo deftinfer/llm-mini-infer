@@ -139,12 +139,6 @@ class Capabilities(msgspec.Struct, frozen=True, kw_only=True):
     decode_step_rows: int = 0
     prefill_step_ms: float = 0.0
     prefill_step_tokens: int = 0
-    # PRECISE rows (`sched.plan`; architecture.md, "The precise prefix"): a block-FP8 model computes them with BF16
-    # activations, and the precise prefix is on (`runner.cuda.fp8_cold_prefill` reuse or bf16). `precise_step_ms`: the
-    # device time of the same prefill step as `prefill_step_ms` with every row PRECISE (0 = not measured): the scheduler
-    # weighs PRECISE tokens in the mixed-step bound by its ratio to `prefill_step_ms`
-    precise_rows: bool = False
-    precise_step_ms: float = 0.0
     # `Runner.forward_pending` (architecture.md, "Planning at the forward/sampling boundary"): the runner reports when a
     # split step's forward ends on the device, and its memory profile timed a lone decode step's split: the device time
     # of its sampling part (`sample_step_ms`) and the host time of launching it (`launch_step_ms`). The engine checks a

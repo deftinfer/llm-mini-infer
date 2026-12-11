@@ -30,16 +30,16 @@ capture, the FP8 path, the image path and the grammar-aware heads are the shared
   scales) and stores V, then runs the rest on the kept tokens alone: the q part, a second attn512 plan of each row's
   kept suffix at its own KV length (each query keeps its fixed split), o_proj, the MLP and the norms; in a breakable
   graph that tail is one eager break. Every row keeps its bits: the FP8 GEMMs (CUTLASS) give the same bits at every M
-  and N, the row-wise kernels per row. Where that is not shown it runs the full forward: a step holding PRECISE rows or
-  BF16 activations, BF16 projections, FP8 GEMMs off CUTLASS, the wave split (its splits follow the group count) and a
-  logits hook (every row).
+  and N, the row-wise kernels per row. Where that is not shown it runs the full forward: a step with BF16 activations,
+  BF16 projections, FP8 GEMMs off CUTLASS, the wave split (its splits follow the group count) and a logits hook (every
+  row).
 - **Grammar masks** split a step into its forward and its sampling, each with graphs of its own. Unlike the Qwen
   runner, this one reports a split step's forward end (`forward_pending`, `Capabilities.forward_end`) and profiles a
   lone masked decode step's sampling and launch, for `engine.plan_at_boundary`.
 - **NaN on rows that do not sample.** An explicit row that does not sample writes its KV into the shared cache all the
   same, so outside the decode graphs the body flags each row whose last token's final hidden state is not finite
   (`_check_rows`), and `wait` reports NONFINITE on it. A NaN anywhere in the KV a row writes reaches that state on a
-  BF16 or PRECISE row: the position's own query reads its key and value, and every later full layer reads every earlier
+  BF16 row: the position's own query reads its key and value, and every later full layer reads every earlier
   position (Gemma 4's last layer is one). On an FP8 row the activation quantizer turns a NaN into −448 at the next
   projection (`kernels.fp8`), so neither this check nor the sampler's sees it.
 
@@ -79,7 +79,6 @@ from ...models.gemma4.model import FULL, SLIDING, Gemma4Config, Rotary, build_mo
 from ...sched.plan import (
     ADMIT_LOGPROBS,
     MASKED,
-    PRECISE,
     SAMPLE,
     STATE_ZERO,
     STOP_W,
@@ -122,7 +121,6 @@ from .plan_checks import (
     check_no_logprobs,
     check_once,
     check_positions,
-    check_precise,
     check_vocab,
     sched_rows,
 )
@@ -284,7 +282,7 @@ _EMPTY = np.zeros(0, np.int64)
 
 class _Layout:
     __slots__ = ("T", "c_row", "constrained", "d", "dn", "dplan", "dplan_uni", "dst", "emb", "full_rows", "g_first",
-                 "lp", "max_q", "n", "n_dec", "n_dev", "n_masks", "n_mtp", "n_precise", "n_sample", "n_stok", "o_twb",
+                 "lp", "max_q", "n", "n_dec", "n_dev", "n_masks", "n_mtp", "n_sample", "n_stok", "o_twb",
                  "order", "r_kind", "r_kv", "r_kv_lb", "r_nq", "r_pos0", "r_s0", "r_slot", "s_idx", "s_mask",
                  "s_plan_rows", "s_slot", "spans", "splan", "splan_sp", "starts", "tok_in", "tok_plan_row", "tok_pos",
                  "v", "w", "wlo")
@@ -336,7 +334,7 @@ class GemmaRunner(CudaRunnerBase):
                  check: bool = False, graphs: bool = True, fused_ops: bool = True,
                  decode_buckets: list[int] | None = None, token_buckets: list[int] | None = None,
                  grammar: bool = True, vision: VisionOptions | None = None, vision_buckets: list[int] | None = None,
-                 fp8_gemm: str = "auto", fp8_cold_prefill: str = "fp8", mtp_k: int = 0,
+                 fp8_gemm: str = "auto", mtp_k: int = 0,
                  assistant: str | Path | None = None, draft_vocab: int = 0,
                  sparse_head: bool = False, sparse_head_rows: int = 1024, draft_universe: bool = False,
                  draft_query_next: bool = False, pdl: bool = False,
@@ -456,7 +454,7 @@ class GemmaRunner(CudaRunnerBase):
             "torch attention" if self.attn_kind != "flashinfer" else "the torch FP8 GEMM" if fp8_gemm == "torch" else
             None))
         self.fp8 = Fp8Runtime(cfg.quant is not None, cuda=self.cuda, kernels=kernels, dtype=self.dtype,
-                              fp8_gemm=fp8_gemm, fp8_cold_prefill=fp8_cold_prefill, stats=self.stats)
+                              fp8_gemm=fp8_gemm, stats=self.stats)
         rows = min(max_num_seqs, max_num_batched_tokens // self.L)  # a decode step's tokens are within the budget
         self.decode_buckets = sorted(b for b in (decode_buckets or default_decode_buckets(rows)) if 0 < b <= rows)
         self._buckets_v: dict[int, list[int]] = {}  # each count's below k: as many rows as its width leaves
@@ -471,7 +469,7 @@ class GemmaRunner(CudaRunnerBase):
         self.model = build_model(self.model_dir, self.device, self.dtype)
         if self.cuda:
             torch.cuda.synchronize()
-        n_fp8 = self.fp8.attach(self.model, self.device)  # before the memory profile: the PRECISE rows' buffer
+        n_fp8 = self.fp8.attach(self.model)
         self.assistant = None
         self.draft_head: DraftHead | None = None
         if self.k:  # the MTP assistant: BF16, each layer on the target's last layer of its kind
@@ -564,8 +562,7 @@ class GemmaRunner(CudaRunnerBase):
                 decode_step_ms=self.stats.get("decode_step_ms", 0.0),
                 decode_step_rows=self.stats.get("decode_step_rows", 0),
                 prefill_step_ms=self.stats.get("prefill_step_ms", 0.0),
-                prefill_step_tokens=self.stats.get("prefill_step_tokens", 0), precise_rows=self.fp8.precise,
-                precise_step_ms=self.stats.get("precise_step_ms", 0.0), forward_end=self.grammar and self.cuda,
+                prefill_step_tokens=self.stats.get("prefill_step_tokens", 0), forward_end=self.grammar and self.cuda,
                 sample_step_ms=self.stats.get("sample_step_ms", 0.0),
                 launch_step_ms=self.stats.get("launch_step_ms", 0.0), batch_invariant=self.inv,
                 logprobs=self.logprobs, penalties=self.penalties, draft_counts=self.counts,
@@ -659,47 +656,37 @@ class GemmaRunner(CudaRunnerBase):
             torch.cuda.synchronize()
             self.stats["profile_image_s"] = round(time.perf_counter() - t1, 2)
         drows = min(rows, b // self.L)
-        pr = self.fp8.precise  # PRECISE rows possible (the precise prefix): their BF16 activations are the peak
-        self._run([lambda: self._synthetic(builder, 1, full, pages_from=1, precise=pr),
+        self._run([lambda: self._synthetic(builder, 1, full, pages_from=1),
                    lambda: self._synthetic(builder, 2, [(r + 1, per) for r in range(rows)], pages_from=1,
-                                           free=[r[0] for r in full], params=(1.0, 0.95, 0, 0.0), room=4 * self.L,
-                                           precise=pr),
+                                           free=[r[0] for r in full], params=(1.0, 0.95, 0, 0.0), room=4 * self.L),
                    lambda: self._decode_plan(builder, 3, list(range(1, drows + 1)))])
         torch.cuda.synchronize()
         self.stats["profile_steps_s"] = round(time.perf_counter() - t0, 2)
         peak = max(0, torch.cuda.max_memory_allocated(self.device) - allocated)
-        with self.fp8.timing():  # the step costs the scheduler derives its budget from: the FP8 path
-            res = self._run([lambda: self._synthetic(builder, 4, [(1, per)], pages_from=1,
-                                                     free=list(range(1, rows + 1)), room=4 * self.L),
-                             lambda: self._decode_plan(builder, 5, [1]), lambda: self._decode_plan(builder, 6, [1]),
-                             lambda: self._synthetic(builder, 7, full, pages_from=1, free=[1]),
-                             lambda: self._synthetic(builder, 8, full, pages_from=1, free=[r[0] for r in full])],
-                            lead=True)
+        # the step costs the scheduler derives its budget from
+        res = self._run([lambda: self._synthetic(builder, 4, [(1, per)], pages_from=1,
+                                                 free=list(range(1, rows + 1)), room=4 * self.L),
+                         lambda: self._decode_plan(builder, 5, [1]), lambda: self._decode_plan(builder, 6, [1]),
+                         lambda: self._synthetic(builder, 7, full, pages_from=1, free=[1]),
+                         lambda: self._synthetic(builder, 8, full, pages_from=1, free=[r[0] for r in full])],
+                        lead=True)
         self.stats.update(decode_step_ms=round(min(r.gpu_busy_ns for r in res[1:3]) / 1e6, 3), decode_step_rows=1,
                           prefill_step_tokens=sum(r[1] for r in full),
                           prefill_step_ms=round(min(r.gpu_busy_ns for r in res[3:]) / 1e6, 3))
-        if pr:  # the same full-budget prefill step with every row PRECISE (eager: the BF16 path's own cost)
-            res = self._run([lambda: self._synthetic(builder, 9, full, pages_from=1, free=[r[0] for r in full],
-                                                     precise=True),
-                             lambda: self._synthetic(builder, 10, full, pages_from=1, free=[r[0] for r in full],
-                                                     precise=True)], lead=True)
-            self.stats["precise_step_ms"] = round(min(r.gpu_busy_ns for r in res) / 1e6, 3)
         if self.grammar:  # planning at the boundary: a lone masked decode step's split, its sampling on the heads a
             # constrained step takes when serving (the last variant: the sparse head and the universe when both are
             # on), each behind a short device sleep that outlasts a decode graph's launch
             hp, lm, t0 = VARIANT_HEADS[self.gs.variants[-1]], [], time.perf_counter()
-            with self.fp8.timing():
-                res = self._run([lambda: self._synthetic(builder, 11, [(1, per)], pages_from=1,
-                                                         free=[r[0] for r in full], room=4 * self.L),
-                                 *(lambda s=s: self._decode_plan(builder, s, [1], masked=True) for s in (12, 13, 14))],
-                                lead=True, heads=[hp] * 3, launch_ms=lm, lead_cycles=_LEAD_CYCLES // 10)
+            res = self._run([lambda: self._synthetic(builder, 11, [(1, per)], pages_from=1, free=[r[0] for r in full],
+                                                     room=4 * self.L),
+                             *(lambda s=s: self._decode_plan(builder, s, [1], masked=True) for s in (12, 13, 14))],
+                            lead=True, heads=[hp] * 3, launch_ms=lm, lead_cycles=_LEAD_CYCLES // 10)
             self.stats.update(sample_step_ms=round(min(r.gpu_sample_ns for r in res[1:]) / 1e6, 3),
                               launch_step_ms=round(float(np.median(lm[1:])), 3),
                               profile_boundary_s=round(time.perf_counter() - t0, 2))
-        log.info("step costs: a lone request's decode step %.2f ms, a %d-token prefill step %.2f ms (%s)%s%s",
+        log.info("step costs: a lone request's decode step %.2f ms, a %d-token prefill step %.2f ms (%s)%s",
                  self.stats["decode_step_ms"], self.stats["prefill_step_tokens"], self.stats["prefill_step_ms"],
                  "CUDA graphs" if self.use_graphs else "eager",
-                 f", with PRECISE rows {self.stats['precise_step_ms']:.2f} ms (eager)" if pr else "",
                  f"; a lone masked decode step samples in {self.stats['sample_step_ms']:.2f} ms of the device and "
                  f"launches in {self.stats['launch_step_ms']:.2f} ms of the host" if self.grammar else "")
         self._release()
@@ -955,9 +942,7 @@ class GemmaRunner(CudaRunnerBase):
             log.warning("the KV arena is too small for the warm-up; skipping it")
             return
         rows = [(i + 1, lens[i]) for i in range(n)]
-        # with PRECISE rows possible, the first row is one: a step of both paths (the precise prefix)
         plans = [lambda: self._synthetic(b, 1, rows, pages_from=1, params=params[:n], room=room,
-                                         precise=[self.fp8.precise and i == 0 for i in range(n)],
                                          terms=warm_terms(lens) if self.penalties else ())]
         if n * self.L <= budget:  # with grammar masks: the split path (under MTP 1 + k masks per row)
             plans.append(lambda: self._decode_plan(b, 2, [r[0] for r in rows], masked=self.grammar))
@@ -1047,12 +1032,11 @@ class GemmaRunner(CudaRunnerBase):
         return layout, page
 
     def _synthetic(self, b: PlanBuilder, step: int, rows: list[tuple[int, int]], *, pages_from: int,
-                   free: list[int] = (), params: Any = None, room: int = 0,
-                   precise: bool | list[bool] = False, terms: list[dict | None] = (), draft_n: int = 0) -> StepPlan:
+                   free: list[int] = (), params: Any = None, room: int = 0, terms: list[dict | None] = (),
+                   draft_n: int = 0) -> StepPlan:
         """A plan admitting (slot, prompt length) rows as complete prompts (SAMPLE), each with full and window pages
-        for two decode steps after it plus `room` positions (`_page_layout`). `precise`: the rows are PRECISE (one flag
-        per row, or one for all); `terms`: a row's penalties and logit bias (`warm_terms`); `draft_n`: the drafts its
-        SAMPLE rows make (k by default)."""
+        for two decode steps after it plus `room` positions (`_page_layout`). `terms`: a row's penalties and logit bias
+        (`warm_terms`); `draft_n`: the drafts its SAMPLE rows make (k by default)."""
         b.begin()
         for s in free:
             b.add_free(s)
@@ -1063,8 +1047,7 @@ class GemmaRunner(CudaRunnerBase):
                         **(terms[i] or {} if i < len(terms) else {}))
             b.add_pages(slot, 0, fp)
             b.add_wpages(slot, 0, wp)
-            pre = precise[i] if isinstance(precise, list) else precise
-            b.add_explicit_row(slot, self._synthetic_tokens(slot, n), 0, STATE_ZERO | SAMPLE | (PRECISE if pre else 0))
+            b.add_explicit_row(slot, self._synthetic_tokens(slot, n), 0, STATE_ZERO | SAMPLE)
         if 0 < draft_n < self.k:
             b.draft_n = draft_n
         return b.finish(step)
@@ -1185,8 +1168,7 @@ class GemmaRunner(CudaRunnerBase):
         return self._buckets_v.get(v, self.decode_buckets)
 
     def _mode(self, lay: _Layout, split: bool = False) -> tuple[str, int]:
-        if not self.use_graphs or self.logits_hook is not None or not self._graphs or \
-                self.fp8.precise_step(lay.n_precise):
+        if not self.use_graphs or self.logits_hook is not None or not self._graphs:
             return "eager", lay.T
 
         def have(kind: str, b: int | None, v: int, d: int) -> bool:
@@ -1399,8 +1381,7 @@ class GemmaRunner(CudaRunnerBase):
                                                      ctx.meta.positions[c0:c1].cpu().numpy(),
                                                      self.model.logits(full[c0:c1])))
         t, st, rp, cr = self._sizes("eager", lay.T, lay)
-        with self.fp8.activations(t, lay.n_precise):  # the PRECISE rows' tokens (last) with BF16 activations
-            self._body(ctx, t, st, rp, cr, "eager", lay, hook=hook, part=part, dctx=self._drafter_ctx(meta))
+        self._body(ctx, t, st, rp, cr, "eager", lay, hook=hook, part=part, dctx=self._drafter_ctx(meta))
         return ctx
 
     def _break_ctx(self, meta: Gemma4Meta) -> None:
@@ -1563,7 +1544,6 @@ class GemmaRunner(CudaRunnerBase):
         lay.d = lay.splan_sp = lay.dplan_uni = None
         lay.constrained = False
         lay.s_plan_rows = np.zeros(0, np.int64)
-        lay.n_precise = 0
         lay.v = lay.dn = k
         if n == 0:
             lay.T = lay.n_dec = lay.n_dev = 0
@@ -1595,14 +1575,8 @@ class GemmaRunner(CudaRunnerBase):
         check_explicit_rows(plan, rows)
         kv_len = seq + slack + nq  # the upper bound (exact without MTP)
         check_positions(step, rows, pc.max_model_len)
-        precise = (flags & PRECISE) != 0
-        if precise.any():
-            check_precise(step, precise, dev, self.fp8.precise)
-            lay.n_precise = int(nq[precise].sum())
-        # Row order: device rows, then (without MTP) explicit 1-token rows, then the other rows, then PRECISE rows
-        # (their tokens last: `kernels.fp8.precise_rows`)
+        # Row order: device rows, then (without MTP) explicit 1-token rows, then the other rows
         key = np.where(dev, 0, 2) if k else np.where(dev, 0, np.where(nq == 1, 1, 2))
-        key = np.where(precise, 3, key)
         order = np.argsort(key, kind="stable") if n > 1 and (key[1:] < key[:-1]).any() else np.arange(n)
         r_slot, r_nq, r_pos0, r_kv = slots[order], nq[order], seq[order], kv_len[order]
         r_sample, r_dev = sample_rows[order], dev[order]
@@ -1687,7 +1661,7 @@ class GemmaRunner(CudaRunnerBase):
             p_lb = np.where(ver, r_pos0[cr], r_pos0[cr] + r_nq[cr] - 1)
             p_ub = np.where(ver, r_pos0[cr] + slack[order][cr] + k, p_lb)
             lay.d = (r_slot[cr], np.maximum(p_lb - W + 1, 0) // ps, p_lb + 1, p_ub + 1)
-        lay.order, lay.T, lay.n_dev, lay.n_dec = order, t_total, n_dev, int(((nq == 1) & ~precise).sum())
+        lay.order, lay.T, lay.n_dev, lay.n_dec = order, t_total, n_dev, int((nq == 1).sum())
         lay.n_mtp = n_dev if k else 0
         lay.r_slot, lay.r_nq, lay.r_kv, lay.r_pos0, lay.starts = r_slot, r_nq, r_kv, r_pos0, starts
         lay.tok_in = tok_in
@@ -1977,10 +1951,10 @@ class GemmaRunner(CudaRunnerBase):
                          lb=lay.r_kv_lb)
         if uncertain:  # eagerly, after the plans' copies (stream order), before the body
             self._fix_target(meta, n, self.static.r_slot[:n])
-        # the last layer on the kept rows: every breakable graph's (captured so), an eager step's unless it holds
-        # PRECISE rows or BF16 activations or a logits hook reads every row (the module docstring)
+        # the last layer on the kept rows: every breakable graph's (captured so), an eager step's unless it has BF16
+        # activations or a logits hook reads every row (the module docstring)
         if self.attn_k is not None and (kind == "break" or (
-                self.logits_hook is None and not self.fp8.precise_step(lay.n_precise) and kfp8.activation_quant())):
+                self.logits_hook is None and kfp8.activation_quant())):
             self._plan_kept(meta, lay, st, parity, uncertain)
         if lay.spans is not None and self.attn_wb is not None:  # the span queries' second plan, without the causal mask
             _, a, e, o_q, n_q, o_slot, o_wlo, o_nwp, o_ip, kv_w, n_wp, indptr, _ = lay.spans

@@ -30,11 +30,10 @@ the rows before it and the rest as two launches, each on the table's pick for it
 one round). Rows are independent and every configuration gives the same bits at every M, so the split gives the
 unsplit GEMM's bits. Measured on an RTX PRO 6000 (188 SMs): `TAIL_SPLIT_WAVES`.
 
-**BF16 activations** (per row: `precise_rows`, `bf16_rows`, `linear_bf16`): a block-FP8 projection takes the inputs
-of a step's PRECISE rows (sched/plan.py) in BF16 and multiplies them with the weight dequantized to BF16 (one rounding
-of w × scale) in a BF16 GEMM with fp32 accumulation, as the BF16 model's projection does; the step's other rows keep
-the FP8 path, bit for bit. Which rows are PRECISE is the scheduler's choice (docs/architecture.md, "The precise
-prefix").
+**BF16 activations** (`bf16_activations`, `bf16_rows`, `linear_bf16`; the fp32 analysis of
+tests/scripts/numerics_fp32.py): a block-FP8 projection takes its input in BF16 and multiplies it with the weight
+dequantized to BF16 (one rounding of w × scale) in a BF16 GEMM with fp32 accumulation, as the BF16 model's projection
+does.
 """
 
 from __future__ import annotations
@@ -316,8 +315,7 @@ def gemm(a: QuantAct, w: torch.Tensor, ws: torch.Tensor, out_dtype: torch.dtype 
          out: torch.Tensor | None = None) -> torch.Tensor:
     """[m, N] = the activations times the block-FP8 weight (w [N, K] e4m3, ws [N / 128, K / 128] fp32). The kernels
     write bf16; the reference (CPU, or `launch.enabled(False)`) any `out_dtype`. `out`: an [m, N] contiguous tensor to
-    write into (the rows of a step's FP8 tokens, next to its PRECISE ones: `bf16_rows`). Past a wave edge the CUTLASS
-    GEMM runs as two launches (`split_edge`)."""
+    write into. Past a wave edge the CUTLASS GEMM runs as two launches (`split_edge`)."""
     if not (a.q.is_cuda and launch.enabled()):
         y = gemm_ref(a, w, ws, out_dtype)
     else:
@@ -349,53 +347,29 @@ def _gemm_split(a: QuantAct, w: torch.Tensor, ws: torch.Tensor, edge: int, out: 
     return out
 
 
-# -- BF16 activations (PRECISE rows: the precise prefix) -----------------------------------------------------------
+# -- BF16 activations ----------------------------------------------------------------------------------------------
 #
-# The runner orders a step's PRECISE rows (module docstring) last, so their tokens are the activations' last rows:
-# `precise_rows(t, first)` marks tokens [first, t) of a t-token step. While it is active the producers write BF16
-# (`activation_quant()` is False) and each `Fp8Linear` splits its input by `bf16_rows`: the first rows quantized
-# (`ops.quant_fp8`, which equals every fused producer's quantization bit for bit, the norms, gates and GELU included,
-# since each of those quantizes its BF16-rounded output by the same reciprocal) through the FP8 GEMM, the last ones
-# through `linear_bf16`. SiLU-and-mul is the one producer that quantizes its fp32 product before rounding, and by
-# division (csrc/quant.cu, as vLLM's), so its MLP splits it itself (`SplitAct`). Activations of other sizes in such a
-# step (the MTP drafter's chain) keep the FP8 path.
+# While `bf16_activations` is active the producers write BF16 (`activation_quant()` is False) and each `Fp8Linear` takes
+# its whole input through `linear_bf16` (`bf16_rows`).
 
 _act_quant = True
-_split: tuple[int, int] | None = None  # (t, first): tokens [first, t) of the step's t-token activations take BF16
-_scratch: dict[int, torch.Tensor] = {}
-
-
-@dataclass
-class SplitAct:
-    """An activation whose first rows are quantized (`head`, a QuantAct) and whose last rows stay BF16 (`tail`): a
-    producer whose fused quantization is not its BF16 output's (SiLU-and-mul) in a step with PRECISE rows."""
-
-    head: QuantAct
-    tail: torch.Tensor
-
-    @property
-    def m(self) -> int:
-        return self.head.m + self.tail.shape[0]
+_scratch: dict[int, torch.Tensor] = {}  # per device: the BF16 weight `linear_bf16` dequantizes into (the largest yet)
 
 
 def activation_quant(flag: bool | None = None) -> bool:
     """Whether the producing ops quantize their outputs for block-FP8 projections (fused, the default). False with
-    every activation in BF16 (`bf16_activations`) and while a step holds PRECISE rows (`precise_rows`): the producers
-    write BF16 and each FP8 projection takes it (`bf16_rows`). Read as a forward runs: CUDA graphs keep the mode they
-    were captured in."""
+    every activation in BF16 (`bf16_activations`): the producers write BF16 and each FP8 projection takes it
+    (`bf16_rows`). Read as a forward runs: CUDA graphs keep the mode they were captured in."""
     global _act_quant
     if flag is not None:
         _act_quant = flag
-    return _act_quant and _split is None
+    return _act_quant
 
 
 def bf16_rows(m: int) -> int:
-    """How many trailing rows of an m-row activation take BF16: all of them with `bf16_activations`, the PRECISE
-    rows' when m is the step's token count (`precise_rows`), else none."""
+    """How many trailing rows of an m-row activation take BF16: all of them with `bf16_activations`, else none."""
     if not _act_quant:
         return m
-    if _split is not None and m == _split[0]:
-        return m - _split[1]
     return 0
 
 
@@ -407,30 +381,6 @@ def bf16_activations() -> Iterator[None]:
         yield
     finally:
         activation_quant(prev)
-
-
-@contextmanager
-def precise_rows(t: int, first: int) -> Iterator[None]:
-    """A step of t tokens whose tokens [first, t) belong to PRECISE rows (the module comment above)."""
-    global _split
-    if not 0 <= first < t:
-        raise ValueError(f"PRECISE tokens [{first}, {t}) of a {t}-token step")
-    prev = _split
-    _split = (t, first)
-    try:
-        yield
-    finally:
-        _split = prev
-
-
-def reserve_bf16_weight(numel: int, dev: torch.device) -> torch.Tensor:
-    """The per-device buffer `linear_bf16` dequantizes each weight into: allocated once, for the largest projection
-    (before the runner's memory profile, so the pools leave room for it)."""
-    i = dev.index if dev.index is not None else torch.cuda.current_device()
-    buf = _scratch.get(i)
-    if buf is None or buf.numel() < numel:
-        buf = _scratch[i] = torch.empty(numel, dtype=torch.bfloat16, device=dev)
-    return buf
 
 
 def linear_bf16(x: torch.Tensor, w: torch.Tensor, ws: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16,
@@ -447,7 +397,10 @@ def linear_bf16(x: torch.Tensor, w: torch.Tensor, ws: torch.Tensor, out_dtype: t
         out.copy_(y)
         return out
     n, k = w.shape
-    buf = reserve_bf16_weight(n * k, w.device)
+    i = w.device.index if w.device.index is not None else torch.cuda.current_device()
+    buf = _scratch.get(i)
+    if buf is None or buf.numel() < n * k:
+        buf = _scratch[i] = torch.empty(n * k, dtype=torch.bfloat16, device=w.device)
     wb = ops.dequant_fp8(w, ws, out=buf[:n * k].view(n, k))
     if out is None:
         return torch.nn.functional.linear(x, wb)

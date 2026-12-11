@@ -54,7 +54,7 @@ Embeddings, lm_head, norms, the conv, dt_bias and in_proj_ba stay BF16 and A_log
 stores them (`modules_to_not_convert`). The activations of an FP8 projection are quantized by the op that produces
 them: the input and post-attention RMSNorms (with the residual add), the attention output gate, the GDN output norm
 (also inside the GDN decode kernel) and SiLU-and-mul, each one kernel (`kernels.ops`); the GDN layers' input norm also
-writes its BF16 output for in_proj_ba. PRECISE rows: `kernels.fp8`.
+writes its BF16 output for in_proj_ba.
 """
 
 from __future__ import annotations
@@ -358,15 +358,11 @@ class MLP(nn.Module):
         gu = self.gate_up_proj(x)
         if not self.down_fp8:
             return self.down_proj(ops.silu_mul(gu))
-        # SiLU-and-mul quantizes its fp32 product (as vLLM's), not its BF16 output: a step with PRECISE rows
-        # splits it (`fp8.SplitAct`)
-        t = gu.shape[0]
-        nb = fp8.bf16_rows(t)
-        if not nb:
+        # SiLU-and-mul quantizes its fp32 product (as vLLM's), not its BF16 output; with every activation in BF16
+        # (`fp8.bf16_activations`) the BF16 output goes in
+        if not fp8.bf16_rows(gu.shape[0]):
             return self.down_proj(ops.silu_mul_quant(gu))
-        if nb == t:
-            return self.down_proj(ops.silu_mul(gu))
-        return self.down_proj(fp8.SplitAct(ops.silu_mul_quant(gu[:t - nb]), ops.silu_mul(gu[t - nb:])))
+        return self.down_proj(ops.silu_mul(gu))
 
 
 class DecoderLayer(nn.Module):

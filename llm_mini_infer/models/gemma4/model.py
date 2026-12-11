@@ -43,8 +43,7 @@ norms, the vision tower and the KV cache stay BF16 (the full layers' KV in FP8 w
 `runner.cuda.gemma._Arena`). The full layers' qkv_proj is q and k only (`k_eq_v`: V is the K projection, so it is
 computed once; the product is the same). Each FP8 projection's input comes quantized from the op
 that produces it (`kernels.gemma_ops`), but the attention output, which the standalone kernel (`ops.quant_fp8`)
-quantizes once the layer's attention is complete: no attention kernel here quantizes its output. PRECISE rows:
-`kernels.fp8`.
+quantizes once the layer's attention is complete: no attention kernel here quantizes its output.
 """
 
 from __future__ import annotations

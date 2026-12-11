@@ -42,11 +42,10 @@ a draft head's rebuild), and, under MTP, a decode graph's attention plan for row
 that fits no safe split, whose launch waits for the step in flight and reads the rows' exact lengths
 (`step.exact_kv_lens`).
 
-Block-FP8 checkpoints and PRECISE rows: `runner.cuda.fp8.Fp8Runtime`, shared with Gemma 4's runner (a step with
-PRECISE rows runs eagerly, those rows last). Images: `runner.cuda.images`. Logprobs: `runner.cuda.logprobs`, shared
-too (the target head's logits kept in its buffer; the LOGPROBS rows' pass after the sampling, before the outputs' copy).
-Step timing: `step_timing`. Batch invariance: the parts that architecture.md, "Batch invariance" lists for Qwen3.8,
-reported as `Capabilities.batch_invariant`.
+Block-FP8 checkpoints: `runner.cuda.fp8.Fp8Runtime`, shared with Gemma 4's runner. Images: `runner.cuda.images`.
+Logprobs: `runner.cuda.logprobs`, shared too (the target head's logits kept in its buffer; the LOGPROBS rows' pass after
+the sampling, before the outputs' copy). Step timing: `step_timing`. Batch invariance: the parts that architecture.md,
+"Batch invariance" lists for Qwen3.8, reported as `Capabilities.batch_invariant`.
 
 **On CPU** the same runner runs with the torch reference kernels (`models.qwen3_5.backend`, `kernels.ops`): tables,
 staging, the body and its input building are the same code; sampling is the torch reference; work is synchronous and
@@ -85,7 +84,6 @@ from ...sched.plan import (
     CKPT_GRID,
     FOLD_ALL,
     MASKED,
-    PRECISE,
     SAMPLE,
     STATE_ZERO,
     STOP_W,
@@ -125,7 +123,6 @@ from .plan_checks import (
     check_no_logprobs,
     check_once,
     check_positions,
-    check_precise,
     check_vocab,
     sched_rows,
 )
@@ -265,7 +262,6 @@ class _Layout:
         "n_dev",
         "n_masks",
         "n_mtp",
-        "n_precise",
         "n_sample",
         "n_stok",
         "o_kvindptr",
@@ -315,7 +311,7 @@ class CudaRunner(CudaRunnerBase):
                  max_num_batched_tokens: int = 2048, max_model_len: int | None = None,
                  memory_utilization: float = 0.9, memory_gb: float | None = None, check: bool = False,
                  graphs: bool = True, fused_ops: bool = True, decode_buckets: list[int] | None = None,
-                 token_buckets: list[int] | None = None, fp8_gemm: str = "auto", fp8_cold_prefill: str = "fp8",
+                 token_buckets: list[int] | None = None, fp8_gemm: str = "auto",
                  mtp_k: int = 0, draft_vocab: int = 0, vision: VisionOptions | None = None,
                  vision_buckets: list[int] | None = None, grammar: bool = True, pdl: bool = False,
                  sparse_head: bool = False, sparse_head_rows: int = 1024,
@@ -391,12 +387,12 @@ class CudaRunner(CudaRunnerBase):
         self.token_buckets = sorted(b for b in (token_buckets or default_token_buckets(max_num_batched_tokens))
                                     if 0 < b <= max_num_batched_tokens)
         self.fp8 = Fp8Runtime(cfg.quant is not None, cuda=self.cuda, kernels=kernels, dtype=self.dtype,
-                              fp8_gemm=fp8_gemm, fp8_cold_prefill=fp8_cold_prefill, stats=self.stats)
+                              fp8_gemm=fp8_gemm, stats=self.stats)
         t1 = time.perf_counter()
         self.model = build_model(self.model_dir, self.device, self.dtype, mtp=self.k > 0)
         if self.cuda:
             torch.cuda.synchronize()
-        n_fp8 = self.fp8.attach(self.model, self.device)
+        n_fp8 = self.fp8.attach(self.model)
         if batch_invariant and kernels:  # in_proj_ba's every row as at any M (`ops.linear_rows`)
             for layer in self.model.layers:
                 if not layer.is_attn:
@@ -486,8 +482,7 @@ class CudaRunner(CudaRunnerBase):
                 decode_step_ms=self.stats.get("decode_step_ms", 0.0),
                 decode_step_rows=self.stats.get("decode_step_rows", 0),
                 prefill_step_ms=self.stats.get("prefill_step_ms", 0.0),
-                prefill_step_tokens=self.stats.get("prefill_step_tokens", 0), precise_rows=self.fp8.precise,
-                precise_step_ms=self.stats.get("precise_step_ms", 0.0), batch_invariant=self.inv,
+                prefill_step_tokens=self.stats.get("prefill_step_tokens", 0), batch_invariant=self.inv,
                 logprobs=self.logprobs, penalties=self.penalties)
         return self._caps
 
@@ -570,15 +565,12 @@ class CudaRunner(CudaRunnerBase):
             self._reset_tables()
         # 1) the whole budget in prefill rows (`step_rows`), with a checkpoint (state slot 2) when long enough;
         # 2) `rows` prefill rows with full-vocabulary top-p sampling, all sharing state slot 1 (contents do not matter,
-        # sizes do); 3) those rows decoding. With PRECISE rows possible (the precise prefix), 1) and 2) are PRECISE:
-        # their activations in BF16 and the dequantized weights are the peak.
+        # sizes do); 3) those rows decoding.
         ck = [(0, CKPT_GRID, 2)] if b > CKPT_GRID else []
         drows = min(rows, b // self.L)
-        pr = self.fp8.precise
-        self._run([lambda: self._synthetic(builder, 1, full, pages_from=1, ckpts=ck, precise=pr),
+        self._run([lambda: self._synthetic(builder, 1, full, pages_from=1, ckpts=ck),
                    lambda: self._synthetic(builder, 2, [(r + 1, 1, per) for r in range(rows)], pages_from=1,
-                                           free=[r[0] for r in full], params=(1.0, 0.95, 0, 0.0), room=4 * self.L,
-                                           precise=pr),
+                                           free=[r[0] for r in full], params=(1.0, 0.95, 0, 0.0), room=4 * self.L),
                    lambda: self._decode_plan(builder, 3, list(range(1, drows + 1)))])
         torch.cuda.synchronize()
         self.stats["profile_steps_s"] = round(time.perf_counter() - t0, 2)
@@ -587,26 +579,18 @@ class CudaRunner(CudaRunnerBase):
         # steps (every kernel variant ran above), launched with `_run`'s `lead`: a lone greedy request's decode step
         # (one row: the profile's rows share a state slot and sample with top-p, which a served lone request does not)
         # and a full-budget prefill, twice each, the faster.
-        with self.fp8.timing():
-            res = self._run([lambda: self._synthetic(builder, 4, [(1, 1, per)], pages_from=1,
-                                                     free=list(range(1, rows + 1)), room=4 * self.L),
-                             lambda: self._decode_plan(builder, 5, [1]), lambda: self._decode_plan(builder, 6, [1]),
-                             lambda: self._synthetic(builder, 7, full, pages_from=1, free=[1]),
-                             lambda: self._synthetic(builder, 8, full, pages_from=1, free=[r[0] for r in full])],
-                            lead=True)
+        res = self._run([lambda: self._synthetic(builder, 4, [(1, 1, per)], pages_from=1,
+                                                 free=list(range(1, rows + 1)), room=4 * self.L),
+                         lambda: self._decode_plan(builder, 5, [1]), lambda: self._decode_plan(builder, 6, [1]),
+                         lambda: self._synthetic(builder, 7, full, pages_from=1, free=[1]),
+                         lambda: self._synthetic(builder, 8, full, pages_from=1, free=[r[0] for r in full])],
+                        lead=True)
         self.stats.update(decode_step_ms=round(min(r.gpu_busy_ns for r in res[1:3]) / 1e6, 3), decode_step_rows=1,
                           prefill_step_tokens=sum(r[2] for r in full),
                           prefill_step_ms=round(min(r.gpu_busy_ns for r in res[3:]) / 1e6, 3))
-        if pr:  # the same full-budget prefill step with every row PRECISE (eager: the BF16 path's own cost)
-            res = self._run([lambda: self._synthetic(builder, 9, full, pages_from=1, free=[r[0] for r in full],
-                                                     precise=True),
-                             lambda: self._synthetic(builder, 10, full, pages_from=1, free=[r[0] for r in full],
-                                                     precise=True)], lead=True)
-            self.stats["precise_step_ms"] = round(min(r.gpu_busy_ns for r in res) / 1e6, 3)
-        log.info("step costs: a lone request's decode step %.2f ms, a %d-token prefill step %.2f ms (%s)%s",
+        log.info("step costs: a lone request's decode step %.2f ms, a %d-token prefill step %.2f ms (%s)",
                  self.stats["decode_step_ms"], self.stats["prefill_step_tokens"], self.stats["prefill_step_ms"],
-                 "CUDA graphs" if self.use_graphs else "eager",
-                 f", with PRECISE rows {self.stats['precise_step_ms']:.2f} ms (eager)" if pr else "")
+                 "CUDA graphs" if self.use_graphs else "eager")
         self.stats["record_bytes"] = self.tables.record_bytes()
         self._release()
         return peak, max(0, persistent), graph_bytes
@@ -799,9 +783,7 @@ class CudaRunner(CudaRunnerBase):
             log.warning("pools too small for the warm-up; skipping it")
             return
         rows = [(i + 1, i + 1, lens[i]) for i in range(n)]
-        # with PRECISE rows possible, the first row is one: a step of both paths (the precise prefix)
         plans = [lambda: self._synthetic(b, 1, rows, pages_from=1, params=params[:n], room=room,
-                                         precise=[self.fp8.precise and i == 0 for i in range(n)],
                                          terms=warm_terms(lens) if self.penalties else ())]
         if n * self.L <= budget:  # with grammar masks: the split path (forward, then sampling under masks)
             plans.append(lambda: self._decode_plan(b, 2, [r[0] for r in rows], ckpt_row=0 if self.k else None,
@@ -849,12 +831,11 @@ class CudaRunner(CudaRunnerBase):
 
     def _synthetic(self, b: PlanBuilder, step: int, rows: list[tuple[int, int, int]], *, pages_from: int,
                    free: list[int] = (), params: Any = None, ckpts: list[tuple[int, int, int]] = (),
-                   fold: list[int] = (), room: int = 0, precise: bool | list[bool] = False,
-                   terms: list[dict | None] = ()) -> StepPlan:
+                   fold: list[int] = (), room: int = 0, terms: list[dict | None] = ()) -> StepPlan:
         """A plan admitting (slot, state slot, prompt length) rows as complete prompts (STATE_ZERO | SAMPLE), with
         optional (row, offset, destination state slot) checkpoints, FOLDs (all records) and FREEs before. Each row
-        gets pages for two decode steps after it, plus `room` positions. `precise`: the rows are PRECISE (one flag per
-        row, or one for all); `terms`: a row's penalties and logit bias (`warm_terms`)."""
+        gets pages for two decode steps after it, plus `room` positions. `terms`: a row's penalties and logit bias
+        (`warm_terms`)."""
         b.begin()
         for s in fold:
             b.add_fold(s, FOLD_ALL)
@@ -868,8 +849,7 @@ class CudaRunner(CudaRunnerBase):
             npg = -(-(n + 2 + 2 * self.L + room) // self.ps)
             b.add_pages(slot, 0, list(range(page, page + npg)))
             page += npg
-            pre = precise[i] if isinstance(precise, list) else precise
-            b.add_explicit_row(slot, self._synthetic_tokens(slot, n), 0, STATE_ZERO | SAMPLE | (PRECISE if pre else 0))
+            b.add_explicit_row(slot, self._synthetic_tokens(slot, n), 0, STATE_ZERO | SAMPLE)
         for row, off, dst in ckpts:
             b.add_ckpt(row, off, dst)
         return b.finish(step)
@@ -996,8 +976,7 @@ class CudaRunner(CudaRunnerBase):
     def _mode(self, lay: _Layout, split: bool = False) -> tuple[str, int]:
         """Which body runs this step: a decode graph (every row a device-input row), a breakable graph (by token
         count), or the eager body; a split step (grammar masks) needs both of its graphs."""
-        if not self.use_graphs or self.logits_hook is not None or not self._graphs or \
-                self.fp8.precise_step(lay.n_precise):
+        if not self.use_graphs or self.logits_hook is not None or not self._graphs:
             return "eager", lay.T
 
         def have(kind: str, b: int | None) -> bool:
@@ -1214,8 +1193,7 @@ class CudaRunner(CudaRunnerBase):
                                                      ctx.meta.positions[c0:c1].cpu().numpy(),
                                                      self.model.logits(full[c0:c1])))
         t, st, rp, cr = self._sizes("eager", lay.T, lay)
-        with self.fp8.activations(t, lay.n_precise):
-            self._body(ctx, t, st, rp, cr, "eager", lay, hook=hook, part=part)
+        self._body(ctx, t, st, rp, cr, "eager", lay, hook=hook, part=part)
         return ctx
 
     def _break_ctx(self, meta: StepMeta) -> None:
@@ -1225,12 +1203,11 @@ class CudaRunner(CudaRunnerBase):
             self._cctx.meta = meta.chain
 
     def _eager_sample(self, ctx: ForwardContext, meta: StepMeta, lay: _Layout, heads: Heads) -> None:
-        """A split step's sampling part, eagerly, with the chain under MTP and the PRECISE rows' activations."""
+        """A split step's sampling part, eagerly, with the chain under MTP."""
         if self.k:
             self._cctx.meta = meta.chain
         t, st, rp, cr = self._sizes("eager", lay.T, lay)
-        with self.fp8.activations(t, lay.n_precise):  # the drafter runs over the step's layout here
-            self._body(ctx, t, st, rp, cr, "eager", lay, part="smp", heads=heads)
+        self._body(ctx, t, st, rp, cr, "eager", lay, part="smp", heads=heads)
 
     def _capture(self, key: tuple[str, int], meta: StepMeta, lay: _Layout) -> None:
         """Capture graph `key`, a name (`graphs.parse_graph_name`) and `size` rows (decode) or tokens (break)."""
@@ -1481,7 +1458,7 @@ class CudaRunner(CudaRunnerBase):
         m, lay, k, L = self.mirror, _Layout(), self.k, self.L
         slots = plan.sched_slot.astype(np.int64)
         n = lay.n = len(slots)
-        lay.n_sample = lay.n_stok = lay.n_mtp = lay.n_precise = 0
+        lay.n_sample = lay.n_stok = lay.n_mtp = 0
         lay.eoc = lay.eos = lay.eos_mtp = lay.ck_mid = lay.splan = lay.dplan = lay.zero_states = lay.resume = None
         lay.emb = lay.demb = lay.rd = lay.s_mask = lay.splan_sp = lay.dplan_uni = None
         lay.n_masks = 0
@@ -1505,20 +1482,15 @@ class CudaRunner(CudaRunnerBase):
         check_explicit_rows(plan, rows)
         kv_len = seq + slack + nq  # the upper bound (exact without MTP)
         check_positions(step, rows, pc.max_model_len)
-        precise = (flags & PRECISE) != 0
-        if precise.any():
-            check_precise(step, precise, dev, self.fp8.precise)
-            lay.n_precise = int(nq[precise].sum())
-        # Row order: device rows, then (without MTP) explicit 1-token rows (both decode-shaped), then multi-token rows,
-        # then PRECISE rows (their tokens last: `kernels.fp8.precise_rows`). Under batch invariance every prompt token
-        # takes the GDN prefill kernel, a 1-token chunk's too: only device rows go to the decode kernel.
+        # Row order: device rows, then (without MTP) explicit 1-token rows (both decode-shaped), then multi-token rows.
+        # Under batch invariance every prompt token takes the GDN prefill kernel, a 1-token chunk's too: only device
+        # rows go to the decode kernel.
         key = np.where(dev, 0, 2) if k or self.inv else np.where(dev, 0, np.where(nq == 1, 1, 2))
-        key = np.where(precise, 3, key)
         order = np.argsort(key, kind="stable") if n > 1 and (key[1:] < key[:-1]).any() else np.arange(n)
         r_slot, r_nq, r_pos0, r_kv = slots[order], nq[order], seq[order], kv_len[order]
         r_zero, r_sample, r_dev = zero[order], sample_rows[order], dev[order]
         n_dev = int(dev.sum())
-        n_dec = 0 if k else n_dev if self.inv else int(((nq == 1) & ~precise).sum())
+        n_dec = 0 if k else n_dev if self.inv else int((nq == 1).sum())
         starts = np.cumsum(r_nq) - r_nq
         tok_row = np.repeat(np.arange(n), r_nq)
         # Per-token explicit tokens and positions (device rows: −1 − window index, read on the device).

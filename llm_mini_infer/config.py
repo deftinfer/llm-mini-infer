@@ -29,7 +29,7 @@ import msgspec
 import yaml
 
 from .kernels.build import cgroup_cpu_quota  # the standard library only (the kernel build's job cap reads it too)
-from .runner.mtp import MAX_GEMMA_MTP_K, MAX_MTP_K
+from .runner.mtp import MAX_MTP_K
 
 log = logging.getLogger(__name__)
 
@@ -185,14 +185,6 @@ class ReasoningConfig(_Group):
 class CudaRunnerConfig(_Group):
     # Share of device memory for weights, activations and pools; startup fails when that much is not free
     memory_utilization: float = 0.9
-    # A block-FP8 model's precise prefix (architecture.md, "The precise prefix"): "fp8" quantizes every activation:
-    # every prompt is computed and reused on the FP8 path, one copy, so a request's bits do not depend on the cache's
-    # history. "reuse" runs prompts on the FP8 path and recomputes a cached prefix with BF16 activations at its second
-    # reuse; a request's answer then depends on whether it resumed from the FP8 copy or the precise one. "bf16" runs
-    # every prefill row of a prompt without a cache hit with BF16 activations, into a precise copy (unique prompts pay
-    # too); a prompt with a hit resumes from the deeper copy, the precise one on a tie, and runs the rest on the FP8
-    # path
-    fp8_cold_prefill: Literal["reuse", "bf16", "fp8"] = "fp8"
 
 
 class RunnerConfig(_Group):
@@ -280,18 +272,6 @@ class DevCacheConfig(_Group):
     # Checkpoints a conversation has moved past are evicted before every live one (architecture.md, "Eviction"); false:
     # every checkpoint least recently used first, for traffic that resends its prompts more than it extends them
     demote_superseded: bool = True
-    # The precise prefix (runner.cuda.fp8_cold_prefill reuse; architecture.md, "The precise prefix"): the resumes a
-    # cached FP8 checkpoint serves before the next requester recomputes its prefix with BF16 activations, and the
-    # fewest tokens such a refine recomputes
-    refine_after: int = 1
-    refine_min: int = 256
-    # How a refine's PRECISE rows are cut into steps (architecture.md, "The precise prefix"): at multiples of
-    # refine_chunk_tokens from position 0 and at the refine's end only, each piece whole in one step, for one longer
-    # decode gap per piece. A multiple of the checkpoint grid, at most max_num_batched_tokens - max_num_seqs x (1 + k)
-    # (a larger piece would wait for steps with fewer decode rows); checked when set (derive(); the grid when the engine
-    # starts). Default: derived (`sched.scheduler.derive_refine_chunk_tokens`: at most 2,048, with room for decode rows
-    # of 1 + `mtp_k_max` tokens)
-    refine_chunk_tokens: int | None = None
 
 
 class DevSpeculativeConfig(_Group):
@@ -371,7 +351,6 @@ class FakeRunnerConfig(_Group):
     strict: bool = False  # check KV contents every step (O(context); for tests); always on for sliding-window models
     wait: Literal["spin", "sleep"] = "spin"  # how wait() passes device time; spin is CUDA's default behaviour
     accept_p: float = 0.8  # MTP: the chance that each draft is accepted (after the previous ones were)
-    precise_rows: bool = False  # takes PRECISE rows, as a block-FP8 model's runner does (the precise prefix; tests)
     load_s: float = 0.0  # its "model load" takes this long: a slow or hung start (tests)
     # Reports batch invariance (`dev.runner.cuda.batch_invariant`'s scheduler side: a GDN model's prefill cuts on the
     # grid, every final chunk's forced prefix whole); only the test harness, which knows the requests' exact cuts,
@@ -470,9 +449,6 @@ class Config(msgspec.Struct, forbid_unknown_fields=True, kw_only=True):
     grammar_eos_token_ids: list[int] = []  # the engine's: the EOS ids a finished grammar allows (grammar.engine)
     # The penalties a request leaves unset gets (`PENALTIES`' keys): generation_config.json's with server.penalties on
     sampling_penalties: dict[str, float] = {}
-    # The k the derived refine piece leaves room for (dev.cache.refine_chunk_tokens): with an assistant its largest,
-    # whatever k is set, so k never changes the precise copy; else the set k (0: no drafter)
-    mtp_k_max: int = 0
     # The draft counts below k a verify step may run (`_derive_draft_counts`): the runner captures them, the scheduler
     # chooses among them and k (dev.speculative.adaptive) or cycles them (count_schedule); empty: k on every step
     draft_counts: list[int] = []
@@ -526,6 +502,10 @@ RETIRED: dict[tuple[str, str | None], str] = {
     ("dev.runner.cuda.always_split", None): "the split follows structured output: on, every step runs as a forward "
                                             "graph and a sampling graph; off, every step is fused",
     ("dev.server.cpus", None): "one frontend process: dev.server.cpu pins it",
+    ("dev.cache.refine_after", None): "every prompt is computed and reused on the FP8 path",
+    ("dev.cache.refine_min", None): "every prompt is computed and reused on the FP8 path",
+    ("dev.cache.refine_chunk_tokens", None): "every prompt is computed and reused on the FP8 path",
+    ("dev.runner.fake.precise_rows", None): "every prompt is computed and reused on the FP8 path",
 }
 
 
@@ -564,20 +544,26 @@ def _retired(data: dict[str, Any]) -> list[tuple[str, str]]:
     return out
 
 
-# Operator settings retired after 0.8.0 (CHANGELOG.md): the values their old default took (the last one shown) and what
-# holds now. For one minor release a file or an override that sets one to its old default loads without it, with a
-# warning; any other value is refused naming the release. Then each goes, and the schema refuses it as unknown
-RETIRED_OPERATOR: dict[str, tuple[tuple[Any, ...], str]] = {
+# Operator settings retired after 0.8.0 (CHANGELOG.md): the values their old default took (the last one shown), what
+# holds now and, optionally, notes by value: a noted value loads too, and its warning says what it gets in place of "at
+# its old default". For one minor release a file or an override that sets one to its old default or a noted value loads
+# without it, with a warning; any other value is refused naming the release. Then each goes, and the schema refuses it
+# as unknown
+RETIRED_OPERATOR: dict[str, tuple[tuple[Any, ...], str] | tuple[tuple[Any, ...], str, dict[Any, str]]] = {
     "server.num_frontends": ((None, 1), "one frontend process serves"),
     "server.request_id_header": ((True,), "X-Request-Id is always echoed"),
+    "runner.cuda.fp8_cold_prefill": (("reuse",), "every prompt is computed and reused on the FP8 path",
+                                     {"reuse": "at its old default, reuse, which now runs the FP8 path",
+                                      "fp8": "at fp8, which is what holds"}),
 }
 
 
 def _retired_operator(data: dict[str, Any]) -> None:
-    """The retired operator settings (`RETIRED_OPERATOR`) a file or override sets: each at its old default is taken out
-    of `data` with a warning; any other value is refused (`Refused`) naming the release."""
+    """The retired operator settings (`RETIRED_OPERATOR`) a file or override sets: each at its old default or a noted
+    value is taken out of `data` with a warning; any other value is refused (`Refused`) naming the release."""
     warned, refused, names = [], [], []
-    for name, (olds, now) in RETIRED_OPERATOR.items():
+    for name, (olds, now, *rest) in RETIRED_OPERATOR.items():
+        notes: dict[Any, str] = rest[0] if rest else {}
         *parents, leaf = name.split(".")
         node: Any = data
         for p in parents:
@@ -585,13 +571,18 @@ def _retired_operator(data: dict[str, Any]) -> None:
         if not isinstance(node, dict) or leaf not in node:
             continue
         value = node[leaf]
-        if any(value is old or (type(value) is type(old) and value == old) for old in olds):  # True is not 1
+        also = [v for v in notes if v not in olds]  # noted values beside the old default's
+        found = [old for old in (*olds, *also) if value is old or (type(value) is type(old) and value == old)]
+        if found:  # True is not 1
             del node[leaf]
-            warned.append(f"{name}: retired after 0.8.0 ({now}): ignored at its old default; remove it")
+            warned.append(f"{name}: retired after 0.8.0 ({now}): ignored {notes.get(found[0], 'at its old default')}; "
+                          "remove it")
         else:
             names.append(name)
-            refused.append(f"{name} {json.dumps(value, default=str)}: retired after 0.8.0 ({now}): only its old "
-                           f"default, {json.dumps(olds[-1])}, is still accepted; remove it")
+            accepted = f"its old default, {json.dumps(olds[-1])}, " + (
+                f"and {' and '.join(json.dumps(v) for v in also)} are" if also else "is")
+            refused.append(f"{name} {json.dumps(value, default=str)}: retired after 0.8.0 ({now}): only {accepted} "
+                           "still accepted; remove it")
     for warning in warned:  # also beside a refusal: both are to fix
         log.warning("%s", warning)
     if refused:
@@ -600,11 +591,11 @@ def _retired_operator(data: dict[str, Any]) -> None:
 
 def load(path: str | None, overrides: dict[str, Any]) -> Config:
     """YAML file, then dotted overrides (`scheduler.max_num_seqs: 128`), validated against the schema. An operator
-    setting retired after 0.8.0 is dropped with a warning at its old default and refused at any other value, first.
-    The state fields are refused (a value there would be used as given, or overwritten), and so are dev settings given
-    outside the dev group, naming where they go, and dev settings or values removed after 0.8.0, naming what holds
-    now. A refusal of the settings themselves is a `Refused` that names them; a file that is not a YAML mapping, a
-    plain ValueError."""
+    setting retired after 0.8.0 is dropped with a warning at its old default (or a value it notes) and refused at any
+    other value, first. The state fields are refused (a value there would be used as given, or overwritten), and so
+    are dev settings given outside the dev group, naming where they go, and dev settings or values removed after
+    0.8.0, naming what holds now. A refusal of the settings themselves is a `Refused` that names them; a file that is
+    not a YAML mapping, a plain ValueError."""
     data: dict[str, Any] = {}
     if path:
         try:
@@ -746,15 +737,6 @@ def derive(cfg: Config) -> Config:
     if not 0 <= sp.num_speculative_tokens <= MAX_MTP_K:
         raise ValueError(f"speculative.num_speculative_tokens must be 0-{MAX_MTP_K} (the verify window is 1 + k <= "
                          f"{1 + MAX_MTP_K} tokens)")
-    cfg.mtp_k_max = max(MAX_GEMMA_MTP_K, sp.num_speculative_tokens) if assistant else sp.num_speculative_tokens
-    if assistant:
-        why = (f"the assistant model's largest k, whatever k is set (speculative.model; the verify window holds 1 + k "
-               f"<= {1 + MAX_MTP_K} tokens)")
-    elif not mtp_layers:
-        why = "no drafter (the checkpoint has no MTP layer and no speculative.model is set)"
-    else:
-        why = "the set k: the checkpoint's MTP layer (Qwen) derives its refine piece from the set k"
-    reasons["mtp_k_max"] = f"{cfg.mtp_k_max}: {why}"
     _derive_draft_counts(cfg, assistant, reasons)
     # Below either, the scheduler never plans a step: the server starts and hangs (our decode rows are 1 + k wide)
     if sc.max_num_seqs < 1:
@@ -781,27 +763,7 @@ def derive(cfg: Config) -> Config:
             "0: the whole vocabulary (the assistant's own narrow head; a ranked one costs acceptance on Gemma 4)"
             if assistant and sp.num_speculative_tokens else
             "0: the whole vocabulary (no MTP, or a vocabulary under 4 x 32,768)")
-    # A set refine piece, before the engine loads any weight (the scheduler checks its grid too)
-    piece = cfg.dev.cache.refine_chunk_tokens
-    if piece is not None and not 0 < piece <= sc.max_num_batched_tokens:
-        raise ValueError(f"dev.cache.refine_chunk_tokens {piece}: positive, at most scheduler.max_num_batched_tokens "
-                         f"({sc.max_num_batched_tokens}); unset, it is derived")
-    room = sc.max_num_batched_tokens - sc.max_num_seqs * (1 + sp.num_speculative_tokens)
-    if piece is not None and piece > room:
-        raise ValueError(f"dev.cache.refine_chunk_tokens {piece}: at most {room} (max_num_batched_tokens - "
-                         f"max_num_seqs x {1 + sp.num_speculative_tokens}: a piece must fit next to a full batch of "
-                         "decode rows)")
-    # A derived piece is at least one checkpoint grid (`sched.scheduler.derive_refine_chunk_tokens`), for a runner with
-    # PRECISE rows (a block-FP8 checkpoint's; the fake's when told) under fp8_cold_prefill reuse: where none fits, the
-    # scheduler refused it at startup, naming the piece as if it were set
     gemma = hf.get("model_type") in GEMMA4_TYPES or text.get("model_type") in GEMMA4_TYPES
-    precise = cfg.dev.runner.fake.precise_rows if cfg.runner.kind == "fake" else bool(hf.get("quantization_config"))
-    grid = 16 if gemma and cfg.runner.kind == "cuda" else 64  # the runners' checkpoint_grid
-    if piece is None and precise and cfg.runner.cuda.fp8_cold_prefill == "reuse" and room < grid:
-        raise ValueError(f"scheduler.max_num_batched_tokens {sc.max_num_batched_tokens} leaves {room} tokens next to "
-                         f"max_num_seqs {sc.max_num_seqs} decode rows x {1 + sp.num_speculative_tokens}, under one "
-                         f"{grid}-token piece of the precise prefix's refine: raise it, lower scheduler.max_num_seqs, "
-                         "or set runner.cuda.fp8_cold_prefill bf16 or fp8")
 
     cfg.cpu_budget, why = cgroup_cpu_quota()
     reasons["cpu_budget"] = why

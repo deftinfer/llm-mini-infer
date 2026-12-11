@@ -1,7 +1,7 @@
 """GemmaRunner on CUDA with a block-FP8 checkpoint: the CUTLASS GEMMs and the quantizing producers in BF16 and inside
 CUDA graphs, on a tiny model with the real head dims in RedHat's compressed-tensors format, against transformers in
-fp32 on the dequantized weights; NONFINITE on a refine's PRECISE pieces, none on FP8 rows. CUDA and the CUTLASS
-library only."""
+fp32 on the dequantized weights; no NONFINITE on FP8 rows, whose activation quantizer turns a NaN finite. CUDA and
+the CUTLASS library only."""
 
 from __future__ import annotations
 
@@ -11,11 +11,10 @@ import numpy as np
 import pytest
 import torch
 
-from llm_mini_infer.kernels import fp8, ops
-from llm_mini_infer.runner.base import NONFINITE
+from llm_mini_infer.kernels import ops
 
 from ..support.gemma_gpu import cuda_runner
-from ..support.tiny_gemma import GREEDY, GDriver, gemma_pools, hf_logits, make_tiny_gemma_fp8, poisoned_rope, spy_modes
+from ..support.tiny_gemma import GREEDY, GDriver, gemma_pools, hf_logits, make_tiny_gemma_fp8, poisoned_rope
 from ..support.token_ids import ids
 
 pytestmark = [pytest.mark.gpu,
@@ -83,45 +82,6 @@ def test_fp8_graphs_equal_eager(tiny) -> None:
     assert np.array_equal(toks[0], toks[1])
 
 
-def test_precise_rows_on_cuda(tiny) -> None:
-    """PRECISE rows (the precise prefix): the chunk runs eagerly with BF16 activations (its logits as close to
-    transformers on the dequantized weights as a BF16 model's, far closer than the FP8 path's), the chunk after it on
-    the FP8 path again; the GEMM and dequantization kernels leave the activation mode as they found it."""
-    fp8_dir, deq_dir = tiny
-    seq = ids(110, 4)
-    pc = gemma_pools(budget=64, page_size=16, num_pages=40)
-
-    def steps(precise: bool) -> list[dict]:
-        return [dict(rows=[(1, seq[:50], 0, False, precise)], admit=[(1, GREEDY)]),
-                dict(rows=[(1, seq[50:], 50, True)])]
-
-    ref = hf_logits(deq_dir, seq)
-    pre, _ = logits(fp8_dir, steps(True), pc, fp8_cold_prefill="reuse")
-    quant, _ = logits(fp8_dir, steps(False), pc, fp8_cold_prefill="reuse")
-    assert fp8.activation_quant()
-    e_pre, e_quant = (pre[:50] - ref[:50]).abs().mean().item(), (quant[:50] - ref[:50]).abs().mean().item()
-    assert e_pre < 0.5 * e_quant, (e_pre, e_quant)
-    e_next = (pre[50:] - ref[50:]).abs().mean().item()
-    assert e_next > 2 * e_pre, (e_next, e_pre)
-
-
-def test_a_mixed_steps_fp8_rows_keep_their_bits(tiny) -> None:
-    """A step holding an FP8 row and a PRECISE row gives the FP8 row's logits bit for bit as the same step without the
-    PRECISE flag (per-row precision: the decode rows and other prefills of a refine's steps keep the FP8 path)."""
-    fp8_dir, _ = tiny
-    a, b = ids(60, 5), ids(45, 6)
-
-    def run(precise: bool) -> GDriver:
-        pc = gemma_pools(max_num_seqs=4, budget=128, page_size=16, num_pages=64)
-        drv = GDriver(cuda_runner(fp8_dir, pc, graphs=False, fp8_cold_prefill="reuse"), pc, window=W)
-        drv.run([dict(rows=[(1, a, 0, True), (2, b, 0, True, precise)], admit=[(1, GREEDY), (2, GREEDY)])])
-        drv.r.shutdown()
-        return drv
-
-    mixed, plain = run(True), run(False)
-    assert all(torch.equal(mixed.logits[(1, p)], plain.logits[(1, p)]) for p in range(60))
-
-
 def test_pdl_is_bit_for_bit(tiny) -> None:
     """Programmatic dependent launch changes when kernels start, never what they compute: eager logits with it on are
     the logits with it off bit for bit (prefill chunks of 50, 63 and 37 tokens and decode rows), and so are the graphs'
@@ -145,33 +105,6 @@ def test_pdl_is_bit_for_bit(tiny) -> None:
         drv.r.shutdown()
     assert np.array_equal(toks[0], toks[1])
     ops.set_pdl(False)
-
-
-def test_a_precise_piece_reports_nan(tiny) -> None:
-    """tests/models/test_gemma4_runner.py's test of the same name on CUDA with graphs on: the PRECISE steps run eagerly
-    (the mode spied), and with the sliding layers' RoPE NaN at position 30 each piece (BF16 activations) reports its
-    NaN, the first computing it, the second reading it; the FP8 rows beside them, short of it, sample as without the
-    NaN. FP8 rows report nothing (the next test)."""
-    fp8_dir, _ = tiny
-    a, b = ids(80, 16), ids(25, 17)
-    steps = [dict(rows=[(1, a[:50], 0, False, True), (2, b, 0, True)], admit=[(1, GREEDY), (2, GREEDY)]),
-             dict(rows=[(2, None, 25, True), (1, a[50:], 50, False, True)])]
-
-    def run(poison: bool) -> tuple[list, list[str]]:
-        pc = gemma_pools(max_num_seqs=4, budget=128, page_size=16, num_pages=64)
-        drv = GDriver(cuda_runner(fp8_dir, pc, graphs=True, fp8_cold_prefill="reuse"), pc, window=W)
-        drv.r.logits_hook = None
-        modes = spy_modes(drv.r)
-        with poisoned_rope(drv.r, POISON) if poison else nullcontext():
-            res = drv.run(steps)
-        drv.r.shutdown()
-        return res, modes
-
-    (nan, modes), (clean, _) = run(True), run(False)
-    assert modes == ["eager", "eager"]
-    assert [r.status.tolist() for r in nan] == [[NONFINITE, 0], [0, NONFINITE]]
-    assert all(r.status is None for r in clean)
-    assert all(np.array_equal(x.tokens, y.tokens) for x, y in zip(nan, clean))
 
 
 def test_fp8_rows_turn_nan_finite(tiny) -> None:

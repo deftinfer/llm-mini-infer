@@ -85,7 +85,7 @@ class EngineCore:
         self.steps = 0
         # Every completed step's decode (verify) rows and encoded images, as counts per bucket of STEP_ROWS and
         # STEP_IMAGES (llm_mini_infer:step_decode_rows, llm_mini_infer:step_encoder_images): kept here, not observed by
-        # the frontend, so a step that sends no outputs (a non-final prefill chunk, a refine's piece alone) counts too
+        # the frontend, so a step that sends no outputs (a non-final prefill chunk alone) counts too
         self.rows_hist = [0] * (len(STEP_ROWS) + 1)
         self.rows_sum = 0
         self.images_hist = [0] * (len(STEP_IMAGES) + 1)

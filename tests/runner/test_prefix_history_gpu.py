@@ -1,15 +1,12 @@
-"""A request's bits however its prefix was reached (architecture.md, "Batch invariance" and "The precise prefix"), on
-the tiny FP8 models with CUDA graphs, batch invariance on and the prefix cache on: nine requests share a 300-token
-prompt above `refine_min` (lowered to 64 here), each with a tail of its own; five run one after another, then four
-arrive together. Under `runner.cuda.fp8_cold_prefill` fp8 (the default) every request's final hidden states, logits
-and image rows have the bits of its cold run (the same request alone, the cache off): computed cold, resumed from the
-cached FP8 copy, or resumed beside the others of the burst. Under `reuse`, the control (it shows the test can fail,
-and that it fails for the refine), one request refines the copy, and it and every request after it get other bits;
-the refine counter moves by one. Gemma 4 with a text tail and with an image after the prompt (a scene's shape);
-Qwen3.8 with a text tail. Which requests run cold, resume from the FP8 copy or refine comes from the scheduler's record
-of each admission (tests/scripts/numerics_forced.py's `admission`): it depends on where the first requests' prefills
-leave checkpoints (Gemma 4: at a prompt's end, so the second request runs cold too and leaves one where they branch;
-Qwen3.8: on the grid inside the prompt).
+"""A request's bits however its prefix was reached (architecture.md, "Batch invariance"), on the tiny FP8 models with
+CUDA graphs, batch invariance on and the prefix cache on: nine requests share a 300-token prompt, each with a tail of
+its own; five run one after another, then four arrive together. Every request's final hidden states, logits and image
+rows have the bits of its cold run (the same request alone, the cache off): computed cold, resumed from the cached
+copy, or resumed beside the others of the burst. Gemma 4 with a text tail and with an image after the prompt (a
+scene's shape); Qwen3.8 with a text tail. Which requests run cold or resume from the cache comes from the scheduler's
+record of each admission (tests/scripts/numerics_forced.py's `admission`): it depends on where the first requests'
+prefills leave checkpoints (Gemma 4: at a prompt's end, so the second request runs cold too and leaves one where they
+branch; Qwen3.8: on the grid inside the prompt).
 
 CUDA, the kernel library, the CUTLASS library and FlashInfer only."""
 
@@ -37,7 +34,6 @@ GEMMA = dict(sparse_head=True, draft_universe=True, pdl=True, attn512_split_keys
 QWEN = dict(sparse_head=True, draft_universe=True, pdl=True, batch_invariant=True, attn_split_keys=64, page_size=16,
             ckpt_slots=8)
 N, ALONE = 9, 5  # requests; the first ALONE one after another, then the rest together
-REFINE_MIN = 64
 
 
 def tokens(n: int, seed: int) -> list[int]:
@@ -69,12 +65,11 @@ def qwen_model(tmp_path_factory):
     return make_tiny_fp8_model(tmp_path_factory.mktemp("prefixq"), seed=5, mtp=True, gpu=True, attn=QWEN38_ATTN)[0]
 
 
-def shared_run(model: Any, case: str, precise: str, caching: bool) -> tuple[dict[int, Bits], list[dict[str, Any]],
-                                                                             Any]:
-    """The nine requests' bits, each request's admissions in order and the scheduler: with `caching`, the first
-    ALONE one at a time and the rest together; without, every request alone on an empty cache (its cold run)."""
+def shared_run(model: Any, case: str, caching: bool) -> tuple[dict[int, Bits], list[dict[str, Any]]]:
+    """The nine requests' bits and each request's admissions in order: with `caching`, the first ALONE one at a time
+    and the rest together; without, every request alone on an empty cache (its cold run)."""
     common = dict(device="cuda", arena=case == "image", max_num_seqs=8, budget=256, num_pages=2048,
-                  max_model_len=512, caching=caching, precise=precise, refine_min=REFINE_MIN)
+                  max_model_len=512, caching=caching)
     if case == "qwen":
         f = QwenForcedRun(model, prompts("text"), ANSWERS, **common, **QWEN)
     else:
@@ -96,19 +91,19 @@ def shared_run(model: Any, case: str, precise: str, caching: bool) -> tuple[dict
         f.finish(i)
     for i in range(ALONE, N if caching else 0):
         f.add(i)
-    return f.all_bits(list(range(N))), admits, s
+    return f.all_bits(list(range(N))), admits
 
 
 @pytest.fixture(scope="module")
 def runs(fp8_pair, mm_pair, qwen_model):
-    """`get(case, precise, caching)`: that run, once for the module's tests."""
+    """`get(case, caching)`: that run, once for the module's tests."""
     done: dict[tuple, Any] = {}
     models = {"text": fp8_pair, "image": mm_pair, "qwen": qwen_model}
 
-    def get(case: str, precise: str = "fp8", caching: bool = True) -> Any:
-        key = (case, precise, caching)
+    def get(case: str, caching: bool = True) -> Any:
+        key = (case, caching)
         if key not in done:
-            done[key] = shared_run(models[case], case, precise, caching)
+            done[key] = shared_run(models[case], case, caching)
         return done[key]
 
     return get
@@ -135,31 +130,12 @@ def assert_same(a: Bits, b: Bits, rid: int) -> None:
 
 @pytest.mark.parametrize("case", ["text", "image", "qwen"])
 def test_a_requests_bits_do_not_depend_on_how_its_prefix_was_reached(runs, case) -> None:
-    """Under fp8: the cache-on run's requests (cold, resumed from the FP8 copy one at a time, resumed in a burst of
-    four) have their cold runs' bits; the record shows the resumes (every request of the burst resumed) and no refine
-    or precise hit."""
-    cold, _, _ = runs(case, caching=False)
-    warm, admits, s = runs(case)
+    """The cache-on run's requests (cold, resumed from the cached copy one at a time, resumed in a burst of four) have
+    their cold runs' bits; the record shows the resumes (every request of the burst resumed)."""
+    cold, _ = runs(case, caching=False)
+    warm, admits = runs(case)
     src = [a["from"] for a in admits]
-    assert len(admits) == N and set(src) <= {None, "fp8"} and s.refines == s.precise_hits == 0, admits
-    assert src.count("fp8") >= N - ALONE + 2 and all(a["cached"] > 0 for a in admits[ALONE:]), admits
+    assert len(admits) == N and set(src) <= {None, "cache"}, admits
+    assert src.count("cache") >= N - ALONE + 2 and all(a["cached"] > 0 for a in admits[ALONE:]), admits
     for rid in range(N):
         assert_same(cold[rid], warm[rid], rid)
-
-
-@pytest.mark.parametrize("case", ["text", "image", "qwen"])
-def test_the_refine_moves_the_bits_of_the_requests_after_it(runs, case) -> None:
-    """The control, under reuse: one request refines the shared FP8 copy (its record's "refine", the counter by one);
-    the requests before it have their cold runs' bits, it and every request after it (resumed from the precise copy)
-    have other bits."""
-    cold, _, _ = runs(case, caching=False)
-    warm, admits, s = runs(case, "reuse")
-    src = [a["from"] for a in admits]
-    assert src.count("refine") == 1 and s.refines == 1, admits
-    r = src.index("refine")
-    assert set(src[:r]) <= {None, "fp8"} and set(src[r + 1:]) == {"precise"} and s.precise_hits == N - r - 1, admits
-    assert admits[r]["refine"] > 300 - 64 and r <= 3, admits  # into the shared prompt's last grid (Qwen3.8's: 64)
-    for rid in range(r):
-        assert_same(cold[rid], warm[rid], rid)
-    for rid in range(r, N):
-        assert differ(cold[rid], warm[rid]), f"request {rid} kept its cold bits after the refine"

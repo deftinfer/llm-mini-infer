@@ -15,7 +15,7 @@ from hypothesis import given
 
 from llm_mini_infer.cache.pools import PagePool, StatePool
 from llm_mini_infer.cache.radix import RadixCache
-from llm_mini_infer.engine.messages import CHECKPOINT_SOURCES, FinishReason
+from llm_mini_infer.engine.messages import FinishReason
 
 from ..support.fuzzing import campaign_settings, saved_on_failure
 from ..support.harness import Harness, Spec
@@ -134,16 +134,12 @@ def test_the_match_backs_off_from_a_hit_inside_a_span() -> None:
     assert m.hit == 32 and m.pending == 0
 
 
-def test_a_one_token_chunk_before_a_span_leaves_one_precise_copy() -> None:
-    """The precise prefix under saturation, scaled down: 150 requests share 49 tokens, then each has an image of its
-    own (a 20-token span at 49) and 6 tokens; from the sixth on, each comes with a 50-token filler, which spends most
-    of a step's budget and keeps the arena (three requests' bound) full, so admissions evict. A cold chunk stops on the
-    grid at 48, so the refine's precise copy (the fourth image request) covers [0, 48). A request that resumes there
-    in a step whose budget ends inside the span gets the chunk [48, 49) before it (`Scheduler._span_end`), whose window
-    at 49 lies on the copy. Later requests resume from the copy below it (`Scheduler._admit_one`, `short`), so the copy
-    stays locked and is never evicted: one refine. Resuming from 49 instead would let the copy's lock drain, an eviction
-    pass that spares locked windows would take it, and the eleventh image request would refine a second copy, to 49
-    (refines 2; the other image requests from the seventh on would resume at 49)."""
+def test_a_one_token_chunk_before_a_span() -> None:
+    """Saturation, scaled down: 150 requests share 49 tokens, then each has an image of its own (a 20-token span at 49)
+    and 6 tokens; from the sixth on, each comes with a 50-token filler, which spends most of a step's budget and keeps
+    the arena (three requests' bound) full, so admissions evict. A cold chunk stops on the grid at 48. A request that
+    resumes there in a step whose budget ends inside the span gets the chunk [48, 49) before it
+    (`Scheduler._span_end`), and the image requests after it resume at 49."""
     specs, images = [], []
     for k in range(150):
         if k >= 5:
@@ -154,15 +150,13 @@ def test_a_one_token_chunk_before_a_span_leaves_one_precise_copy() -> None:
         specs.append(Spec(rid=len(specs), prompt_len=0, prompt=image_prompt(stem(0, 49), 20, tail), max_tokens=6,
                           seed=9000 + len(specs), arrive=2 * k, ignore_eos=True, images=[(49, 4, 20, 10 + k)]))
     h = gharness(specs, window=64, page_size=16, full=80, grid=16, max_tokens=64, max_model_len=256,
-                 num_pages=int(3 * arena_bound(64, 16, 80, 64, 256)), max_num_seqs=8, precise="reuse",
-                 refine_min=32, encoder_rows=256, encoder_budget=128)
+                 num_pages=int(3 * arena_bound(64, 16, 80, 64, 256)), max_num_seqs=8, encoder_rows=256,
+                 encoder_budget=128)
     h.run(check_every_turn=True)
     check_plans(h)
-    s, refine = h.sched, CHECKPOINT_SOURCES.index("refine")
     assert any(p0 == 48 and n == 1 for p in h.plans for n, p0 in zip(p["n_query"], p["pos0"]))  # the one-token chunk
-    assert s.refines == 1 and s.cache.evicted_by[refine] == [0, 0]  # before `check`, whose `clear` evicts the copy
     cached = [h.results[i].cached for i in images]
-    assert cached[2:4] == [48, 0] and cached[4:] == [48] * 146
+    assert cached[:6] == [0, 0, 48, 48, 48, 48] and cached[6:] == [49] * 144
     h.check()
 
 

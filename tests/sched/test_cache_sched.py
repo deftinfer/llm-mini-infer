@@ -55,7 +55,7 @@ def test_siblings_wait_one_step_then_hit_the_branch_point() -> None:
     assert second["state_copy"] == 3 and second["kv_copy"] == 0  # 96 is page-aligned
     assert h.sched.cache_waits == 3
     # each sibling recomputes the prefix's last 4 tokens past the branch point's checkpoint (its waits count nothing)
-    assert h.sched.lost_tokens == {"writing": 0, "checkpoint": 3 * 4, "page": 0, "precise": 0}
+    assert h.sched.lost_tokens == {"writing": 0, "checkpoint": 3 * 4, "page": 0}
 
 
 def test_classify_shape_reuses_over_90_percent() -> None:
@@ -71,7 +71,7 @@ def test_classify_shape_reuses_over_90_percent() -> None:
     s = h.sched
     assert s.prefix_hits / s.prefix_queries > 0.9, s.prefix_hits / s.prefix_queries
     assert [h.results[i].cached for i in range(3)] == [0, 704, 704]
-    assert s.lost_tokens == {"writing": 0, "checkpoint": 19 * (710 - 704), "page": 0, "precise": 0}
+    assert s.lost_tokens == {"writing": 0, "checkpoint": 19 * (710 - 704), "page": 0}
 
 
 def test_long_items_cost_a_second_miss() -> None:
@@ -533,13 +533,12 @@ def watch_locked_paths(s) -> tuple[list[str], Counter]:
     def held() -> set[tuple[int, int, int]]:
         out = set()
         for slot in np.flatnonzero(s.aid > 0).tolist():
-            req = s.slot_req[slot]
-            for node in (req.lock, req.plock):
-                while node is not None and not node.dead and node.parent is not None:
-                    out.update((slot, node.start // ps + j, p) for j, p in enumerate(node.pages))
-                    if node.tail:
-                        out.add((slot, node.end // ps, node.tail))
-                    node = node.parent
+            node = s.slot_req[slot].lock
+            while node is not None and not node.dead and node.parent is not None:
+                out.update((slot, node.start // ps + j, p) for j, p in enumerate(node.pages))
+                if node.tail:
+                    out.add((slot, node.end // ps, node.tail))
+                node = node.parent
         return out
 
     def watched(name, method):
@@ -575,7 +574,7 @@ def test_pages_leave_a_locked_path_only_with_a_swap(workload: str) -> None:
     assert took[{"recompute": "insert", "tails": "share_tails", "rollback": "remove_subtree"}[workload]] > 0, took
 
 
-@pytest.mark.parametrize("mode", ["gdn", "bf16", "attention"])
+@pytest.mark.parametrize("mode", ["gdn", "attention"])
 def test_junction_tails_leave_a_lone_request_its_bound(mode: str) -> None:
     """Pages of 4, MTP k 1, a pool at the startup bound. A computes a prompt with a hint at 7 and B branches off it at
     5 (a hint there); then R, alone, resumes at 7 and runs to max_model_len. R's hit copies the page holding 4-7, and
@@ -583,8 +582,8 @@ def test_junction_tails_leave_a_lone_request_its_bound(mode: str) -> None:
     were evicted for R's pages, keep tails no child shares, pinned by R's lock: at its last decode step R would need
     one page more than the pool has, preempt itself, and never fit again (a livelock; the saved fuzz failure
     `cache_pressure-junction-tails-past-the-bound`). Under page pressure the junctions take a child's page for their
-    tail (`RadixCache.share_tails`). `bf16`: the junctions are the precise namespace's; `attention`: attention-only,
-    R's hit is the KV match at 8 and its drafter, which writes KV, makes it copy the page [4, 8) below the hit."""
+    tail (`RadixCache.share_tails`). `attention`: attention-only, R's hit is the KV match at 8 and its drafter, which
+    writes KV, makes it copy the page [4, 8) below the hit."""
     h = junction_tails_harness(mode)
     h.run(max_turns=1000, check_every_turn=True)
     h.check()
@@ -602,7 +601,7 @@ def junction_tails_harness(mode: str) -> Harness:
     pages = pages_for_one_request(160, 4, reserve_positions(2, 1), True) + 1
     return Harness(specs=specs, vocab=VOCAB, page_size=4, grid=4 if mode == "attention" else 8, max_num_seqs=2,
                    max_tokens=64, max_model_len=160, num_pages=pages, checkpoint_slots=8, mtp_k=1, accept_p=0.0,
-                   hybrid=mode != "attention", precise="bf16" if mode == "bf16" else "fp8")
+                   hybrid=mode != "attention")
 
 
 def test_an_attention_only_hit_locks_only_what_it_reads() -> None:

@@ -204,12 +204,11 @@ class Metrics:
                                    "Admissions of a hybrid or sliding-window model without a usable checkpoint.", base)
         self.ckpts_taken = Counter("llm_mini_infer:checkpoints_total",
                                    "Checkpoints created, by source (prefill end, branch point, client hint, decode "
-                                   "interval, finish: a request leaving, finished or aborted; refine: a cached prefix "
-                                   "recomputed with BF16 activations; preempt: a preempted request's donation).", base,
-                                   labels=("source",))
+                                   "interval, finish: a request leaving, finished or aborted; preempt: a preempted "
+                                   "request's donation).", base, labels=("source",))
         self.ckpt_resumes = Counter("llm_mini_infer:checkpoint_resumes_total",
-                                    "Admissions resumed from a checkpoint, in either namespace, by the checkpoint's "
-                                    "source (as llm_mini_infer:checkpoints_total): together, "
+                                    "Admissions resumed from a checkpoint, by the checkpoint's source (as "
+                                    "llm_mini_infer:checkpoints_total): together, "
                                     "llm_mini_infer:checkpoint_hits_total.", base, labels=("source",))
         self.ckpt_evictions = Counter("llm_mini_infer:checkpoint_evictions_total",
                                       "Checkpoints evicted from the prefix cache, by source (as "
@@ -225,22 +224,8 @@ class Metrics:
                                    "KV, or the checkpoint ending it, that the plan under construction writes), "
                                    "checkpoint (a hybrid or sliding-window model's KV past the deepest checkpoint a "
                                    "hit may use: none was taken there, it was evicted, or it lies inside an image "
-                                   "span), page (an attention-only model's partial page past its page-aligned hit), "
-                                   "precise (an FP8 copy's hit above the precise prefix's copy the admission resumed "
-                                   "from).", base,
-                                   labels=("cause",))
-        # the precise prefix (architecture.md, "The precise prefix"): block-FP8 models
-        self.refines = Counter("llm_mini_infer:prefix_cache_refines_total",
-                               "Admissions that recomputed a cached prompt prefix with BF16 activations (the precise "
-                               "prefix: an FP8 copy reused often enough).", base)
-        self.precise_tokens = Counter("llm_mini_infer:prefix_cache_precise_tokens_total",
-                                      "Prompt tokens computed with BF16 activations (PRECISE rows): refines for the "
-                                      "prefix cache, or with fp8_cold_prefill=bf16 every cold prompt's.", base)
-        self.precise_hits = Counter("llm_mini_infer:prefix_cache_precise_hits_total",
-                                    "Admissions that resumed from a prefix computed with BF16 activations.", base)
-        self.precise_steps = Counter("llm_mini_infer:prefix_cache_precise_steps_total",
-                                     "Steps that carried PRECISE rows: each dequantizes every weight and runs eagerly.",
-                                     base)
+                                   "span), page (an attention-only model's partial page past its page-aligned hit).",
+                                   base, labels=("cause",))
         self.evicted_pages = Counter("llm_mini_infer:prefix_cache_evicted_pages_total",
                                      "KV pages freed by evicting prefix-cache entries.", base)
         self.evicted_ckpts = Counter("llm_mini_infer:prefix_cache_evicted_checkpoints_total",

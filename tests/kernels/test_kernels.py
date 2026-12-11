@@ -1147,8 +1147,8 @@ def test_fp8_gemm_tail_split_gives_the_one_launch_bits(pdl, monkeypatch) -> None
     """The tail split (`fp8.split_edge`: two launches past a wave edge) gives the one-launch GEMM's bytes on Gemma 4
     31B's and Qwen3.8 27B's projection shapes: eagerly at every M it applies to on this GPU up to 2,048 rows (first
     launches of up to 3 rounds), and at one M a shape replayed from a CUDA graph with new inputs (the scales' copies in
-    its pool) and for a step's FP8 rows beside its PRECISE ones, whose count is the M the split sees. Each of those
-    GEMMs ran as two launches."""
+    its pool) and an `Fp8Linear` given BF16 rows (quantized in the projection). Each of those GEMMs ran as two
+    launches."""
     from llm_mini_infer.models.fp8 import Fp8Linear
 
     sms = torch.cuda.get_device_properties(DEV).multi_processor_count
@@ -1191,16 +1191,14 @@ def test_fp8_gemm_tail_split_gives_the_one_launch_bits(pdl, monkeypatch) -> None
             xm.copy_(torch.randn(m, k, device=DEV, dtype=BF))
             g.replay()
             assert torch.equal(bits(y), bits(one_launch(fp8.gemm, ops.quant_fp8(xm), w, ws))), (n, k, m)
-            f = ms[len(ms) // 2]  # the FP8 rows of a step whose last 50 tokens are PRECISE
+            f = ms[len(ms) // 2]
             with torch.device(DEV):
                 lin = Fp8Linear(k, n)
             lin.weight.data, lin.weight_scale.data = w, ws
             splits.clear()
-            with fp8.precise_rows(f + 50, f):
-                y = lin(x[:f + 50])
-                assert splits == [f], (n, k, f, splits)
-                want = one_launch(lin, x[:f + 50])
-            assert torch.equal(bits(y), bits(want)), (n, k, f)
+            y = lin(x[:f])
+            assert splits == [f], (n, k, f, splits)
+            assert torch.equal(bits(y), bits(one_launch(lin, x[:f]))), (n, k, f)
     finally:
         fp8.use_backend("auto")
     assert tested or sms != 188  # an RTX PRO 6000 splits N = 5,120 and 5,376 at M = 513 to 640
@@ -1209,8 +1207,8 @@ def test_fp8_gemm_tail_split_gives_the_one_launch_bits(pdl, monkeypatch) -> None
 
 
 def test_dequant_fp8_and_linear_bf16_exact() -> None:
-    """PRECISE rows' weight (the precise prefix): w x its block's scale in fp32, rounded once to BF16, as the reference;
-    linear_bf16 is then F.linear on it."""
+    """The dequantized weight of BF16 activations (`fp8.bf16_activations`): w x its block's scale in fp32, rounded once
+    to BF16, as the reference; linear_bf16 is then F.linear on it."""
     torch.manual_seed(14)
     for n, k in [(256, 384), (14336, 5120)]:
         w, ws = fp8.quantize_weight(torch.randn(n, k, device=DEV) * 0.05)
@@ -1219,33 +1217,6 @@ def test_dequant_fp8_and_linear_bf16_exact() -> None:
         assert torch.equal(got, fp8.dequant_weight(w, ws).to(BF))
         x = torch.randn(33, k, device=DEV, dtype=BF)
         assert torch.equal(fp8.linear_bf16(x, w, ws), torch.nn.functional.linear(x, got))
-
-
-@pytest.mark.cutlass(reason="needs the CUTLASS library")
-@pytest.mark.parametrize("t, first", [(70, 40), (2048, 1500), (130, 1), (9, 0)])
-def test_split_fp8_linear_gives_each_paths_bits(t, first) -> None:
-    """Per-row precision: in a step of t tokens whose tokens [first, t) are PRECISE, an FP8 projection's first rows are
-    the FP8 path's bits for them alone (any M: every configuration gives the same bits), its last rows the BF16 path's
-    for them alone; SiLU-and-mul's split (`fp8.SplitAct`) keeps the fused kernel's quantization for the FP8 rows."""
-    from llm_mini_infer.models.fp8 import Fp8Linear
-
-    torch.manual_seed(15)
-    for n, k in [(512, 1024), (14336, 5120)]:
-        lin = Fp8Linear(k, n).to(DEV)
-        lin.weight.data, lin.weight_scale.data = fp8.quantize_weight(torch.randn(n, k, device=DEV) * 0.05)
-        x = torch.randn(t, k, device=DEV, dtype=BF)
-        with fp8.precise_rows(t, first):
-            y = lin(x)
-        if first:
-            assert torch.equal(y[:first], fp8.gemm(ops.quant_fp8(x[:first]), lin.weight, lin.weight_scale))
-        assert torch.equal(y[first:], fp8.linear_bf16(x[first:], lin.weight, lin.weight_scale))
-    if first:
-        gu = torch.randn(t, 2 * 1024, device=DEV, dtype=BF) * 2
-        lin = Fp8Linear(1024, 512).to(DEV)
-        lin.weight.data, lin.weight_scale.data = fp8.quantize_weight(torch.randn(512, 1024, device=DEV) * 0.05)
-        y = lin(fp8.SplitAct(ops.silu_mul_quant(gu[:first]), ops.silu_mul(gu[first:])))
-        assert torch.equal(y[:first], fp8.gemm(ops.silu_mul_quant(gu[:first]), lin.weight, lin.weight_scale))
-        assert torch.equal(y[first:], fp8.linear_bf16(ops.silu_mul(gu[first:]), lin.weight, lin.weight_scale))
 
 
 @pytest.mark.cutlass(reason="needs the CUTLASS library")

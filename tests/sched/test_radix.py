@@ -10,7 +10,7 @@ import pytest
 from hypothesis import given
 
 from llm_mini_infer.cache.pools import PagePool, StatePool, WindowStore
-from llm_mini_infer.cache.radix import SPAN_BASE, RadixCache, Spans, lost_tokens, precise_ns
+from llm_mini_infer.cache.radix import SPAN_BASE, RadixCache, Spans, lost_tokens
 
 from ..support.fuzzing import campaign_settings, saved_on_failure
 from ..support.radix_model import Model, run_scenario, scenarios
@@ -605,18 +605,18 @@ def test_colliding_span_keys_diverge_at_the_span() -> None:
 
 def test_a_salts_root_goes_with_its_last_node() -> None:
     """A cache salt's root goes once its last node does, by eviction or by a removal (a rollback) whose locks are
-    released later; the unsalted namespaces' roots stay, and a salt seen again gets its root back."""
+    released later; the unsalted namespace's root stays, and a salt seen again gets its root back."""
     kv = PagePool(64)
     cache = RadixCache(4, kv, StatePool(8, 2), hybrid=True)
     a = np.arange(12, dtype=np.int64)
-    for ns in (None, precise_ns(None), "s", precise_ns("s"), "t"):
+    for ns in (None, "s", "t"):
         pages = kv.alloc(3)
         cache.insert(ns, a, 12, pages, 1, 2)
         kv.release(pages)
-    assert len(cache.roots) == 5
+    assert len(cache.roots) == 3
     version = cache.version
-    assert cache.evict_pages(1 << 62) == 15 and cache.num_nodes == 0
-    assert set(cache.roots) == {None, precise_ns(None)} and cache.version > version
+    assert cache.evict_pages(1 << 62) == 9 and cache.num_nodes == 0
+    assert set(cache.roots) == {None} and cache.version > version
     cache.check()
     pages = kv.alloc(3)
     deep = cache.insert("s", a, 12, pages, 2, 3)
@@ -630,18 +630,17 @@ def test_a_salts_root_goes_with_its_last_node() -> None:
         cache.insert("u", a, 0, [], 3, 4)  # an empty insert makes no root
     assert "u" not in cache.roots
     cache.clear()
-    assert set(cache.roots) == {None, precise_ns(None)} and kv.num_free == kv.num_pages - 1
+    assert set(cache.roots) == {None} and kv.num_free == kv.num_pages - 1
     cache.check()
 
 
-@pytest.mark.parametrize("precise", ["fp8", "reuse"])
-def test_many_salts_leave_no_root_behind(precise: str) -> None:
-    """Requests under 40 cache salts, two of each sharing a prompt (with precise reuse, the second refines it), in a
-    pool small enough to evict: a salt's roots stay only while its namespace holds nodes, and once the cache is cleared
-    only the unsalted ones are left. The accounting checks pass at every turn. The second of a pair arrives while the
+def test_many_salts_leave_no_root_behind() -> None:
+    """Requests under 40 cache salts, two of each sharing a prompt, in a pool small enough to evict: a salt's root
+    stays only while its namespace holds nodes, and once the cache is cleared only the unsalted one is left. The
+    accounting checks pass at every turn. The second of a pair arrives while the
     first decodes, so it resumes from the first's end-of-prefill checkpoint before the first's finish demotes it
     (architecture.md, "Eviction"): under this pressure a demoted one would be the next to go."""
-    from ..support.harness import Harness, Spec, check_precise
+    from ..support.harness import Harness, Spec
 
     specs = []
     for i in range(40):
@@ -649,9 +648,8 @@ def test_many_salts_leave_no_root_behind(precise: str) -> None:
         for k in range(2):
             specs.append(Spec(rid=2 * i + k, prompt_len=24, prompt=prompt, max_tokens=6, seed=100 + 2 * i + k,
                               arrive=2 * i + 4 * k, salt=f"tenant-{i}"))
-    h = Harness(specs=specs, num_pages=48, max_num_seqs=2, checkpoint_slots=16, grid=8, precise=precise,
-                refine_after=0)
-    kept = {None, precise_ns(None)}
+    h = Harness(specs=specs, num_pages=48, max_num_seqs=2, checkpoint_slots=16, grid=8)
+    kept = {None}
     seen: set = set()
 
     def step() -> None:
@@ -662,11 +660,8 @@ def test_many_salts_leave_no_root_behind(precise: str) -> None:
     collect = h.collect
     h.collect = lambda rep: (collect(rep), step())  # type: ignore[method-assign]
     h.run(check_every_turn=True)
-    assert len(seen) == (80 if precise == "reuse" else 40)  # with reuse, each salt's precise namespace too
-    assert h.sched.refines == (40 if precise == "reuse" else 0)
+    assert len(seen) == 40
     assert len(h.sched.cache.roots) <= 12  # the others went with their nodes
-    if precise == "reuse":
-        check_precise(h)
     h.sched.cache.clear()
     assert set(h.sched.cache.roots) <= kept
     h.sched.check_accounting(True)

@@ -262,33 +262,12 @@ def tiny_fp8(tmp_path_factory):
     return make_tiny_gemma_fp8(tmp_path_factory.mktemp("g4r_fp8"), seed=3)[0]
 
 
-def test_a_precise_piece_reports_nan(tiny_fp8) -> None:
-    """The same for a refine's PRECISE pieces (BF16 activations; on CUDA, eager steps), which end at the FP8 checkpoint
-    they refine and never sample: each reports its NaN (the first computes position 10, the second reads it), and the
-    FP8 rows beside them, short of it, sample as without the NaN."""
-    a, b = ids(30, 16), ids(6, 17)
-    steps = [dict(rows=[(1, a[:20], 0, False, True), (2, b, 0, True)], admit=[(1, GREEDY), (2, GREEDY)]),
-             dict(rows=[(2, None, 6, True), (1, a[20:], 20, False, True)])]
-
-    def run(poison: bool) -> list:
-        pc = gemma_pools(budget=64, page_size=4)
-        drv = GDriver(gemma_cpu_runner(tiny_fp8, pc, fp8_cold_prefill="reuse"), pc, window=W)
-        drv.r.logits_hook = None
-        with poisoned_rope(drv.r, POISON) if poison else nullcontext():
-            return drv.run(steps)
-
-    nan, clean = run(True), run(False)
-    assert [r.status.tolist() for r in nan] == [[NONFINITE, 0], [0, NONFINITE]]
-    assert all(r.status is None for r in clean)
-    assert all(np.array_equal(x.tokens, y.tokens) for x, y in zip(nan, clean))
-
-
 def test_fp8_rows_turn_nan_finite(tiny_fp8) -> None:
-    """FP8 rows, by contrast, do not report a NaN that their attention computes or reads: the activation quantizer
-    leaves it out of the absmax and clamps it to −448 before the next projection (`fp8.quant_ref`, as the kernels
-    do), so it never reaches the residual stream, on the CPU as on the GPU. Slot 1's FP8 chunk [0, 12) computes
-    position 10 and its final chunk [12, 16) reads it in the window: neither reports it, the second samples, and slot
-    2 beside them samples as without the NaN."""
+    """FP8 rows, unlike the BF16 rows above, do not report a NaN that their attention computes or reads: the activation
+    quantizer leaves it out of the absmax and clamps it to −448 before the next projection (`fp8.quant_ref`, as the
+    kernels do), so it never reaches the residual stream, on the CPU as on the GPU. Slot 1's FP8 chunk [0, 12)
+    computes position 10 and its final chunk [12, 16) reads it in the window: neither reports it, the second samples,
+    and slot 2 beside them samples as without the NaN."""
     a, b = ids(16, 18), ids(6, 19)
     steps = [dict(rows=[(1, a[:12], 0, False), (2, b, 0, True)], admit=[(1, GREEDY), (2, GREEDY)]),
              dict(rows=[(2, None, 6, True), (1, a[12:], 12, True)])]

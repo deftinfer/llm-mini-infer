@@ -26,26 +26,23 @@ import pytest
 from hypothesis import given
 
 from llm_mini_infer.engine.messages import FinishReason
-from llm_mini_infer.sched.scheduler import RUNNING
 
 from ..support.fuzzing import campaign_settings, saved_on_failure
 from ..support.harness import Harness, Spec, poisoned_entries
 from ..support.nan_cases import nan_workloads, run_nan_workload
-from ..support.sched_cases import VOCAB, output_of, shared, stem
+from ..support.sched_cases import VOCAB, shared, stem
 from ..support.window_workloads import harness as window_harness
 
 LENGTH, ERROR, ABORT = FinishReason.LENGTH, FinishReason.ERROR, FinishReason.ABORT
-MODES = ["fp8", "reuse", "window", "window_reuse"]  # GDN and window mode (Gemma 4's), without and with refine on reuse
+MODES = ["fp8", "window"]  # GDN and window mode (Gemma 4's)
 
 
 def make(mode: str, specs: list[Spec], **kw) -> Harness:
-    """GDN mode with pages of 4, or window mode with window pages of 4 and full pages of 20; with the precise
-    prefix's refine on reuse (`*reuse`) or without."""
-    precise = "reuse" if mode.endswith("reuse") else "fp8"
-    if mode.startswith("window"):
-        return window_harness(specs, window=16, page_size=4, precise=precise, **kw)
+    """GDN mode with pages of 4, or window mode with window pages of 4 and full pages of 20."""
+    if mode == "window":
+        return window_harness(specs, window=16, page_size=4, **kw)
     return Harness(specs=specs, vocab=VOCAB, page_size=4, num_pages=300, checkpoint_slots=6, grid=16, max_tokens=256,
-                   precise=precise, **kw)
+                   **kw)
 
 
 def finishes(h: Harness) -> list[int]:
@@ -93,7 +90,7 @@ def test_a_hit_inside_a_page_never_restamps_the_junction(mode: str) -> None:
     junction's tail, R2 would wait a step for it)."""
     specs = [Spec(rid=0, prompt_len=0, prompt=shared(42, 5, 0), hints=[42], max_tokens=2, seed=10)]
     specs += [Spec(rid=i, prompt_len=0, prompt=shared(42, 5, i), max_tokens=3, seed=10 + i, arrive=10) for i in (1, 2)]
-    h = make(mode, specs, max_num_seqs=4, refine_after=99)
+    h = make(mode, specs, max_num_seqs=4)
     cache, swaps = h.sched.cache, []
     adopt = cache._adopt
 
@@ -164,18 +161,18 @@ def test_a_rollback_spares_a_hit_that_read_none_of_its_pages() -> None:
 
 
 def test_a_node_split_off_a_writes_node_goes_with_its_rollback() -> None:
-    """GDN, bf16 mode, one slot. W's 34-token prompt runs in one PRECISE chunk, which writes NaN at 12; W is preempted
-    with that step in flight, and R (W's first 19 tokens, a higher priority) takes its slot and computes its prompt from
-    position 0: its insert adopts its pages of [0, 16) into W's node [0, 32), stamping it with R's step, and splits it
-    at 19, the node [0, 19) keeping W's page of index 2 as its tail. W's sample reports the NaN, and the rollback of its
-    step takes that node too (R, which locked it, caches nothing more). Were a node split off recorded under its node's
-    last stamp only (R's), W's poisoned page would stay in the precise namespace."""
+    """GDN, one slot. W's 34-token prompt runs in one chunk, which writes NaN at 12; W is preempted with that step in
+    flight, and R (W's first 19 tokens, a higher priority) takes its slot and computes its prompt from position 0: its
+    insert adopts its pages of [0, 16) into W's node [0, 32), stamping it with R's step, and splits it at 19, the node
+    [0, 19) keeping W's page of index 2 as its tail. W's sample reports the NaN, and the rollback of its step takes that
+    node too (R, which locked it, caches nothing more). Were a node split off recorded under its node's last stamp only
+    (R's), W's poisoned page would stay in the cache."""
     p = stem(3, 34)
     specs = [Spec(rid=0, prompt_len=0, prompt=p, hints=[32], max_tokens=3, seed=100, priority=1, nonfinite_write=12,
                   preempt_at=1),
              Spec(rid=1, prompt_len=0, prompt=p[:19], max_tokens=3, seed=101, arrive=1)]
-    h = Harness(specs=specs, vocab=VOCAB, page_size=8, grid=8, max_num_seqs=1, policy="priority", precise="bf16",
-                max_tokens=64, max_model_len=96, num_pages=40, checkpoint_slots=2)
+    h = Harness(specs=specs, vocab=VOCAB, page_size=8, grid=8, max_num_seqs=1, policy="priority", max_tokens=64,
+                max_model_len=96, num_pages=40, checkpoint_slots=2)
     s, nocache = h.sched, []
     mark = s._mark_nocache
 
@@ -201,7 +198,7 @@ def test_nan_in_a_non_final_chunk_leaves_the_cache(mode: str, how: str, report: 
     wrote never reaches them, and the cache still serves them (W's completed chunks and its donation, left in the
     cache, would fail every later hitter). `report`: a runner that reports NONFINITE on rows that do not sample
     (Gemma 4's) fails W at the chunk itself; such a runner alone closes the hazard."""
-    hit = 60 if mode.startswith("window") else 64
+    hit = 60 if mode == "window" else 64
     specs = [Spec(rid=0, prompt_len=0, prompt=shared(64, 36, 0), hints=[hit], max_tokens=3, seed=500, priority=1,
                   nonfinite_write=20, abort_at=4 if how == "abort" else None,
                   preempt_at=4 if how == "preempt" else None)]
@@ -217,47 +214,6 @@ def test_nan_in_a_non_final_chunk_leaves_the_cache(mode: str, how: str, report: 
         assert h.sched.num_preemptions >= 1  # (a runner that checks every row fails W before)
     assert not poisoned_entries(h)
     assert max(h.results[i].cached for i in (2, 3, 4)) > 0
-    h.check(failed_ok=True)
-
-
-@pytest.mark.parametrize("report", [False, True])
-@pytest.mark.parametrize("mode", ["reuse", "window_reuse"])
-def test_nan_in_a_refine_leaves_the_cache(mode: str, report: bool) -> None:
-    """The refiner of a shared prefix (`fp8_cold_prefill` reuse) writes NaN in its PRECISE rows, which end
-    at the FP8 checkpoint it refines and never sample: its next chunk reports it (`report`: the PRECISE row itself, as
-    Gemma 4's runner does). Its precise copy leaves the cache with it, and nothing else does: the next request refines
-    the prefix's FP8 copy again at once, and the ones after it resume from that precise copy. A removal that took the
-    FP8 copy too (everything on the refiner's path from position 0 in its precise range's FP8 sibling) would leave the
-    next request to compute the prefix again from nothing."""
-    if mode == "reuse":
-        specs = [Spec(rid=i, prompt_len=0, prompt=shared(710, 20, i), max_tokens=4, seed=7000 + i, arrive=10 * i)
-                 for i in range(8)]
-        refiner, full = 2, 704  # its PRECISE row is [0, 704)
-        specs[refiner].nonfinite_write = 100
-        h = Harness(specs=specs, vocab=VOCAB, max_num_seqs=2, max_tokens=2048, page_size=16, num_pages=400,
-                    checkpoint_slots=6, grid=64, max_model_len=1024, precise="reuse", report_unsampled=report)
-    else:
-        specs = [Spec(rid=i, prompt_len=0, prompt=shared(300, 20, i), max_tokens=4, seed=3000 + i, arrive=10 * i)
-                 for i in range(8)]
-        refiner, full = 3, 296  # its PRECISE row is [0, 296)
-        specs[refiner].nonfinite_write = 100
-        h = window_harness(specs, window=32, page_size=8, max_tokens=512, max_model_len=640, precise="reuse",
-                           report_unsampled=report)
-    s, refiners = h.sched, []
-    admit = s._admit_one
-
-    def record(req):
-        out = admit(req)
-        if req.status == RUNNING and req.refine:
-            refiners.append(req.rid)
-        return out
-
-    s._admit_one = record
-    h.run(check_every_turn=True)
-    assert refiners == [refiner, refiner + 1]
-    assert finishes(h) == [ERROR if i == refiner else LENGTH for i in range(8)]
-    assert [h.results[i].cached for i in range(refiner + 2, 8)] == [full] * (6 - refiner)
-    assert not poisoned_entries(h)
     h.check(failed_ok=True)
 
 
@@ -334,148 +290,6 @@ def test_a_stateless_resume_does_not_inherit_a_nan_flag(mode: str) -> None:
     h.check(failed_ok=True)
 
 
-def test_an_fp8_continuation_of_an_unverified_precise_copy_is_removed_with_it() -> None:
-    """`bf16` mode: R1's PRECISE chunk [0, 16) writes NaN unseen. R0 resumes from R1's precise checkpoint at 48, and its
-    FP8 continuation's insert puts the pages below its hit (R1's precise pages) into the FP8 namespace. When R1's final
-    chunk reports the NaN, its writes leave the precise namespace and the FP8 one."""
-    p0 = [*stem(0, 58), 0]
-    specs = [Spec(rid=0, prompt_len=0, prompt=p0, max_tokens=4, seed=300, arrive=1),
-             Spec(rid=1, prompt_len=0, prompt=[*p0[:53], 0], max_tokens=4, seed=301, nonfinite_write=0)]
-    h = Harness(specs=specs, vocab=VOCAB, page_size=1, grid=8, max_num_seqs=2, max_tokens=16, num_pages=163,
-                checkpoint_slots=1, precise="bf16", refine_after=0, max_model_len=160)
-    h.run(check_every_turn=True)
-    assert h.sched.precise_hits == 1 and finishes(h) == [ERROR, ERROR]
-    assert not poisoned_entries(h)
-    h.check(failed_ok=True)
-
-
-@pytest.mark.parametrize("how", ["nan", "abort", "preempt", "nocache"])
-@pytest.mark.parametrize("mode", ["gdn", "attention", "window"])
-def test_the_page_an_mtp_admission_copies_below_its_hit_is_an_unverified_write(mode: str, how: str) -> None:
-    """The MTP twin of the test above (the NaN fuzz's case, window_precise, seed 11). `bf16` mode, MTP with a drafter
-    that writes KV, pages of 8 (full pages in window mode), chunks of 4. W's PRECISE chunk [0, 4) writes NaN unseen;
-    H resumes from W's precise copy at 8 (its hint's checkpoint; attention-only, its KV) while W is unverified. H's
-    drafter recomputes its KV at 7, which depends on H's token at 8, so H copies W's page [0, 8) (KV_COPY), NaN
-    included, and its FP8 continuation's insert puts the copy into the FP8 namespace as the node [0, 8). H's first
-    chunk [8, 12) does not sample. Then H's final chunk reads the NaN and fails (`nan`), H is aborted (`abort`), H is
-    preempted for a higher-priority request and its readmission fails (`preempt`), or W fails first (its prompt is
-    shorter), its removal takes H's precise hit, and H runs on caching nothing more until it fails (`nocache`); W
-    fails at its final chunk. H's copy leaves the cache with H's other unverified writes. Marked from the first page
-    of H's chunk (index 1) only, the copy (index 0) would be nobody's: W's removal looks for W's pages, H's starts at
-    8, and [0, 8) would stay. Without MTP, or with a drafter that writes no KV (Gemma 4's assistant), H
-    shares W's page, which W's removal finds; a hit inside a page copies the page holding the hit, the chunk's first,
-    which was marked."""
-    p = stem(0, 24)
-    first = how == "nocache"
-    specs = [Spec(rid=0, prompt_len=0, prompt=p[:12] if first else p, hints=[8], max_tokens=4, seed=400,
-                  nonfinite_write=3),
-             Spec(rid=1, prompt_len=0, prompt=[*p[:8], *stem(5, 24 if first else 8)], max_tokens=4, seed=401, arrive=1,
-                  priority=1, abort_at=3 if how == "abort" else None, preempt_at=3 if how == "preempt" else None)]
-    if how == "preempt":
-        specs.append(Spec(rid=2, prompt_len=0, prompt=stem(9, 4), max_tokens=2, seed=402, arrive=3))
-    kw = dict(chunk_cap=4, max_num_seqs=2, policy="priority", precise="bf16", mtp_k=3, max_model_len=160)
-    if mode == "window":
-        h = window_harness(specs, window=8, page_size=8, full=8, **kw)
-    else:
-        h = Harness(specs=specs, vocab=VOCAB, page_size=8, num_pages=100, checkpoint_slots=4, grid=8, max_tokens=64,
-                    hybrid=mode == "gdn", **kw)
-    s, nocache = h.sched, []
-    mark = s._mark_nocache
-
-    def record():
-        mark()
-        nocache.extend(r.rid for r in s.slot_req if r is not None and r.nocache and r.rid not in nocache)
-
-    s._mark_nocache = record
-    h.run(check_every_turn=True)
-    assert s.precise_hits >= 1 and s.num_preemptions == (how == "preempt") and (nocache == [1] or not first)
-    assert any(p["kv_copy"] for p in h.plans if 8 in p["seq_len"])  # H's admission copies the page [0, 8)
-    assert finishes(h) == [ERROR, ABORT if how == "abort" else ERROR] + [LENGTH] * (how == "preempt")
-    assert not poisoned_entries(h)
-    h.check(failed_ok=True)
-
-
-@pytest.mark.parametrize("mode", ["reuse", "window_reuse"])
-def test_the_page_an_mtp_admission_copies_below_a_refined_hit_is_an_unverified_write(mode: str) -> None:
-    """The test above under `fp8_cold_prefill` reuse, where an FP8 continuation of a precise hit inserts
-    into the prefix's FP8 copy, which keeps its pages (never the request's copy), unless that copy left the cache. E
-    computes 40 tokens in chunks of 4 with a hint at 8, and R refines E's FP8 checkpoint there at once (`refine_after`
-    0): R's PRECISE chunk [0, 4) writes NaN unseen. E is aborted mid-prefill, and its unverified writes, the prefix's
-    FP8 copy among them, leave the cache. H then resumes from R's precise copy at 8 while R is unverified and copies
-    R's page [0, 8) for its drafter, and its FP8 insert puts the copy into the emptied FP8 namespace as the node [0, 8).
-    R's final chunk and H's read the NaN and fail, and H's copy leaves the cache with them (R's removal finds R's pages
-    only, and H's starts at 8)."""
-    e = stem(0, 40)
-    specs = [Spec(rid=0, prompt_len=0, prompt=e, hints=[8], max_tokens=2, seed=500, abort_at=5),
-             Spec(rid=1, prompt_len=0, prompt=[*e[:8], *stem(5, 8)], max_tokens=2, seed=501, arrive=2,
-                  nonfinite_write=3),
-             Spec(rid=2, prompt_len=0, prompt=[*e[:8], *stem(7, 8)], max_tokens=2, seed=502, arrive=5)]
-    kw = dict(chunk_cap=4, max_num_seqs=3, precise="reuse", refine_after=0, mtp_k=3, max_model_len=160,
-              precise_cap=4)  # R's refine in pieces of 4 (the derived piece: one of 8)
-    if mode == "window_reuse":
-        h = window_harness(specs, window=8, page_size=8, full=8, **kw)
-    else:
-        h = Harness(specs=specs, vocab=VOCAB, page_size=8, num_pages=100, checkpoint_slots=4, grid=8, max_tokens=64,
-                    **kw)
-    h.run(check_every_turn=True)
-    assert h.sched.refines == 1 and h.sched.precise_hits == 1
-    assert any(p["kv_copy"] for p in h.plans if 8 in p["seq_len"])  # H's admission copies the page [0, 8)
-    assert finishes(h) == [ABORT, ERROR, ERROR]
-    assert not poisoned_entries(h)
-    h.check(failed_ok=True)
-
-
-def test_the_page_an_mtp_admission_copies_from_verified_kv_is_not_an_unverified_write() -> None:
-    """The tests above with nothing unverified where H copies, and no NaN. W's PRECISE prompt is done (its hint's
-    checkpoint at 8). H resumes from W's precise copy at 8, copies W's page [0, 8) for its drafter, and its FP8 insert
-    puts the copy into the empty FP8 namespace as the node [0, 8); R resumes from the precise copy at 8 too and
-    finishes, its branch below that node (its finish checkpoint at 13). H is aborted mid-prefill: its removal takes what
-    H wrote past its hit, nothing else, and Q, R's next turn, resumes at 13. Were the copy below the hit among H's
-    unverified writes whatever it copied, the removal would take the node [0, 8) with R's branch, and Q would resume
-    from the precise copy at 8. A copy of an unverified page still is one (the tests above): the copier's NaN removes
-    it."""
-    r = Spec(rid=2, prompt_len=0, prompt=stem(0, 8) + stem(7, 4), max_tokens=2, seed=12, arrive=6)
-    specs = [Spec(rid=0, prompt_len=0, prompt=stem(0, 8) + stem(3, 4), hints=[8], max_tokens=1, seed=10),
-             Spec(rid=1, prompt_len=0, prompt=stem(0, 8) + stem(5, 20), max_tokens=2, seed=11, arrive=4, abort_at=7),
-             r, Spec(rid=3, prompt_len=0, prompt=r.prompt + output_of(r) + stem(9, 3), max_tokens=2, seed=13,
-                     arrive=14)]
-    h = Harness(specs=specs, vocab=VOCAB, page_size=8, grid=8, chunk_cap=4, mtp_k=1, accept_p=1.0, precise="bf16",
-                max_num_seqs=3, num_pages=100, checkpoint_slots=6, max_model_len=160)
-    h.run(check_every_turn=True)
-    assert finishes(h) == [LENGTH, ABORT, LENGTH, LENGTH]
-    assert [h.results[i].cached for i in (1, 2, 3)] == [-1, 8, 13]
-    assert [p["kv_copy"] for p in h.plans if 8 in p["seq_len"]] == [1, 1]  # H's and R's admissions copy [0, 8)
-    h.check()
-
-
-@pytest.mark.parametrize("mode", ["gdn", "window"])
-def test_the_page_an_mtp_admission_copies_below_an_unverified_checkpoint_is_an_unverified_write(mode: str) -> None:
-    """The test above with the page H copies verified, but not the checkpoint H resumes from. `bf16` mode, MTP with a
-    drafter that writes KV, pages of 8 (full pages in window mode), chunks of 4. W's PRECISE prompt is done, with no
-    checkpoint at 8. X shares W's first 8 tokens and computes them again (on its own pages, as the tree keeps W's),
-    writing NaN at 2 unseen: its branch checkpoint at 8 (a state in GDN mode, a window in window mode) lands on W's
-    verified node, computed from X's NaN. H resumes from it and copies W's page [0, 8), where its drafter rewrites its
-    KV at 7 from the checkpoint's state (the fake poisons it), and its FP8 insert puts the copy into the empty FP8
-    namespace as the node [0, 8). X and H fail at their final chunks, and H's copy leaves the cache with H's other
-    unverified writes. Were it one of them only when the page it copied is unverified, [0, 8) would stay with NaN in its
-    drafter KV, which fails no request (the drafter's statuses are ignored) and costs every later reader its drafts."""
-    p = stem(0, 8)
-    specs = [Spec(rid=0, prompt_len=0, prompt=p + stem(3, 20), max_tokens=1, seed=10),
-             Spec(rid=1, prompt_len=0, prompt=p + stem(4, 12), max_tokens=2, seed=11, arrive=12, nonfinite_write=2),
-             Spec(rid=2, prompt_len=0, prompt=p + stem(5, 20), max_tokens=2, seed=12, arrive=15)]
-    kw = dict(chunk_cap=4, max_num_seqs=3, precise="bf16", mtp_k=1, accept_p=1.0, max_model_len=160)
-    if mode == "window":
-        h = window_harness(specs, window=8, page_size=8, full=8, **kw)
-    else:
-        h = Harness(specs=specs, vocab=VOCAB, page_size=8, num_pages=100, checkpoint_slots=6, grid=8, **kw)
-    h.run(check_every_turn=True)
-    assert h.sched.ckpts_taken["branch"] >= 1 and h.sched.precise_hits == 1
-    assert any(p["kv_copy"] for p in h.plans if 8 in p["seq_len"])  # H's admission copies the page [0, 8)
-    assert finishes(h) == [LENGTH, ERROR, ERROR]
-    assert not poisoned_entries(h)
-    h.check(failed_ok=True)
-
-
 # -- what a removal takes: the nodes holding the request's unverified pages, nothing it only shared --------------------
 
 
@@ -497,36 +311,6 @@ def test_an_unverified_prefill_leaves_what_others_cached(mode: str, how: str) ->
     assert finishes(h) == [LENGTH, ABORT if how == "abort" else ERROR, LENGTH]
     assert h.results[2].cached == 96 and not poisoned_entries(h)
     h.check(failed_ok=True)
-
-
-@pytest.mark.parametrize("mode", ["reuse", "window_reuse"])
-def test_an_aborted_refine_leaves_the_prefix_and_what_others_cached(mode: str) -> None:
-    """Refine on reuse in PRECISE chunks of 64 (several steps); the refiner of the shared 300-token prefix is aborted
-    mid-refine (a client gone). Its precise copy so far leaves the cache, and nothing else does: the next request
-    refines again, the ones after it resume from the precise copy, and U, a prompt sharing only the prefix's first 5
-    tokens, keeps its entry. A removal of everything on the refiner's path from position 0 in both namespaces (its
-    precise range's FP8 sibling) would take the prefix's FP8 copy and every entry sharing its first token."""
-    u = stem(0, 5) + stem(3, 95)
-    specs = [Spec(rid=9, prompt_len=0, prompt=u, max_tokens=2, seed=99, hints=[96])]
-    specs += [Spec(rid=i, prompt_len=0, prompt=shared(300, 20, i), max_tokens=4, seed=3000 + i, arrive=4 + 10 * i)
-              for i in range(8)]
-    specs.append(Spec(rid=10, prompt_len=0, prompt=u, max_tokens=2, seed=98, arrive=120))
-    if mode == "reuse":
-        refiner, full = 2, 256  # its PRECISE rows: [0, 256) in four steps (turns 24-27)
-        specs[1 + refiner].abort_at = 26
-        h = Harness(specs=specs, vocab=VOCAB, max_num_seqs=2, max_tokens=512, page_size=16, num_pages=400,
-                    checkpoint_slots=12, grid=64, max_model_len=640, precise="reuse")
-    else:
-        refiner, full = 3, 296  # its PRECISE rows: [0, 296) in five steps
-        specs[1 + refiner].abort_at = 36
-        h = window_harness(specs, window=32, page_size=8, max_tokens=512, max_model_len=640, precise="reuse")
-    h.sched.precise_cap = 64
-    h.run(check_every_turn=True)
-    assert finishes(h) == [ABORT if i == refiner else LENGTH for i in range(8)] + [LENGTH, LENGTH]  # then U, U again
-    assert h.sched.refines == 2  # the aborted refine, and the next request's
-    assert [h.results[i].cached for i in range(refiner + 2, 8)] == [full] * (6 - refiner)
-    assert h.results[10].cached == 96
-    h.check()
 
 
 @pytest.mark.parametrize("nan", [False, True])
@@ -584,33 +368,6 @@ def test_a_removal_drops_the_checkpoints_it_attached_where_it_only_shared(mode: 
     assert finishes(h) == [LENGTH, ERROR, LENGTH] and h.sched.prefix_hits == 0
     assert not poisoned_entries(h)
     h.check(failed_ok=True)
-
-
-@pytest.mark.parametrize("mode", ["gdn", "window"])
-def test_a_removal_drops_the_branch_checkpoint_its_row_took_for_another(mode: str) -> None:
-    """Refine on reuse at the first reuse, no MTP. R1's 13 tokens run in chunks of 4, and its chunk [0, 4) writes NaN
-    unseen at 1. R3, R1's first 9 tokens, arrives while R1's chunk [4, 8) is planned: its branch point lies in KV that
-    row writes, so the row takes a checkpoint at 8 for it (`_branch_wait`; a window in window mode, a state in GDN
-    mode), computed from R1's NaN, and R3 waits a step. R3 then refines [0, 8) and its FP8 insert puts its pages into
-    the nodes [0, 4) and [4, 8), in place of R1's unverified ones. R1 is preempted for R2, and its readmission resumes
-    from R3's precise copy at 8, elsewhere: what R1 wrote unverified leaves the cache, the checkpoint its row took for
-    R3 too: it is among R1's unverified writes, since with R1's pages gone from its node no removal of pages would take
-    it."""
-    p = [*stem(2, 12), 424]
-    specs = [Spec(rid=1, prompt_len=0, prompt=p, max_tokens=1, seed=15407, arrive=3, priority=1, nonfinite_write=1,
-                  preempt_at=6),
-             Spec(rid=3, prompt_len=0, prompt=p[:9], max_tokens=1, seed=17405, arrive=4),
-             Spec(rid=2, prompt_len=0, prompt=[39], max_tokens=1, seed=146166, arrive=6)]
-    kw = dict(page_size=4, grid=4, max_tokens=32, max_num_seqs=2, chunk_cap=4, policy="priority", precise="reuse",
-              refine_after=0, max_model_len=160, precise_cap=4)  # R3's refine in pieces of 4
-    h = Harness(specs=specs, vocab=VOCAB, window=8, window_page_size=2, num_pages=61, **kw) if mode == "window" \
-        else Harness(specs=specs, vocab=VOCAB, num_pages=61, checkpoint_slots=8, **kw)
-    h.run(check_every_turn=True)
-    s = h.sched
-    assert s.ckpts_taken["branch"] == 1 and s.refines >= 1 and s.num_preemptions == 1
-    assert finishes(h) == [LENGTH] * 3
-    assert not poisoned_entries(h)
-    h.check()
 
 
 @pytest.mark.parametrize("mode", ["fp8", "window"])

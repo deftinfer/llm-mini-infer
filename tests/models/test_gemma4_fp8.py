@@ -1,7 +1,6 @@
 """Gemma 4 in block-FP8 (RedHatAI/gemma-4-31B-it-FP8-block, compressed-tensors FP8_BLOCK) on the torch references:
 the quantization config (the published one), the configs we refuse, loading into fused projections with the BF16
-scales widened exactly, the model against transformers on the dequantized weights, and PRECISE rows (the precise
-prefix) through Gemma's runner (the Qwen runner's implementation, `runner.cuda.fp8`). The CUDA kernels are checked
+scales widened exactly, and the model against transformers on the dequantized weights. The CUDA kernels are checked
 against these references in tests/kernels/test_gemma_kernels.py and tests/models/test_gemma4_gpu.py."""
 
 from __future__ import annotations
@@ -23,18 +22,12 @@ from llm_mini_infer.models.gemma4.model import Gemma4Config, build_model, map_we
 from ..support.fixtures import fresh_kernel_lookup, simulated_cuda
 from ..support.paths import DATA
 from ..support.tiny_gemma import (
-    GREEDY,
     REDHAT_FP8_BLOCK,
     Direct,
-    GDriver,
-    gemma_cpu_runner,
-    gemma_pools,
     hf_logits,
     make_tiny_gemma_fp8,
 )
 from ..support.token_ids import ids
-
-W = 8
 
 
 @pytest.fixture(scope="module")
@@ -191,53 +184,6 @@ def test_producer_references_are_the_bf16_op_then_quant_ref() -> None:
     gu = torch.randn(5, 512, dtype=bf)
     assert torch.equal(gops.gelu_tanh_mul_quant(gu).q.view(torch.uint8),
                        fp8.quant_ref(gops.gelu_tanh_mul(gu)).q.view(torch.uint8))
-
-
-def test_precise_rows_through_gemmas_runner(tiny) -> None:
-    """PRECISE rows in GemmaRunner (the precise prefix, the shared `runner.cuda.fp8.Fp8Runtime`): such a row multiplies
-    BF16 activations with the dequantized weights, so its logits are transformers' on the dequantized weights; the next
-    chunk, not PRECISE, is quantized; with the precise prefix off the runner refuses PRECISE rows."""
-    from llm_mini_infer.runner.base import PlanError
-
-    fp8_dir, deq_dir = tiny
-    seq = ids(70, 3)
-    ref = hf_logits(deq_dir, seq)
-
-    def run(precise: bool, mode: str = "reuse") -> torch.Tensor:
-        pc = gemma_pools(budget=128, page_size=4)
-        drv = GDriver(gemma_cpu_runner(fp8_dir, pc, fp8_cold_prefill=mode), pc, window=W)
-        drv.run([dict(rows=[(1, seq[:40], 0, False, precise)], admit=[(1, GREEDY)]),
-                 dict(rows=[(1, seq[40:], 40, True)])])
-        assert fp8.activation_quant()  # the mode ends with the step
-        return torch.stack([drv.logits[(1, p)] for p in range(len(seq))])
-
-    pre, quant = run(True), run(False)
-    assert (pre[:40] - ref[:40]).abs().max().item() < 1e-4  # the PRECISE chunk: no activation quantization
-    assert (quant[:40] - ref[:40]).abs().max().item() > 1e-3  # an FP8 row quantizes it
-    assert (pre[40:] - ref[40:]).abs().max().item() > 1e-3  # the next chunk is quantized again
-    with pytest.raises(PlanError, match="PRECISE"):
-        run(True, mode="fp8")
-    with pytest.raises(ValueError, match="fp8_cold_prefill"):
-        gemma_cpu_runner(fp8_dir, gemma_pools(), fp8_cold_prefill="int8")
-
-
-def test_gemmas_runner_mixes_precise_and_fp8_rows(tiny) -> None:
-    """Per-row precision in GemmaRunner: a step holding a PRECISE row (planned first) and an FP8 row computes the FP8
-    row as the same step without the flag does, and the PRECISE row with BF16 activations."""
-    fp8_dir, deq_dir = tiny
-    a, b = ids(40, 4), ids(30, 6)
-
-    def run(precise: bool) -> GDriver:
-        pc = gemma_pools(budget=128, page_size=4)
-        drv = GDriver(gemma_cpu_runner(fp8_dir, pc, fp8_cold_prefill="reuse"), pc, window=W)
-        drv.run([dict(rows=[(2, b, 0, True, precise), (1, a, 0, True)], admit=[(1, GREEDY), (2, GREEDY)])])
-        return drv
-
-    mixed, plain = run(True), run(False)
-    fa = torch.stack([mixed.logits[(1, p)] for p in range(40)])
-    assert (fa - torch.stack([plain.logits[(1, p)] for p in range(40)])).abs().max().item() < 1e-5
-    pb = torch.stack([mixed.logits[(2, p)] for p in range(30)])
-    assert (pb - hf_logits(deq_dir, b)).abs().max().item() < 1e-4
 
 
 @pytest.mark.parametrize("fused_ops", [True, False])

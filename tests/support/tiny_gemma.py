@@ -492,7 +492,7 @@ class GDriver:
                 self._drop(p)
 
     def plan(self, rows, admit=(), free=(), seq_len=None, share=None):
-        from llm_mini_infer.sched.plan import PRECISE, SAMPLE, STATE_ZERO
+        from llm_mini_infer.sched.plan import SAMPLE, STATE_ZERO
 
         b = self.b
         b.begin()
@@ -527,14 +527,13 @@ class GDriver:
             self._cover(slot, pos0 + 2)
         if dev:
             b.add_device_rows(np.asarray([r[0] for r in dev], np.int32))
-        for slot, toks, pos0, smp, *precise in rows:  # (slot, tokens, pos0, sample[, PRECISE])
+        for slot, toks, pos0, smp in rows:  # (slot, tokens, pos0, sample)
             if toks is None:
                 continue
             self._slide(slot, pos0)
             self._cover(slot, pos0 + len(toks) + (2 if smp else 0))
             b.add_explicit_row(slot, np.asarray(toks, np.int32), pos0,
-                               (STATE_ZERO if pos0 == 0 else 0) | (SAMPLE if smp else 0) |
-                               (PRECISE if precise and precise[0] else 0))
+                               (STATE_ZERO if pos0 == 0 else 0) | (SAMPLE if smp else 0))
             self._slots.append(slot)
         self.step_id += 1
         return b.finish(self.step_id)

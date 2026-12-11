@@ -61,16 +61,6 @@ Running requests that resumed from a rolled-back write fail too (`deps`, `_fail_
 removed node runs on but caches nothing more (`nocache`). An abort removes the request's unverified writes, and a
 readmission keeps those it reads (`_readmit_unverified`). An empty grammar mask (MASK_EMPTY) fails its request alone:
 its token is invalid, not what it computed.
-
-**The precise prefix** (`precise`: `runner.cuda.fp8_cold_prefill` on a runner with PRECISE rows; architecture.md, "The
-precise prefix"). PRECISE rows compute a shared prefix with BF16 activations into the precise namespace
-(`cache.radix.precise_ns`). Under `reuse`, an admission whose best hit is an FP8 checkpoint that has served
-`refine_after` resumes (`Node.hits`) and lies at least `refine_min` past the deepest precise checkpoint on its path is a
-**refiner**: its PRECISE rows end exactly at that checkpoint (source `refine`), then the rest of its prompt runs on the
-FP8 path. A shorter span is resumed from as a first reuse is, unless its writer stood on the FP8 copy
-(`Node.on_precise` false) or it is shorter than a checkpoint grid: the request then resumes from the precise copy below
-it (keeping it locked) and computes the span on the FP8 path. Refines of one checkpoint never overlap
-(`_refining_now`). A request whose computed positions are all precise donates into the precise namespace (`_keep`).
 """
 
 from __future__ import annotations
@@ -79,7 +69,6 @@ import contextlib
 import functools
 import heapq
 import logging
-import math
 import random
 import re
 import time
@@ -92,7 +81,7 @@ import numpy as np
 
 from ..cache.encoder import EncoderCache, Entry
 from ..cache.pools import PagePool, SlotPool, StatePool, WindowStore, window_pages_for_one_request
-from ..cache.radix import KEY_DTYPE, Match, Node, RadixCache, Spans, is_precise, lost_tokens, precise_ns
+from ..cache.radix import KEY_DTYPE, Match, Node, RadixCache, Spans, lost_tokens
 from ..engine.messages import (
     ABORT_REASONS,
     ABORT_SHUTDOWN,
@@ -114,7 +103,6 @@ from .plan import (
     LOGPROBS,
     MASKED,
     MAX_LOGIT_BIAS,
-    PRECISE,
     SAMPLE,
     STATE_ZERO,
     PlanBuilder,
@@ -183,7 +171,6 @@ class Req:
     __slots__ = (
         "arrival",
         "aside",
-        "base_precise",
         "bias",
         "cached",
         "compiled",
@@ -223,11 +210,8 @@ class Req:
         "own_ckpts",
         "pages",
         "pen",
-        "pend",
-        "plock",
         "priority",
         "prompt_len",
-        "refine",
         "resumed",
         "rid",
         "rope",
@@ -314,11 +298,7 @@ class Req:
         self.hints = sorted({int(h) for h in msg.cache_hints if 0 < int(h) < self.prompt_len})
         self.key64: np.ndarray | None = None  # radix key: the tokens as int64 (image spans: the images' keys)
         self.cached = -1  # prompt tokens served from the cache at the first admission
-        self.lock: Node | None = None  # deepest radix node this request holds locked (the FP8 namespace)
-        self.plock: Node | None = None  # and in its precise namespace (the precise prefix's copies)
-        self.refine = 0  # its prefill rows before this position are PRECISE (the precise prefix; 0: none)
-        self.pend = 0  # what it computed is precise up to here (a precise hit, then its PRECISE rows)
-        self.base_precise = False  # it stands on a precise copy (a precise hit, a refine, or an FP8 hit on one)
+        self.lock: Node | None = None  # deepest radix node this request holds locked
         self.deps: set[tuple[int, int]] = set()  # (aid, step) of in-flight cache writes its hit used
         self.targets: list[tuple[int, str]] = []  # desired checkpoint positions of this prefill, with their source
         self.waits = 0
@@ -470,12 +450,11 @@ class GrammarStart(IntEnum):
 
 class Orphan(NamedTuple):
     """Unverified writes that a request left with, or that its readmission will not read (`_orphan_unverified`,
-    `_readmit_unverified`), removed at the next `process` (`_remove_unverified`'s arguments): the namespaces, the
-    request's own, its key, the admissions that wrote them, the checkpoints they attached, the position each namespace
-    is removed from (none: 0), the pages whose marks then go (None: none) and its image spans."""
+    `_readmit_unverified`), removed at the next `process` (`_remove_unverified`'s arguments): the namespaces, its key,
+    the admissions that wrote them, the checkpoints they attached, the position each namespace is removed from (none:
+    0), the pages whose marks then go (None: none) and its image spans."""
 
     nss: set
-    ns: Hashable
     key: np.ndarray
     aids: list[int]
     ckpts: list
@@ -487,16 +466,8 @@ class Orphan(NamedTuple):
 # scheduler")
 MIXED_STEP_DELAY_MS = 3500.0
 
-# The precise prefix (architecture.md, "The precise prefix"): the resumes an FP8 checkpoint serves before the next one
-# recomputes it with BF16 activations. 1, not 0: the first reuse is free.
-REFINE_AFTER = 1
-# ... and the fewest tokens a refine recomputes (its FP8 checkpoint minus the deepest precise one below it): a refine
-# pays only for a long prefix. Without a minimum, unrelated prompts that share only a chat template's first tokens
-# (Gemma 4's sliding-window cache hits short prefixes) would refine those few tokens again and again.
-REFINE_MIN = 256
-PRECISE_MODES = ("reuse", "bf16", "fp8")
 # The sources of the checkpoints a request's deeper checkpoint may demote (`Scheduler._supersede`): a conversation's
-# own states. A client's hint and a refine's end stay live
+# own states. A client's hint stays live
 DEMOTABLE = frozenset(CHECKPOINT_SOURCES.index(s) for s in ("prefill", "branch", "decode", "finish", "preempt"))
 # ... and those a request continues from, where an earlier request stopped (`Req.continues`)
 CONTINUED = frozenset(CHECKPOINT_SOURCES.index(s) for s in ("decode", "finish", "preempt"))
@@ -504,9 +475,6 @@ PREFILL, PREEMPT = CHECKPOINT_SOURCES.index("prefill"), CHECKPOINT_SOURCES.index
 # The longest a request waits for its grammar's build, from `add` (`dev.structured_output.compile_timeout_s`); a build
 # that runs on is not stopped: it fills the cache when it ends
 COMPILE_TIMEOUT_S = 60.0
-# How a refine is stepped (architecture.md, "The precise prefix"): fixed pieces of at most REFINE_CHUNK tokens by
-# default (on larger budgets it, not the budget, bounds a piece; a step may carry several pieces)
-REFINE_CHUNK = 2048
 
 
 def derive_mixed_step_row_tokens(*, decode_ms: float, decode_rows: int, prefill_ms: float, prefill_tokens: int,
@@ -530,33 +498,6 @@ def derive_mixed_step_row_tokens(*, decode_ms: float, decode_rows: int, prefill_
     if n >= max_num_seqs * max_num_batched_tokens:
         return 0, f"off: every step may take a full budget of prefill next to max_num_seqs rows ({why})"
     return n, why
-
-
-def derive_precise_cost(precise_step_ms: float, prefill_step_ms: float) -> float:
-    """A PRECISE token's cost in FP8 prefill tokens of a step's time (the mixed-step bound): the measured ratio of a
-    PRECISE prefill step to an FP8 one, at least 1 (the two timings' noise can put it below), 1 when either is
-    unmeasured. The scheduler applies the same floor to a given cost."""
-    return max(1.0, precise_step_ms / prefill_step_ms) if precise_step_ms and prefill_step_ms else 1.0
-
-
-def derive_refine_chunk_tokens(*, max_num_batched_tokens: int, max_num_seqs: int, mtp_k_max: int, grid: int,
-                               drafter: str | None = None) -> tuple[int, str]:
-    """The default `dev.cache.refine_chunk_tokens` (a refine's fixed piece) and its reason: `REFINE_CHUNK`, at most what
-    a step leaves next to a full batch of decode rows, on the checkpoint grid, so that a piece never waits for the
-    load to drop; at least one grid. A decode row counts 1 + `mtp_k_max` tokens: with a `drafter` (its name: the
-    assistant) its largest k, so that changing k never changes the precise copy (`config.mtp_k_max`); without one, the
-    set k (Qwen's MTP layer)."""
-    rows = max_num_seqs * (1 + mtp_k_max)
-    n = max(min(REFINE_CHUNK, max_num_batched_tokens - rows) // grid * grid, min(grid, max_num_batched_tokens))
-    k = f" (1 + {drafter}'s largest k, {mtp_k_max})" if drafter else ""
-    why = (f"{n:,}: min({REFINE_CHUNK:,}, max_num_batched_tokens {max_num_batched_tokens:,} - {max_num_seqs} rows x "
-           f"{1 + mtp_k_max}{k}) on the {grid}-token grid")
-    if n + rows > max_num_batched_tokens:  # at the set k the scheduler checks the piece itself (it refuses one that
-        # cannot fit next to its decode rows)
-        return n, f"{why}, at least one grid" + (": no room next to a full batch of decode rows of that k" if drafter
-                                                 else ": a piece waits for steps with fewer decode rows")
-    return n, f"{why}: a piece fits next to a full batch of decode rows" + (
-        " at any k, so k never changes the precise copy" if drafter else "")
 
 
 NEVER_ENDS = 1 << 30  # `end_drafts`: no prefix of the drafts ends the grammar
@@ -631,19 +572,16 @@ def advance_matcher(m: Any, toks: list[int], eos: frozenset[int]) -> tuple[bool,
 
 class StepBudget:
     """What the plan under construction may still schedule (architecture.md, "The scheduler"). `hard`:
-    max_num_batched_tokens left, which a bidirectional span or a refine's piece may take whole. `soft`: the prefill
-    budget left, which a step's decode rows bound to `mixed_step_row_tokens` / n, at least one checkpoint grid
-    (`bounded`); while bounded, a PRECISE token weighs `cost` FP8 prefill tokens there (the runner's measured ratio),
-    and once in `hard`. `cap`: a harness's cap on PRECISE chunks (0: none); `chunk_cap`: one request's chunk at most
-    (`long_prefill_token_threshold`, 0: none). A span or a piece can leave `soft` below 0: nothing more is planned
+    max_num_batched_tokens left, which a bidirectional span may take whole. `soft`: the prefill budget left, which a
+    step's decode rows bound to `mixed_step_row_tokens` / n, at least one checkpoint grid. `chunk_cap`: one request's
+    chunk at most (`long_prefill_token_threshold`, 0: none). A span can leave `soft` below 0: nothing more is planned
     then."""
 
-    __slots__ = ("bounded", "cap", "chunk_cap", "cost", "hard", "soft")
+    __slots__ = ("chunk_cap", "hard", "soft")
 
-    def __init__(self, tokens: int, cost: float = 1.0, cap: int = 0, chunk_cap: int = 0):
+    def __init__(self, tokens: int, chunk_cap: int = 0):
         self.hard = self.soft = tokens
-        self.bounded = False
-        self.cost, self.cap, self.chunk_cap = cost, cap, chunk_cap
+        self.chunk_cap = chunk_cap
 
     def decode_rows(self, n: int, width: int, row_tokens: int, grid: int) -> None:
         """The step carries n decode rows of `width` tokens: they take their tokens, and with `row_tokens` they bound
@@ -652,26 +590,18 @@ class StepBudget:
         self.hard = self.soft
         if row_tokens:
             self.soft = min(self.soft, max(grid, row_tokens // n))
-            self.bounded = True
 
-    def tokens(self, precise: bool) -> int:
-        """The tokens a chunk may take from what is left: its own count, or a PRECISE chunk's weighed while bounded."""
-        if not precise:
-            return self.soft
-        n = min(self.hard, int(self.soft / self.cost)) if self.bounded else min(self.soft, self.hard)
-        return min(n, self.cap) if self.cap else n
-
-    def chunk(self, left: int, precise: bool) -> int:
+    def chunk(self, left: int) -> int:
         """The most a request with `left` tokens to prefill may take in this step's chunk."""
-        return min(left, self.tokens(precise), self.chunk_cap or left)
+        return min(left, self.soft, self.chunk_cap or left)
 
-    def room(self, chunk: int, precise: bool) -> int:
+    def room(self, chunk: int) -> int:
         """The tokens a chunk of `chunk` tokens may add (its forced prefix): what the plan and the chunk cap leave."""
-        return min(self.hard, self.tokens(precise), self.chunk_cap or self.hard) - chunk
+        return min(self.hard, self.soft, self.chunk_cap or self.hard) - chunk
 
-    def charge(self, tokens: int, precise: bool) -> None:
-        """A chunk of `tokens` was planned (a PRECISE one weighed while bounded)."""
-        self.soft -= math.ceil(tokens * self.cost) if precise and self.bounded else tokens
+    def charge(self, tokens: int) -> None:
+        """A chunk of `tokens` was planned."""
+        self.soft -= tokens
         self.hard -= tokens
 
 
@@ -713,11 +643,9 @@ class Scheduler:
                  demote_superseded: bool = True, mixed_step_row_tokens: int = 0, encoder_rows: int = 0,
                  encoder_budget: int = 0, positions: Positions | None = None, grammars: Any = None,
                  window: int = 0, window_page_size: int = 0, bidirectional_images: bool = False,
-                 draft_kv: bool = True, precise: str = "fp8", refine_after: int = REFINE_AFTER,
-                 refine_min: int = REFINE_MIN,
-                 precise_cost: float = 1.0, refine_chunk_tokens: int = 0, mtp_k_max: int = 0,
-                 forced_prefix: bool = False, eos_free_finish: bool = False, batch_invariant: bool = False,
-                 logprobs: bool = False, penalties_vocab: int = 0, compile_timeout_s: float = COMPILE_TIMEOUT_S,
+                 draft_kv: bool = True, forced_prefix: bool = False, eos_free_finish: bool = False,
+                 batch_invariant: bool = False, logprobs: bool = False, penalties_vocab: int = 0,
+                 compile_timeout_s: float = COMPILE_TIMEOUT_S,
                  draft_counts: tuple[int, ...] = (), count_schedule: tuple[int, ...] = (),
                  mixed_draft_counts: bool = False, draft_cap: tuple[int, int] | None = None,
                  draft_overrides: int = 0):
@@ -784,45 +712,12 @@ class Scheduler:
             self.cache = RadixCache(page_size, self.kv, self.windows if window else self.states, hybrid=hybrid)
         elif prefix_caching:
             log.info("prefix caching is off: a hybrid model needs checkpoint state slots")
-        # The precise prefix (module docstring): which prefill rows are PRECISE. Refines need checkpoint hits (hybrid
-        # and sliding-window models); the precise namespace needs the cache
-        if precise not in PRECISE_MODES:
-            raise ValueError(f"precise {precise!r}: one of {', '.join(PRECISE_MODES)}")
-        if precise == "reuse" and (self.cache is None or not hybrid):
-            precise = "fp8"  # nothing is reused, or hits are not checkpoints (attention-only models)
-        self.precise = precise
-        self.pns_on = self.cache is not None and precise != "fp8"  # the precise namespace is in use
-        self.refine_after = refine_after
-        self.refine_min = refine_min
-        # An FP8 checkpoint's node id -> the request refining it, while its PRECISE rows have not reached their target
-        # (`_refining_now`; `_refined`)
-        self._refining: dict[int, Req] = {}
         # Unverified writes (module docstring, Rollback): the requests that have some, whether a removal took nodes
         # since the last `_mark_nocache`, and the writes a plan under construction orphaned, removed at the next
         # `process` (`Orphan`)
         self._n_unv = 0
         self._removed = False
         self._orphans: list[Orphan] = []
-        self.precise_cost = max(1.0, float(precise_cost))  # a PRECISE token in FP8 prefill tokens of a step's time
-        self.precise_cap = 0  # a cap on PRECISE chunks' tokens (0: none; harnesses vary the precise copy's chunking)
-        # How a refine is stepped (architecture.md, "The precise prefix"): fixed pieces of `piece` tokens from position
-        # 0. Unless set, the piece leaves room for decode rows of `mtp_k_max` drafts (`config.mtp_k_max`, at least
-        # `mtp_k`), as the engine derives it
-        if refine_chunk_tokens and not (0 < refine_chunk_tokens <= max_num_batched_tokens and
-                                        refine_chunk_tokens % checkpoint_grid == 0):
-            raise ValueError(f"refine_chunk_tokens {refine_chunk_tokens}: a positive multiple of the checkpoint grid "
-                             f"({checkpoint_grid}), at most max_num_batched_tokens ({max_num_batched_tokens})")
-        room = max_num_batched_tokens - max_num_seqs * (1 + mtp_k)
-        if refine_chunk_tokens and refine_chunk_tokens > room:
-            # A piece waits whole: one that does not fit next to a full batch of decode rows runs only in steps with
-            # fewer, so under steady load a refine's next piece would starve (and a waiting refiner hold the queue)
-            raise ValueError(f"refine_chunk_tokens {refine_chunk_tokens}: at most {room} (max_num_batched_tokens "
-                             f"{max_num_batched_tokens} - max_num_seqs {max_num_seqs} decode rows x {1 + mtp_k}: a "
-                             "piece must fit next to a full batch of decode rows)")
-        self.piece = refine_chunk_tokens or derive_refine_chunk_tokens(
-            max_num_batched_tokens=max_num_batched_tokens, max_num_seqs=max_num_seqs,
-            mtp_k_max=max(mtp_k, mtp_k_max), grid=checkpoint_grid)[0]
-        self._plan_precise = False  # the plan being built has PRECISE rows
 
         s = max_num_seqs + 1
         self.aid = np.zeros(s, np.int64)  # admission ID; 0 = free slot
@@ -900,13 +795,6 @@ class Scheduler:
         self.cache_waits = 0  # admissions deferred one step for KV or a checkpoint being written
         # Prompt tokens the tree held for an admission but it recomputed, by cause (`_count_lost`)
         self.lost_tokens: dict[str, int] = dict.fromkeys(LOST_CAUSES, 0)
-        # The precise prefix: admissions that recomputed a cached prefix with BF16 activations (refiners), the tokens of
-        # PRECISE rows scheduled, and admissions resumed from a precise checkpoint
-        self.refines = 0
-        self.precise_tokens = 0
-        self.precise_hits = 0
-        # ... and the steps that carried PRECISE rows
-        self.precise_steps = 0
         # MTP (vllm:spec_decode_*): verified decode rows, their drafts, the accepted ones, and acceptance per position
         self.spec_drafts = 0
         self.spec_draft_tokens = 0
@@ -1258,8 +1146,7 @@ class Scheduler:
         self._mark_id += 1  # mark[slot] == _mark_id: the slot has a row in the plan being built
         self._plan_rows = {}
         self._plan_admits.clear()
-        budget = self._budget = StepBudget(self.max_tokens, self.precise_cost, self.precise_cap, self.chunk_cap)
-        self._plan_precise = False
+        budget = self._budget = StepBudget(self.max_tokens, self.chunk_cap)
         preempted = stop_running = False
         hold: Req | None = None  # its chunk waits for pages behind a request short of encoder rows
         n_pre = self.num_preemptions
@@ -1356,8 +1243,6 @@ class Scheduler:
         for slot, first, n in self.pending_wclear:
             b.add_wpages(slot, first, [0] * n)
         self.pending_wclear.clear()
-        if self._plan_precise:
-            self.precise_steps += 1
         if b.n_sched > b.n_device and not self.mixed_draft_counts:
             d = self.k  # explicit rows: a step on the runners' token-bucket graphs, which draft k (`sched.plan`)
         if self.k:
@@ -1379,7 +1264,7 @@ class Scheduler:
             masked = np.flatnonzero(flags & MASKED)
             if len(masked):
                 inf.masked = masked
-        # Prefill tokens computed: the explicit rows (prompt chunks, recompute and refines included; a final chunk's
+        # Prefill tokens computed: the explicit rows (prompt chunks and recompute included; a final chunk's
         # forced tokens too); a decode row's k drafts are verify work (spec_draft_tokens)
         self.prompt_tokens += b.n_tokens
         self._last_inf = inf  # the EOS-free finish's gate reads the step in flight (`_eos_free`)
@@ -1474,8 +1359,8 @@ class Scheduler:
             chunk = self._next_chunk(req, start, int(self.total[slot]))
             if chunk is None:
                 starved |= self._enc_short  # its next image found the encoder cache's rows referenced
-                continue  # nothing fits what the step leaves (a PRECISE token, a piece, its next image)
-            end, enc_new, nf, precise = chunk
+                continue  # nothing fits what the step leaves (its next image)
+            end, enc_new, nf = chunk
             if self.window:  # the chunk's first query reads from start − W + 1 on
                 self._wrelease(slot, start)
             need, needw, nf = self._chunk_pages(end, nf, int(self.num_pages[slot]), int(self.num_wpages[slot]),
@@ -1500,24 +1385,19 @@ class Scheduler:
             self._grow(slot, need)
             self._wgrow(slot, needw)
             self.mark[slot] = self._mark_id
-            self._cache_chunk(req, slot, self._chunk_row(req, slot, start, end, enc_new, nf, precise), start, end)
+            self._cache_chunk(req, slot, self._chunk_row(req, slot, start, end, enc_new, nf), start, end)
         return preempted, blocked, None
 
-    def _next_chunk(self, req: Req, start: int, total: int) -> tuple[int, list[int] | None, int, bool] | None:
+    def _next_chunk(self, req: Req, start: int, total: int) -> tuple[int, list[int] | None, int] | None:
         """The next chunk [start, end) of a prefill that the plan can take, first chunks and later ones alike: (end, the
-        images it encodes, None without images; the forced tokens a final chunk takes; whether its rows are PRECISE, the
-        precise prefix's), or None when nothing fits."""
-        precise = start < req.refine
-        if precise and req.refine < total:  # a reuse refine's piece (bf16's cold prompt: refine == total)
-            avail = self._piece_tokens(req, start)
-        else:
-            avail = self._budget.chunk(total - start, precise)
+        images it encodes, None without images; the forced tokens a final chunk takes), or None when nothing fits."""
+        avail = self._budget.chunk(total - start)
         if avail <= 0:
             return None
         end, enc_new = self._chunk_to(req, start, total, avail)
         if end <= start:
             return None
-        nf = self._n_forced(req, end - start, precise) if end == total else 0
+        nf = self._n_forced(req, end - start) if end == total else 0
         if nf < 0:  # its forced prefix whole does not fit next to the prompt's end: a shorter chunk now, the end later
             if enc_new is not None:
                 self.encoder.rollback()  # the images' reservation (`_image_window`), made again for the shorter chunk
@@ -1525,7 +1405,7 @@ class Scheduler:
             if end <= start:
                 return None
             nf = 0
-        return end, enc_new, nf, precise
+        return end, enc_new, nf
 
     def _chunk_to(self, req: Req, start: int, total: int, avail: int) -> tuple[int, list[int] | None]:
         """(end, the images it encodes or None without images) of the next chunk given `avail` tokens; end == start
@@ -1553,8 +1433,7 @@ class Scheduler:
             pages, wpages = need(end + chain)
         return pages, wpages, nf
 
-    def _chunk_row(self, req: Req, slot: int, start: int, end: int, enc_new: list[int] | None, nf: int,
-                   precise: bool) -> int:
+    def _chunk_row(self, req: Req, slot: int, start: int, end: int, enc_new: list[int] | None, nf: int) -> int:
         """Plan the chunk [start, end) of the request in `slot`, its pages secured: its images' encodes, its row, its
         spans, the slot's counters and the step's budget, the budget of its `nf` forced tokens included, which
         `_commit_tails` adds to the row. Returns its row."""
@@ -1564,7 +1443,7 @@ class Scheduler:
             self._image_commit(req, start, end, total, enc_new)
         toks = req.tokens[start:end]
         final = end == total
-        b.add_explicit_row(slot, toks, start, (STATE_ZERO if start == 0 else 0) | (PRECISE if precise else 0) |
+        b.add_explicit_row(slot, toks, start, (STATE_ZERO if start == 0 else 0) |
                            ((SAMPLE | (MASKED if self.masked[slot] else 0) | (LOGPROBS if self.lp[slot] >= 0 else 0))
                             if final else 0),
                            -1 if final else int(req.tokens[end]), *self._image_inputs(req, start, end, total))
@@ -1572,7 +1451,7 @@ class Scheduler:
             self._add_spans(row, req, start, end)
         self.num_sched[slot] = end
         self.mirror[slot] += end - start
-        self._budget.charge(end - start + nf, precise)
+        self._budget.charge(end - start + nf)
         if nf:
             self._tails.append((row, slot, req, nf))
         if final:
@@ -1680,26 +1559,16 @@ class Scheduler:
             # this plan, whose pages come from this step's copies and forward.
             info = self._plan_rows.get(aid)
             whole, remain = True, False
-            for lk in (req.lock, req.plock):
-                if lk is None or lk.dead:
-                    continue
-                full = self._lock_end(req, lk)
-                end = full if info is None else min(full, info[1])
+            lk = req.lock
+            if lk is not None and not lk.dead:
+                end = lk.end if info is None else min(lk.end, info[1])
                 remain |= self.cache.readopt(lk, req.pages, end, int(self.last_step[slot]), aid, req.cow, req.hit,
                                              force)
-                whole &= end == full
+                whole = end == lk.end
             if whole:
                 req.dup = remain
                 if remain:
                     req.dup_swaps = self.cache.swaps
-
-    @staticmethod
-    def _lock_end(req: Req, lk: Node) -> int:
-        """Where the request's pages may replace the tree's along its lock `lk` (`_readopt`, `_adopt_verified`): the
-        lock's end, but along its precise lock only what it computed precise (`pend`): it computes the positions past
-        that on the FP8 path. (An attention-only precise hit locks the node ending at the hit, `RadixCache.end_at_hit`,
-        not the node holding hit − 1, which could run past the hit and past the request's own tokens.)"""
-        return lk.end if lk is req.lock else min(lk.end, req.pend)
 
     # -- admission ---------------------------------------------------------------------------------------------
 
@@ -1737,8 +1606,7 @@ class Scheduler:
         b, cache, ps = self.builder, self.cache, self.ps
         total = len(req.tokens)
         step = self.step_id + 1
-        m = pm = Match()
-        refine, short = 0, False
+        m = Match()
         if cache is not None:
             forbid = (lambda pos: self._in_span(req, pos)) if self.bidi and len(req.sp_start) else None
             key = self._key(req)
@@ -1746,66 +1614,29 @@ class Scheduler:
             # recomputes them (`sched.plan`, ADMIT), and only a prompt's tokens can come with an admission
             cap = total if req.pen is None else min(total, req.prompt_len + 1)
             m = cache.match(req.ns, key, step, cap - 1, forbid=forbid, spans=req.spans)
-            if self.pns_on:  # the precise prefix's copies (module docstring)
-                pm = cache.match(precise_ns(req.ns), key, step, cap - 1, forbid=forbid, spans=req.spans)
             # The hit is pinned by its STATE_COPY below, not here: a request that waits reads nothing, and its
             # matched checkpoint may then make room for the branch checkpoint it waits for. Until the STATE_COPY,
             # nothing can evict it: `_branch_wait` waits whenever its allocation succeeds, and page eviction skips the
             # hit's path once it is locked.
-            best = max(m.hit, pm.hit)
-            pending = m.pending
-            if pending and self.precise == "reuse" and pm.hit and pending - pm.hit < min(self.grid, self.refine_min):
-                # an FP8 checkpoint that the `short` rule below passes over whatever its writer: once it is visible,
-                # the request resumes from the precise copy all the same, so a wait would only cost it a step
-                pending = 0
-            wait = pending > best or self._branch_wait(m, cap, step, floor=pm.hit)
-            if not wait and self.pns_on:
-                # a precise copy at least as deep as the FP8 hit is being written by this plan: it comes next step
-                wait = (pm.pending > pm.hit and pm.pending >= m.hit) or \
-                    self._branch_wait(pm, cap, step, floor=m.hit)
-            if not wait and self.precise == "reuse" and m.hit > pm.hit:
-                gap = m.hit - pm.hit
-                if pm.hit and gap < self.refine_min and (gap < self.grid or not m.node.on_precise):
-                    # an FP8 checkpoint less than a refine above the precise copy whose state sits on the prefix's
-                    # FP8 copy (the end of a request whose prompt was the shared prefix, computed before the refine),
-                    # or less than a grid above it whatever its writer (a chunk cut short at an image span): resume
-                    # from the precise one, which stays locked, and compute the rest on the FP8 path
-                    short = True
-                elif gap >= max(1, self.refine_min) and m.node.hits >= self.refine_after:
-                    if pm.pending > pm.hit or self._refining_now(m.node):
-                        # a precise prefix of its path is being written, or another request refines this checkpoint
-                        # in several steps (its chunks before the last leave no checkpoint): resume next step
-                        wait = True
-                    else:
-                        refine = m.hit  # a refiner: [pm.hit, m.hit) in PRECISE rows
-            if wait:
+            if m.pending > m.hit or self._branch_wait(m, cap, step):
                 req.waits += 1
                 self.cache_waits += 1
                 return Admit.WAIT
         # It continues where an earlier request stopped (`Req.continues`) if its key runs through the whole of a cached
         # path's last node: the end of what that request computed, where nothing branches
         extends = bool(m.path) and m.kv_len == m.path[-1].end and not m.path[-1].children
-        if refine or short or (pm.hit and pm.hit >= m.hit):
-            use = pm  # a precise hit (or a refiner's start: the deepest precise checkpoint, or 0)
-        else:
-            use = m
-        hit = use.hit
-        if not refine and self.precise == "bf16" and not hit:
-            refine = total  # every prefill row of a prompt without a hit is PRECISE
-        on_fp8 = use is m and m.node is not None and m.node.on_precise
-        req.base_precise = bool(refine) or (use is pm and bool(hit)) or on_fp8
+        hit = m.hit
         if hit:
-            if use.node.end != hit:  # attention-only: lock what the hit reads, no more (`RadixCache.end_at_hit`)
-                cache.end_at_hit(use)
-            cache.lock(use.node)
+            if m.node.end != hit:  # attention-only: lock what the hit reads, no more (`RadixCache.end_at_hit`)
+                cache.end_at_hit(m)
+            cache.lock(m.node)
             if self.window:  # its window's pages are read below, after `_ensure_pages` (which evicts windows)
-                cache.pin_checkpoint(use.node)
-        req.refine = refine
-        req.targets = self._targets(req, hit, max(m.kv_len, pm.kv_len), total)
+                cache.pin_checkpoint(m.node)
+        req.targets = self._targets(req, hit, m.kv_len, total)
 
         def give_up(result: Admit) -> Admit:  # not admitted: the hit and the images' reservation go
             if hit:
-                cache.unlock(use.node)
+                cache.unlock(m.node)
             if len(req.sp_start):
                 self.encoder.rollback()
             return result
@@ -1813,7 +1644,7 @@ class Scheduler:
         chunk = self._next_chunk(req, hit, total)
         if chunk is None:
             return give_up(Admit.NO_ROOM)
-        end, enc_new, nf, precise = chunk
+        end, enc_new, nf = chunk
         # The copy of a partial last page; under MTP also of a full one ending at the hit, whose drafter KV at hit − 1
         # the first chunk rewrites (it depends on the token at the hit), if the drafter has KV of its own. Window mode:
         # the window's pages before the hit are shared; a partial last one is copied like the KV's
@@ -1830,13 +1661,13 @@ class Scheduler:
             if start is GrammarStart.FAILED:
                 return give_up(Admit.FAILED)
         # After _ensure_pages: freeing duplicates may swap the tree's pages on the (locked) hit path.
-        full, tail = cache.hit_pages(use) if hit else ([], 0)
+        full, tail = cache.hit_pages(m) if hit else ([], 0)
         below = False
         if cow and not tail:
             tail = full.pop()  # the full page holding hit − 1: copied, like a partial one
             # It holds another admission's unverified writes, or its drafter KV at hit − 1 comes from a state computed
             # from some (`_unverified`)
-            below = bool(cache.unverified[tail]) or self._unverified_ckpt(use.node)
+            below = bool(cache.unverified[tail]) or self._unverified_ckpt(m.node)
         slot = self.slots.alloc()
         live = self.states.alloc_live()
         own = self.kv.alloc(n_new)
@@ -1849,7 +1680,7 @@ class Scheduler:
         if self.window:
             wl = self._wlow(hit)
             if hit:
-                lo, wp = self.windows.get(use.node.ckpt)
+                lo, wp = self.windows.get(m.node.ckpt)
                 if lo != wl or len(wp) != -(-hit // wps) - lo:
                     raise RuntimeError(f"the window at {hit} covers pages [{lo}, {lo + len(wp)})")
                 wshared = wp[:hit // wps - lo]
@@ -1862,31 +1693,18 @@ class Scheduler:
         self._admissions += 1
         self._plan_admits.add(aid)
         req.status, req.slot, req.state_slot, req.pages = RUNNING, slot, live, pages
-        req.lock = req.plock = None
+        req.lock = None
         req.resumed, req.own_ckpts, req.continues, req.demoted = None, [], extends, []
         req.nocache = False
         req.dup_swaps = -1
-        req.pend = 0
         if hit:
-            if use is pm:
-                req.plock, req.pend = use.node, hit  # what it resumes from is precise
-                self.precise_hits += 0 if refine else 1
-            else:
-                req.lock = use.node
-                use.node.hits += 1  # an FP8 checkpoint's resumes: refined once it has served `refine_after`
-                if use.node.ckpt:
-                    req.resumed = (use.node, use.node.ckpt, use.node.ckpt_ready)
-                    req.continues |= use.node.ckpt_src in CONTINUED
-            if use.node.ckpt:  # a checkpoint's resume (hybrid and sliding-window models), in either namespace
-                use.node.served += 1
-                self.ckpt_resumes[use.node.ckpt_src] += 1
-        if refine and self.precise == "reuse":
-            self.refines += 1
-            piece = min(self.precise_cap or self.piece, self.max_tokens)
-            n = -(-refine // piece) - hit // piece
-            log.info("request %s refines a shared prefix: PRECISE rows [%d, %d) in %d %s of up to %d tokens",
-                     req.label, hit, refine, n, "piece" if n == 1 else "pieces", piece)
-        req.deps = cache.pending_writers(use.path, hit, use.node) if hit else set()
+            req.lock = m.node
+            if m.node.ckpt:  # a checkpoint's resume (hybrid and sliding-window models)
+                req.resumed = (m.node, m.node.ckpt, m.node.ckpt_ready)
+                req.continues |= m.node.ckpt_src in CONTINUED
+                m.node.served += 1
+                self.ckpt_resumes[m.node.ckpt_src] += 1
+        req.deps = cache.pending_writers(m.path, hit, m.node) if hit else set()
         if not req.t_admit_ns:
             req.t_admit_ns = time.perf_counter_ns()
         first = req.cached < 0
@@ -1897,7 +1715,7 @@ class Scheduler:
         else:
             self.readmit_hits += hit
         if cache is not None:
-            self._count_lost(m, pm, use, hit)
+            self._count_lost(m, hit)
         if self.hybrid and cache is not None:
             if hit:
                 self.ckpt_hits += 1
@@ -1979,14 +1797,12 @@ class Scheduler:
             if wtail:
                 b.add_wkv_copy(wtail, wown[0])
         elif hit and self.hybrid:
-            b.add_state_copy(use.node.ckpt, live)
-            cache.pin_checkpoint(use.node)  # read by this plan: no later allocation while it is built may evict it
-        row = self._chunk_row(req, slot, hit, end, enc_new, nf, precise)
+            b.add_state_copy(m.node.ckpt, live)
+            cache.pin_checkpoint(m.node)  # read by this plan: no later allocation while it is built may evict it
+        row = self._chunk_row(req, slot, hit, end, enc_new, nf)
         if req.unv >= 0:
-            self._readmit_unverified(req, use is pm, hit, use.node)
+            self._readmit_unverified(req, hit, m.node)
         self._cache_chunk(req, slot, row, hit, end)
-        if refine and self.precise == "reuse" and req.pend < refine:
-            self._refining[m.node.id] = req  # until its PRECISE rows reach `refine` (`_refining_now`)
         return Admit.ADMITTED
 
     # -- structured output ------------------------------------------------------------------------------------
@@ -2015,28 +1831,26 @@ class Scheduler:
             return GrammarStart.FAILED, None
         return (GrammarStart.ENDED, None) if ended else (GrammarStart.ACTIVE, m)
 
-    def _n_forced(self, req: Req, chunk: int, precise: bool = False) -> int:
+    def _n_forced(self, req: Req, chunk: int) -> int:
         """How many of its grammar's forced tokens a request's final prefill chunk of `chunk` tokens takes
         (architecture.md, "Grammar-aware heads"): only before its first output, and as many as leave room for the
         chunk's own sample within max_tokens (its positions then stay below ADMIT's commit limit), fit what the plan has
-        left (max_num_batched_tokens, the step's budget, weighed for a PRECISE chunk's tokens,
-        long_prefill_token_threshold) and the positions `add` reserved past the prompt (`reserve`: a prompt it took fits
-        the pool with them, but for a drafter's chain after them, `_chunk_pages`). They are best-effort: a chunk that
-        would wait or preempt for their pages takes none (`_chunk_pages`), and one whose row has a CKPT record off the
-        grid at the prompt's end samples them (`_commit_tails`).
+        left (max_num_batched_tokens, the step's budget, long_prefill_token_threshold) and the positions `add` reserved
+        past the prompt (`reserve`: a prompt it took fits the pool with them, but for a drafter's chain after them,
+        `_chunk_pages`). They are best-effort: a chunk that would wait or preempt for their pages takes none
+        (`_chunk_pages`), and one whose row has a CKPT record off the grid at the prompt's end samples them
+        (`_commit_tails`).
 
         Under batch invariance (`forced_whole`) a final chunk takes them whole, as many as the request alone decides:
         within max_tokens and the positions `add` reserved, less a drafter's chain after them (their pages are then
         needed like the chunk's own, `_chunk_pages`), past the step's prefill bound and the chunk cap but within
         max_num_batched_tokens; −1 when they do not fit next to the chunk (it is cut short of the prompt's end,
-        `_next_chunk`). A PRECISE chunk (the precise prefix, batch-dependent anyway) takes what its budget leaves."""
+        `_next_chunk`)."""
         if not req.forced or req.n_out or req.unrep:
             return 0
-        room = self._budget.room(chunk, precise)
+        room = self._budget.room(chunk)
         if self.forced_whole:
             f = min(len(req.forced), req.max_out - 1, self.reserve - self.chain)
-            if precise:
-                return max(0, min(f, room))
             return f if f <= self._budget.hard - chunk else -1
         return max(0, min(len(req.forced), req.max_out - 1, room, self.reserve))
 
@@ -2576,26 +2390,18 @@ class Scheduler:
                     if e is not None and not e.refs:
                         self.encoder.drop(k)
 
-    def _count_lost(self, m: Match, pm: Match, use: Match, hit: int) -> None:
-        """An admission's lost tokens: what the tree held for it within its limit (the deeper of its two namespaces'
-        matches) past its hit, which it recomputes, by cause (`cache.radix`, Lost tokens); and `precise`: an FP8 copy's
-        usable hit above the precise copy it resumed from (a refine, or a resume just below an FP8 checkpoint)."""
-        lo = hit
-        if use is pm and m.hit > hit:
-            self.lost_tokens["precise"] += m.hit - hit
-            lo = m.hit
-        deep = m if m.held >= pm.held else pm
-        lost_tokens(deep, lo, deep.held, self.lost_tokens)
+    def _count_lost(self, m: Match, hit: int) -> None:
+        """An admission's lost tokens: what the tree held for it within its limit past its hit, which it recomputes, by
+        cause (`cache.radix`, Lost tokens)."""
+        lost_tokens(m, hit, m.held, self.lost_tokens)
 
-    def _branch_wait(self, m: Match, total: int, step: int, floor: int = 0) -> bool:
+    def _branch_wait(self, m: Match, total: int, step: int) -> bool:
         """The branch point lies in KV that the plan being built writes: add a checkpoint there to the writing row
-        (if it can take one) and defer the request one step. Hybrid and sliding-window models only (`hybrid`). `m` is
-        one namespace's match (the writer's row inserts into it); `floor`: the request's hit in the other one, which
-        the wait must deepen."""
+        (if it can take one) and defer the request one step. Hybrid and sliding-window models only (`hybrid`)."""
         if not self.hybrid:
             return False
         bp = min(m.kv_len, total - 1)  # the desired branch point, as in `_targets`; placed on the writer's grid below
-        if bp <= max(m.hit, floor):
+        if bp <= m.hit:
             return False
         node = self.cache.node_covering(m.path, bp - 1)
         if node is None or node.ready != step:
@@ -2613,21 +2419,20 @@ class Scheduler:
             c = start + (c - start) // self.grid * self.grid
         if self.bidi:
             c = self._ckpt_pos(self.slot_req[wslot], c, start, end, bp)
-        if c <= max(start, m.hit, floor):
+        if c <= max(start, m.hit):
             return False  # no position that row can checkpoint would deepen the hit
         target = self.cache.node_ending_at(node, c)
         if target.ckpt:
             return target.ckpt_ready == step
         w = self.slot_req[wslot]
         if self.window:  # the writer holds its window pages before c: the chunk reads them
-            self.cache.attach(target, self._make_window(w, c), step, node.writer, "branch",
-                              on_precise=w.base_precise)
+            self.cache.attach(target, self._make_window(w, c), step, node.writer, "branch")
         else:
             dst = self.cache.alloc_checkpoint(step)
             if not dst:
                 self.ckpts_skipped += 1
                 return False
-            self.cache.attach(target, dst, step, node.writer, "branch", on_precise=w.base_precise)
+            self.cache.attach(target, dst, step, node.writer, "branch")
             self.builder.add_ckpt(row, c - start, dst)
         if w.unv >= 0:  # computed from the writer's unverified writes: among them (module docstring, Rollback)
             w.unv_ckpts.append((target, target.ckpt, step))
@@ -2636,8 +2441,7 @@ class Scheduler:
 
     def _targets(self, req: Req, hit: int, kv_len: int, total: int) -> list[tuple[int, str]]:
         """Desired checkpoint positions of this prefill (architecture.md, "Checkpoints": the end of a prompt, a branch
-        point, a client hint), with their source: (position, "prefill" | "branch" | "hint" | "refine"). Hints and a
-        refiner's target (`req.refine`, the FP8 checkpoint it recomputes: its PRECISE rows end there) are exact;
+        point, a client hint), with their source: (position, "prefill" | "branch" | "hint"). Hints are exact;
         `_cache_chunk` places the others."""
         if not self.hybrid or self.cache is None:
             return []
@@ -2651,8 +2455,6 @@ class Scheduler:
         for h in req.hints:
             if hit < h <= total:
                 out[h] = "hint"
-        if hit < req.refine < total:
-            out[req.refine] = "refine"
         return sorted(out.items())
 
     def _grid_point(self, start: int, end: int, d: int) -> int:
@@ -2661,14 +2463,8 @@ class Scheduler:
         return end if d >= end else start + (d - start) // self.grid * self.grid
 
     def _chunk_end(self, req: Req, start: int, total: int, avail: int) -> int:
-        """End of the next chunk of [start, total) given `avail` tokens of budget (architecture.md, "The scheduler"). A
-        refiner's PRECISE rows end exactly at its target (the precise prefix), unless a hint before it ends them
-        first."""
+        """End of the next chunk of [start, total) given `avail` tokens of budget (architecture.md, "The scheduler")."""
         end = start + avail
-        r = req.refine
-        cut = start < r < total and r <= end
-        if cut:
-            end = r
         g = self.grid
         for c, src in req.targets:
             if c <= start:
@@ -2677,11 +2473,11 @@ class Scheduler:
                 break
             if src == "hint" and (c - start) % g:
                 return c  # an end-of-chunk checkpoint exactly at the hint
-        if self.aligned and start >= r:  # batch invariance: whole grids from the chunk's start;
-            return end if end >= total else start + (end - start) // g * g  # PRECISE rows keep their pieces
+        if self.aligned:  # batch invariance: whole grids from the chunk's start
+            return end if end >= total else start + (end - start) // g * g
         if not req.targets:
             return end
-        if not cut and end < total and end % g and req.targets[-1][0] > end:
+        if end < total and end % g and req.targets[-1][0] > end:
             aligned = end - end % g
             if aligned > start:
                 end = aligned
@@ -2706,68 +2502,30 @@ class Scheduler:
             raise ValueError(f"batch invariance: long_prefill_token_threshold {chunk_cap} is below the {self.grid}-"
                              "token grid every chunk is cut on")
 
-    def _refining_now(self, node: Node) -> bool:
-        """Another request is refining the FP8 checkpoint at `node` and has PRECISE rows left: it still runs in its
-        slot and its precise prefix has not reached its target (a refine in several steps: several pieces, or a piece
-        that a hint, an image span or the encoder budget cuts; one preempted or finished is not)."""
-        r = self._refining.get(node.id)
-        if r is None:
-            return False
-        if r.status == RUNNING and r.slot > 0 and self.slot_req[r.slot] is r and r.refine and r.pend < r.refine:
-            return True
-        del self._refining[node.id]
-        return False
-
-    def _refined(self, req: Req) -> None:
-        """The request refines nothing any more: its PRECISE rows reached their target, or it left its slot. Forget it
-        (`_refining_now`), so a finished request is not kept for the server's lifetime."""
-        for nid, r in self._refining.items():
-            if r is req:
-                del self._refining[nid]
-                return
-
-    def _piece_tokens(self, req: Req, start: int) -> int:
-        """A refine's PRECISE piece from `start` to the refine's end or the next multiple of the piece size (from
-        position 0), if it fits what the plan has left of max_num_batched_tokens, else 0: a piece is never cut by the
-        load, it waits (`precise_cap`, a harness's, replaces the piece size; an empty plan fits either)."""
-        p = min(self.precise_cap or self.piece, self.max_tokens)
-        n = min(req.refine, (start // p + 1) * p) - start
-        return n if n <= self._budget.hard else 0
-
     def _cache_chunk(self, req: Req, slot: int, row: int, start: int, end: int) -> None:
-        """A chunk [start, end) was planned: insert its KV, move the lock, and add its checkpoints. A PRECISE chunk
-        (the precise prefix: start < `req.refine`) inserts into the request's precise namespace, the others into its
-        FP8 namespace."""
+        """A chunk [start, end) was planned: insert its KV, move the lock, and add its checkpoints."""
         self._plan_rows[int(self.aid[slot])] = (row, start, end, slot)
-        precise = start < req.refine
-        if precise:
-            self.precise_tokens += end - start
-            req.pend = end  # its PRECISE rows continue a precise start (position 0 or a precise checkpoint)
-            self._plan_precise = True
-            if end >= req.refine and self._refining:
-                self._refined(req)
         cache = self.cache
         if cache is None or req.nocache:
             return
         step = self.step_id + 1
         aid = int(self.aid[slot])
         before = cache.kept_dups
-        ns = precise_ns(req.ns) if precise else req.ns
         if end < int(self.total[slot]) or req.unv >= 0:  # unverified until the request's next finite SAMPLE row
-            self._unverified(req, aid, ns, start, end)
-        deep = cache.insert(ns, self._key(req), end, req.pages, step, aid, req.cow, req.hit, req.spans)
+            self._unverified(req, aid, req.ns, start, end)
+        deep = cache.insert(req.ns, self._key(req), end, req.pages, step, aid, req.cow, req.hit, req.spans)
         if cache.kept_dups != before:
             req.dup, req.dup_swaps = True, cache.swaps
         self._relock(req, deep)
         for d, src in req.targets:
             if d <= start:
                 continue
-            exact = src in ("hint", "refine")
+            exact = src == "hint"
             if d > end:
                 # The chunk that contains a non-hint target less than G past this chunk's end can place it only at
                 # its own start, this chunk's end, which is then taken here: after a budget cut rounded down to the
-                # grid, nothing else makes it a checkpoint. (A hint, or a refiner's target, ends its own chunk, so
-                # targets after one do not start at this end.)
+                # grid, nothing else makes it a checkpoint. (A hint ends its own chunk, so targets after one do not
+                # start at this end.)
                 if exact or d - end >= self.grid:
                     break
                 c = end
@@ -2781,14 +2539,14 @@ class Scheduler:
             if node.ckpt:
                 continue
             if self.window:  # a window of the request's own pages: nothing to copy, no plan record
-                cache.attach(node, self._make_window(req, c), step, aid, src, on_precise=req.base_precise)
+                cache.attach(node, self._make_window(req, c), step, aid, src)
                 self.ckpts_taken[src] += 1
             else:
                 dst = cache.alloc_checkpoint(step)
                 if not dst:
                     self.ckpts_skipped += 1
                     continue
-                cache.attach(node, dst, step, aid, src, on_precise=req.base_precise)
+                cache.attach(node, dst, step, aid, src)
                 self.builder.add_ckpt(row, c - start, dst)
                 self.ckpts_taken[src] += 1
             if src in ("prefill", "branch"):
@@ -2798,18 +2556,14 @@ class Scheduler:
             self._supersede(req, node)  # a deeper checkpoint of its own: the ones above it are superseded
 
     def _relock(self, req: Req, node: Node) -> None:
-        """Lock `node`, the deepest the request holds in its namespace (the FP8 one: `lock`; the precise prefix's:
-        `plock`), and release the one it held there before."""
-        held = req.plock if is_precise(node.ns) else req.lock
+        """Lock `node`, the deepest the request holds, and release the one it held before."""
+        held = req.lock
         if node is held:
             return
         self.cache.lock(node)
         if held is not None:
             self.cache.unlock(held)
-        if is_precise(node.ns):
-            req.plock = node
-        else:
-            req.lock = node
+        req.lock = node
 
     # -- results -------------------------------------------------------------------------------------------------
 
@@ -2826,8 +2580,8 @@ class Scheduler:
             self.count_policy.observe_cost(len(slots), self._v(inf), self._d(inf), gpu_busy_ns, inf.expected,
                                            inf.bucket or None)
         if self._orphans:  # unverified writes nothing will verify (`_admit_one`); the plans that read them are built
-            for nss, ns, key, aids, ckpts, lo, pages, spans in self._orphans:
-                self._remove_unverified(nss, ns, key, aids, ckpts, lo, spans)
+            for nss, key, aids, ckpts, lo, pages, spans in self._orphans:
+                self._remove_unverified(nss, key, aids, ckpts, lo, spans)
                 if pages is not None:
                     self._unmark(pages, aids)
             self._orphans.clear()
@@ -3234,7 +2988,7 @@ class Scheduler:
                 if req.decode_ckpt is not None:  # one decode checkpoint per running request
                     self.cache.drop_checkpoint(*req.decode_ckpt)
                 dst = self._make_window(req, pos)
-            self.cache.attach(node, dst, inf.step_id, aid, "decode", on_precise=req.base_precise)
+            self.cache.attach(node, dst, inf.step_id, aid, "decode")
             self.ckpts_taken["decode"] += 1
             req.decode_ckpt = (node, dst, inf.step_id)
             self._supersede(req, node)
@@ -3396,13 +3150,11 @@ class Scheduler:
         self._removed = False
         cache = self.cache
         for req in self.slot_req:
-            if req is None or req.nocache or not any(lk is not None and lk.dead for lk in (req.lock, req.plock)):
+            if req is None or req.nocache or req.lock is None or not req.lock.dead:
                 continue
             req.nocache = True
-            for lk in (req.lock, req.plock):
-                if lk is not None:
-                    cache.unlock(lk)
-            req.lock = req.plock = None
+            cache.unlock(req.lock)
+            req.lock = None
             req.dup = False
 
     def _unverified(self, req: Req, aid: int, ns: Hashable, start: int, end: int) -> None:
@@ -3410,8 +3162,8 @@ class Scheduler:
         chunk before its last, or any once it has such writes): mark its pages with its admission
         (`RadixCache.unverified`: the tree adopts them only where its own pages are unverified too). An admission's
         first chunk also wrote its copy of the page holding hit − 1 (`cow`, KV_COPY): the chunk's first page or, under
-        MTP with drafter KV, the full page ending at the hit, which goes into any node its insert makes below the hit
-        (an FP8 continuation of a precise hit's). That full page is marked too (`cow_unv`), so that a removal takes it,
+        MTP with drafter KV, the full page ending at the hit, which goes into any node its insert makes below the hit.
+        That full page is marked too (`cow_unv`), so that a removal takes it,
         when the page it copied was unverified or its drafter KV at hit − 1 is rewritten from an unverified
         checkpoint's hidden vector (`_unverified_ckpt`); a NaN there fails no row (the drafter's statuses are ignored)
         but costs every later reader its drafts. A copy of verified KV and state holds nothing to remove (marked, an
@@ -3442,10 +3194,9 @@ class Scheduler:
         it kept its own while they were unverified (`cache.radix`), stamped with that step, which is complete (nothing
         it takes rolls back with a later one)."""
         remain = False
-        for lk in (req.lock, req.plock):
-            if lk is not None and not lk.dead:
-                remain |= self.cache.readopt(lk, req.pages, self._lock_end(req, lk), step, int(self.aid[req.slot]),
-                                             req.cow, req.hit)
+        lk = req.lock
+        if lk is not None and not lk.dead:
+            remain |= self.cache.readopt(lk, req.pages, lk.end, step, int(self.aid[req.slot]), req.cow, req.hit)
         req.dup = remain
         if remain:
             req.dup_swaps = self.cache.swaps
@@ -3487,42 +3238,36 @@ class Scheduler:
         """Remove the request's unverified writes (module docstring, Rollback): its row that would verify them is NaN,
         or none will come (an abort). Never while a plan is built (`_orphan_unverified`)."""
         if req.unv >= 0:
-            self._remove_unverified(req.unv_ns, req.ns, self._key(req), req.unv_aids, req.unv_ckpts, spans=req.spans)
+            self._remove_unverified(req.unv_ns, self._key(req), req.unv_aids, req.unv_ckpts, spans=req.spans)
             self._clear_unverified(req)
 
     def _orphan_unverified(self, req: Req) -> None:
         """The request failed while a plan is built, which may read its unverified writes: they are removed at the next
         `process`."""
-        self._orphans.append(Orphan(set(req.unv_ns), req.ns, self._key(req).copy(), req.unv_aids, req.unv_ckpts, {},
+        self._orphans.append(Orphan(set(req.unv_ns), self._key(req).copy(), req.unv_aids, req.unv_ckpts, {},
                                     req.unv_pages, req.spans))
         self._clear_unverified(req, unmark=False)
 
-    def _readmit_unverified(self, req: Req, precise: bool, hit: int, node: Node | None) -> None:
-        """A readmission of a request with unverified writes resumes at `hit`, in its precise namespace or its FP8 one
-        (module docstring, Rollback). Its next finite SAMPLE row reads the pages below the hit there; if it resumes from
-        a checkpoint its writes left (its donation, or one its chunks attached), that state was computed from all it
-        wrote before it, so it verifies that too. Those stay unverified. The rest nothing will read (what it wrote past
-        the hit; its checkpoints below it, and its other namespace there, unless it resumes from its own): it goes at
-        the next `process`, once the plan that admits it is built."""
+    def _readmit_unverified(self, req: Req, hit: int, node: Node | None) -> None:
+        """A readmission of a request with unverified writes resumes at `hit` (module docstring, Rollback). Its next
+        finite SAMPLE row reads the pages below the hit; if it resumes from a checkpoint its writes left (its donation,
+        or one its chunks attached), that state was computed from all it wrote before it, so it verifies that too.
+        Those stay unverified. The rest nothing will read (what it wrote past the hit; its checkpoints below it, unless
+        it resumes from its own): it goes at the next `process`, once the plan that admits it is built."""
         own = node is not None and any(n is node and s == node.ckpt and t == node.ckpt_ready
                                        for n, s, t in req.unv_ckpts)
-        ns, other = (precise_ns(req.ns), req.ns) if precise else (req.ns, precise_ns(req.ns))
         keep = [c for c in req.unv_ckpts if own and c[0].end <= hit]
-        self._orphans.append(Orphan(set(req.unv_ns), req.ns, self._key(req).copy(), list(req.unv_aids),
+        self._orphans.append(Orphan(set(req.unv_ns), self._key(req).copy(), list(req.unv_aids),
                                     [c for c in req.unv_ckpts if not (own and c[0].end <= hit)],
-                                    {ns: hit, other: hit if own else 0}, None, req.spans))
+                                    {req.ns: hit}, None, req.spans))
         req.unv_ckpts = keep
 
-    def _remove_unverified(self, nss: set, ns: Hashable, key: np.ndarray, aids: list[int], ckpts: list,
-                           lo: dict | None = None, spans: Spans | None = None) -> None:
+    def _remove_unverified(self, nss: set, key: np.ndarray, aids: list[int], ckpts: list, lo: dict | None = None,
+                           spans: Spans | None = None) -> None:
         """Remove what the admissions `aids` wrote unverified along `key`'s path in the namespaces `nss`, from the
         position `lo` gives each (`RadixCache.remove_unverified`), and the checkpoints `ckpts` they attached, if still
-        there. A precise namespace's FP8 sibling `ns` too: an FP8 continuation of a precise hit inserts the precise
-        pages below its hit there. The FP8 namespace goes first: the order pages are freed in, and so the plans after,
-        never depend on the hash seed."""
-        if any(is_precise(x) for x in nss):
-            nss = nss | {ns}
-        for x in sorted(nss, key=is_precise):
+        there."""
+        for x in nss:
             self._removed |= self.cache.remove_unverified(x, key, aids, lo.get(x, 0) if lo else 0, spans) > 0
         for node, slot, step in ckpts:
             self.cache.drop_checkpoint(node, slot, step)
@@ -3536,19 +3281,16 @@ class Scheduler:
         donated = False
         cache = self.cache
         if cache is not None:
-            if keep and not req.nocache and any(lk is not None and not lk.dead for lk in (req.lock, req.plock)):
+            if keep and not req.nocache and req.lock is not None and not req.lock.dead:
                 donated = self._keep(req, slot, source)
-            for lk in (req.lock, req.plock):
-                if lk is not None:
-                    cache.unlock(lk)
-            req.lock = req.plock = None
+            if req.lock is not None:
+                cache.unlock(req.lock)
+            req.lock = None
             req.resumed, req.own_ckpts, req.demoted = None, [], []
         self.kv.release(req.pages)
         req.pages = []
         req.hit = req.cow = 0
         req.cow_unv = False
-        if req.refine and self._refining:  # left mid-refine (preempted, aborted or failed)
-            self._refined(req)
         if self.window:
             held = [p for p in req.wpages if p]
             if held:
@@ -3599,10 +3341,7 @@ class Scheduler:
         if end <= 0:
             return False
         key = self._seq_tokens(req, slot, end)
-        # What it computed goes into the precise namespace if all of it is precise (a refiner stopped in its PRECISE
-        # rows), else into the FP8 one
-        ns = precise_ns(req.ns) if self.pns_on and req.pend >= end else req.ns
-        deep = cache.insert(ns, key, end, req.pages, step, aid, req.cow, req.hit, req.spans)
+        deep = cache.insert(req.ns, key, end, req.pages, step, aid, req.cow, req.hit, req.spans)
         self._relock(req, deep)
         if not self.hybrid or self.overrun[slot]:
             return False
@@ -3611,7 +3350,7 @@ class Scheduler:
             self._supersede(req, node)
             return False
         if self.window:  # its own window pages before `end` become the checkpoint; nothing is donated
-            cache.attach(node, self._make_window(req, end), step, aid, source, on_precise=req.base_precise)
+            cache.attach(node, self._make_window(req, end), step, aid, source)
             self.ckpts_taken[source] += 1
             if req.unv >= 0:  # computed from its unverified writes: a readmission that resumes here verifies them
                 req.unv_ckpts.append((node, node.ckpt, node.ckpt_ready))
@@ -3624,7 +3363,7 @@ class Scheduler:
                 cache.promote(n)
             self.ckpts_skipped += 1
             return False
-        cache.attach(node, req.state_slot, step, aid, source, on_precise=req.base_precise)
+        cache.attach(node, req.state_slot, step, aid, source)
         if source == "preempt":
             req.left = (node, node.ckpt, step)
         if req.unv >= 0:
@@ -3643,9 +3382,9 @@ class Scheduler:
         finish or preemption (`_keep`). Demote the checkpoints of its conversation that `deep` supersedes
         (architecture.md, "Eviction"), so that they are evicted before any live one. They are the checkpoint it resumed
         from, its end-of-prefill and branch checkpoints and its latest decode checkpoint, each if its node still holds
-        it and lies above `deep` on its path in its FP8 namespace, unless another request may still want it: one that
+        it and lies above `deep` on its path in its namespace, unless another request may still want it: one that
         another request resumed from since it was attached (the one it resumed from: more than once), one a client hint
-        or a refine took, one below which the tree forks before any deeper checkpoint (a shared prefix, a branch point:
+        took, one below which the tree forks before any deeper checkpoint (a shared prefix, a branch point:
         `RadixCache.forks`), another request's preemption checkpoint, and its own end-of-prefill checkpoints unless it
         continues where an earlier request stopped (`Req.continues`): a first request's may be the prefix that its
         siblings resume from, and nothing shows that yet. Returns the checkpoints demoted."""
@@ -3712,7 +3451,6 @@ class Scheduler:
                 self._held_fault[req.held] = fault
         if self.cache is not None:  # its prefix outlives colder cache entries: the readmission comes soon
             self.cache.touch_path(req.lock)
-            self.cache.touch_path(req.plock)
         self._release(req, keep=True, source="preempt")  # its KV and live state: a checkpoint where it stopped
         req.num_preemptions += 1
         self.num_preemptions += 1

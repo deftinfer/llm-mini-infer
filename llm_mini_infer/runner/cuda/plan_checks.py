@@ -172,15 +172,6 @@ def check_positions(step: int, rows: SchedRows, max_model_len: int) -> None:
         raise PlanError(f"step {step}: positions beyond max_model_len {max_model_len}")
 
 
-def check_precise(step: int, precise: np.ndarray, dev: np.ndarray, computes: bool) -> None:
-    """PRECISE rows (`precise`, one or more) need a runner that `computes` them, and are explicit."""
-    if not computes:
-        raise PlanError(f"step {step}: PRECISE rows, but this runner computes none (no block-FP8 "
-                        "projections, or runner.cuda.fp8_cold_prefill fp8)")
-    if (precise & dev).any():
-        raise PlanError(f"step {step}: PRECISE on a device-input row")
-
-
 def check_vocab(step: int, tokens: np.ndarray, vocab: int) -> None:
     """The explicit tokens (one or more) are in the vocabulary."""
     if int(tokens.min()) < 0 or int(tokens.max()) >= vocab:
