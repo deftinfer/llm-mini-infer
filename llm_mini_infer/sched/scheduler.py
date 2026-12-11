@@ -3216,12 +3216,12 @@ class Scheduler:
         (`RadixCache.unverified`: the tree adopts them only where its own pages are unverified too). An admission's
         first chunk also wrote its copy of the page holding hit − 1 (`cow`, KV_COPY): the chunk's first page or, under
         MTP with drafter KV, the full page ending at the hit, which goes into any node its insert makes below the hit.
-        That full page is marked too (`cow_unv`), so that a removal takes it,
-        when the page it copied was unverified or its drafter KV at hit − 1 is rewritten from an unverified
-        checkpoint's hidden vector (`_unverified_ckpt`); a NaN there fails no row (the drafter's statuses are ignored)
-        but costs every later reader its drafts. A copy of verified KV and state holds nothing to remove (marked, an
-        abort would take the branches others made below it), and one of what a final chunk in flight wrote fails with
-        that chunk's NaN (the hit's `deps`), its writes in flight with it."""
+        That full page is marked too (`cow_unv`), so that a removal takes it, when the page it copied was unverified or
+        its drafter KV at hit − 1 is rewritten from an unverified checkpoint's hidden vector (`_unverified_ckpt`); a NaN
+        there fails no row (the drafter's statuses are ignored) but costs every later reader its drafts. A copy of
+        verified KV and state holds nothing to remove (marked, an abort would take the branches others made below it),
+        and one of what a final chunk in flight wrote fails with that chunk's NaN (the hit's `deps`), its writes in
+        flight with it."""
         if req.unv < 0:
             self._n_unv += 1
             req.unv = start

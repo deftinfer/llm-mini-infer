@@ -138,7 +138,7 @@ def test_a_resume_at_the_fork_after_turnover_has_its_cold_bits(runs, case, varia
     hit0, fork = WANT[(case, variant)]
     check_turnover(counts)
     got = {a["rid"]: a["cached"] for a in admits}
-    assert len(admits) == N and all(a["from"] in (None, "fp8") for a in admits), admits
+    assert len(admits) == N and all(a["from"] in (None, "cache") for a in admits), admits
     assert got[1] == hit0 and got[2] == fork, admits  # the branch point, before the eviction
     assert got[3] == hit0 and got[4] == got[5] == fork, admits
     assert s.ckpts_taken["fork"] == 1 and s.ckpt_resumes[FORK] == 2, admits
