@@ -172,6 +172,7 @@ class EngineStats(_Msg):
     attention_plans_waited: int = 0
     attention_plans_unsplit: int = 0
     vision_plan_waits: int = 0  # the vision tower's plans that waited for their buffer (`AttentionCounters`)
+    attention_plan_buffer_waits: int = 0  # attention plans FlashInfer made wait for their buffer (`AttentionCounters`)
     # the grammar-aware heads' counters (`runner.base.HeadCounters`; cumulative but draft_universe_tokens, a gauge),
     # with zero union counts from a runner without the heads
     grammar_head_sparse: int = 0

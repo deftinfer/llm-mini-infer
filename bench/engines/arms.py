@@ -249,7 +249,8 @@ def env(arm: Arm, binary: str | None = None, base: dict[str, str] | None = None)
     if arm.engine == "ours":
         out.update({k: base[k] for k in OURS_INHERIT if k in base})
         out.update(VIRTUAL_ENV=os.path.dirname(os.path.dirname(exe)), CUTE_DSL_CACHE_DIR=f"{root}/cute-dsl",
-                   TOKENIZERS_PARALLELISM="false", FLASHINFER_DISABLE_JIT="1")  # the release image's setting
+                   TOKENIZERS_PARALLELISM="false", FLASHINFER_DISABLE_JIT="1",  # the release image's settings
+                   FLASHINFER_CUTE_DSL_DISABLE_CACHE="1")
     elif arm.engine == "vllm":
         out["VLLM_CACHE_ROOT"] = root  # its torch.compile cache and DeepGEMM's JIT inside
         if batch_invariant(arm):

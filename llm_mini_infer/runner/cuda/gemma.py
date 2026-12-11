@@ -2019,7 +2019,7 @@ class GemmaRunner(CudaRunnerBase):
             def plan(lb: np.ndarray | None, waited: bool = False) -> None:
                 npg = (kvw + ps - 1) // ps
                 indptr = np.concatenate([[0], np.cumsum(npg)])
-                attn_w.plan_graph(meta, rows=rows, parity=parity, qo_indptr=qo_indptr, kv_indptr=st.put32(indptr),
+                attn_w.plan_graph(meta, rows=rows, qo_indptr=qo_indptr, kv_indptr=st.put32(indptr),
                                   last_page_len=st.put32(kvw - (npg - 1) * ps), kv_lens=st.put32(kvw), max_q=L, lb=lb,
                                   waited=waited)
 
@@ -2052,7 +2052,7 @@ class GemmaRunner(CudaRunnerBase):
         if self.attn_kind != "flashinfer":
             return dm
         _, rows, kvw, lb, npg, indptr, dev = lay.dst
-        args = dict(parity=parity, qo_indptr=st.put32(np.arange(rows + 1)), kv_indptr=st.put32(indptr),
+        args = dict(qo_indptr=st.put32(np.arange(rows + 1)), kv_indptr=st.put32(indptr),
                     last_page_len=st.put32(kvw - (npg - 1) * ps), kv_lens=st.put32(kvw), max_q=1,
                     lb=lb if (lb < kvw).any() else None)
         full = np.zeros((rows, 4), np.int32)
@@ -2072,7 +2072,7 @@ class GemmaRunner(CudaRunnerBase):
             kv_indices = window_page_indices(tb.wpage_table, st.i(o_slot, m), st.i(o_wlo, m), st.i(o_npg, m),
                                              st.i(o_ip, m + 1), int(npg[:m].max()), int(indptr[m]),
                                              self._arange_pages)
-            self.attn_dw.plan(dm, kv_indices=kv_indices, **args)
+            self.attn_dw.plan(dm, parity=parity, kv_indices=kv_indices, **args)
             self.attn_df.plan(dm, parity=parity, rows=full, stage=st.put32)
         return dm
 

@@ -264,7 +264,8 @@ def _packed_reference(q, k, v, a, b, pool: torch.Tensor, slots: torch.Tensor, me
     back to their slots (cut rows: each segment's call from the gathered states, as without `state_indices`)."""
     from flashinfer.gdn_prefill import chunk_gated_delta_rule
 
-    kw = dict(scale=None, output_final_state=True, use_qk_l2norm_in_kernel=False, use_cp=False)
+    kw = dict(scale=None, output_final_state=True, use_qk_l2norm_in_kernel=False, use_cp=False,
+              backend="flashinfer")
     state = pool[slots]
     if meta.ckpt is None:
         o, state = chunk_gated_delta_rule(q=q, k=k, v=v, g=a, beta=b, initial_state=state, cu_seqlens=meta.pf_cu,

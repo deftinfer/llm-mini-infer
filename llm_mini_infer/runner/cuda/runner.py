@@ -37,10 +37,10 @@ into its copy).
 **The host mirror** (`_Mirror`) of `seq_len` is exact without MTP; under it a range [lo, lo + slack], widened by k at
 each launch and closed at `wait`, so a row is planned at most k above its true length with one step in flight. Attention
 is planned for the upper bound and the kernels read the true lengths on the device (`kernels.flashinfer`). The step path
-syncs with the device only in three rare waits: two for a page-locked buffer (the vision tower's attention planning, and
-a draft head's rebuild), and, under MTP, a decode graph's attention plan for rows of several queries (the verify rows)
-that fits no safe split, whose launch waits for the step in flight and reads the rows' exact lengths
-(`step.exact_kv_lens`).
+syncs with the device only in four rare waits: three for a page-locked buffer (the vision tower's attention planning,
+FlashInfer's attention plan into a wrapper's buffer whose last copy is still queued, and a draft head's rebuild), and,
+under MTP, a decode graph's attention plan for rows of several queries (the verify rows) that fits no safe split, whose
+launch waits for the step in flight and reads the rows' exact lengths (`step.exact_kv_lens`).
 
 Block-FP8 checkpoints and PRECISE rows: `runner.cuda.fp8.Fp8Runtime`, shared with Gemma 4's runner (a step with
 PRECISE rows runs eagerly, those rows last). Images: `runner.cuda.images`. Logprobs: `runner.cuda.logprobs`, shared
@@ -1820,7 +1820,7 @@ class CudaRunner(CudaRunnerBase):
         lo[:m] = lb
         n_pages = (kv + ps - 1) // ps
         indptr = np.concatenate([[0], np.cumsum(n_pages)])
-        args = dict(parity=parity, qo_indptr=st.put32(np.arange(rows + 1)), kv_indptr=st.put32(indptr),
+        args = dict(qo_indptr=st.put32(np.arange(rows + 1)), kv_indptr=st.put32(indptr),
                     last_page_len=st.put32(kv - (n_pages - 1) * ps), kv_lens=st.put32(kv), max_q=1, lb=lo)
         if kind == "decode":
             self.chain_attn.plan_graph(cmeta, rows=rows, **args)
@@ -1829,7 +1829,7 @@ class CudaRunner(CudaRunnerBase):
 
             kv_indices = page_indices(self.tables.page_table, st.i(o_slot, m), st.i(o_pages, m),
                                       st.i(o_indptr, m + 1), max_pages, total, self._arange_pages)
-            self.chain_attn.plan(cmeta, kv_indices=kv_indices, **args)
+            self.chain_attn.plan(cmeta, parity=parity, kv_indices=kv_indices, **args)
         return cmeta
 
     def _plan_decode_graph(self, meta: StepMeta, lay: _Layout, st: _Staging, parity: int, rows: int) -> None:
@@ -1852,7 +1852,7 @@ class CudaRunner(CudaRunnerBase):
         def plan(lb: np.ndarray | None, waited: bool = False) -> None:
             n_pages = (kv + ps - 1) // ps
             indptr = np.concatenate([[0], np.cumsum(n_pages)])
-            self.attn.plan_graph(meta, rows=rows, parity=parity, qo_indptr=qo_indptr, kv_indptr=st.put32(indptr),
+            self.attn.plan_graph(meta, rows=rows, qo_indptr=qo_indptr, kv_indptr=st.put32(indptr),
                                  last_page_len=st.put32(kv - (n_pages - 1) * ps), kv_lens=st.put32(kv), max_q=L, lb=lb,
                                  waited=waited)
 

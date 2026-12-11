@@ -211,7 +211,7 @@ class EngineLoop:
                            attention_replans=a.replans, attention_plans_kept=a.kept,
                            attention_plans_kept_exact=a.kept_exact, attention_plans_waited=a.waited,
                            attention_plans_unsplit=a.unsplit,
-                           vision_plan_waits=a.vision_waits,
+                           vision_plan_waits=a.vision_waits, attention_plan_buffer_waits=a.buffer_waits,
                            grammar_head_sparse=h.sparse, grammar_head_dense_off=h.dense_off,
                            grammar_head_dense_unconstrained=h.dense_unconstrained,
                            grammar_head_dense_over_cap=h.dense_over_cap,

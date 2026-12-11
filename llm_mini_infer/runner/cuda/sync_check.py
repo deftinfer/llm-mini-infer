@@ -14,7 +14,8 @@ split (`step.exact_kv_lens`), and a test's logits hook.
 - a host wait on a CUDA event (`Event.synchronize`): the step path's on purpose, reported only when the event has not
   completed, i.e. when the host does wait: the draft universe's ids copied again (`draft_head.SubsetHead.install`), a
   staging buffer reused before its step's `wait()`, the vision tower's plan buffers all in flight
-  (`kernels.flashinfer.FlashInferVisionAttention`);
+  (`kernels.flashinfer.FlashInferVisionAttention`), and FlashInfer's own wait for an attention plan's page-locked
+  buffer (`kernels.flashinfer.FlashInferAttention._plan`, reported before the plan that will wait);
 - a `non_blocking` copy to the device from pageable memory, which CUDA performs synchronously: `Tensor.to`, `.cuda` and
   `.copy_` are checked while armed (installed once, by the first armed runner).
 """
