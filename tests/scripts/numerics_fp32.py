@@ -906,7 +906,8 @@ def stream0(ref: QwenRef | GemmaRef, req: Request, base: str = "on") -> tuple[st
     for o, t in req.images:
         img[o:o + t] = True
     if (need & img).any():
-        raise ValueError(f"request {req.rid}: no arm's taps hold its image rows (a forced run with --taps)")
+        raise ValueError(f"request {req.rid}: no arm's taps hold its image rows (a forced run with --taps or "
+                         "--embeds)")
     return (order[0] if order else "table"), x
 
 
@@ -1437,7 +1438,8 @@ def kl_request(ref: QwenRef | GemmaRef, req: Request, chain: Chain, masks: list[
     grammar, every token), the fp32 head with the softcap on H_fp32 and on each arm's hidden state, both renormalised
     over the allowed tokens; at the first free position also H_fp32's top token, its probability, each arm's
     probability of it less H_fp32's (the shift) and whether the arm's argmax is it. `positions`: each free position's
-    H_fp32 top probability and each arm's KL there (`kl --p-top-below` selects by the former). `tail`: the summed KL
+    H_fp32 top probability, whether the forced token is H_fp32's top (`ref_top`: the forced path is the references'),
+    and each arm's KL there (`kl --p-top-below` selects by the first). `tail`: the summed KL
     over every token at the prompt positions every arm computed (`from` the first of them), predicting the prompt's
     next token."""
     import torch
@@ -1464,10 +1466,10 @@ def kl_request(ref: QwenRef | GemmaRef, req: Request, chain: Chain, masks: list[
                 e["kl"] += k
                 e["n"] += 1
                 e["argmax"] += int(arms[arm]["argmax"])
-            res["positions"].append({"j": j, "p_top": float(lp[top].exp()),
+            tok = int(ids[top]) if ids is not None else top
+            res["positions"].append({"j": j, "p_top": float(lp[top].exp()), "ref_top": tok == int(req.tokens[p + 1]),
                                      "kl": {arm: x["kl"] for arm, x in arms.items()}})
             if res["first"] is None:
-                tok = int(ids[top]) if ids is not None else top
                 res["first"] = {"j": j, "pos": p, "allowed": len(lp), "top": tok, "p_top": float(lp[top].exp()),
                                 "arms": arms}
         # the prompt's tail: the positions every arm computed (past any arm's cached prefix: eager runs keep every
@@ -1486,7 +1488,7 @@ def kl_request(ref: QwenRef | GemmaRef, req: Request, chain: Chain, masks: list[
 
 
 def kl_summary(results: list[dict[str, Any]], ratios: list[tuple[str, str]], draws: int = BOOT,
-               project: tuple[int, ...] = (), stratify: int = 0, p_top_below: float | None = None) -> dict[str, Any]:
+               project: tuple[int, ...] = (), stratify: int = 0, select_below: float | None = None) -> dict[str, Any]:
     """The `kl` results pooled: per arm, the mean KL at the first free position and over every free one, the argmax =
     fp32 share, and the per-prefix lean (the mean shift of H_fp32's top token's probability at the first free position
     over a prefix's requests; its mean and spread across prefixes); per ratio A:B, rho = 1 − ΣKL(A) / ΣKL(B) at the
@@ -1496,16 +1498,18 @@ def kl_summary(results: list[dict[str, Any]], ratios: list[tuple[str, str]], dra
     fp32; c: only B), the share of ΣKL(B) at the first free position in its 5 largest requests, rho left one prefix out
     (its range), and, per M in `project`, rho's 95% half-width were M prefixes drawn from these with replacement (a
     pilot's projection); and the distribution of H_fp32's top probability at the decision. A draw whose ΣKL(B) is 0
-    has no rho: it is left out of the interval and counted (`zero_draws`).
+    has no rho: it is left out of the interval and counted (`zero_draws`); `prefixes_b`: the prefixes whose ΣKL(B) is
+    not 0 (with fewer than 2 the interval is one prefix's resampled: the tables print none).
 
-    `p_top_below` X: also rho at the selected positions (`selected`), the free positions where H_fp32's top
+    `select_below` X: also rho at the selected positions (`selected`), the free positions where H_fp32's top
     probability is below X (`kl_request`'s `positions`: the fp32 chain's alone, never an arm's) and both arms have a
-    state, summed per request (a request with none adds 0); with B's top-5 share and `project` there instead of at the
-    first free position; and how many positions it selects of the free ones, and the requests and prefixes it leaves
-    with none."""
+    state, summed per request (a request with none adds 0 to both sums; `requests` counts those with one); with B's
+    top-5 share and `project` there instead of at the first free position; and how many positions it selects of the
+    free ones, and the requests and prefixes it leaves with none. The projection's draws then come after the tail's,
+    so the other intervals' resampling differs from a run without it (their rho does not)."""
     rs = [r for r in results if r["first"] is not None]
-    if p_top_below is not None and any("positions" not in r for r in rs):
-        raise ValueError("p_top_below: these results have no per-position records (a kl.json from before them)")
+    if select_below is not None and any("positions" not in r for r in rs):
+        raise ValueError("select_below: these results have no per-position records (a kl.json from before them)")
     arms = list(dict.fromkeys(a for r in rs for a in r["first"]["arms"]))
     prefixes = list(dict.fromkeys(r["prefix"] for r in rs))
     pidx = np.array([prefixes.index(r["prefix"]) for r in rs])
@@ -1515,7 +1519,7 @@ def kl_summary(results: list[dict[str, Any]], ratios: list[tuple[str, str]], dra
         return np.bincount(pidx, weights=col, minlength=len(prefixes))
 
     def selected(r: dict[str, Any]) -> list[dict[str, Any]]:
-        return [q for q in r["positions"] if q["p_top"] < p_top_below] if p_top_below is not None else []
+        return [q for q in r["positions"] if q["p_top"] < select_below] if select_below is not None else []
 
     def col(arm: str, key: str, where: str = "first", other: str | None = None) -> np.ndarray:
         if where == "first":
@@ -1550,9 +1554,9 @@ def kl_summary(results: list[dict[str, Any]], ratios: list[tuple[str, str]], dra
                                      for q in (0.1, 0.25, 0.5, 0.75, 0.9)] if rs else [],
                            "p_top_below": {str(x): int(sum(r["first"]["p_top"] < x for r in rs))
                                            for x in (0.6, 0.9, 0.99)}}
-    if p_top_below is not None:
+    if select_below is not None:
         has = np.array([bool(selected(r)) for r in rs])
-        out["selected"] = {"below": p_top_below, "positions": sum(len(selected(r)) for r in rs),
+        out["selected"] = {"below": select_below, "positions": sum(len(selected(r)) for r in rs),
                            "free": sum(len(r["positions"]) for r in rs), "requests_none": int((~has).sum()),
                            "prefixes_none": int((per_prefix(has.astype(float)) == 0).sum())}
     for a in arms:
@@ -1573,12 +1577,14 @@ def kl_summary(results: list[dict[str, Any]], ratios: list[tuple[str, str]], dra
         if a not in arms or b not in arms:
             continue
         e: dict[str, Any] = {"ratio": [a, b]}
-        at = "first" if p_top_below is None else "selected"  # where B's top-5 share and the projection are read
+        at = "first" if select_below is None else "selected"  # where B's top-5 share and the projection are read
         for where in ("first", "every", "tail", "selected"):
-            if where == "selected" and p_top_below is None:
+            if where == "selected" and select_below is None:
                 continue
             ca, cb = col(a, "kl", where, b), col(b, "kl", where, a)
             keep = np.isfinite(ca) & np.isfinite(cb)  # the requests both arms have the positions of
+            if where == "selected":  # the requests with a selected position both arms have
+                keep = np.array([any(a in q["kl"] and b in q["kl"] for q in selected(r)) for r in rs], bool)
             if where == "every":
                 keep &= np.isfinite(col(a, "kl")) & np.isfinite(col(b, "kl"))
             ka, kb = (per_prefix(np.where(keep, x, 0.0)) for x in (ca, cb))
@@ -1589,7 +1595,8 @@ def kl_summary(results: list[dict[str, Any]], ratios: list[tuple[str, str]], dra
             lo, hi = interval(d)
             loo = [1 - (ka.sum() - ka[i]) / (kb.sum() - kb[i]) for i in range(len(prefixes)) if kb.sum() > kb[i]]
             e[where] = {"rho": float(1 - ka.sum() / kb.sum()), "lo": lo, "hi": hi, "requests": int(keep.sum()),
-                        "loo": [float(min(loo)), float(max(loo))] if loo else None, "zero_draws": zero}
+                        "loo": [float(min(loo)), float(max(loo))] if loo else None, "zero_draws": zero,
+                        "prefixes_b": int((kb > 0).sum())}
             if where == at:
                 top5 = np.sort(np.where(keep, cb, 0.0))[::-1][:5].sum()
                 e[where]["top5_share"] = float(top5 / kb.sum())
@@ -1613,7 +1620,7 @@ def kl_tables(res: dict[str, Any]) -> str:
     below = meta.get("p_top_below")
     s = kl_summary(res["requests"], [tuple(x) for x in meta.get("ratios", [])], int(meta.get("boot", BOOT)),
                    tuple(meta.get("project", ())), int(meta.get("stratify", 0)),
-                   float(below) if below is not None else None)
+                   select_below=float(below) if below is not None else None)
     wheres = ["first", "every", *(["selected"] if below is not None else []), "tail"]
     rows = [[a, e["n"], f"{1000 * e['kl_first']:.3f}", f"{1000 * e['kl_every']:.3f}", e["n_every"],
              f"{1000 * e['kl_tail']:.3f}", e["n_tail"], _pct(e["argmax_first"], e["n"]),
@@ -1629,6 +1636,8 @@ def kl_tables(res: dict[str, Any]) -> str:
         if x is None:
             return "-"
         loo = f"; left one out {x['loo'][0]:+.3f} to {x['loo'][1]:+.3f}" if x.get("loo") else ""
+        if x.get("prefixes_b", 2) < 2:  # one prefix carries ΣKL(B): no interval
+            return f"{x['rho']:+.3f} [one prefix] ({x['requests']}{loo})"
         return f"{x['rho']:+.3f} [{x['lo']:+.3f}, {x['hi']:+.3f}] ({x['requests']}{loo})"
 
     if s["ratios"]:
@@ -1679,7 +1688,7 @@ def _q(xs: list[float], f: float) -> str:
 def layers_tables(res: dict[str, Any]) -> str:
     reqs = [r for r in res["requests"] if r.get("layers")]
     if not reqs:
-        return "No arm has taps (an eager forced run with --taps): no per-layer errors."
+        return "No arm has every layer's taps (an eager forced run with --taps): no per-layer errors."
     rows0 = reqs[0]["layers"]
     arms = list(dict.fromkeys(a for r in reqs for row in r["layers"] for a in row["mixer"]))
 

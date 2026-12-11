@@ -128,8 +128,9 @@ the concurrency); `--head` counts, where states differ, the positions whose fp32
   after its norm and RoPE, k and v as written to the KV pool, o the attention's output before Qwen's gate; Gemma 4's
   full layers store V alone, `attention_k_eq_v`: `v` is that plane and `k` is absent, K = RoPE(v ⊙ k_norm.weight)).
   Gemma 4's sliding layers have no core capture (FlashInfer rewrites an image span's rows in a second pass).
-  `--embeds` instead keeps `stream` [1, N, D] alone (`mixer` and `mlp` empty): the embeddings with the image rows,
-  which tests/scripts/numerics_fp32.py's chain starts from, at N × D values a request.
+  `--embeds` (eager arms too) instead keeps `stream` [1, N, D] alone (`mixer` and `mlp` empty): the embeddings with the
+  image rows, which tests/scripts/numerics_fp32.py's chain starts from, at N × D values a request, each capture
+  written as its request finishes as with `--taps`.
 
 **Taps** replace module methods on the instances (eager only: a graph replay runs no Python), so every value is the
 engine's own. Qwen (`models/qwen3_5/model.py` DecoderLayer): the stream entering layer l is the residual that
