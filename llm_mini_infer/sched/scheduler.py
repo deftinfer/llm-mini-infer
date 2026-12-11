@@ -59,7 +59,8 @@ it: `runner.base`). What the request wrote in that step and in the steps still i
 checkpoints the request attached meanwhile: nothing it only shared, unless page pressure made the tree take its pages.
 Running requests that resumed from a rolled-back write fail too (`deps`, `_fail_cascade`); one that only locked a
 removed node runs on but caches nothing more (`nocache`). An abort removes the request's unverified writes, and a
-readmission keeps those it reads (`_readmit_unverified`). An empty grammar mask (MASK_EMPTY) fails its request alone:
+readmission keeps those it reads (`_readmit_unverified`); the checkpoints they demoted are live again once they go
+(`Req.unv_demoted`), as a failure's are. An empty grammar mask (MASK_EMPTY) fails its request alone:
 its token is invalid, not what it computed.
 
 **The precise prefix** (`precise`: `runner.cuda.fp8_cold_prefill` on a runner with PRECISE rows; architecture.md, "The
@@ -258,6 +259,7 @@ class Req:
         "unv",
         "unv_aids",
         "unv_ckpts",
+        "unv_demoted",
         "unv_ns",
         "unv_pages",
         "verify_rows",
@@ -348,12 +350,15 @@ class Req:
         # Its unverified writes (module docstring, Rollback): the start of the first of its prefill chunks that no
         # finite SAMPLE row of it has read yet (-1: none; with `cow_unv`, its admission's copy of the page below its hit
         # is one of them too), the namespaces they went into, the admissions (aid) that wrote them, the pages those
-        # marked (RadixCache.unverified) and the checkpoints computed from them: (node, slot, stamp)
+        # marked (RadixCache.unverified) and the checkpoints computed from them: (node, slot, stamp); and the
+        # checkpoints it demoted meanwhile (`Scheduler._supersede`), each with the node of the checkpoint that demoted
+        # it: live again if that one is removed with them, kept across its admissions (`Scheduler._remove_unverified`)
         self.unv = -1
         self.unv_ns: set = set()
         self.unv_aids: list[int] = []
         self.unv_pages: list[int] = []
         self.unv_ckpts: list[tuple[Node, int, int]] = []
+        self.unv_demoted: list[tuple[Node, tuple[Node, int, int]]] = []
         # Images: spans [sp_start, sp_end) in the prompt with their radix keys, and as the radix tree checks them (with
         # their images' full digests: `cache.radix`, Image spans); each image's identity in the encoder cache (its key,
         # its digest and the request's cache_salt, last: two salts share no entry); the encoder-cache entries this
@@ -472,7 +477,8 @@ class Orphan(NamedTuple):
     """Unverified writes that a request left with, or that its readmission will not read (`_orphan_unverified`,
     `_readmit_unverified`), removed at the next `process` (`_remove_unverified`'s arguments): the namespaces, the
     request's own, its key, the admissions that wrote them, the checkpoints they attached, the position each namespace
-    is removed from (none: 0), the pages whose marks then go (None: none) and its image spans."""
+    is removed from (none: 0), the pages whose marks then go (None: none), its image spans and the checkpoints its
+    unverified writes demoted (`Req.unv_demoted`)."""
 
     nss: set
     ns: Hashable
@@ -482,6 +488,7 @@ class Orphan(NamedTuple):
     lo: dict
     pages: list[int] | None
     spans: Spans | None
+    demoted: list
 
 # The waiting a step's prefill may add to the requests decoding in it, summed over them (architecture.md, "The
 # scheduler")
@@ -2863,8 +2870,8 @@ class Scheduler:
             self.count_policy.observe_cost(len(slots), self._v(inf), self._d(inf), gpu_busy_ns, inf.expected,
                                            inf.bucket or None)
         if self._orphans:  # unverified writes nothing will verify (`_admit_one`); the plans that read them are built
-            for nss, ns, key, aids, ckpts, lo, pages, spans in self._orphans:
-                self._remove_unverified(nss, ns, key, aids, ckpts, lo, spans)
+            for nss, ns, key, aids, ckpts, lo, pages, spans, demoted in self._orphans:
+                self._remove_unverified(nss, ns, key, aids, ckpts, lo, spans, demoted)
                 if pages is not None:
                     self._unmark(pages, aids)
             self._orphans.clear()
@@ -3499,7 +3506,7 @@ class Scheduler:
             self._unmark(req.unv_pages, req.unv_aids)
         req.unv = -1
         req.unv_ns.clear()
-        req.unv_aids, req.unv_pages, req.unv_ckpts = [], [], []
+        req.unv_aids, req.unv_pages, req.unv_ckpts, req.unv_demoted = [], [], [], []
         self._n_unv -= 1
 
     def _unmark(self, pages: list[int], aids: list[int]) -> None:
@@ -3529,14 +3536,15 @@ class Scheduler:
         """Remove the request's unverified writes (module docstring, Rollback): its row that would verify them is NaN,
         or none will come (an abort). Never while a plan is built (`_orphan_unverified`)."""
         if req.unv >= 0:
-            self._remove_unverified(req.unv_ns, req.ns, self._key(req), req.unv_aids, req.unv_ckpts, spans=req.spans)
+            self._remove_unverified(req.unv_ns, req.ns, self._key(req), req.unv_aids, req.unv_ckpts, spans=req.spans,
+                                    demoted=req.unv_demoted)
             self._clear_unverified(req)
 
     def _orphan_unverified(self, req: Req) -> None:
         """The request failed while a plan is built, which may read its unverified writes: they are removed at the next
         `process`."""
         self._orphans.append(Orphan(set(req.unv_ns), req.ns, self._key(req).copy(), req.unv_aids, req.unv_ckpts, {},
-                                    req.unv_pages, req.spans))
+                                    req.unv_pages, req.spans, req.unv_demoted))
         self._clear_unverified(req, unmark=False)
 
     def _readmit_unverified(self, req: Req, precise: bool, hit: int, node: Node | None) -> None:
@@ -3550,24 +3558,31 @@ class Scheduler:
                                        for n, s, t in req.unv_ckpts)
         ns, other = (precise_ns(req.ns), req.ns) if precise else (req.ns, precise_ns(req.ns))
         keep = [c for c in req.unv_ckpts if own and c[0].end <= hit]
+        kept = [d for d in req.unv_demoted if any(d[0] is c[0] for c in keep)]  # demoted by a checkpoint it keeps
         self._orphans.append(Orphan(set(req.unv_ns), req.ns, self._key(req).copy(), list(req.unv_aids),
                                     [c for c in req.unv_ckpts if not (own and c[0].end <= hit)],
-                                    {ns: hit, other: hit if own else 0}, None, req.spans))
-        req.unv_ckpts = keep
+                                    {ns: hit, other: hit if own else 0}, None, req.spans,
+                                    [d for d in req.unv_demoted if not any(d[0] is c[0] for c in keep)]))
+        req.unv_ckpts, req.unv_demoted = keep, kept
 
     def _remove_unverified(self, nss: set, ns: Hashable, key: np.ndarray, aids: list[int], ckpts: list,
-                           lo: dict | None = None, spans: Spans | None = None) -> None:
+                           lo: dict | None = None, spans: Spans | None = None, demoted: list = ()) -> None:
         """Remove what the admissions `aids` wrote unverified along `key`'s path in the namespaces `nss`, from the
         position `lo` gives each (`RadixCache.remove_unverified`), and the checkpoints `ckpts` they attached, if still
         there. A precise namespace's FP8 sibling `ns` too: an FP8 continuation of a precise hit inserts the precise
         pages below its hit there. The FP8 namespace goes first: the order pages are freed in, and so the plans after,
-        never depend on the hash seed."""
+        never depend on the hash seed. A checkpoint that one of `ckpts` demoted (`demoted`: `Req.unv_demoted`) is live
+        again once that one is gone, if its node still holds it, as `_fail` undoes its in-flight writes' demotions."""
         if any(is_precise(x) for x in nss):
             nss = nss | {ns}
         for x in sorted(nss, key=is_precise):
             self._removed |= self.cache.remove_unverified(x, key, aids, lo.get(x, 0) if lo else 0, spans) > 0
         for node, slot, step in ckpts:
             self.cache.drop_checkpoint(node, slot, step)
+        cache = self.cache
+        for cause, (node, slot, step) in demoted:
+            if cache._owns(node, slot, step) and any(n is cause and not cache._owns(n, s, t) for n, s, t in ckpts):
+                cache.promote(node)
 
     def _release(self, req: Req, keep: bool = False, source: str = "finish") -> None:
         """Free a running request's slot, state slot and pages; FREE its slot in the next plan. With `keep` (finish,
@@ -3673,6 +3688,7 @@ class Scheduler:
                                                             self.states.donate(req.state_slot)):
             for n in demoted:  # nothing deeper after all: they stay its conversation's latest
                 cache.promote(n)
+            req.unv_demoted = [d for d in req.unv_demoted if d[0] is not node]
             self.ckpts_skipped += 1
             return False
         cache.attach(node, req.state_slot, step, aid, source, on_precise=req.base_precise)
@@ -3717,6 +3733,8 @@ class Scheduler:
                     and not cache.forks(node) and cache.demote(node)):
                 out.append(node)
                 req.demoted.append(c)
+                if req.unv >= 0:  # undone if `deep`'s checkpoint is among its unverified writes and they go
+                    req.unv_demoted.append((deep, c))
         return out
 
     @staticmethod
@@ -3970,6 +3988,7 @@ class Scheduler:
         n_ckpts = self.cache.num_ckpts if self.cache is not None and not self.window else 0
         assert len(used - live - self._ckpt_inflight) == n_ckpts, "state slots leaked"
         assert self._n_unv == sum(r.unv >= 0 for r in self.reqs.values()), "unverified writes out of sync"
+        assert all(r.unv >= 0 or not r.unv_demoted for r in self.reqs.values()), "demotions kept past their writes"
         assert all(r.status == RUNNING or (r.resumed is None and not r.own_ckpts) for r in self.reqs.values()), \
             "a request out of its slot holds checkpoints to supersede"
         # The COMPILING requests (module docstring, A request's state): each in the compiling set with its build's

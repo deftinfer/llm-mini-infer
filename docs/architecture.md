@@ -195,7 +195,7 @@ Cached entries are evicted before any running request is preempted.
 ### Failures and rollback
 
 A bad row fails its request and the running requests that resumed from that request's writes still in flight.
-- A request's cache writes stay **unverified** until its next finite sample. A non-finite result, an abort mid-prefill or a readmission that resumes elsewhere removes them, with the checkpoints attached to them and the entries below. What the request only read stays. A running request that only locked a removed node runs on but caches nothing more.
+- A request's cache writes stay **unverified** until its next finite sample. A non-finite result, an abort mid-prefill or a readmission that resumes elsewhere removes them, with the checkpoints attached to them and the entries below, and the checkpoints those had demoted are live again. What the request only read stays. A running request that only locked a removed node runs on but caches nothing more.
 - Both runners check the logits of sample rows. Gemma 4's runner also checks the last hidden state of a row that does not sample. On FP8 rows the activation quantizer turns a NaN finite, so such a NaN goes unseen.
 - The node a hit ends in, which other requests branch from, never carries the step of a request that only resumed from it, so it never rolls back with that request.
 - A non-finite row or an empty grammar mask fails its request with a 500 (on a stream, an error event); the server goes on. A request preempted while such a sample was in flight does not fail then: the scheduler drops the sample, and the readmission samples that position again.
