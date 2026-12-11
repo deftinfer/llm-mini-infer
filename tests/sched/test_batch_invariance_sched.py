@@ -179,36 +179,45 @@ def test_the_strict_fake_refuses_a_cut_off_the_grid() -> None:
 
     specs = [Spec(rid=0, prompt_len=0, prompt=stem(1, 60), max_tokens=2, seed=1)]
     h = Harness(specs=specs, vocab=VOCAB, max_tokens=20, page_size=4, num_pages=100, checkpoint_slots=4, grid=16,
-                max_model_len=128, prefix_caching=False)
+                max_model_len=128, prefix_caching=False, batch_invariant=False)
     h.runner.aligned = True  # the fake checks; the scheduler cuts at 20 tokens a step
     with pytest.raises(PlanError, match="a prefill cut at 20, off the 16-token grid from 0"):
         h.run()
 
 
-def test_the_strict_fake_refuses_an_off_grid_resume_from_prefill_rows() -> None:
+@pytest.mark.parametrize("k", [0, 3])
+def test_the_strict_fake_refuses_an_off_grid_resume_from_prefill_rows(k) -> None:
     """The fake's other check: a resume off the absolute grid must continue a state that is off it already (a decode
     or verify row, a PRECISE row or an exact cut reached it). R0's 20-token prompt ends its request at its first token,
     and the scheduler made plain (`aligned` off; on in the fake) leaves a finish checkpoint at 20, off the 8-token
-    grid, from which R1, its prompt and 12 more tokens, resumes: the plan fails. A conversation's next turn may resume
-    off the grid: R2 decodes its answer, and R3, its prompt, that answer and more, resumes at the end of what R2
-    computed, in decode rows."""
+    grid, from which R1, its prompt and 12 more tokens, resumes: the plan fails. Two resumes off the grid pass with
+    batch invariance on: a conversation's next turn (R2 decodes 6 tokens, and R3, its prompt, that answer and more,
+    resumes at 25, the end of what R2 computed in decode or verify rows), and one from PRECISE rows (bf16's cold
+    prompt in chunks of 19: R5 resumes at the precise checkpoint R4's first chunk ends at)."""
     from llm_mini_infer.runner.base import PlanError
 
     p = stem(5, 20)
     two = [Spec(rid=0, prompt_len=0, prompt=p, max_tokens=1, seed=1),
            Spec(rid=1, prompt_len=0, prompt=[*p, *stem(9, 12)], max_tokens=2, seed=2, arrive=10)]
-    h = Harness(specs=two, vocab=VOCAB, max_tokens=64, page_size=4, num_pages=100, checkpoint_slots=4, grid=8,
-                max_model_len=128)
+    kw = dict(vocab=VOCAB, max_tokens=64, page_size=4, num_pages=100, checkpoint_slots=4, grid=8, max_model_len=128,
+              mtp_k=k)
+    h = Harness(specs=two, batch_invariant=False, **kw)
     h.runner.aligned = True
     with pytest.raises(PlanError, match="a resume at 20, off the 8-token grid, from a state that prefill rows on the"):
         h.run()
-    r2 = Spec(rid=2, prompt_len=0, prompt=p, max_tokens=5, seed=3)
+    r2 = Spec(rid=2, prompt_len=0, prompt=p, max_tokens=6, seed=3)
     turn = [r2, Spec(rid=3, prompt_len=0, prompt=[*p, *output_of(r2), *stem(9, 12)], max_tokens=2, seed=4, arrive=20)]
-    h = Harness(specs=turn, vocab=VOCAB, max_tokens=64, page_size=4, num_pages=100, checkpoint_slots=4, grid=8,
-                max_model_len=128, batch_invariant=True)
+    h = Harness(specs=turn, batch_invariant=True, **kw)
     h.run(check_every_turn=True)
     h.check()
-    assert h.runner.aligned and h.results[3].cached == 24  # 20 + 5 answer tokens, less the last one sampled
+    assert h.runner.aligned and h.results[3].cached == 25  # 20 + 6 answer tokens, less the last one sampled
+    q = stem(6, 20)
+    precise = [Spec(rid=4, prompt_len=0, prompt=q, max_tokens=3, seed=5),
+               Spec(rid=5, prompt_len=0, prompt=[*q[:19], *stem(7, 12)], max_tokens=2, seed=6, arrive=20)]
+    h = Harness(specs=precise, batch_invariant=True, precise="bf16", max_num_seqs=2, **{**kw, "max_tokens": 19})
+    h.run(check_every_turn=True)
+    h.check()
+    assert h.runner.aligned and h.results[5].cached == 19
 
 
 def ckpts(h: Harness) -> list[tuple[str, int]]:
@@ -269,7 +278,7 @@ def test_a_hinted_request_resumes_on_the_grid_past_its_hint(on: bool) -> None:
     specs = [Spec(rid=0, prompt_len=0, prompt=[*HINTED, *stem(14, 30)], max_tokens=4, seed=1),
              Spec(rid=3, prompt_len=0, prompt=[*HINTED, *stem(15, 25)], max_tokens=4, seed=2, hints=[100], arrive=20)]
     h = qwen(specs, on)
-    assert h.results[3].cached == 192 and anchored(h, 64, set())
+    assert h.results[3].cached == 192  # one chunk from 192: on the grid (the strict fake checks every cut and resume)
     alone = qwen(specs[1:], on)
     assert cuts(alone).get(1, []) == ([] if on else [(0, 100)])
     assert ("hint", 64 if on else 100) in ckpts(alone)

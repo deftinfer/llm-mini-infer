@@ -2788,7 +2788,7 @@ class Scheduler:
             req.dup, req.dup_swaps = True, cache.swaps
         self._relock(req, deep)
         fork = 0
-        placed: dict[int, str] = {}  # in position order: placements follow the targets'
+        placed: list[tuple[int, str]] = []  # in position order: placements follow the targets'
         for d, src in req.targets:
             if d <= start:
                 continue
@@ -2810,9 +2810,13 @@ class Scheduler:
             if src == "fork":
                 fork = c  # after the chunk's other targets: where none of them lands, and never in place of one
                 continue
-            if c not in placed or src == "hint":
-                placed[c] = src  # a hint wins a placement it shares (it is not demoted: `_supersede`)
-        for c, src in placed.items():
+            if src == "hint" and self.aligned and any(x == c for x, _ in placed):
+                # a hint placed where an end-of-prefill or branch target is takes its label (it is not demoted:
+                # `_supersede`); a refine's end keeps its own
+                placed = [(x, "hint" if x == c and y in ("prefill", "branch") else y) for x, y in placed]
+                continue
+            placed.append((c, src))
+        for c, src in placed:
             self._take_ckpt(req, deep, c, src, row, start, step, aid)
         if fork:
             self._take_ckpt(req, deep, fork, "fork", row, start, step, aid)
