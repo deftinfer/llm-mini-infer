@@ -832,6 +832,7 @@ class Scheduler:
         self.last_step = np.zeros(s, np.int64)  # last step that computed tokens for the slot's admission
         self.num_sched = np.zeros(s, np.int64)  # prompt (+ recomputed output) tokens scheduled or cached so far
         self.total = np.zeros(s, np.int64)  # tokens to prefill for this admission
+        self.pf_end = np.zeros(s, np.int64)  # ... and where its prefill rows end: a final chunk's forced tokens too
         self.n_out = np.zeros(s, np.int64)  # tokens generated so far (all admissions)
         self.max_out = np.zeros(s, np.int64)
         self.pending = np.zeros(s, np.int64)  # in-flight SAMPLE steps
@@ -897,6 +898,7 @@ class Scheduler:
         self.ckpts_taken: dict[str, int] = dict.fromkeys(CHECKPOINT_SOURCES, 0)
         self.ckpt_resumes = [0] * len(CHECKPOINT_SOURCES)  # admissions resumed from a checkpoint, by its source
         self.ckpts_skipped = 0  # wanted, but no checkpoint slot could be freed
+        self.ckpts_off_grid = 0  # finish or preemption checkpoints not taken off the grid at a prefill's end (`_keep`)
         self.cache_waits = 0  # admissions deferred one step for KV or a checkpoint being written
         # Prompt tokens the tree held for an admission but it recomputed, by cause (`_count_lost`)
         self.lost_tokens: dict[str, int] = dict.fromkeys(LOST_CAUSES, 0)
@@ -1914,7 +1916,7 @@ class Scheduler:
         self.fe_rid[slot] = req.rid
         self.mirror[slot] = self.num_sched[slot] = hit  # its chunk's row moves both (`_chunk_row`)
         self.dev_inflight[slot] = 0
-        self.total[slot] = total
+        self.total[slot] = self.pf_end[slot] = total
         self.n_out[slot] = req.n_out
         self.max_out[slot] = req.max_out
         self.next_ckpt[slot] = (total // self.ckpt_interval + 1) * self.ckpt_interval if self.ckpt_interval else 1 << 62
@@ -2077,9 +2079,9 @@ class Scheduler:
         start). A row with one off the grid there keeps the sampled path's shape, and its request samples its forced
         tokens, whose budget and pages it holds anyway; so does one whose matcher refuses them (`_force`). Only an
         end-of-chunk checkpoint can be off the grid, and only a branch point that a request admitted after it in this
-        plan waits for (`_branch_wait`) puts one at a final row's prompt end: hints lie strictly inside the prompt
-        (`Req.hints`), and a final chunk's own checkpoints on the grid below its end. The test stays general, as a
-        safeguard."""
+        plan waits for (`_branch_wait`) puts one at a final row's prompt end, but under batch invariance (`aligned`),
+        where it goes on the grid below: hints lie strictly inside the prompt (`Req.hints`), and a final chunk's own
+        checkpoints on the grid below its end. The test stays general, as a safeguard."""
         b, g = self.builder, self.grid
         rows, offs = b.b.ckpt_sched[:b.n_ckpt], b.b.ckpt_offset[:b.n_ckpt]
         for row, slot, req, nf in self._tails:
@@ -2092,6 +2094,7 @@ class Scheduler:
                 continue
             b.extend_row(row, toks, None if req.rope is None else np.full((3, nf), req.rope_off, np.int32))
             self.mirror[slot] += nf
+            self.pf_end[slot] += nf
             if self.masked[slot] and not req.ignore_eos:  # its first token: an EOS if the forced tokens end its grammar
                 self.end_at[slot] = 0 if req.matcher.is_stopped() else NEVER_ENDS
         self._tails.clear()
@@ -2642,10 +2645,12 @@ class Scheduler:
 
     def _targets(self, req: Req, hit: int, kv_len: int, total: int, fork: int = 0) -> list[tuple[int, str]]:
         """Desired checkpoint positions of this prefill (architecture.md, "Checkpoints": the end of a prompt, a branch
-        point, a client hint), with their source: (position, "prefill" | "branch" | "fork" | "hint" | "refine"). Hints
-        and a refiner's target (`req.refine`, the FP8 checkpoint it recomputes: its PRECISE rows end there) are exact;
-        `_cache_chunk` places the others. `fork`: the deepest fork on the request's path in either namespace
-        (`Match.fork`), as `kv_len` is its deeper match: a resume takes the deeper hit of the two."""
+        point, a client hint), with their source: (position, "prefill" | "branch" | "fork" | "hint" | "refine"). A
+        refiner's target (`req.refine`, the FP8 checkpoint it recomputes: its PRECISE rows end there) is exact, and so
+        are hints unless `aligned`: under batch invariance on a GDN model a hint is placed as the other targets are, on
+        the grid at or below it, and cuts nothing (architecture.md, "Batch invariance"); `_cache_chunk` places them.
+        `fork`: the deepest fork on the request's path in either namespace (`Match.fork`), as `kv_len` is its deeper
+        match: a resume takes the deeper hit of the two."""
         if not self.hybrid or self.cache is None:
             return []
         out: dict[int, str] = {}
@@ -2666,21 +2671,27 @@ class Scheduler:
         return sorted(out.items())
 
     def _grid_point(self, start: int, end: int, d: int) -> int:
-        """Where a chunk [start, end) can checkpoint a non-hint target desired at d (start < d ≤ end): the deepest
-        position at or below d among start + k·G (mid-chunk) and end (end of chunk). `start` itself means none."""
+        """Where a chunk [start, end) can checkpoint a target desired at d (start < d ≤ end) that is not exact
+        (`_exact`): the deepest position at or below d among start + k·G (mid-chunk) and end (end of chunk). `start`
+        itself means none."""
         return end if d >= end else start + (d - start) // self.grid * self.grid
+
+    def _exact(self, src: str) -> bool:
+        """Whether a target of this source is taken exactly where it is desired (`_targets`): a refiner's, and a hint
+        unless `aligned`."""
+        return src == "refine" or (src == "hint" and not self.aligned)
 
     def _chunk_end(self, req: Req, start: int, total: int, avail: int) -> int:
         """End of the next chunk of [start, total) given `avail` tokens of budget (architecture.md, "The scheduler"). A
-        refiner's PRECISE rows end exactly at its target (the precise prefix), unless a hint before it ends them
-        first."""
+        refiner's PRECISE rows end exactly at its target (the precise prefix), unless a hint before it ends them first
+        (not under batch invariance on a GDN model, `aligned`, where a hint cuts nothing)."""
         end = start + avail
         r = req.refine
         cut = start < r < total and r <= end
         if cut:
             end = r
         g = self.grid
-        for c, src in req.targets:
+        for c, src in () if self.aligned else req.targets:
             if c <= start:
                 continue
             if c >= end:
@@ -2770,20 +2781,21 @@ class Scheduler:
             req.dup, req.dup_swaps = True, cache.swaps
         self._relock(req, deep)
         fork = 0
+        placed: dict[int, str] = {}  # in position order: placements follow the targets'
         for d, src in req.targets:
             if d <= start:
                 continue
-            exact = src in ("hint", "refine")
+            exact = self._exact(src)
             if d > end:
-                # The chunk that contains a non-hint target less than G past this chunk's end can place it only at
-                # its own start, this chunk's end, which is then taken here: after a budget cut rounded down to the
-                # grid, nothing else makes it a checkpoint. (A hint, or a refiner's target, ends its own chunk, so
-                # targets after one do not start at this end.)
+                # The chunk that contains a target that is not exact less than G past this chunk's end can place it
+                # only at its own start, this chunk's end, which is then taken here: after a budget cut rounded down
+                # to the grid, nothing else makes it a checkpoint. (An exact target ends its own chunk, so targets
+                # after one do not start at this end.)
                 if exact or d - end >= self.grid:
                     break
                 c = end
             else:
-                c = d if exact else self._grid_point(start, end, d)  # a hint inside is on the grid
+                c = d if exact else self._grid_point(start, end, d)  # an exact hint inside is on the grid
             if self.bidi:
                 c = self._ckpt_pos(req, c, start, end, d)
             if c <= start:
@@ -2791,6 +2803,9 @@ class Scheduler:
             if src == "fork":
                 fork = c  # after the chunk's other targets: where none of them lands, and never in place of one
                 continue
+            if c not in placed or src == "hint":
+                placed[c] = src  # a hint wins a placement it shares (it is not demoted: `_supersede`)
+        for c, src in placed.items():
             self._take_ckpt(req, deep, c, src, row, start, step, aid)
         if fork:
             self._take_ckpt(req, deep, fork, "fork", row, start, step, aid)
@@ -3616,7 +3631,13 @@ class Scheduler:
         live slot was donated. During plan construction (a preemption), the slot it may evict for the donation is
         never one the plan reads (pinned) or writes with a stamp of its own step. A checkpoint an earlier donation of
         the same construction made is stamped with its earlier step: it can go, though its FOLD is in this plan (it is
-        the most recently used, so only if nothing else can); the node then simply loses it."""
+        the most recently used, so only if nothing else can); the node then simply loses it. Under batch invariance
+        on a GDN model (`aligned`) none goes off the grid at the end of its prefill rows (a final chunk's forced tokens
+        included) before any decode row: the first token ended the request (max_tokens, EOS, a stop), or it left
+        before its first decode step. A prompt that extends this one could resume there and count its chunks from
+        there, unlike its cold run (architecture.md, "Batch invariance"); its readmission or the next turn resumes on
+        the grid below, at most G − 1 tokens lower. A chunk's end before the prompt's is on the grid, or follows a
+        state that is off it already (an image cut, PRECISE rows, an off-grid hit)."""
         cache = self.cache
         end = int(self.mirror[slot] + self.dev_inflight[slot])  # positions computed once the in-flight steps ran
         step = int(self.last_step[slot])
@@ -3632,6 +3653,9 @@ class Scheduler:
         deep = cache.insert(ns, key, end, req.pages, step, aid, req.cow, req.hit, req.spans)
         self._relock(req, deep)
         if not self.hybrid or self.overrun[slot]:
+            return False
+        if self.aligned and end % self.grid and self.total[slot] <= end <= self.pf_end[slot]:
+            self.ckpts_off_grid += 1  # its state slot is released (`_release`)
             return False
         node = cache.node_ending_at(deep, end)
         if node.ckpt:

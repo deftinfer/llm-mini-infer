@@ -172,16 +172,18 @@ def test_the_fork_window_lies_far_below_its_chunks_end(window: bool) -> None:
 def test_the_fork_checkpoint_goes_on_its_chunks_grid(invariant: bool, hint: int) -> None:
     """Qwen3.8's geometry (a 16-token grid here, 64 there), with batch invariance on and off. The fork at 100 is placed
     as the other branch point is: on the grid of the chunk that holds it, from where that chunk starts, at most G − 1
-    below. From position 0: 96. From an off-grid hit (a hint's checkpoint at 37, the one the eviction keeps): 85 =
-    37 + 3·16, so the row's cuts stay whole grids from its start; the strict fake checks every plan's cuts. The fork
-    adds a checkpoint and changes no cut."""
-    want = 96 if not hint else 85
+    below. From position 0: 96. From an off-grid hit (a hint's checkpoint at 37, the one the eviction keeps; without
+    batch invariance, where a hint is exact): 85 = 37 + 3·16, so the row's cuts stay whole grids from its start; with
+    it the hint's checkpoint lies on the grid below it (32), and the fork at 96. The strict fake checks every plan's
+    cuts and resumes. The fork adds a checkpoint and changes no cut."""
+    at = hint - hint % 16 if invariant else hint
+    want = 96 if not at % 16 else 85
     kw = dict(grid=16, page_size=16, num_pages=128, batch_invariant=invariant)
     specs = family(100, 30, hints=[hint] if hint else [])
     keep = lambda n: CHECKPOINT_SOURCES[n.ckpt_src] == "hint"  # noqa: E731
     h, main = (run(specs, keep=keep, fork=f, **kw) for f in (True, False))
-    assert forks(h) == [(3, want, False)] and (want - hint) % 16 == 0 and 100 - want < 16
-    assert hits(h, 6) == [0, hint, want, hint, want, want] and hits(main, 6)[3:] == [hint] * 3
+    assert forks(h) == [(3, want, False)] and (want - at) % 16 == 0 and 100 - want < 16
+    assert hits(h, 6) == [0, at, want, at, want, want] and hits(main, 6)[3:] == [at] * 3
     assert rows(h, 3) == rows(main, 3)  # the repeat's chunks: the same cuts
 
 
@@ -332,13 +334,20 @@ def test_a_refiner_adds_nothing_at_a_fork_whose_fp8_checkpoint_is_live() -> None
 
 
 @pytest.mark.parametrize("invariant", [True, False], ids=["invariant", "plain"])
-def test_a_hint_after_the_fork_keeps_its_exact_cut(invariant: bool) -> None:
-    """Each prompt marks a hint at 106, in its own suffix after the fork (off the 16-token grid). The repeat's chunk
-    ends exactly at the hint as on main, and the fork takes its checkpoint inside that chunk, on its grid (96)."""
+def test_a_hint_after_the_fork_keeps_its_place(invariant: bool) -> None:
+    """Each prompt marks a hint at 106, in its own suffix after the fork (off the 16-token grid). Without batch
+    invariance the repeat's chunk ends exactly at the hint as without the fork, and the fork takes its checkpoint
+    inside that chunk, on its grid (96). With it the hint cuts nothing and its checkpoint lies on the grid below it,
+    96, where the fork lies too: the hint takes that placement, so the fork adds nothing, and the second prompt already
+    resumes there (the prompts share 100 tokens)."""
     kw = dict(grid=16, page_size=16, num_pages=128, batch_invariant=invariant)
     h, main = (run(family(100, 10, hints=[106]), fork=f, **kw) for f in (True, False))
-    assert forks(h) == [(3, 96, False)] and ("hint", 106, False) in ckpts(h, 3)
-    assert rows(h, 3) == rows(main, 3) and rows(h, 3)[0] == (0, 106) and hits(h, 6)[3:] == [0, 96, 96]
+    assert rows(h, 3) == rows(main, 3) and hits(h, 6)[3:] == [0, 96, 96]
+    if invariant:
+        assert not forks(h) and ("hint", 96, False) in ckpts(h, 3) and rows(h, 3) == [(0, 110)]
+        assert hits(h, 6) == hits(main, 6) == [0, 96, 96, 0, 96, 96]
+    else:
+        assert forks(h) == [(3, 96, False)] and ("hint", 106, False) in ckpts(h, 3) and rows(h, 3)[0] == (0, 106)
 
 
 def test_two_forks_on_one_path_take_only_the_deeper() -> None:

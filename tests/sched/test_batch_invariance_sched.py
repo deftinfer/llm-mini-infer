@@ -1,6 +1,7 @@
 """The scheduler's side of batch invariance (`Scheduler.batch_invariant`; architecture.md, "Batch invariance"): on a
 GDN model every prefill chunk is a whole number of grids from where its prompt's computation started (its hit, or the
-last exact cut: a hint, a refine's end, an image the step cannot have), which the strict fake checks on every plan; on
+last exact cut: a refine's end, an image the step cannot have; a hint cuts nothing), which the strict fake checks on
+every plan, with every resume off the absolute grid; on
 every model a final chunk takes its forced prefix whole, as many tokens as the request alone decides. Outputs are the
 sampled path's either way (the harness predicts them)."""
 
@@ -49,9 +50,9 @@ def anchored(h: Harness, grid: int, exact: set[int]) -> bool:
 def test_every_cut_lies_on_the_grid_from_where_the_prompt_started(caching) -> None:
     """A long prompt prefilled under a small budget beside requests that decode (they take its budget each step), with
     a hint at 37: off, its budget cuts fall wherever the step's budget ends (or on the absolute grid while checkpoints
-    lie ahead); on, every cut is a whole number of grids from position 0, and after the hint (an exact cut, off the
-    grid) from 37; a later request that hits the hint's checkpoint cuts from 37 too. The strict fake checks every
-    plan; outputs are the sampled path's."""
+    lie ahead), and the hint is an exact cut; on, every cut is a whole number of grids from position 0, the hint's
+    checkpoint lies on the grid below it (32) and cuts nothing, and a later request resumes there. The strict fake
+    checks every plan; outputs are the sampled path's."""
     p = stem(6, 150)
 
     def specs() -> list[Spec]:
@@ -69,9 +70,9 @@ def test_every_cut_lies_on_the_grid_from_where_the_prompt_started(caching) -> No
 
     off, on = harness(False), harness(True)
     assert on.runner.aligned and on.sched.aligned and not off.sched.aligned
-    assert not anchored(off, 16, {37}) and anchored(on, 16, {37})
+    assert not anchored(off, 16, {37}) and anchored(on, 16, set())
     if caching:
-        assert on.results[3].cached in (37, 117)  # the hint's checkpoint, or the first prompt's past it
+        assert on.results[3].cached == 32 and off.results[3].cached in (37, 117)  # the hint's checkpoint, or past it
     assert {r: x.tokens for r, x in on.results.items()} == {r: x.tokens for r, x in off.results.items()}
 
 
