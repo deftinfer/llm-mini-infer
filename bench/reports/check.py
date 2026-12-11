@@ -12,7 +12,8 @@ other file is read as UTF-8 text, line by line, and `where` is the line number. 
 `.json` file that is not valid JSON, is a finding too.
 
 Rules: path, ip, host, pod, token, short-id, date, manifest-key (see the constants below), plus `encoding` and
-`json` for unreadable files. Standard library only.
+`json` for unreadable files. A line or string that is a package pin and nothing else (`name==1.2.3.4`, a freeze
+file's line) holds no address. Standard library only.
 """
 
 from __future__ import annotations
@@ -33,6 +34,9 @@ PATH_RE = re.compile(r"(?<![\w.~:/-])/(?:" + "|".join(PATH_COMPONENTS) + r")(?![
 
 IPV4_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?!\w|\.\d)")
 IPV4_OK = {"127.0.0.1", "0.0.0.0"}
+# A package pin whose version has four number groups or more, a freeze file's whole line:
+# `name==1.2.3.4[.post5][+cu130]`
+PIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*==(?:\d+\.){3}\d+(?:\.[0-9A-Za-z]+)*(?:\+[0-9A-Za-z.]+)?")
 IPV6_RE = re.compile(r"(?<![\w:])[0-9A-Fa-f:]{2,}(?![\w:])")
 IPV6_OK = {"::1"}
 
@@ -116,6 +120,8 @@ def _host_findings(text: str) -> bool:
 def _ip_findings(text: str) -> bool:
     for m in IPV4_RE.finditer(text):
         s = m.group(0)
+        if PIN_RE.fullmatch(text.strip()):  # the whole line or string is a package pin (name==1.2.3.4): no address
+            continue
         if s not in IPV4_OK and all(int(p) <= 255 for p in s.split(".")):
             return True
     for m in IPV6_RE.finditer(text):

@@ -216,20 +216,25 @@ class AttentionCounters(msgspec.Struct, frozen=True, kw_only=True):
     waited: int = 0
     # eager plans made without a split instead (correct, slower): every plan of uncertain lengths when the self-check
     # could not read the plan info; and a plan for which no safe chunk size was found, or whose re-plan reported a
-    # split of another chunk size, a guard that FlashInfer 0.7.2 does not reach (`FlashInferAttention._plan_safely`)
+    # split of another chunk size, a guard that FlashInfer 0.7.2 to 0.7.7 do not reach
+    # (`FlashInferAttention._plan_safely`)
     unsplit: int = 0
     # the vision tower's plans that waited for their page-locked buffer's last copy (`FlashInferVisionAttention.waits`:
     # more encoder calls in flight than its buffers), a host wait in the step's launch
     vision_waits: int = 0
+    # plans that FlashInfer made wait on the host for their page-locked buffer's last copy
+    # (`FlashInferAttention.buffer_waits`: a wrapper planned again before its plan two calls back reached the device), a
+    # host wait in the step's launch, never a wrong plan
+    buffer_waits: int = 0
 
 
 def sum_attention_counters(attns: Iterable[Any]) -> AttentionCounters:
     """The counters of FlashInfer attention instances (`FlashInferAttention.replans`, `kept`, `kept_exact`, `waited`,
-    `unsplit`: host ints its planning keeps, so no device sync), summed: each instance once (defensive: no runner holds
-    one under two names), none of those without them (None, the torch references)."""
+    `unsplit`, `buffer_waits`: host ints its planning keeps, so no device sync), summed: each instance once (defensive:
+    no runner holds one under two names), none of those without them (None, the torch references)."""
     seen = {id(a): a for a in attns if hasattr(a, "replans")}.values()
     return AttentionCounters(**{f: sum(getattr(a, f) for a in seen)
-                                for f in ("replans", "kept", "kept_exact", "waited", "unsplit")})
+                                for f in ("replans", "kept", "kept_exact", "waited", "unsplit", "buffer_waits")})
 
 
 def vision_waits(counters: AttentionCounters, img: Any) -> AttentionCounters:

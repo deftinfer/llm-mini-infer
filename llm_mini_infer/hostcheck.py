@@ -66,6 +66,7 @@ import platform
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -75,6 +76,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import server_process
 from .api.auth import client_headers
 
 # The packaged references: the host measures' values (`host`) and labelled loads (`loads`, `load_reference`'s format)
@@ -212,8 +214,9 @@ class Server:
         self.log_path = out
         self.log = out.open("w")
         self.t0 = time.perf_counter()
+        self._stopped = False
         try:
-            self.proc = subprocess.Popen(args, stdout=self.log, stderr=subprocess.STDOUT)
+            self.proc = server_process.launch(args, stdout=self.log, stderr=subprocess.STDOUT)
         except BaseException:
             self.log.close()
             raise
@@ -237,11 +240,11 @@ class Server:
     def tail(self, lines: int = 60) -> str:
         """The end of the server's log, for an error: in a container its log may be on a volume nobody reads once the
         container has ended (startup lines only: no request has run, and nothing logs a secret)."""
-        try:
-            last = self.log_path.read_text(errors="replace").splitlines()[-lines:]
-        except OSError:
+        last = server_process.log_tail(self.log_path, lines)
+        if last is None:
             return f"; its log: {self.log_path}"
-        return f"; the last {len(last)} lines of its log ({self.log_path}):\n" + "\n".join(last)
+        count = len(last.splitlines()) if last else 0
+        return f"; the last {count} lines of its log ({self.log_path}):\n" + last
 
     def get(self, path: str) -> tuple[int, Any]:
         """GET `path` with the API key the server holds, if any (`client_headers`): every path but the probes needs
@@ -255,21 +258,15 @@ class Server:
         finally:
             c.close()
 
-    def stop(self) -> None:
-        """SIGINT (drain without a grace), then SIGKILL after 120 s; the child is reaped and the log closed (a second
-        call does nothing more). The launcher's children are not in a new session: a launcher that had to be killed
-        may leave its engine or frontend running, so after a kill the port is not known to be free."""
+    def stop(self, wait: float = 120, kill_wait: float = 10) -> None:
+        """Send SIGINT to drain, then kill and reap the whole process group if it does not exit in time."""
+        if self._stopped:
+            return
         try:
-            if self.proc.poll() is None:
-                self.proc.send_signal(2)
-                try:
-                    self.proc.wait(120)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
-                    with contextlib.suppress(subprocess.TimeoutExpired):
-                        self.proc.wait(10)
+            server_process.stop(self.proc, first_signal=signal.SIGINT, waits=(wait, kill_wait))
         finally:
             self.log.close()
+        self._stopped = True
 
 
 # -- 4a. Qwen3.8: closed loops -----------------------------------------------------------------------------------------
@@ -862,10 +859,11 @@ def in_flight(events: list[tuple[float, int]], t0: float, t1: float) -> dict[str
 
 
 # The forced-token table's counts over a window (dev.speculative.draft_overrides): the drafts it overrode, of them those
-# whose token it changed, its live keys at the end and the keys it killed. /metrics does not export them (anyone may
-# read it, and each count shows whether a reply's last tokens had occurred in other requests' replies): /debug/engine
-# has them
-TABLE_COUNTS = ("draft_overrides", "draft_overrides_changed", "draft_override_keys", "draft_override_kills")
+# whose token it changed, its live keys at the end, the keys it killed, its refusals of a key for lack of a slot, the
+# dead keys it forgot and the live keys it aged out. /metrics does not export them (anyone may read it, and each count
+# shows whether a reply's last tokens had occurred in other requests' replies): /debug/engine has them
+TABLE_COUNTS = ("draft_overrides", "draft_overrides_changed", "draft_override_keys", "draft_override_kills",
+                "draft_override_refusals", "draft_override_forgotten", "draft_override_aged")
 
 
 def engine_delta(a: dict[str, float], b: dict[str, float], completed: int) -> dict[str, Any]:
@@ -949,10 +947,8 @@ def table_delta(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str,
     setting off or without both."""
     if not (a and b and b.get("draft_overrides_on")):
         return dict.fromkeys(TABLE_COUNTS)
-    return {"draft_overrides": b["draft_overrides"] - a["draft_overrides"],
-            "draft_overrides_changed": b["draft_overrides_changed"] - a["draft_overrides_changed"],
-            "draft_override_keys": b["draft_override_keys"],
-            "draft_override_kills": b["draft_override_kills"] - a["draft_override_kills"]}
+    return {k: (b[k] if k == "draft_override_keys" else b[k] - a[k]) if k in a and k in b else None  # None: not kept
+            for k in TABLE_COUNTS}
 
 
 def union_sizes(a: dict[str, float], b: dict[str, float]) -> dict[str, Any] | None:
@@ -1005,12 +1001,15 @@ def power_class(power_limit: float | None) -> int | None:
 
 def run_labels(report: dict[str, Any], info: dict[str, Any], inputs: Inputs | None, max_tokens: int) -> dict[str, Any]:
     """What a reference is matched against (`matching_reference`): the GPU, its power class, the model and the drafter
-    as given (a repo id, or a path), k, and the workload with the server's image budget."""
+    as given (a repo id, or a path), k, and the workload with the server's image budget and whether it drafts the
+    grammar's forced tokens (`dev.speculative.draft_overrides`, which raises tokens a verify step: a reference measured
+    with it off is not one with it on)."""
     g = (report["gpu"].get("gpus") or [{}])[0]
     cfg = info.get("config") or {}
     d = report.get("drafter") or {}
     workload = dict(inputs.workload) if inputs else {}
     workload["max_soft_tokens"] = (cfg.get("images") or {}).get("max_soft_tokens")
+    workload["draft_overrides"] = ((cfg.get("dev") or {}).get("speculative") or {}).get("draft_overrides")
     if workload.get("mode") == "mounted":
         workload["max_tokens"] = max_tokens
     return {"gpu": g.get("name"), "card_w": power_class(g.get("power_limit_w")),

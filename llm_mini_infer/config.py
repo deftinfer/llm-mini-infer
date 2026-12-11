@@ -43,7 +43,9 @@ class ModelConfig(_Group):
     # Face cache first (llm_mini_infer.hub; the token from HF_TOKEN)
     path: str = ""
     revision: str | None = None  # a repo id's branch, tag or commit; default: main
-    served_model_name: str | None = None  # default: the path as given, a repo id included (vLLM's rule)
+    # A name or a list of them, the first is the one responses carry; default: the path as given, a repo id included
+    # (vLLM's rule)
+    served_model_name: str | list[str] | None = None
     tokenizer: str | None = None  # directory with tokenizer.json; default: the model directory
     # Default: config.json's smallest position limit (8192 if none); a derived one is lowered to what the KV pool holds.
     # A set one past that limit is refused
@@ -51,6 +53,11 @@ class ModelConfig(_Group):
     # Defaults for the chat template's variables, under each request's chat_template_kwargs (the request wins): vLLM's
     # --default-chat-template-kwargs, e.g. {enable_thinking: false} for Qwen3.5/3.8, whose template thinks by default
     chat_template_kwargs: dict[str, Any] = {}
+
+    def __post_init__(self) -> None:
+        names = self.served_model_name
+        if isinstance(names, list) and (not names or any(not name.strip() for name in names)):
+            raise ValueError("model.served_model_name must contain one or more non-empty model names")
 
 
 class SamplingDefaults(_Group):
@@ -298,18 +305,21 @@ class DevSpeculativeConfig(_Group):
     # [] none. A deeper count's plans with prefill rows can cross a token bucket where a shallower one's do not, which
     # the policy's decode-only times miss (`sched.draft_counts`), so a cap is fitted to a card and a load: [24, 5] at
     # k = 7 over 1, 2, 3 and 5 for Gemma 4 31B FP8 on one RTX PRO 6000 at 600 W under the bench's scene load
-    # (bench/reports/adaptive-drafts/), where a step carrying one arrival's prefill (about 290 tokens) passes token
-    # bucket 512 from 29 rows at 7 and stays in it to 37 rows at 5
+    # (bench/reports/adaptive-drafts/, draft overrides off), where a step carrying one arrival's prefill (about 290
+    # tokens) passes token bucket 512 from 29 rows at 7 and stays in it to 37 rows at 5
     adaptive_cap: list[int] = []
     # Tests: a schedule of counts (each 1 to k) cycled over the plans with decode rows, instead of the policy
     count_schedule: list[int] | None = None
     # Drafts at the grammar's forced positions (architecture.md, "Speculative decoding"): the host learns, per grammar,
     # the token a mask allowed alone after the last 4 reply tokens, and the device writes it over the assistant's draft
-    # wherever those 4 tokens recur under the same grammar (`sched.forced_table`, `runner.cuda.overrides`); outputs
-    # unchanged. Gemma 4's assistant with structured output and a grammar-aware head. The table is shared by every
-    # request with the same grammar; its counts are /debug/engine's, not /metrics', but the acceptance counters and
-    # response times still reflect it, so a server whose clients must not learn of each other's replies keeps it off
-    draft_overrides: bool = False
+    # wherever those 4 tokens recur under the same grammar (`sched.forced_table`, `runner.cuda.overrides`). It changes
+    # acceptance, never the token the target samples on a step the sparse head serves (batch invariance). Gemma 4's
+    # assistant with structured output and a grammar-aware head. The table is keyed by the grammar and the request's
+    # cache_salt: requests with the same grammar and salt (or none) share it; its counts are /debug/engine's, not
+    # /metrics', but the acceptance counters and response times still reflect it, so a server whose clients must not
+    # learn of each other's replies gives each its own cache_salt or sets this false. Default: on with Gemma 4's
+    # assistant, structured output, a grammar-aware head and batch invariance
+    draft_overrides: bool | None = None
 
 
 class DevImageConfig(_Group):
@@ -492,20 +502,22 @@ def _moved(data: dict[str, Any], prefix: str = "") -> list[str]:
     return out
 
 
-# Dev settings, and values of one, removed after 0.8.0 (CHANGELOG.md): (the dotted name, the value refused or None for
-# any) and what holds now. A file or an override that sets one, in the dev group or outside it (where `_moved` no
-# longer knows it), is refused naming it, before the schema's own message
-RETIRED: dict[tuple[str, str | None], str] = {
-    ("dev.speculative.draft_head_dtype", None): "the drafter's head is in the model dtype, dev.runner.cuda.dtype's: on "
-                                                "Gemma 4 the assistant's own head, on Qwen3.8 the target's",
-    ("dev.runner.cuda.fp8_gemm", "flashinfer"): "the FP8 GEMMs take auto, cutlass, sglang or torch",
-    ("dev.runner.cuda.always_split", None): "the split follows structured output: on, every step runs as a forward "
-                                            "graph and a sampling graph; off, every step is fused",
-    ("dev.server.cpus", None): "one frontend process: dev.server.cpu pins it",
-    ("dev.cache.refine_after", None): "every prompt is computed and reused on the FP8 path",
-    ("dev.cache.refine_min", None): "every prompt is computed and reused on the FP8 path",
-    ("dev.cache.refine_chunk_tokens", None): "every prompt is computed and reused on the FP8 path",
-    ("dev.runner.fake.precise_rows", None): "every prompt is computed and reused on the FP8 path",
+# Dev settings, and values of one, removed (CHANGELOG.md): (the dotted name, the value refused or None for any) and
+# (the release they were removed after, what holds now). A file or an override that sets one, in the dev group or
+# outside it (where `_moved` no longer knows it), is refused naming it, before the schema's own message
+_FP8_PATH = "every prompt is computed and reused on the FP8 path"
+RETIRED: dict[tuple[str, str | None], tuple[str, str]] = {
+    ("dev.speculative.draft_head_dtype", None): ("0.8.0", "the drafter's head is in the model dtype, "
+                                                          "dev.runner.cuda.dtype's: on Gemma 4 the assistant's own "
+                                                          "head, on Qwen3.8 the target's"),
+    ("dev.runner.cuda.fp8_gemm", "flashinfer"): ("0.8.0", "the FP8 GEMMs take auto, cutlass, sglang or torch"),
+    ("dev.runner.cuda.always_split", None): ("0.8.0", "the split follows structured output: on, every step runs as a "
+                                                      "forward graph and a sampling graph; off, every step is fused"),
+    ("dev.server.cpus", None): ("0.8.0", "one frontend process: dev.server.cpu pins it"),
+    ("dev.cache.refine_after", None): ("0.9.0", _FP8_PATH),
+    ("dev.cache.refine_min", None): ("0.9.0", _FP8_PATH),
+    ("dev.cache.refine_chunk_tokens", None): ("0.9.0", _FP8_PATH),
+    ("dev.runner.fake.precise_rows", None): ("0.9.0", _FP8_PATH),
 }
 
 
@@ -533,26 +545,26 @@ def _retired(data: dict[str, Any]) -> list[tuple[str, str]]:
     """The removed dev settings and values (`RETIRED`) a file or override sets: each as given, and its refusal with
     what holds now."""
     out = []
-    for (name, value), now in RETIRED.items():
+    for (name, value), (release, now) in RETIRED.items():
         for given in (name, name.removeprefix("dev.")):
             *parents, leaf = given.split(".")
             node: Any = data
             for p in parents:
                 node = node.get(p) if isinstance(node, dict) else None
             if isinstance(node, dict) and leaf in node and value in (None, node[leaf]):
-                out.append((given, f"{given}{'' if value is None else ' ' + value}: removed after 0.8.0 ({now})"))
+                out.append((given, f"{given}{'' if value is None else ' ' + value}: removed after {release} ({now})"))
     return out
 
 
-# Operator settings retired after 0.8.0 (CHANGELOG.md): the values their old default took (the last one shown), what
-# holds now and, optionally, notes by value: a noted value loads too, and its warning says what it gets in place of "at
-# its old default". For one minor release a file or an override that sets one to its old default or a noted value loads
-# without it, with a warning; any other value is refused naming the release. Then each goes, and the schema refuses it
-# as unknown
-RETIRED_OPERATOR: dict[str, tuple[tuple[Any, ...], str] | tuple[tuple[Any, ...], str, dict[Any, str]]] = {
-    "server.num_frontends": ((None, 1), "one frontend process serves"),
-    "server.request_id_header": ((True,), "X-Request-Id is always echoed"),
-    "runner.cuda.fp8_cold_prefill": (("reuse",), "every prompt is computed and reused on the FP8 path",
+# Operator settings retired (CHANGELOG.md): the release they were retired after, the values their old default took (the
+# last one shown), what holds now and, optionally, notes by value: a noted value loads too, and its warning says what it
+# gets in place of "at its old default". For one minor release a file or an override that sets one to its old default
+# or a noted value loads without it, with a warning; any other value is refused naming the release. Then each goes, and
+# the schema refuses it as unknown
+RETIRED_OPERATOR: dict[str, tuple[str, tuple[Any, ...], str] | tuple[str, tuple[Any, ...], str, dict[Any, str]]] = {
+    "server.num_frontends": ("0.8.0", (None, 1), "one frontend process serves"),
+    "server.request_id_header": ("0.8.0", (True,), "X-Request-Id is always echoed"),
+    "runner.cuda.fp8_cold_prefill": ("0.9.0", ("reuse",), _FP8_PATH,
                                      {"reuse": "at its old default, reuse, which now runs the FP8 path",
                                       "fp8": "at fp8, which is what holds"}),
 }
@@ -562,7 +574,7 @@ def _retired_operator(data: dict[str, Any]) -> None:
     """The retired operator settings (`RETIRED_OPERATOR`) a file or override sets: each at its old default or a noted
     value is taken out of `data` with a warning; any other value is refused (`Refused`) naming the release."""
     warned, refused, names = [], [], []
-    for name, (olds, now, *rest) in RETIRED_OPERATOR.items():
+    for name, (release, olds, now, *rest) in RETIRED_OPERATOR.items():
         notes: dict[Any, str] = rest[0] if rest else {}
         *parents, leaf = name.split(".")
         node: Any = data
@@ -575,14 +587,14 @@ def _retired_operator(data: dict[str, Any]) -> None:
         found = [old for old in (*olds, *also) if value is old or (type(value) is type(old) and value == old)]
         if found:  # True is not 1
             del node[leaf]
-            warned.append(f"{name}: retired after 0.8.0 ({now}): ignored {notes.get(found[0], 'at its old default')}; "
-                          "remove it")
+            warned.append(f"{name}: retired after {release} ({now}): ignored "
+                          f"{notes.get(found[0], 'at its old default')}; remove it")
         else:
             names.append(name)
             accepted = f"its old default, {json.dumps(olds[-1])}, " + (
                 f"and {' and '.join(json.dumps(v) for v in also)} are" if also else "is")
-            refused.append(f"{name} {json.dumps(value, default=str)}: retired after 0.8.0 ({now}): only {accepted} "
-                           "still accepted; remove it")
+            refused.append(f"{name} {json.dumps(value, default=str)}: retired after {release} ({now}): only "
+                           f"{accepted} still accepted; remove it")
     for warning in warned:  # also beside a refusal: both are to fix
         log.warning("%s", warning)
     if refused:
@@ -590,12 +602,12 @@ def _retired_operator(data: dict[str, Any]) -> None:
 
 
 def load(path: str | None, overrides: dict[str, Any]) -> Config:
-    """YAML file, then dotted overrides (`scheduler.max_num_seqs: 128`), validated against the schema. An operator
-    setting retired after 0.8.0 is dropped with a warning at its old default (or a value it notes) and refused at any
-    other value, first. The state fields are refused (a value there would be used as given, or overwritten), and so
-    are dev settings given outside the dev group, naming where they go, and dev settings or values removed after
-    0.8.0, naming what holds now. A refusal of the settings themselves is a `Refused` that names them; a file that is
-    not a YAML mapping, a plain ValueError."""
+    """YAML file, then dotted overrides (`scheduler.max_num_seqs: 128`), validated against the schema. A retired
+    operator setting is dropped with a warning at its old default (or a value it notes) and refused at any other value,
+    first. The state fields are refused (a value there would be used as given, or overwritten), and so are dev settings
+    given outside the dev group, naming where they go, and removed dev settings or values, naming what holds now. A
+    refusal of the settings themselves is a `Refused` that names them; a file that is not a YAML mapping, a plain
+    ValueError."""
     data: dict[str, Any] = {}
     if path:
         try:
@@ -792,6 +804,7 @@ def derive(cfg: Config) -> Config:
     _derive_heads(cfg, hf, assistant, reasons)
     _derive_grammar_tokens(cfg, reasons)
     _derive_kernels(cfg, hf, reasons)
+    _derive_draft_overrides(cfg, hf, assistant, reasons)
     _derive_kv_cache_dtype(cfg, text, gemma, reasons)
     cfg.reasons = reasons
     return cfg
@@ -1051,6 +1064,32 @@ def _derive_heads(cfg: Config, hf: dict[str, Any], assistant: bool, reasons: dic
                          "4's assistant, speculative.model, or the checkpoint's MTP layer)")
     if dsp.draft_query_next and not (gemma and assistant):
         raise ValueError("dev.speculative.draft_query_next: Gemma 4's assistant only (speculative.model)")
+
+
+def _derive_draft_overrides(cfg: Config, hf: dict[str, Any], assistant: bool, reasons: dict[str, str]) -> None:
+    """The default of `dev.speculative.draft_overrides` (its comment in `DevSpeculativeConfig`), after batch invariance
+    (`_derive_kernels`): on where every condition holds, the first one missing in its reason otherwise; alike for the
+    fake runner, which learns and stages the table but never overrides a draft. Set true, it is refused without
+    drafts, structured output, a grammar-aware head, or (on CUDA) Gemma 4's assistant, and taken without batch
+    invariance, where an override's change of acceptance moves the target's rounding."""
+    o, sp, so, dsp = cfg.dev.runner.cuda, cfg.speculative, cfg.structured_output, cfg.dev.speculative
+    gemma = hf.get("model_type") in GEMMA4_TYPES or (hf.get("text_config") or {}).get("model_type") in GEMMA4_TYPES
+    drafts = bool(sp.num_speculative_tokens)
+    heads = bool(o.sparse_head or dsp.draft_universe)  # the device overrides on the steps a grammar head serves only
+    if dsp.draft_overrides is None:
+        why = ("no drafts (speculative.num_speculative_tokens 0)" if not drafts else
+               "structured output is off" if not so.enabled else
+               "no grammar-aware head (dev.runner.cuda.sparse_head and dev.speculative.draft_universe off)"
+               if not heads else
+               "not Gemma 4's assistant (speculative.model)" if not (gemma and assistant) else
+               "batch invariance is off (dev.runner.cuda.batch_invariant): an override's change of acceptance would "
+               "move the target's rounding" if not o.batch_invariant else "")
+        dsp.draft_overrides = not why
+        reasons["dev.speculative.draft_overrides"] = (
+            "on: Gemma 4's assistant, structured output, a grammar-aware head and batch invariance; the grammar's "
+            "forced tokens are drafted from a table the server learns, per grammar and cache_salt" if not why else
+            f"off: {why}")
+        return
     if dsp.draft_overrides:
         if not drafts:
             raise ValueError("dev.speculative.draft_overrides: needs drafts (speculative.num_speculative_tokens > 0)")
@@ -1058,7 +1097,7 @@ def _derive_heads(cfg: Config, hf: dict[str, Any], assistant: bool, reasons: dic
             raise ValueError("dev.speculative.draft_overrides: Gemma 4's assistant only (speculative.model)")
         if not so.enabled:
             raise ValueError("dev.speculative.draft_overrides: needs structured output (structured_output.enabled)")
-        if not (o.sparse_head or dsp.draft_universe):  # the device overrides on the steps a grammar head serves only
+        if not heads:
             raise ValueError("dev.speculative.draft_overrides: needs a grammar-aware head, dev.runner.cuda.sparse_head "
                              "or dev.speculative.draft_universe (both on by default with structured output)")
 

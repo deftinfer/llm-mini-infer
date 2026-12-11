@@ -1,0 +1,40 @@
+{
+ "starts": [
+  {
+   "kind": "cold",
+   "ready_s": 203.27,
+   "first_answer_s": 204.56,
+   "stopped": {
+    "signal": "SIGINT",
+    "seconds": 0.92,
+    "port_free": true
+   }
+  },
+  {
+   "kind": "warm",
+   "ready_s": 66.62,
+   "first_answer_s": 66.69
+  }
+ ],
+ "wiped": [
+  {
+   "removed": 8
+  }
+ ],
+ "evicted": [
+  {
+   "files": 20,
+   "bytes": 33295640698,
+   "errors": 0,
+   "resident_before": null,
+   "resident_after": null
+  },
+  {
+   "files": 9,
+   "bytes": 971247974,
+   "errors": 0,
+   "resident_before": null,
+   "resident_after": null
+  }
+ ]
+}

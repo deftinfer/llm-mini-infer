@@ -404,3 +404,61 @@ def test_the_tree_takes_a_verified_requests_pages_at_once(mode: str) -> None:
 def test_random_nan_workloads(w) -> None:
     with saved_on_failure("nan", w):
         run_nan_workload(w)
+
+
+@pytest.mark.parametrize("how", ["running", "waiting", "nan", "orphan", "verified"])
+def test_removed_unverified_writes_undo_the_demotions_they_caused(how: str) -> None:
+    """R0's 24-token prompt (max_tokens 1) leaves a finish checkpoint at 24, on the 8-token grid. R1 extends it by 40
+    tokens with a hint at 40: it resumes at 24, and its first chunk's checkpoint at 40 demotes the one it resumed from
+    (architecture.md, "Eviction"). Its writes stay unverified until its final chunk's sample. When they are removed, the
+    demotion goes with them and the checkpoint at 24 is live again: an abort mid-prefill (`running`), an abort while it
+    waits after a preemption (`waiting`: backpressure holds its readmission), a NaN in the sample it had in flight when
+    preempted (`nan`: `_deliver_held`; then aborted before its readmission), and a readmission whose grammar no longer
+    parses its tokens (`orphan`: `_grammar_start`'s failure, stood in for here, since it needs tokens generated before
+    the preemption and unverified writes after them). Once its sample has verified them (an abort while it decodes,
+    `verified`), the demotion stays."""
+    from llm_mini_infer.sched.scheduler import GrammarStart, Unverified
+
+    from ..support.fake_grammar import spec
+
+    p = stem(3, 24)
+    kw = {"running": dict(abort_at=12), "waiting": dict(preempt_at=11, abort_at=12),
+          "nan": dict(preempt_at=13, nonfinite_after=0, abort_at=14), "orphan": dict(preempt_at=11),
+          "verified": dict(abort_at=16)}[how]
+    specs = [Spec(rid=0, prompt_len=0, prompt=p, max_tokens=1, seed=1),
+             Spec(rid=1, prompt_len=0, prompt=[*p, *stem(4, 40)], max_tokens=20, seed=2, hints=[40], arrive=10,
+                  grammar=spec(5, 30, 40) if how == "orphan" else "", **kw)]
+    h = Harness(specs=specs, vocab=VOCAB, max_tokens=16, page_size=4, num_pages=200, checkpoint_slots=8, grid=8,
+                max_model_len=256)
+    s, step, start = h.sched, h.core.step, h.sched._grammar_start
+
+    def stepped():
+        s.paused = how == "waiting" and h.turn == 11  # backpressure: the plan that preempts it readmits nothing
+        return step()
+
+    def fails(req):  # at its readmission: as `_grammar_start` when its tokens no longer parse
+        if not req.num_preemptions:
+            return start(req)
+        s._extra.append((req.rid, ERROR))
+        s.num_failed += 1
+        s._to_finished(req)
+        s._settle_unverified(req, Unverified.ORPHAN)
+        return GrammarStart.FAILED, None
+
+    h.core.step, s._grammar_start = stepped, fails
+    h.run(check_every_turn=True)
+    at24 = [n for n in nodes(s.cache) if n.ckpt and n.end == 24]
+    assert h.results[1].cached == (24 if how == "verified" else -1)
+    assert h.results[1].finish == (ERROR if how == "orphan" else ABORT)
+    assert s.num_preemptions == (how in ("waiting", "nan", "orphan"))
+    assert len(at24) == 1 and at24[0].demoted == (how == "verified")
+
+
+def nodes(cache) -> list:
+    out, stack = [], list(cache.roots.values())
+    while stack:
+        n = stack.pop()
+        if n.parent is not None:
+            out.append(n)
+        stack.extend(n.children.values())
+    return out

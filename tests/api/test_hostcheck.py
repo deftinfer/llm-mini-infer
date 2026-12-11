@@ -11,14 +11,21 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import itertools
 import json
+import os
 import re
+import signal
+import subprocess
+import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import psutil
 import pytest
 
 from llm_mini_infer import cli, hostcheck, synthetic
@@ -296,17 +303,23 @@ def test_the_engines_window_from_its_metrics() -> None:
 
 
 def test_the_forced_token_tables_window_from_the_engines_stats() -> None:
-    """The table's counts over a window from two of /debug/engine's `stats`: the drafts overridden, those changed and
-    the kills as differences, the live keys at the end; all None with the setting off or a snapshot missing."""
+    """The table's counts over a window from two of /debug/engine's `stats`: the drafts overridden, those changed, the
+    kills, refusals, forgotten and aged keys as differences, the live keys at the end; all None with the setting off or
+    a snapshot missing, and one count None where a snapshot lacks it (a server from before it was kept)."""
     a = dict(draft_overrides_on=True, draft_overrides=10, draft_overrides_changed=4, draft_override_keys=300,
-             draft_override_kills=2)
+             draft_override_kills=2, draft_override_refusals=5, draft_override_forgotten=0, draft_override_aged=7)
     b = {**a, "draft_overrides": 80, "draft_overrides_changed": 64, "draft_override_keys": 420,
-         "draft_override_kills": 3}
+         "draft_override_kills": 3, "draft_override_refusals": 9, "draft_override_forgotten": 1,
+         "draft_override_aged": 17}
     assert hostcheck.table_delta(a, b) == {"draft_overrides": 70, "draft_overrides_changed": 60,
-                                           "draft_override_keys": 420, "draft_override_kills": 1}
+                                           "draft_override_keys": 420, "draft_override_kills": 1,
+                                           "draft_override_refusals": 4, "draft_override_forgotten": 1,
+                                           "draft_override_aged": 10}
     off = {**b, "draft_overrides_on": False}
     for x, y in ((a, off), (None, b), (a, None)):
         assert hostcheck.table_delta(x, y) == dict.fromkeys(hostcheck.TABLE_COUNTS)
+    older = {k: v for k, v in a.items() if k != "draft_override_aged"}
+    assert hostcheck.table_delta(older, b)["draft_override_aged"] is None
 
 
 def test_ttft_comes_from_the_servers_request_log(tmp_path) -> None:
@@ -445,17 +458,21 @@ def test_every_packaged_load_reference_names_its_workloads_version() -> None:
 
 
 def test_the_packaged_load_reference_is_what_a_default_run_measures() -> None:
-    """The packaged entry's labels are a default synthetic run's on its GPU, model and drafter (Gemma 4's own image
-    budget, 280): a change to the workload's defaults without a new version fails here, not silently in the field."""
+    """The packaged entries' labels are default synthetic runs' on their GPU, model and drafter (Gemma 4's own image
+    budget, 280): a change to the workload's defaults without a new version fails here, not silently in the field.
+    The first was measured with `dev.speculative.draft_overrides` off, the second with it on (the default now): a
+    run gets the one its setting names."""
     _, refs = hostcheck.packaged_references()
-    ref = refs[0]
+    assert [ref["workload"]["draft_overrides"] for ref in refs] == [False, True]
     inputs = hostcheck.synthetic_inputs(lambda t: len(t.split()), synthetic.PROMPT_TOKENS, synthetic.TALL_SHARE)
-    report = {"gpu": {"gpus": [{"name": ref["gpu"], "power_limit_w": ref["card_w"]}]},
-              "drafter": {"model": ref["drafter"], "k": ref["k"]}}
-    info = {"config": {"model_source": ref["model"], "images": {"max_soft_tokens": 280}}}
-    labels = hostcheck.run_labels(report, info, inputs, max_tokens=1024)
-    assert labels["workload"] == ref["workload"]
-    assert hostcheck.matching_reference(refs, labels) is ref
+    for ref in refs:
+        report = {"gpu": {"gpus": [{"name": ref["gpu"], "power_limit_w": ref["card_w"]}]},
+                  "drafter": {"model": ref["drafter"], "k": ref["k"]}}
+        info = {"config": {"model_source": ref["model"], "images": {"max_soft_tokens": 280},
+                           "dev": {"speculative": {"draft_overrides": ref["workload"]["draft_overrides"]}}}}
+        labels = hostcheck.run_labels(report, info, inputs, max_tokens=1024)
+        assert labels["workload"] == ref["workload"]
+        assert hostcheck.matching_reference(refs, labels) is ref
 
 def streaming_server(status: int):
     """A local HTTP server in a thread: a streamed body (or `status`), the Authorization header recorded."""
@@ -596,8 +613,9 @@ def test_the_gemma_load_end_to_end_on_the_fake_runner(tmp_path, monkeypatch, cap
     mode, with no reference to match (no GPU, so no power class): raw numbers, no verdict against a reference. Replies
     stop at 64 tokens and the seeds are fixed: the fake samples anywhere its grammar allows, and documents of 400-670
     tokens take 1.4-3.6 s on a busy host, which fills the 8 slots at 3 requests a second and drops arrivals. The
-    forced-token table is on (dev.speculative.draft_overrides): its counts come from /debug/engine, since /metrics has
-    none; the fake learns and stages the table but never overrides a draft."""
+    forced-token table is on by default here (dev.speculative.draft_overrides: Gemma 4's assistant, structured output,
+    batch invariance): its counts come from /debug/engine, since /metrics has none; the fake learns and stages the table
+    but never overrides a draft."""
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.setattr(hostcheck, "cpubench", lambda: {"python_loop_s": 0.2, "import_s": 2.0, "launch_us": 4.0})
     (tmp_path / "assistant").mkdir()
@@ -606,7 +624,7 @@ def test_the_gemma_load_end_to_end_on_the_fake_runner(tmp_path, monkeypatch, cap
     cfg = tmp_path / "config.yaml"
     cfg.write_text(json.dumps({
         "model": {"path": str(GEMMA), "max_model_len": 4096}, "runner": {"kind": "fake"},
-        "dev": {"runner": {"fake": {"step_ms": 0.5}}, "speculative": {"draft_overrides": True}},
+        "dev": {"runner": {"fake": {"step_ms": 0.5}}},
         "scheduler": {"seed": 0}, "images": {"max_per_request": 1, "workers": 2},
         "structured_output": {"backend": "guidance", "disable_any_whitespace": True},
         "speculative": {"model": str(tmp_path / "assistant")}}))
@@ -620,7 +638,7 @@ def test_the_gemma_load_end_to_end_on_the_fake_runner(tmp_path, monkeypatch, cap
     assert run_["model"] == str(GEMMA) and run_["k"] == 5 and run_["workload"] == {
         "mode": "synthetic", "version": synthetic.WORKLOAD_VERSION, "prompt_tokens": synthetic.PROMPT_TOKENS,
         "tall_share": synthetic.TALL_SHARE,
-        "max_soft_tokens": 280}
+        "max_soft_tokens": 280, "draft_overrides": True}
     assert set(r["as_reference"]["loads"]) == {"3", "6"}
     assert r["drafter"]["ok"] and r["drafter"]["k"] == 5, r["drafter"]
     for ld in r["loads"]:
@@ -629,8 +647,8 @@ def test_the_gemma_load_end_to_end_on_the_fake_runner(tmp_path, monkeypatch, cap
         assert ld["wide"]["e2e_ms"]["n"] + ld["tall"]["e2e_ms"]["n"] == ld["e2e_ms"]["n"]
         assert ld["engine"]["accept"]["drafts"] > 0 and len(ld["engine"]["accept"]["per_pos"]) == 5
         assert ld["engine"]["plans_kept_since_start"] == 0 and ld["verdicts"]["plans_kept"] == "ok"
-        table = [ld["engine"][k] for k in hostcheck.TABLE_COUNTS]  # overrides, changed, live keys, kills
-        assert table[:2] == [0, 0] and table[2] > 0 and table[3] >= 0, table
+        table = [ld["engine"][k] for k in hostcheck.TABLE_COUNTS]  # overrides, changed, live keys, kills, ...
+        assert table[:2] == [0, 0] and table[2] > 0 and all(x >= 0 for x in table[3:]), table
         assert ld["verdicts"]["e2e"] == ld["verdicts"]["accept"] == "no reference"
         # each answer's digest by its image (16 hex digits), the load's images only: never an answer's text
         assert len(ld["answers"]) >= ld["e2e_ms"]["n"] and all(re.fullmatch("[0-9a-f]{16}", d)
@@ -645,40 +663,89 @@ def test_the_gemma_load_end_to_end_on_the_fake_runner(tmp_path, monkeypatch, cap
 
 # -- the server's stop and a check that raises -------------------------------------------------------------------------
 
-class StubbornChild:
-    """A child that ignores SIGINT: the first wait times out, the kill ends it, the wait after it reaps it."""
-
-    def __init__(self) -> None:
-        self.returncode = None
-        self.calls: list[str] = []
-
-    def poll(self):
-        return self.returncode
-
-    def send_signal(self, sig) -> None:
-        self.calls.append(f"signal {sig}")
-
-    def kill(self) -> None:
-        self.calls.append("kill")
-        self.returncode = -9
-
-    def wait(self, timeout):
-        self.calls.append(f"wait {timeout}")
-        if self.returncode is None:
-            import subprocess
-
-            raise subprocess.TimeoutExpired("server", timeout)
-        return self.returncode
-
-
-def test_stop_kills_a_child_that_ignores_sigint_waits_for_it_and_closes_the_log(tmp_path) -> None:
+def test_stop_uses_the_shared_helper_and_closes_the_log(tmp_path, monkeypatch) -> None:
     srv = object.__new__(hostcheck.Server)
-    srv.proc, srv.log = StubbornChild(), (tmp_path / "server.log").open("w")
-    srv.stop()
-    assert srv.proc.calls == ["signal 2", "wait 120", "kill", "wait 10"] and srv.proc.returncode == -9
+    srv.proc, srv.log, srv._stopped = object(), (tmp_path / "server.log").open("w"), False
+    calls = []
+
+    def stop(proc, *, first_signal, waits):
+        calls.append((proc, first_signal, waits))
+
+    monkeypatch.setattr(hostcheck.server_process, "stop", stop)
+    srv.stop(wait=120, kill_wait=10)
+    assert calls == [(srv.proc, signal.SIGINT, (120, 10))]
     assert srv.log.closed
-    srv.stop()  # a second stop signals nothing more
-    assert srv.proc.calls == ["signal 2", "wait 120", "kill", "wait 10"]
+    srv.stop()
+    assert calls == [(srv.proc, signal.SIGINT, (120, 10))]
+
+
+def _running_group(pgid: int) -> list[int]:
+    pids = []
+    for proc in psutil.process_iter():
+        try:
+            if os.getpgid(proc.pid) == pgid and proc.status() != psutil.STATUS_ZOMBIE:
+                pids.append(proc.pid)
+        except (OSError, psutil.Error):
+            pass
+    return pids
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="no process groups on this platform")
+def test_stop_kills_a_leftover_group_member_without_the_gemma_fixture(tmp_path) -> None:
+    child = ("import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); "
+             "signal.signal(signal.SIGTERM, signal.SIG_IGN); print('child-ready', flush=True); time.sleep(120)")
+    launcher = ("import signal, subprocess, sys, time; "
+                "signal.signal(signal.SIGINT, lambda *_: sys.exit(0)); "
+                f"subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(120)")
+    proc = hostcheck.server_process.launch([sys.executable, "-c", launcher], stdout=subprocess.PIPE)
+    pgid = proc.pid
+    srv = object.__new__(hostcheck.Server)
+    srv.proc, srv.log, srv._stopped = proc, (tmp_path / "server.log").open("w"), False
+    try:
+        assert proc.stdout.readline() == b"child-ready\n"
+        assert _running_group(pgid)
+        srv.stop(wait=30, kill_wait=5)
+        assert proc.returncode == 0
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and _running_group(pgid):
+            time.sleep(0.05)
+        assert _running_group(pgid) == []
+        assert srv.log.closed
+    finally:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                os.killpg(pgid, signal.SIGKILL)
+            proc.wait(timeout=10)
+        proc.stdout.close()
+        if not srv.log.closed:
+            srv.log.close()
+
+
+@needs_gemma
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="no process groups on this platform")
+def test_stop_kills_the_hostcheck_group_after_the_launcher_is_stopped(tmp_path) -> None:
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(f"model:\n  path: {GEMMA}\nrunner:\n  kind: fake\n")
+    srv = hostcheck.Server(str(cfg), free_port(), tmp_path / "server.log", [])
+    pgid = srv.proc.pid
+    try:
+        srv.wait_ready(60)
+        assert os.getpgid(srv.proc.pid) == pgid
+        os.kill(srv.proc.pid, signal.SIGSTOP)
+        srv.stop(wait=0.1)
+        assert srv.proc.returncode == -signal.SIGKILL
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and _running_group(pgid):
+            time.sleep(0.05)
+        assert _running_group(pgid) == []
+        assert srv.log.closed
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(pgid, signal.SIGKILL)
+        if srv.proc.poll() is None:
+            srv.proc.wait(timeout=10)
+        if not srv.log.closed:
+            srv.stop(wait=0.1)
 
 
 def test_a_server_that_exited_during_startup_is_reaped_and_its_log_closed_by_stop(tmp_path) -> None:

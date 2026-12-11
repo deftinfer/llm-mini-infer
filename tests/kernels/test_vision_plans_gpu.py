@@ -51,6 +51,25 @@ def attend(attn, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return attn.run(meta, x[0], x[1], x[2]), meta.attn._pin_memory_int_workspace_buffer[:PLAN_BYTES].clone()
 
 
+def test_a_ragged_wrapper_alternates_between_two_page_locked_buffers() -> None:
+    """FlashInfer 0.7.7's double buffering, which the CPU stand-in encodes: three plans on one ragged wrapper write
+    two distinct buffers, the third the first's again, and `_pin_memory_int_workspace_buffer` names the one used."""
+    from llm_mini_infer.kernels.flashinfer import FlashInferVisionAttention, _pinned32
+
+    attn = FlashInferVisionAttention(HEADS, HEAD_DIM, torch.bfloat16, torch.device("cuda"))
+    w = attn.wrappers[0]
+    both = [b.data_ptr() for b in w._pin_memory_int_workspace_buffers]
+    assert len(both) == 2 and both[0] != both[1]
+    used = []
+    for n in (2520, 594, 1188):
+        cu = _pinned32([0, n])
+        w.plan(cu, cu, HEADS, HEADS, attn.pad, causal=False, sm_scale=attn.scale, q_data_type=attn.dtype,
+               kv_data_type=attn.dtype, non_blocking=True)
+        used.append(w._pin_memory_int_workspace_buffer.data_ptr())
+        torch.cuda.synchronize()
+    assert used == [both[0], both[1], both[0]] and w._pin_buffer_idx == 3
+
+
 @pytest.mark.parametrize("steps", [[[2520, 594, 594]], [[2520, 594], [594, 2520]]], ids=["one step", "two steps"])
 def test_attention_planned_ahead_gives_each_image_its_own_output(steps) -> None:
     from llm_mini_infer.kernels.flashinfer import FlashInferVisionAttention
@@ -63,7 +82,8 @@ def test_attention_planned_ahead_gives_each_image_its_own_output(steps) -> None:
     alone, written = [], {}
     for x in (x for step in xs for x in step):
         for w in attn.wrappers:  # zeros past the plan's bytes: only the bytes the plans write can differ
-            w._pin_memory_int_workspace_buffer.zero_()
+            for buf in w._pin_memory_int_workspace_buffers:
+                buf.zero_()
         out, written[x.shape[1]] = attend(attn, x)
         torch.cuda.synchronize()
         alone.append(out)

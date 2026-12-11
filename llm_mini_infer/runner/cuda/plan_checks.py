@@ -60,13 +60,11 @@ def check_mask_count(step: int, n_masks: int, drawn: int) -> None:
         raise PlanError(f"step {step}: {n_masks} masks for MASKED rows that draw {drawn}")
 
 
-# -- the effects: FREE, ADMIT and KV_COPY, before the mirror takes them -----------------------------------------
+# -- the effects: FOLD, FREE, ADMIT and KV_COPY, before the mirror takes them -----------------------------------
 
 
 def check_once(step: int, what: str, slots: np.ndarray) -> None:
-    """A slot at most once in the FREE or the ADMIT list (`what`; a FREE and an ADMIT of one slot is its reuse): the
-    mirror's `epoch[adm] += 1` counts a repeated index once, and `index_copy_` keeps one of its entries, in no set
-    order."""
+    """A slot at most once in one plan list (`what`; a FREE and an ADMIT of one slot is its reuse)."""
     if len(slots) > 1 and len(set(slots.tolist())) != len(slots):
         raise PlanError(f"step {step}: a slot appears twice in {what}: {slots.tolist()}")
 
@@ -94,6 +92,14 @@ def check_admit_logprobs(step: int, logprobs: bool, lp: np.ndarray, adm: np.ndar
     `logprobs`."""
     if not logprobs and lp[adm].any():
         raise PlanError(f"step {step}: ADMIT_LOGPROBS, but this runner was built without logprobs")
+
+
+def check_pages_once(step: int, slots: np.ndarray, indices: np.ndarray, pool: str | None = None) -> None:
+    """One PAGES entry for each (slot, page index) pair in the pool (`pool`, or the runner's only pool)."""
+    pairs = list(zip(slots.tolist(), indices.tolist()))
+    if len(set(pairs)) != len(pairs):
+        what = f"{pool} PAGES" if pool else "PAGES"
+        raise PlanError(f"step {step}: a (slot, page index) pair appears twice in {what}: {pairs}")
 
 
 def check_kv_copy(step: int, pages: np.ndarray, num_pages: int) -> None:

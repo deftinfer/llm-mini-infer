@@ -9,7 +9,7 @@ request's bits alone and beside others.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -247,6 +247,7 @@ class Bits:
     heads: Any
     encodes: list[int]
     calls: list[int]
+    cached: dict[int, int] = field(default_factory=dict)  # each request's first hit, where a test keeps them
 
 
 class ForcedRun:
@@ -339,7 +340,7 @@ class ForcedRun:
         return r
 
     def add(self, rid: int, hints: list[int] = ()) -> None:
-        """`rid`'s request, with cache `hints` (prompt offsets: exact checkpoints, as a client's cache_control)."""
+        """`rid`'s request, with cache `hints` (prompt offsets, as a client's cache_control marks)."""
         ids, refs = self.prompts[rid]
         self.run.add(rid, ids, max_tokens=max(80, len(self.answers[rid]) + 8), grammar=f"forced:{rid}",
                      ignore_eos=False, images=refs, hints=list(hints))

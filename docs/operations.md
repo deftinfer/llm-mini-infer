@@ -1,6 +1,6 @@
 # Operations
 
-This document tells how to deploy, configure and monitor llm-mini-infer's image. [architecture.md](architecture.md) tells how the engine works, and the [README](../README.md#the-api) gives the API. [vllm-compatibility.md](vllm-compatibility.md) gives the vLLM names, rules and settings that the server follows, and where it differs.
+This document tells how to deploy, configure and monitor llm-mini-infer's image. [architecture.md](architecture.md) tells how the engine works, and [api.md](api.md) gives the API. [vllm-compatibility.md](vllm-compatibility.md) gives the vLLM names, rules and settings that the server follows, and where it differs.
 
 A server is one container on one GPU: the launcher (the main process, which supervises the others), the engine, the HTTP frontend and the image pool, which decodes images ([architecture.md](architecture.md#processes)).
 
@@ -8,7 +8,7 @@ A server is one container on one GPU: the launcher (the main process, which supe
 
 ### The image
 
-The image is `ghcr.io/deftinfer/llm-mini-infer:0.8.0` ([tags](development.md#building-the-image)). It holds a virtual environment from `uv.lock`, llm-mini-infer's kernels prebuilt for SM120, the configuration file `/etc/llm-mini-infer/config.yaml` ([below](#the-images-configuration-file)), and the third-party notices. The `docker` commands below take the image's name from `$IMAGE`. Set it first: `export IMAGE=ghcr.io/deftinfer/llm-mini-infer:0.8.0`.
+The image is `ghcr.io/deftinfer/llm-mini-infer:0.9.0` ([tags](development.md#building-the-image)). It holds a virtual environment from `uv.lock`, llm-mini-infer's kernels prebuilt for SM120, the configuration file `/etc/llm-mini-infer/config.yaml` ([below](#the-images-configuration-file)), and the third-party notices. The `docker` commands below take the image's name from `$IMAGE`. Set it first: `export IMAGE=ghcr.io/deftinfer/llm-mini-infer:0.9.0`.
 
 The image runs as the user `llm-mini-infer` (uid 10001), listens on port 8000, and keeps its caches and downloads in `/cache`. Its entrypoint runs `serve` (the default: `llm-mini-infer serve` with `$LLM_MINI_INFER_CONFIG` and the further arguments), `hostcheck` ([the host check](#the-host-check)), or any other command as given.
 
@@ -18,7 +18,7 @@ Before the server starts, `serve` checks the configuration, the model (a mounted
 
 ### The image's model limit
 
-The image's FlashInfer modules cover only the attention of Gemma 4 31B and Qwen3.8 27B (`FLASHINFER_AOT` in `deploy/Dockerfile`). The image has no nvcc, so it cannot build other modules, or its kernels for another GPU: on a GPU other than SM120, it fails at startup. A missing FlashInfer module fails with `MissingJITCacheError` (the image sets `FLASHINFER_DISABLE_JIT=1`). Another model family needs a new image ([development.md](development.md#building-the-image)).
+The image's FlashInfer modules cover only the attention of Gemma 4 31B and Qwen3.8 27B (`FLASHINFER_AOT` in `deploy/Dockerfile`). The image has no nvcc, so it cannot build other modules, or its kernels for another GPU: on a GPU other than SM120, it fails at startup. A missing FlashInfer module fails with `MissingJITCacheError` (the image sets `FLASHINFER_DISABLE_JIT=1`, and `FLASHINFER_CUTE_DSL_DISABLE_CACHE=1` so that FlashInfer's CuTe DSL kernels, Qwen3.8's GDN prefill, compile in the process at startup). Another model family needs a new image ([development.md](development.md#building-the-image)).
 
 ### docker run
 
@@ -34,7 +34,7 @@ curl -s localhost:8000/health               # {"status":"ok","ready":true}
 docker stop -t 60 llm-mini-infer                  # the default of 10 s cuts the drain short
 ```
 
-A mounted checkpoint's served name is its path, unless `model.served_model_name` is set.
+A mounted checkpoint's served name is its path, unless `model.served_model_name` is set. It takes one name or a YAML list (`served_model_name: [primary, alternate]`), and `--served-model-name primary alternate` gives the same list. A client may send any listed name as `model`; `/v1/models` lists each, and the responses' `model` and the metrics' `model_name` carry the first.
 
 ### docker compose
 
@@ -47,7 +47,7 @@ export LLM_MINI_INFER_API_KEY=$(openssl rand -hex 16)               # compose pa
 docker compose -f deploy/docker-compose.yaml up -d
 ```
 
-Put the model's settings (the served name, the drafter) in the file's `command:`, as `--set` arguments after `serve`. Compose's volume is `<project>_llm-mini-infer-cache`, not `docker run`'s `llm-mini-infer-cache`. For several GPUs, run one project per GPU (`-p`, `LLM_MINI_INFER_PORT`, `device_ids`).
+Put the model's settings (the served names, the drafter) in the file's `command:`, as `--set` arguments after `serve`. Compose's volume is `<project>_llm-mini-infer-cache`, not `docker run`'s `llm-mini-infer-cache`. For several GPUs, run one project per GPU (`-p`, `LLM_MINI_INFER_PORT`, `device_ids`).
 
 ### Kubernetes
 
@@ -68,15 +68,31 @@ For Qwen3.8 27B FP8, `--set model.id=Qwen/Qwen3.8-27B-FP8` alone: it drafts with
 
 The chart's ClusterIP Service listens on port 80.
 
+## Upgrading from 0.8.0
+
+The [changelog](../CHANGELOG.md) lists every change. An operator of a 0.8.0 server checks these:
+
+- **Chart 0.2.0 needs image 0.9.0.** The chart no longer mounts a `/dev/shm` volume, and the 0.8.0 image with images on refuses to start without one (`/dev/shm has 64 MiB free ...`). The 0.9.0 image does not use the old chart's `/dev/shm` volume. A values file that still sets `shm.sizeLimit` keeps working: Helm ignores the key. `docker run`'s `--shm-size` and compose's `shm_size` are no longer needed. The pixel arena counts against the container's memory limit, as it did inside the shm volume: a start that does not hold it with 1 GiB beside it exits 2.
+- **Retired settings.** One frontend process serves, and `X-Request-Id` is always echoed. `server.num_frontends: 1` (or `--frontends 1`) and `server.request_id_header: true` still load through 0.9.x, with a warning that says to remove them, and 0.10.0 removes both settings. Another value of either stops the start. The dev settings `dev.speculative.draft_head_dtype`, `dev.runner.cuda.always_split` and `dev.server.cpus` (now `dev.server.cpu`) stop it at any value, and so does the value `flashinfer` of `dev.runner.cuda.fp8_gemm`. Each message names the setting and what holds now. Helm does not check the configuration, and the chart stops a pod before its successor starts (`maxSurge: 0`), so with one replica a refused value is an outage until the rollback.
+- **A refused start exits 2** with one log line, `ERROR ... [launcher] ...`, from the image and from `llm-mini-infer serve` alike. 0.8.0 exited 1 with a traceback in some cases, and the image's checks logged as `[entrypoint]`. A start that fails later, while the engine loads, still exits 1.
+- **Names and log lines.** `/metrics` no longer has `llm_mini_infer:spec_first_rejections_total` and `llm_mini_infer:spec_window_mask_tokens`, and the host check's report no longer has `spec_first_rejections`. `/server_info` no longer has `config.pixel_arena`, `config.server.num_frontends`, `config.server.request_id_header`, `config.dev.runner.cuda.always_split`, `config.dev.server.cpus`, `config.dev.speculative.draft_head_dtype`, `runner.stats.always_split`, or their `reasons`. `llm_mini_infer:frontends_paused` is 0 or 1, and `/debug/engine`'s `stats.paused_frontends` is now `stats.backpressure_paused`. `llm_mini_infer:engine_aborts_total` has a new `reason`, `shutdown`, for the requests a stopping engine aborts: 0.8.0 counted them as `disconnect`. Log lines that numbered the frontend (`frontend 0 serving on ...`, `(1 frontend, cuda runner)`) lost the number.
+- **Batch invariance is on at more contexts.** 0.8.0 turned it on only up to a `model.max_model_len` of 8,184. It is now on for Gemma 4 at any context, and for Qwen3.8 with an FP8 checkpoint up to 32,768. A Gemma 4 server past 8,184, which includes one that sets no context, and such a Qwen3.8 server from 8,185 to 32,768 now run other attention kernels. Their answers can differ from 0.8.0's, and a request's output no longer depends on the requests beside it, within [these limits](architecture.md#batch-invariance). On Gemma 4 the switch costs a few percent of chat throughput at saturation and a little of the KV pool. `dev.runner.cuda.batch_invariant: false` turns it off. A Qwen3.8 server past 32,768, or with a BF16 checkpoint, keeps it off as before. At every context, Gemma 4's full-attention kernel now rounds some outputs differently in their last bits.
+- **Answers on shared prefixes can differ from 0.8.0's.** Every prompt is computed and reused on the FP8 path, in one copy, so an answer no longer depends on which copy of a shared prefix its request resumed from. 0.8.0's default for `runner.cuda.fp8_cold_prefill`, `reuse`, recomputed a shared prefix with BF16 activations after its first reuse. 0.9.0 made `fp8` the default and kept `reuse`; the setting is now retired ([configuration](#how-settings-are-given)). The KV pool is larger than under `reuse` (by 0.8% on Gemma 4 31B FP8 and 4.3% on Qwen3.8 27B FP8), and a start is 2 to 3 s shorter. The log line `request <id> refines a shared prefix`, `llm_mini_infer:prefix_cache_refines_total` and the `llm_mini_infer:prefix_cache_precise_*` counters are gone.
+- **The attention-plan counters.** 0.8.0 could attend wrongly in some decode steps with drafts on and batch invariance off; the changelog's Fixed entries say which servers and what to set on one that stays on 0.8.0. In 0.8.0 `llm_mini_infer:attention_plans_kept_total` counted every kept plan, the drafter's exact ones included. It now counts only plans that could attend wrongly, and stays 0. `attention_plans_waited_total` and `attention_plans_kept_exact_total` are new ([metrics](#metrics)).
+- **A grammar failure is an error, not a stop.** A request whose schema reaches llguidance's lexer limits now fails with the engine's error (HTTP 500, or an error event on a stream), where 0.8.0 ended it as a `stop` with a document that does not parse, or an empty reply. The OpenAI SDKs retry a 500 by default. `llm_mini_infer:grammar_errors_total` counts each of these failures. 0.8.0 counted only a token that a request's matcher refused, so it missed the requests that ended as a `stop`.
+- **Images.** A few requests that 0.8.0 served now get a 400: a data URI with a character outside ASCII, with more than 64 whitespace characters at an end of its base64 or with more than 1,024 characters before its `,`, and a JPEG with more than 4,096 markers and fill runs before its frame header. An image is oriented by Pillow's reading of its EXIF alone, as vLLM orients it.
+- **The host check.** The shipped reference's loads and acceptance were measured again with batch invariance on, so a host's verdicts compare with other numbers than under 0.8.0.
+- **The forced-token table's counts** (`dev.speculative.draft_overrides`, new and off by default) are in `/debug/engine`'s stats, which need `observability.debug_endpoints`. `/metrics` does not export them.
+
 ## Configuration
 
 ### How settings are given
 
 - A YAML file of what differs from the defaults: `llm-mini-infer serve --config <file>`. The image's entrypoint gives it `$LLM_MINI_INFER_CONFIG`.
-- `--set group.key=value`, repeatable, the value parsed as YAML. A few flags too (`--model`, `--max-model-len`, `--port`, ...: `llm-mini-infer serve --help`).
+- `--set group.key=value`, repeatable, the value parsed as YAML: a list is `--set 'model.served_model_name=[a,b]'` (`a,b` is one name). A few flags too (`--model`, `--max-model-len`, `--port`, ...: `llm-mini-infer serve --help`).
 - Environment variables for secrets and paths ([below](#environment-variables)).
 
-Every setting has a default: a constant, or a value derived from the model's files, the GPU's memory or the CPU quota. The startup log (`effective configuration:`) and `GET /server_info` give every value with its reason. Invalid YAML, an unknown key, a wrong type or a dev setting outside `dev.` stops the load, and the container exits 2. An operator setting retired after 0.8.0 still loads at its old default, with a warning, until the next minor release; a removed dev setting fails at any value. `runner.cuda.fp8_cold_prefill` is retired: every prompt is computed and reused on the FP8 path ([FP8](architecture.md#fp8)), and a value of `reuse` (0.8.0's default) or `fp8` loads with a warning until 0.10.0, while `bf16` is refused.
+Every setting has a default: a constant, or a value derived from the model's files, the GPU's memory or the CPU quota. The startup log (`effective configuration:`) and `GET /server_info` give every value with its reason. Invalid YAML, an unknown key, a wrong type or a dev setting outside `dev.` stops the load, and the container exits 2. An operator setting retired after 0.8.0 still loads at its old default, with a warning, through 0.9.x ([upgrading](#upgrading-from-080)); a removed dev setting, or a removed value of one, stops the load. `runner.cuda.fp8_cold_prefill` is retired after 0.9.0: every prompt is computed and reused on the FP8 path ([FP8](architecture.md#fp8)). Through 0.10.x a value of `reuse` (0.8.0's default) or `fp8` loads with a warning, and `bf16` stops the load; 0.11.0 removes the key.
 
 ### The image's configuration file
 
@@ -99,7 +115,7 @@ A deployment sets the rest with `--set`, the chart's `config`, or a file mounted
 | setting | default | what it does |
 |---|---|---|
 | `model.path` | (required) | a checkpoint directory, or a Hugging Face repo id |
-| `model.served_model_name` | the path as given | the name that clients send as `model` |
+| `model.served_model_name` | the path as given | the name that clients send as `model`, or a list of names; responses and metrics carry the first |
 | `model.max_model_len` | `config.json`'s position limit (8,192 if none) | the context. A derived value is lowered, with a warning, to what the KV pool holds. A set value past the position limit, or that does not fit, stops the startup, naming what fits |
 | `model.chat_template_kwargs` | `{}` | defaults for the chat template's variables |
 | `sampling.temperature`, `top_p`, `top_k`, `min_p` | `generation_config.json`'s, else 1.0, 1.0, 0 (off), 0.0 | defaults for the fields that a request leaves out (the file's penalties too, with `server.penalties`) |
@@ -147,7 +163,7 @@ A deployment sets the rest with `--set`, the chart's `config`, or a file mounted
 
 ### The dev settings
 
-`dev.<group>.<key>` holds the settings of tests and benchmarks, which a deployment does not set. These switches turn a feature off, as a fallback: `dev.runner.cuda.graphs` (eager steps), `fused_ops` (torch ops), `pdl`, `batch_invariant` ([batch invariance](architecture.md#batch-invariance)), `sparse_head`, `dev.speculative.draft_universe`, `dev.structured_output.forced_prefix`, `eos_free_finish`, `dev.cache.decode_checkpoint_interval` (0) and `dev.cache.demote_superseded` (false). `llm_mini_infer/config.py` comments each, and [architecture.md](architecture.md) describes most. `pdl` keeps the outputs the same; the other switches can change the GPU's rounding. `dev.speculative.adaptive` turns one on, off by default: a draft count per step chosen from the load ([speculative decoding](architecture.md#speculative-decoding)), with `adaptive_counts` the counts below k it may run and `adaptive_cap` a fitted cap on them past a row bucket. `dev.speculative.draft_overrides` turns on another, off by default: the grammar's forced tokens written over the assistant's drafts from a table the server learns.
+`dev.<group>.<key>` holds the settings of tests and benchmarks, which a deployment does not set, but for one: `dev.speculative.draft_overrides` false, on a server whose clients must not learn of each other's replies and do not each send a `cache_salt` ([The prefix cache](#the-prefix-cache)). These switches turn a feature off, as a fallback: `dev.runner.cuda.graphs` (eager steps), `fused_ops` (torch ops), `pdl`, `batch_invariant` ([batch invariance](architecture.md#batch-invariance)), `sparse_head`, `dev.speculative.draft_universe`, `draft_overrides` (the grammar's forced tokens drafted from a table the server learns), `dev.structured_output.forced_prefix`, `eos_free_finish`, `dev.cache.decode_checkpoint_interval` (0) and `dev.cache.demote_superseded` (false). `llm_mini_infer/config.py` comments each, and [architecture.md](architecture.md) describes most. `pdl` keeps the outputs the same; the other switches can change the GPU's rounding. `dev.speculative.adaptive` turns one on, off by default: a draft count per step chosen from the load ([speculative decoding](architecture.md#speculative-decoding)), with `adaptive_counts` the counts below k it may run and `adaptive_cap` a fitted cap on them past a row bucket.
 
 ### Environment variables
 
@@ -177,7 +193,7 @@ A deployment sets the rest with `--set`, the chart's `config`, or a file mounted
 
 The supervisor's grace period (`docker stop -t`, `stop_grace_period`, `terminationGracePeriodSeconds`) must exceed `drain_grace_s + drain_timeout_s` by about 20 s. A second signal fails the requests at once (exit 1). SIGINT drains without the grace.
 
-**Other stops.** A signal before the server is ready ends the start: the engine's stacks go to the log, and the container exits 143 (130 for SIGINT). A signal during a model download ends it at once, with the same codes. With `server.stop_with_parent` on, the exit of the launcher's parent process (a wrapper such as `uv run`, if one started it) stops the server as SIGTERM would, within about two seconds; a parent of PID 1, or none (the launcher is PID 1), is not watched. Turn it on under a supervisor that is not PID 1 and may die without stopping the server, such as a test runner or a script. In a container it does nothing.
+**Other stops.** A signal before the server is ready ends the start: the engine's stacks go to the log, and the container exits 143 (130 for SIGINT). A signal during a model download ends it at once, with the same codes. With `server.stop_with_parent` on, the exit of the launcher's parent process (a wrapper such as `uv run`, if one started it) sends the server SIGTERM within about two seconds, and the stop then goes as for SIGTERM; a parent of PID 1, or none (the launcher is PID 1), is not watched. Turn it on under a supervisor that is not PID 1 and may die without stopping the server, such as a test runner or a script. In a container it does nothing.
 
 **Failures.** An engine or frontend that exits, or a step loop stuck for `engine.watchdog_s`, fails the requests in flight (503, or an error event on a stream), and the container exits 1. The launcher replaces an image pool worker that crashes or holds an image past its deadline (45 s at the default): that image fails with a 400, and nothing else stops. More than 3 worker deaths in 60 s stop the container. A non-finite result or a grammar error fails only its request, with a 500.
 
@@ -198,7 +214,7 @@ The supervisor's grace period (`docker stop -t`, `stop_grace_period`, `terminati
 |---|---|
 | `llm_mini_infer:ttft_overhead_seconds` | the host's time to a stream's first byte, without device time. A slow host shows here first |
 | `llm_mini_infer:gpu_idle_seconds_total`, `gpu_busy_seconds_total` | the GPU idle time caused by the CPU: idle over busy plus idle must stay at a few percent |
-| `llm_mini_infer:requests_failed_total`, `grammar_errors_total`, `grammar_rejects_total` | `requests_failed_total` counts the requests the engine failed, never expected but for those `grammar_errors_total` counts, failed by their grammar on a token it rejected or on a schema whose grammar llguidance cannot lex within its limits (a client's schema can cause these; the log line names the request and the library's reason), and `grammar_rejects_total` the schemas that did not compile, or not within the engine's compile time limit |
+| `llm_mini_infer:requests_failed_total`, `grammar_errors_total`, `grammar_rejects_total` | `requests_failed_total`: the requests the engine failed. None is expected but those that `grammar_errors_total` also counts: a request failed by its grammar, on a token the grammar rejected or on a schema that llguidance cannot lex within its limits. A client's schema can cause these, and the log line names the request and the library's reason. `grammar_rejects_total`: the requests whose schema the engine could not compile, or not within its compile time limit |
 | `llm_mini_infer:chat_requests_inflight` | chat requests from the drain gate to the end of their response, those still being prepared included (the queue caps count them only once sent to the engine) |
 | `llm_mini_infer:http_responses_total{handler,method,status}` | exact codes, probe paths aside: 499 if the client left before the status line |
 | `llm_mini_infer:client_disconnects_total`, `engine_aborts_total{reason}` | clients that left, and requests that the engine stopped |
@@ -207,6 +223,7 @@ The supervisor's grace period (`docker stop -t`, `stop_grace_period`, `terminati
 | `llm_mini_infer:attention_plans_kept_total` | must stay 0: a decode graph ran a plan whose verify rows could attend wrongly. Nothing counts here any more: such a plan waits and counts in the next row. The series stays for alerts written on it |
 | `llm_mini_infer:attention_plans_waited_total`, `attention_plans_kept_exact_total` | attention plans that fit no safe KV split, both correct. Waited: a verify step that waited for the step in flight and planned from exact lengths, at the price of that launch's overlap. It rises only without batch invariance (Qwen3.8's verify rows, Gemma 4's sliding layers), when the rows that decode together have short contexts or, in the planner's model, all end just past a chunk boundary. In load tests on an RTX PRO 6000, 32-token chat prompts with 64 requests in flight raised it on about 7% of steps, and 96-token prompts with 48 or 64 in flight a few times a run; 256-token and 1,024-token prompts and the image workload did not, requests of one length that started together included. Kept exact: one-query plans (the drafter's), which need no wait and are no fault. It rises with or without batch invariance, most where short contexts decode together, and stayed at 0 on the image workload in those tests |
 | `llm_mini_infer:vision_plan_waits_total` | vision plans that waited for a free buffer: a lost overlap with the previous step, never a wrong plan. It rises under batch invariance when the steps in flight encode more than four images |
+| `llm_mini_infer:attention_plan_buffer_waits_total` | attention plans that FlashInfer made wait for a free buffer: each of its attention wrappers alternates two, and a wrapper planned again before its plan two calls back has reached the GPU waits for it. A lost overlap with the previous step, never a wrong plan. A decode graph's attention planned twice in one step (a re-plan, `attention_replans_total`) and again in the next can raise it |
 | `llm_mini_infer:gc_seconds_total{process,generation}`, `engine_phase_seconds_total{phase}` | time in Python's collector against wall time; a pause of 10 ms or more is also logged. Where the engine loop's time goes |
 
 `engine_aborts_total` uses `disconnect` when a client leaves and `stop` when a stop string ends a request. It uses `failed` for frontend failures and `shutdown` when the engine stops requests during shutdown.
@@ -215,7 +232,7 @@ The supervisor's grace period (`docker stop -t`, `stop_grace_period`, `terminati
 
 ### The prefix cache
 
-The prefix cache is on by default ([architecture.md](architecture.md#the-cache)). A `cache_salt` separates the encoder cache too: one image under two salts is encoded twice.
+The prefix cache is on by default ([architecture.md](architecture.md#the-cache)). A `cache_salt` separates the encoder cache too: one image under two salts is encoded twice. It also separates the keys of `dev.speculative.draft_overrides`' forced-token table: requests without a `cache_salt` share that table, as they share the prefix cache, so a server whose clients must not learn of each other's replies gives each its own `cache_salt` or sets `dev.speculative.draft_overrides` false.
 
 The server sizes the pools at startup from the free memory, and logs them. The log warns when the KV pool holds fewer than `max_num_seqs` requests of `model.max_model_len` tokens (Gemma 4's KV arena: of 4,096 tokens). `llm_mini_infer:page_waits_total` and `vllm:num_preemptions_total` show the effect.
 
@@ -246,7 +263,7 @@ docker run --rm --gpus all --init -v llm-mini-infer-cache:/cache -e HF_TOKEN \
     --set model.path=RedHatAI/gemma-4-31B-it-FP8-block --set speculative.model=google/gemma-4-31B-it-assistant
 ```
 
-It measures the GPU and the host (`--no-server` stops there), the server's start twice (a warm start over 60 s is `SLOW`), and load: Gemma 4's image requests with a JSON schema at 2 and 4 requests/s, at most 32 and 64 in flight, extras dropped (`--rates`, `--slots`). The synthetic workload is a scene task: a landscape or portrait test-pattern image, a generated prompt and strict schema (`--prompt-tokens`, `--tall-share`). Verdicts need a reference (`llm_mini_infer/hostcheck_references.json`) naming the run's GPU, power limit, model, drafter and workload; else the report has raw numbers.
+It measures the GPU and the host (`--no-server` stops there), the server's start twice (a warm start over 60 s is `SLOW`), and load: Gemma 4's image requests with a JSON schema at 2 and 4 requests/s, at most 32 and 64 in flight, extras dropped (`--rates`, `--slots`). The synthetic workload is a scene task: a landscape or portrait test-pattern image, a generated prompt and strict schema (`--prompt-tokens`, `--tall-share`). Verdicts need a reference (`llm_mini_infer/hostcheck_references.json`) naming the run's GPU, power limit, model, drafter and workload, and whether `dev.speculative.draft_overrides` is on (it raises tokens a verify step); else the report has raw numbers.
 
 For your own workload, give `--inputs DIR`, a mounted directory (layout in `--help`). `frames/` needs about 1,000 JPEG images at the defaults, and `reference.json` is the `as_reference` of a healthy host's report. `deploy/helm/examples/` has a Job for Kubernetes.
 
@@ -259,7 +276,7 @@ The report and the server logs go to `/cache/hostcheck/`. The exit status is 0 w
 | `configuration: model.path ... has no config.json` | no checkpoint at `model.path`: mount one there, or give a Hugging Face repo id |
 | `configuration ...: invalid configuration: ...` | a wrong key or value in the file or a `--set`; the message names it |
 | `... Gemma 4 sizes images by images.max_soft_tokens ...` | pixel bounds on Gemma 4: set `images.max_soft_tokens` |
-| clients get 404 ``The model `X` does not exist. Valid aliases: ...`` | the client's name is not the served name (`model.served_model_name`) |
+| clients get 404 ``The model `X` does not exist. Valid aliases: ...`` | the client's name is none of the served names (`model.served_model_name`) |
 | clients get 401 | no `Authorization: Bearer` key, or the wrong one, on a path other than the probes' and `/metrics` |
 | `model <repo id> (revision ...): RepositoryNotFoundError ...` | the repo id, the revision or `HF_TOKEN`; offline, a missing snapshot |
 | `the Hugging Face cache ... is not writable` | a download into a cache volume that is missing, read-only, or another user's |

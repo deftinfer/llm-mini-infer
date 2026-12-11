@@ -132,9 +132,9 @@ class Harness:
         reports NONFINITE on rows that do not sample too (a runner checking every row, as Gemma 4's CUDA runner checks
         its explicit rows; by default, as Qwen's, only SAMPLE rows report it). `forced_prefix`, `eos_free_finish`: the
         scheduler's grammar switches (off by default, as its own). `batch_invariant`: the scheduler's batch invariance
-        (its cuts, the strict fake checking them against the requests' hints); None: off, unless `BATCH_INVARIANT_ENV`
-        asks for it wherever the workload's budget lets a prefill progress under it (a pass of the fuzz campaign or the
-        plan-diff harness with it on).
+        (its cuts, the strict fake checking them against the requests' image cuts, and its resumes against the
+        absolute grid); None: off, unless `BATCH_INVARIANT_ENV` asks for it wherever the workload's budget lets a
+        prefill progress under it (a pass of the fuzz campaign or the plan-diff harness with it on).
         `count_schedule` (MTP): the scheduler's dev schedule of draft counts; `adaptive`: its policy over every count
         below k (`sched.draft_counts`), which the fake takes all of, and `adaptive_cap` its cap (rows, count);
         `mixed_draft_counts`: plans with explicit rows draft the count too (the fake's and the scheduler's; False: they
@@ -225,7 +225,7 @@ class Harness:
                                  report_unsampled=report_unsampled, mask_empty_at=mask_empty_at,
                                  nonfinite_once=[s.seed for s in self.specs.values() if s.nonfinite_once],
                                  batch_invariant=self.batch_invariant, full_checks=self.full_checks,
-                                 exact_cuts={s.seed: [*s.hints, *(o - d for o, *_ in s.images for d in (0, 1))]
+                                 exact_cuts={s.seed: [o - d for o, *_ in s.images for d in (0, 1)]
                                              for s in self.specs.values()}, mixed_draft_counts=mixed_draft_counts,
                                  draft_overrides=draft_overrides)
         self.runner.configure(PoolConfig(page_size=page_size, num_pages=num_pages, num_state_slots=nss,

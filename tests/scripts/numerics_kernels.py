@@ -12,7 +12,7 @@ prefill moves bits between identical calls.
     python3 -m tests.scripts.numerics_kernels timing
     python3 -m tests.scripts.numerics_kernels attn-timing [--parts qwen-full,gemma-full] [--max-model-len 262144]
 
-They run on an SM120 GPU (an RTX PRO 6000: 188 SMs) with the kernel library and FlashInfer 0.7.2, from the GPU tests'
+They run on an SM120 GPU (an RTX PRO 6000: 188 SMs) with the kernel library and FlashInfer 0.7.7, from the GPU tests'
 image (`/opt/llm-mini-infer/test`); `--help` and the host-side helpers (tests/repo/test_numerics.py) run anywhere. Each
 subcommand prints markdown tables and writes them, with its JSON results, into `--out` (default
 `results/numerics/kernels/<UTC time>/`): `<subcommand>.md` and `<subcommand>.json` (non-finite numbers as null).
@@ -31,8 +31,8 @@ KV length k above the lowest (one step in flight under MTP: `runner.cuda.runner`
 
 **Reuse.** The GDN calls are FlashInfer's as our wrapper makes them (`kernels.flashinfer`): the per-sequence path and
 its cut rows through `_gdn_call` (tests/support/kernel_cases.py, the kernel tests' cases), the context-parallel route
-and the checkpointing variant (which our wrapper does not take: not deterministic on SM120 in 0.7.2, fixed in 0.7.3 by
-flashinfer-ai/flashinfer#7785) directly (`_fi`). The attention setups and references are the kernel tests' too
+and the checkpointing variant (which our wrapper does not take: not deterministic on SM120 up to 0.7.2, fixed in 0.7.3
+by flashinfer-ai/flashinfer#7785) directly (`_fi`). The attention setups and references are the kernel tests' too
 (`_window_setup`, `_window_ref`, `_window_run`, `_full_case`, `_run`, `_stage`); the fp32 GDN reference (`gdn_fp32`) is
 tests/scripts/numerics_fp32.py's `recurrence` (`ops.recurrent_step` token by token, the math of
 `models.qwen3_5.backend.torch_gdn_prefill`) over all rows and heads at once; the table, id-list, results-folder and help
@@ -72,7 +72,8 @@ KEYS = ("q", "k", "v", "a", "b")  # a GDN row's per-token inputs (`_gdn_seq`'s n
 CHUNK = 64  # FlashInfer's GDN chunk: its checkpoints every 64 tokens, our cuts at multiples of it
 PS = 16  # the KV page
 KV_RMS = 0.5  # the random keys' and values' RMS per dim (`_window_setup`, `_full_case`)
-TENSORMAPS = ("gdn_prefill_tensormaps", "gdn_cp_sm120_prefill_tensormaps")  # FlashInfer's per-SM descriptor buffers
+TENSORMAPS = ("gdn_prefill_tensormaps", "gdn_prefill_load_tensormaps",  # FlashInfer's per-SM descriptor buffers
+              "gdn_cp_sm120_prefill_tensormaps")
 
 
 # -- host-side helpers (tests/repo/test_numerics.py) -------------------------------------------------------------------
@@ -437,7 +438,9 @@ def cmd_smid(args: argparse.Namespace) -> int:
     or above it, those below it never seen, and CTAs per id. FlashInfer's GDN prefill kernels on SM120 place a
     sequence's tail-tile TMA descriptor at `buffer + %smid × 128` in a buffer of SM count × 128 bytes
     (`gdn_kernels/delta_rule_dsl/collective_store_tma.py`; the buffers `gdn_prefill_tensormaps` and
-    `gdn_cp_sm120_prefill_tensormaps`), so the probe checks that every id stays below the SM count."""
+    `gdn_cp_sm120_prefill_tensormaps`), and from 0.7.6 the per-sequence route's K and V tail loads place two more at
+    `gdn_prefill_load_tensormaps + %smid × 256 + {0, 128}` in a buffer of 2 × SM count × 128 bytes, so the probe checks
+    that every id stays below the SM count."""
     torch = _cuda()
     out = _out(args)
     dev = _device()
@@ -498,11 +501,13 @@ def _fi(x: dict[str, Any], init: Any, cu: Any, **kw: Any) -> tuple[Any, Any]:
     """FlashInfer's GDN prefill on packed inputs (`KEYS`) and packed states, called as our wrapper calls it
     (`kernels.flashinfer`, which reads and writes a state pool instead), with `kw` (`use_cp`; or its checkpointing
     variant: `state_checkpoints`, `checkpoint_cu_starts`, `checkpoint_every_n_tokens`, with `use_cp` off, a path our
-    wrapper does not take, its state every 64 tokens of every row having moved between identical calls on SM120)."""
+    wrapper does not take, its state every 64 tokens of every row having moved between identical calls on SM120 up to
+    FlashInfer 0.7.2)."""
     from flashinfer.gdn_prefill import chunk_gated_delta_rule
 
     return chunk_gated_delta_rule(q=x["q"], k=x["k"], v=x["v"], g=x["a"], beta=x["b"], scale=None, initial_state=init,
-                                  output_final_state=True, cu_seqlens=cu, use_qk_l2norm_in_kernel=False, **kw)
+                                  output_final_state=True, cu_seqlens=cu, use_qk_l2norm_in_kernel=False,
+                                  backend="flashinfer", **kw)
 
 
 def _fi_call(rows: list[dict[str, Any]], *, use_cp: bool = False,
@@ -626,9 +631,9 @@ def cmd_gdn_race(args: argparse.Namespace) -> int:
     sequence's partial last chunk; `next`: among the rows an earlier sequence's partial last chunk reaches past its end;
     elsewhere), per sequence, the (sequence:head) final states and (sequence@offset) checkpoints that moved, and the
     first call's checkpoint states left unwritten (NaN). Each variant runs twice, each time in a fresh process: with
-    FlashInfer's tensormap buffers as it allocates them (`native`) and with both pre-grown to 1 MiB before the first
+    FlashInfer's tensormap buffers as it allocates them (`native`) and with all pre-grown to 1 MiB before the first
     call (`grown`, `flashinfer.utils._get_cache_buf`): a race that `grown` removes points at the buffers' size
-    (`smid`). A worker that dies (an illegal address, say) is reported with its log's tail. On FlashInfer 0.7.2
+    (`smid`). A worker that dies (an illegal address, say) is reported with its log's tail. Up to FlashInfer 0.7.2
     the `ckpt` variant's bits move between calls on SM120, so our wrapper cuts rows; 0.7.3 fixes it
     (flashinfer-ai/flashinfer#7785)."""
     out = _out(args)
@@ -1070,7 +1075,7 @@ class _QwenFull(_AttnPart):
         kv[:n], lb[:n], tl_[:n], sl[:n] = case.ub, case.lb, true, slots
         pages = -(-kv // PS)
         indptr = np.concatenate([[0], np.cumsum(pages)])
-        w = self.fi.plan_graph(None, rows=b, parity=0, qo_indptr=_stage(np.arange(b + 1) * L),
+        w = self.fi.plan_graph(None, rows=b, qo_indptr=_stage(np.arange(b + 1) * L),
                                kv_indptr=_stage(indptr), last_page_len=_stage(kv - (pages - 1) * PS),
                                kv_lens=_stage(kv), max_q=L, lb=lb if (lb < kv).any() else None)
         self.fi.fix_lengths(w, b, _dev64(tl_))
@@ -1165,7 +1170,7 @@ class _GemmaSliding(_AttnPart):
         kvw[:n], lb[:n], named[:n], first[:n], sl[:n] = case.ub - wb, case.lb - wb, true - wb, self.wlo, slots
         pages = -(-kvw // PS)
         indptr = np.concatenate([[0], np.cumsum(pages)])
-        w = self.fi.plan_graph(None, rows=b, parity=0, qo_indptr=_stage(np.arange(b + 1) * L),
+        w = self.fi.plan_graph(None, rows=b, qo_indptr=_stage(np.arange(b + 1) * L),
                                kv_indptr=_stage(indptr), last_page_len=_stage(kvw - (pages - 1) * PS),
                                kv_lens=_stage(kvw), max_q=L, lb=lb if (lb < kvw).any() else None)
         self.fi.g_first[:b].copy_(_dev64(first))
@@ -1410,7 +1415,8 @@ def cmd_nan_leak(args: argparse.Namespace) -> int:
     """Sequences of `--lens` tokens packed in one call (`_gdn_seq`'s inputs), a NaN in the first `--nan-rows` rows of
     one sequence at a time, in q, k or v (`--nan-in`; a and b, the decay and beta, also take), on the per-sequence route
     (our wrapper) and the context-parallel one (use_cp=True): which sequences' outputs and final states come out
-    non-finite (the leak is flashinfer-ai/flashinfer#9372, still in 0.7.4). Then the candidate fix (`pad_row`): every
+    non-finite (the leak is flashinfer-ai/flashinfer#9372: the per-sequence route's is fixed from 0.7.6 by
+    flashinfer-ai/flashinfer#9373, the context-parallel route's remains). Then the candidate fix (`pad_row`): every
     row padded to a multiple of 64 inside the packed call (q = k = v = 0, decay 1, beta 0 in the padding rows; the
     padded rows' cu_seqlens; the outputs taken back): whether it keeps the NaN in its sequence, and whether without a
     NaN its outputs and final states equal the unpadded call's bit for bit, and by value (+0 = −0): it is usable on the
@@ -1810,7 +1816,7 @@ class _TimedQwen(_TimedPart):
         kv[:n], sl[:n] = case.ub, slots
         pages = -(-kv // PS)
         indptr = np.concatenate([[0], np.cumsum(pages)])
-        w = fi.plan_graph(None, rows=b, parity=0, qo_indptr=_timing_stage(np.arange(b + 1) * L),
+        w = fi.plan_graph(None, rows=b, qo_indptr=_timing_stage(np.arange(b + 1) * L),
                           kv_indptr=_timing_stage(indptr), last_page_len=_timing_stage(kv - (pages - 1) * PS),
                           kv_lens=_timing_stage(kv), max_q=L)
         fi.fix_lengths(w, b, _dev64(kv))
@@ -1880,7 +1886,7 @@ class _TimedSliding(_TimedPart):
         kv[:n], first[:n], sl[:n] = kvw, wlo, slots  # padding rows: slot 0's null page, column 0
         pages = -(-kv // PS)
         indptr = np.concatenate([[0], np.cumsum(pages)])
-        w = fi.plan_graph(None, rows=b, parity=0, qo_indptr=_timing_stage(np.arange(b + 1) * L),
+        w = fi.plan_graph(None, rows=b, qo_indptr=_timing_stage(np.arange(b + 1) * L),
                           kv_indptr=_timing_stage(indptr), last_page_len=_timing_stage(kv - (pages - 1) * PS),
                           kv_lens=_timing_stage(kv), max_q=L)
         fi.g_first[:b].copy_(_dev64(first))

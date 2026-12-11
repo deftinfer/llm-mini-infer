@@ -62,7 +62,7 @@ class AddRequest(_Msg):
     priority: int = 0  # lower runs first
     cache_salt: str | None = None  # a separate prefix-cache namespace
     t_recv_ns: int = 0  # when the frontend received the HTTP request
-    cache_hints: list[int] = []  # prompt offsets where a message marked with cache_control ends (exact checkpoints)
+    cache_hints: list[int] = []  # prompt offsets where a message marked with cache_control ends (checkpoint targets)
     images: list[ImageRef] = []  # in prompt order; their pixels stay valid until the engine releases the request
     grammar: str = ""  # structured output: the grammar text the engine compiles (grammar.spec); "" = none
     request_id: str = ""  # the request's id (X-Request-Id, or the frontend's), for the engine's log lines
@@ -98,8 +98,8 @@ class Shutdown(_Msg):
 
 # A checkpoint's source (`RadixCache.attach`), in EngineStats.ckpts_taken, ckpt_resumes and ckpts_evicted order: a
 # prefill's end, a branch point, a client's hint, a decode interval, a request leaving (finished or aborted), a
-# preempted request's donation
-CHECKPOINT_SOURCES = ("prefill", "branch", "hint", "decode", "finish", "preempt")
+# preempted request's donation, the deepest fork on a prefill's path (where other cached paths leave it)
+CHECKPOINT_SOURCES = ("prefill", "branch", "hint", "decode", "finish", "preempt", "fork")
 # Abort.reason, EngineStats.aborts order: the client left, a stop string ended the request in the frontend, the
 # frontend failed it (the engine stopped, a drain timed out), or the engine shut down
 ABORT_REASONS = ("disconnect", "stop", "failed", "shutdown")
@@ -165,6 +165,7 @@ class EngineStats(_Msg):
     attention_plans_waited: int = 0
     attention_plans_unsplit: int = 0
     vision_plan_waits: int = 0  # the vision tower's plans that waited for their buffer (`AttentionCounters`)
+    attention_plan_buffer_waits: int = 0  # attention plans FlashInfer made wait for their buffer (`AttentionCounters`)
     # the grammar-aware heads' counters (`runner.base.HeadCounters`; cumulative but draft_universe_tokens, a gauge),
     # with zero union counts from a runner without the heads
     grammar_head_sparse: int = 0
@@ -178,13 +179,17 @@ class EngineStats(_Msg):
     draft_universe_rebuilds: int = 0
     # draft overrides at the grammar's forced positions (`dev.speculative.draft_overrides`, `_on`): the drafts the
     # table's token replaced and of them those it changed (the runner's `HeadCounters`), the table's live keys now (a
-    # gauge) and the keys it killed (cumulative; `sched.forced_table`); /debug/engine's only: a frontend exports none
-    # of them to /metrics (`EngineClient._on_stats`)
+    # gauge), and cumulative: the keys it killed, its refusals of a key for lack of a probe slot (events), the dead
+    # keys it forgot and the live keys it aged out (`sched.forced_table`); /debug/engine's only: a frontend exports
+    # none of them to /metrics (`EngineClient._on_stats`)
     draft_overrides_on: bool = False
     draft_overrides: int = 0
     draft_overrides_changed: int = 0
     draft_override_keys: int = 0
     draft_override_kills: int = 0
+    draft_override_refusals: int = 0
+    draft_override_forgotten: int = 0
+    draft_override_aged: int = 0
     # images (cumulative)
     encoder_images: int = 0  # images encoded (encoder cache misses)
     encoder_tokens: int = 0  # embeddings computed

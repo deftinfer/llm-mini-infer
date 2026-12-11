@@ -1,0 +1,15 @@
+{
+ "note": "The vendor image of the vendor-image check (family Q, host q-vllm): Docker Hub's tag read (linux/amd64), the host's own reads.",
+ "vllm": {
+  "image": "vllm/vllm-openai:v0.34.0",
+  "tag_digest": "sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1",
+  "amd64_digest": "sha256:cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484",
+  "amd64_compressed_bytes": 10036518499,
+  "nvcc": "13.0.88",
+  "python": "3.12.3",
+  "engine_install": "a wheel built inside the image (vllm 0.34.0)",
+  "torch": "2.14.0+cu130",
+  "flashinfer": "0.7.3",
+  "client_imports": "ok"
+ }
+}

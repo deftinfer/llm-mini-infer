@@ -3,7 +3,8 @@
 runner on CUDA graphs and eagerly, each form, under the suite's sync check at error (a runner without
 `dev.runner.cuda.check`, which would disarm it), its table taught by a first pass of a forced grammar: its second pass
 drafts the reference's tokens at every position, the chain's last included, as on the CPU
-(tests/models/test_gemma4_overrides.py), with the same outputs. (The target's bits with the setting on:
+(tests/models/test_gemma4_overrides.py), with the same outputs; and with draft counts below k (adaptive drafts), each
+count's graphs carry the override. (The target's bits with the setting on:
 tests/runner/test_batch_invariance_gpu.py.)"""
 
 from __future__ import annotations
@@ -52,7 +53,7 @@ def step_case(rng: np.random.Generator, k: int, cr: int, slots: int, vocab: int 
             win = (seqv + nxt[:j])[-ft.CONTEXT:]
             if rng.random() < 0.6:  # taught, now and then under another grammar's id (a miss)
                 gg = g if not g or rng.random() < 0.85 else int(gids[(gids.tolist().index(g) + 1) % 3])
-                host.observe(ft.hashes(np.array([win], np.int64), gg), np.array([nxt[j]]), np.array([True]))
+                host.observe(ft.hashes(np.array([win], np.int64), gg), np.array([nxt[j]]), np.array([True]), 1)
     return dict(st=st, r_s0=r_s0, c_slot=c_slot, c_row=c_row, ctx=ctx, s_mask=s_mask, a=a, y=y, drafts=drafts,
                 deltas=host.deltas(1 << 20))
 
@@ -95,7 +96,10 @@ def test_the_kernel_is_the_torch_form(k, d) -> None:
     assert hits > 100  # the cases reach the table
 
 
-def gpu_override_run(pair, graphs: bool, refs: dict[int, list[int]], k: int = 3) -> Run:
+def gpu_override_run(pair, graphs: bool, refs: dict[int, list[int]], k: int = 3, **kw) -> Run:
+    """The tiny pair's CUDA runner with the setting on and the forced grammar (`refs`), recording each step's mode
+    (`modes`: a graph replayed or eager) and its SAMPLE rows' drafts (`drafted`: rid and drafts; `drafted_at`: rid,
+    the reply index the first draft is for, the step's draft count and the drafts)."""
     from llm_mini_infer.runner.cuda.gemma import GemmaRunner
 
     def make(t, pc, **kw):
@@ -108,29 +112,38 @@ def gpu_override_run(pair, graphs: bool, refs: dict[int, list[int]], k: int = 3)
     from llm_mini_infer.grammar.engine import Grammars
 
     r = Run(pair, k, make=make, window=W, wps=16, grammars=Grammars(Forced(512, EOS, refs, forced=2)),
-            sparse_head=True, draft_universe=True, draft_overrides=True, forced_prefix=True)
-    r.drafted = []
-    process = r.sched.process
+            sparse_head=True, draft_universe=True, draft_overrides=True, forced_prefix=True, **kw)
+    r.drafted, r.drafted_at, r.modes = [], [], []
+    process, mode = r.sched.process, r.r._mode
 
-    def spy(inf, tokens, n_out, gpu_busy_ns, status=None, drafts=None, *a, **kw):
+    def spy(inf, tokens, n_out, gpu_busy_ns, status=None, drafts=None, *a, **kw2):
         if drafts is not None:
             for i in np.flatnonzero(inf.sample & (r.sched.aid[inf.slots] == inf.aids)).tolist():
-                r.drafted.append((r.sched.slot_req[int(inf.slots[i])].rid, np.asarray(drafts[i]).tolist()))
-        return process(inf, tokens, n_out, gpu_busy_ns, status, drafts, *a, **kw)
+                slot = int(inf.slots[i])
+                rid, d = r.sched.slot_req[slot].rid, np.asarray(drafts[i]).tolist()
+                r.drafted.append((rid, d))
+                r.drafted_at.append((rid, int(r.sched.n_out[slot]) + int(n_out[i]), r.sched._d(inf), d))
+        return process(inf, tokens, n_out, gpu_busy_ns, status, drafts, *a, **kw2)
 
-    r.sched.process = spy
+    def modes(lay, split=False):
+        m = mode(lay, split)
+        r.modes.append(m[0])
+        return m
+
+    r.sched.process, r.r._mode = spy, modes
     return r
 
 
-@pytest.mark.parametrize("k", [3, 7])
+@pytest.mark.parametrize("k", [3, 5, 7])
 @pytest.mark.parametrize("form", ["kernel", "torch"])
 @pytest.mark.parametrize("graphs", [True, False])
 def test_overrides_on_cuda_graphs_and_eagerly(pair, monkeypatch, form, graphs, k) -> None:
-    """Each form, on graphs and eagerly, under the sync check at error, at k = 3 and 7 (the torch form keeps what one
-    draft leaves the next in fixed buffers: a breakable graph's drafter attention runs eagerly between the drafts): a
-    first pass teaches (the table's changes installed step by step), a second pass of the same requests, two at once,
+    """Each form, on graphs and eagerly, under the sync check at error, at k = 3, 5 and 7 (the torch form keeps what
+    one draft leaves the next in fixed buffers: a breakable graph's drafter attention runs eagerly between the drafts):
+    a first pass teaches (the table's changes installed step by step), a second pass of the same requests, two at once,
     drafts their references' tokens at every position (every draft of a row taught by the first pass, the last of the
-    chain included) and accepts them; the outputs are the references; the overrides counted."""
+    chain included) and accepts them; the outputs are the references; the overrides counted. On graphs, graphs were
+    captured and the decode steps replayed them; eagerly, none was."""
     from llm_mini_infer.runner.cuda import overrides
 
     monkeypatch.setattr(overrides, "FORM", form)
@@ -156,3 +169,46 @@ def test_overrides_on_cuda_graphs_and_eagerly(pair, monkeypatch, form, graphs, k
     assert checked >= 24 // k
     c = r.r.head_counters()
     assert c.overrides >= k * checked and c.sparse > 0, c
+    if graphs:
+        assert r.r.stats["graphs"]["captured"] > 0 and r.modes.count("decode") > 4, (r.r.stats["graphs"], r.modes)
+    else:
+        assert not r.r._graphs and "decode" not in r.modes, r.modes
+
+
+@pytest.mark.parametrize("k, counts, schedule", [(3, (1, 2), (3, 2, 1)), (7, (1, 2, 3, 5), (7, 5, 3, 2, 1)),
+                                                 (7, (1, 2, 3, 5), ())])
+@pytest.mark.parametrize("form", ["kernel", "torch"])
+def test_every_draft_counts_graphs_carry_the_override(pair, monkeypatch, form, k, counts, schedule) -> None:
+    """Draft counts below k on graphs (a descending schedule, which drafts every count in turn since a count above what
+    the rows hold is a raise that drafts k; and `dev.speculative.adaptive`'s policy where the schedule is empty), each
+    form, under the sync check at error: every count's decode graphs and split sampling graphs
+    contain the override (per-step inputs that a later segment reads sit in fixed buffers: the class of fault that
+    per-count graphs can expose), so a second pass drafts the references' tokens at every taught position whatever the
+    step's count, the last draft of the count's chain included, and −1 past it; the outputs are the references;
+    every count's graphs were captured and decode graphs replayed."""
+    from llm_mini_infer.runner.cuda import overrides
+
+    monkeypatch.setattr(overrides, "FORM", form)
+    refs = {i: [int(x) for x in np.random.default_rng(70 + i).permutation(np.arange(3, 500))[:48]] for i in range(2)}
+    r = gpu_override_run(pair, True, refs, k, draft_counts=counts, count_schedule=schedule,
+                         adaptive=not schedule).check_drafts()
+    for p in range(2):
+        for i in range(2):
+            r.add(10 * p + i, seq(9 + i, i), max_tokens=80, grammar=f"forced:{i}", ignore_eos=False)
+        r.run()
+    for p in range(2):
+        for i in range(2):
+            assert r.out[10 * p + i] == refs[i] + [EOS]
+    checked: dict[int, int] = {}
+    for rid, at, d, dr in r.drafted_at:
+        if rid < 10:
+            continue
+        full = refs[rid - 10] + [EOS]
+        want = full[at:at + d]
+        if len(want) == d and EOS not in want:
+            assert dr[:d] == want and all(x == -1 for x in dr[d:]), (rid, at, d, dr, want)
+            checked[d] = checked.get(d, 0) + 1
+    assert sum(checked.values()) >= 8 and (set(checked) == set(schedule) if schedule else min(checked) < k), checked
+    assert r.r.head_counters().overrides >= sum(d * n for d, n in checked.items())
+    g = r.r.stats["graphs"]
+    assert set(g["counts"]) == {*counts, k} and all(g["counts"].values()) and r.modes.count("decode") > 4, g

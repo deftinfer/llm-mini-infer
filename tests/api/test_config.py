@@ -232,8 +232,30 @@ def test_the_grammar_heads_switches(tmp_path) -> None:
             derive(model, **{"dev.speculative.draft_query_next": True})
     with pytest.raises(ValueError, match="1-65,536 tokens"):
         derive(target, **{"dev.runner.cuda.sparse_head_rows": 0})
-    # draft overrides at the grammar's forced positions: Gemma 4's assistant, structured output
-    ov = {"dev.speculative.draft_overrides": True}
+    # draft overrides at the grammar's forced positions: on by default with Gemma 4's assistant, structured output, a
+    # grammar-aware head and batch invariance, off with its first missing condition named; false turns it off
+    a = {"speculative.model": str(asst)}
+    cfg = derive(target, **so, **a)
+    assert cfg.dev.speculative.draft_overrides is True and cfg.dev.runner.cuda.batch_invariant
+    assert cfg.reasons["dev.speculative.draft_overrides"].startswith(
+        "on: Gemma 4's assistant, structured output, a grammar-aware head and batch invariance")
+    for model, kw, why in (
+            (target, {**a, "speculative.num_speculative_tokens": 0}, "no drafts"),
+            (target, a, "structured output is off"),
+            (target, {**so, **a, "dev.runner.cuda.sparse_head": False, "dev.speculative.draft_universe": False},
+             "no grammar-aware head"),
+            (qwen, so, "not Gemma 4's assistant"), (target, so, "no drafts"),
+            (target, {**so, **a, "dev.runner.cuda.batch_invariant": False}, "batch invariance is off"),
+            (target, {**so, **a, "runner.kind": "fake", "dev.runner.cuda.batch_invariant": False},
+             "batch invariance is off")):
+        cfg = derive(model, **kw)
+        assert cfg.dev.speculative.draft_overrides is False, (model, kw)
+        assert cfg.reasons["dev.speculative.draft_overrides"].startswith(f"off: {why}"), cfg.reasons
+    assert derive(target, **so, **a, **{"runner.kind": "fake"}).dev.speculative.draft_overrides is True  # as on CUDA
+    cfg = derive(target, **so, **a, **{"dev.speculative.draft_overrides": False})
+    assert cfg.dev.speculative.draft_overrides is False and "dev.speculative.draft_overrides" not in cfg.reasons
+    ov = {"dev.speculative.draft_overrides": True}  # set true: taken without batch invariance, refused without the rest
+    assert derive(target, **so, **ov, **a, **{"dev.runner.cuda.batch_invariant": False}).dev.speculative.draft_overrides
     assert derive(target, **so, **ov, **{"speculative.model": str(asst)}).dev.speculative.draft_overrides
     with pytest.raises(ValueError, match="draft_overrides: needs structured output"):
         derive(target, **ov, **{"speculative.model": str(asst)})
@@ -522,27 +544,28 @@ def test_deleted_settings_are_refused(tmp_path, monkeypatch, caplog, group, key,
                            ["--set", f"{group}.{key}={yaml.safe_dump(value).split()[0]}"], refused)
 
 
-REMOVED = [  # (dotted name, a value it took, the value refused or None for any): removed after 0.8.0
-    ("dev.speculative.draft_head_dtype", "fp8", None),
-    ("dev.runner.cuda.fp8_gemm", "flashinfer", "flashinfer"),  # the value alone
-    ("dev.runner.cuda.always_split", False, None),  # true too (tests/sched/test_boundary.py)
-    ("dev.server.cpus", [3], None),  # one frontend: dev.server.cpu
-    ("dev.cache.refine_after", 1, None),  # the precise prefix's: every prompt on the FP8 path
-    ("dev.cache.refine_min", 256, None),
-    ("dev.cache.refine_chunk_tokens", 2048, None),
-    ("dev.runner.fake.precise_rows", True, None),
+REMOVED = [  # (dotted name, a value it took, the value refused or None for any, the release it was removed after)
+    ("dev.speculative.draft_head_dtype", "fp8", None, "0.8.0"),
+    ("dev.runner.cuda.fp8_gemm", "flashinfer", "flashinfer", "0.8.0"),  # the value alone
+    ("dev.runner.cuda.always_split", False, None, "0.8.0"),  # true too (tests/sched/test_boundary.py)
+    ("dev.server.cpus", [3], None, "0.8.0"),  # one frontend: dev.server.cpu
+    ("dev.cache.refine_after", 1, None, "0.9.0"),  # the precise prefix's: every prompt on the FP8 path
+    ("dev.cache.refine_min", 256, None, "0.9.0"),
+    ("dev.cache.refine_chunk_tokens", 2048, None, "0.9.0"),
+    ("dev.runner.fake.precise_rows", True, None, "0.9.0"),
 ]
 
 
-@pytest.mark.parametrize(("name", "value", "only"), REMOVED, ids=[n for n, _, _ in REMOVED])
-def test_settings_removed_after_0_8_0_are_refused_by_name(tmp_path, monkeypatch, caplog, name, value, only) -> None:
-    """A dev setting removed after 0.8.0, or a value removed from one, fails the load from a file or an override with a
-    message that names it, says when it left and what holds now, before the schema's own message, and so does a removed
-    setting given outside the dev group; the cli and the container's entrypoint exit 2 with it."""
+@pytest.mark.parametrize(("name", "value", "only", "release"), REMOVED, ids=[r[0] for r in REMOVED])
+def test_removed_dev_settings_are_refused_by_name(tmp_path, monkeypatch, caplog, name, value, only, release) -> None:
+    """A removed dev setting, or a value removed from one, fails the load from a file or an override with a message
+    that names it, says after which release it left and what holds now, before the schema's own message, and so does a
+    removed setting given outside the dev group; the cli and the container's entrypoint exit 2 with it."""
     import yaml
 
     shown = name if only is None else f"{name} {only}"
-    refused = f"invalid configuration: {shown}: removed after 0.8.0 ({config.RETIRED[name, only]})"
+    assert config.RETIRED[name, only][0] == release
+    refused = f"invalid configuration: {shown}: removed after {release} ({config.RETIRED[name, only][1]})"
     nested: dict = {}
     *parents, leaf = name.split(".")
     node = nested
@@ -574,16 +597,16 @@ def test_settings_removed_after_0_8_0_are_refused_by_name(tmp_path, monkeypatch,
 
 
 def test_a_retired_operator_setting_loads_at_its_old_default_with_a_warning(tmp_path, monkeypatch, caplog) -> None:
-    """For one minor release, an operator setting retired after 0.8.0 (`config.RETIRED_OPERATOR`) loads from a file or
-    an override at its old default, without it and with a warning; any other value, a type that merely compares equal
-    included, fails the load naming the release, before the state fields' and the moved settings' checks."""
+    """For one minor release, a retired operator setting (`config.RETIRED_OPERATOR`) loads from a file or an override
+    at its old default, without it and with a warning; any other value, a type that merely compares equal included,
+    fails the load naming the release, before the state fields' and the moved settings' checks."""
     import logging
 
     import pytest
     import yaml
 
-    monkeypatch.setitem(config.RETIRED_OPERATOR, "server.port", ((None, 8000), "the port is chosen for you"))
-    monkeypatch.setitem(config.RETIRED_OPERATOR, "server.stop_with_parent", ((False,), "it never stops"))
+    monkeypatch.setitem(config.RETIRED_OPERATOR, "server.port", ("0.8.0", (None, 8000), "the port is chosen for you"))
+    monkeypatch.setitem(config.RETIRED_OPERATOR, "server.stop_with_parent", ("0.9.0", (False,), "it never stops"))
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump({"server": {"port": 8000, "host": "127.0.0.1"}}))
     warned = "server.port: retired after 0.8.0 (the port is chosen for you): ignored at its old default; remove it"
@@ -599,24 +622,24 @@ def test_a_retired_operator_setting_loads_at_its_old_default_with_a_warning(tmp_
                                   "chosen for you): only its old default, 8000, is still accepted; remove it")
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="llm_mini_infer.config"), \
-            pytest.raises(ValueError, match=r"server.stop_with_parent true: .*; remove it$"):
+            pytest.raises(ValueError, match=r"server.stop_with_parent true: retired after 0\.9\.0 .*; remove it$"):
         config.load(None, {"server.stop_with_parent": True, "server.port": 8000, "pool_dir": "/x"})  # before the state
     assert [r.getMessage() for r in caplog.records] == [warned]  # the other key's warning, beside the refusal
     assert config.load(None, {"server.stop_with_parent": False}).server.stop_with_parent is False
 
 
 def test_a_retired_operator_setting_loads_at_a_noted_value_with_its_note(tmp_path, caplog) -> None:
-    """A retired operator setting's notes by value (`config.RETIRED_OPERATOR`'s third element): runner.cuda.
-    fp8_cold_prefill loads at its old default, `reuse`, and at `fp8`, from a file or an override, without it and each
-    with its own warning; `bf16`, or a value that is not one of them (a type that merely compares equal included), is
-    refused naming the values still accepted."""
+    """A retired operator setting's notes by value (`config.RETIRED_OPERATOR`'s fourth element): runner.cuda.
+    fp8_cold_prefill, retired after 0.9.0, loads at its old default, `reuse`, and at `fp8`, from a file or an override,
+    without it and each with its own warning; `bf16`, or a value that is not one of them (a type that merely compares
+    equal included), is refused naming the values still accepted."""
     import logging
 
     import pytest
     import yaml
 
     name = "runner.cuda.fp8_cold_prefill"
-    head = f"{name}: retired after 0.8.0 (every prompt is computed and reused on the FP8 path): ignored "
+    head = f"{name}: retired after 0.9.0 (every prompt is computed and reused on the FP8 path): ignored "
     warned = {"reuse": head + "at its old default, reuse, which now runs the FP8 path; remove it",
               "fp8": head + "at fp8, which is what holds; remove it"}
     path = tmp_path / "config.yaml"
@@ -631,15 +654,16 @@ def test_a_retired_operator_setting_loads_at_a_noted_value_with_its_note(tmp_pat
     for value, shown in (("bf16", '"bf16"'), ("FP8", '"FP8"'), (True, "true"), (8, "8")):
         with pytest.raises(ValueError) as err:
             config.load(None, {name: value})
-        assert str(err.value) == (f"invalid configuration: {name} {shown}: retired after 0.8.0 (every prompt is "
+        assert str(err.value) == (f"invalid configuration: {name} {shown}: retired after 0.9.0 (every prompt is "
                                   'computed and reused on the FP8 path): only its old default, "reuse", and "fp8" '
                                   "are still accepted; remove it")
 
 
-RETIRED_OPERATOR = [  # (dotted name, its old default, another value, the values still accepted, the warning's note)
-    ("server.num_frontends", 1, 2, "its old default, 1, is", "at its old default"),
-    ("server.request_id_header", True, False, "its old default, true, is", "at its old default"),
-    ("runner.cuda.fp8_cold_prefill", "reuse", "bf16", 'its old default, "reuse", and "fp8" are',
+RETIRED_OPERATOR = [  # (dotted name, its release, its old default, another value, the values still accepted, the
+    # warning's note)
+    ("server.num_frontends", "0.8.0", 1, 2, "its old default, 1, is", "at its old default"),
+    ("server.request_id_header", "0.8.0", True, False, "its old default, true, is", "at its old default"),
+    ("runner.cuda.fp8_cold_prefill", "0.9.0", "reuse", "bf16", 'its old default, "reuse", and "fp8" are',
      "at its old default, reuse, which now runs the FP8 path"),
 ]
 START = """
@@ -661,11 +685,11 @@ def start(route: str, path: Path, extra: list[str]) -> subprocess.CompletedProce
                           timeout=120)
 
 
-@pytest.mark.parametrize(("name", "old", "other", "accepted", "note"), RETIRED_OPERATOR,
+@pytest.mark.parametrize(("name", "release", "old", "other", "accepted", "note"), RETIRED_OPERATOR,
                          ids=[r[0] for r in RETIRED_OPERATOR])
-def test_operator_settings_retired_after_0_8_0_start_at_their_old_default_with_a_warning(tmp_path, monkeypatch, caplog,
-                                                                                         name, old, other, accepted,
-                                                                                         note) -> None:
+def test_retired_operator_settings_start_at_their_old_default_with_a_warning(tmp_path, monkeypatch, caplog, name,
+                                                                             release, old, other, accepted,
+                                                                             note) -> None:
     """For one minor release, from a file or `--set`, on the cli and the container's entrypoint: at its old default a
     retired operator setting starts with a warning in the launcher's format that names the release (here the start then
     stops at the missing model, exit 2); any other value is refused, exit 2, naming the release."""
@@ -673,7 +697,8 @@ def test_operator_settings_retired_after_0_8_0_start_at_their_old_default_with_a
 
     import yaml
 
-    now = config.RETIRED_OPERATOR[name][1]
+    assert config.RETIRED_OPERATOR[name][0] == release
+    now = config.RETIRED_OPERATOR[name][2]
 
     def nested(value) -> dict:  # the setting at `value`, as a file's groups hold it
         *parents, leaf = name.split(".")
@@ -682,13 +707,13 @@ def test_operator_settings_retired_after_0_8_0_start_at_their_old_default_with_a
             out = {part: out}
         return out
 
-    refused = f"{name} {json.dumps(other)}: retired after 0.8.0 ({now}): only {accepted} still accepted; remove it"
+    refused = f"{name} {json.dumps(other)}: retired after {release} ({now}): only {accepted} still accepted; remove it"
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(nested(other)))
     refused_on_both_routes(caplog, monkeypatch, path, [], refused)
     path.write_text(yaml.safe_dump({"model": {"path": str(tmp_path / "nothing")}}))
     refused_on_both_routes(caplog, monkeypatch, path, ["--set", f"{name}={json.dumps(other)}"], refused)
-    warned = f"] {name}: retired after 0.8.0 ({now}): ignored {note}; remove it\n"
+    warned = f"] {name}: retired after {release} ({now}): ignored {note}; remove it\n"
     for route in ("cli", "entrypoint"):
         for extra in ([], ["--set", f"{name}={json.dumps(old)}"]):
             path.write_text(yaml.safe_dump({"model": {"path": str(tmp_path / "nothing")},
@@ -1281,3 +1306,31 @@ def test_a_files_penalty_out_of_range_is_refused(tmp_path, key, value, match) ->
     with pytest.raises(ValueError, match=match):
         _penalties(model, True)
     assert _values(_penalties(model, False)) == (1.0, 0.0, 0.0)
+
+
+def test_served_model_name_accepts_yaml_lists_and_preserves_strings(tmp_path) -> None:
+    path = tmp_path / "aliases.yaml"
+    path.write_text("model:\n  served_model_name: [primary, alternate]\n")
+    assert config.load(str(path), {}).model.served_model_name == ["primary", "alternate"]
+    assert config.load(None, {"model.served_model_name": "only"}).model.served_model_name == "only"
+    assert config.load(None, {}).model.served_model_name is None
+
+
+@pytest.mark.parametrize("aliases", [[], [""], ["valid", "   "]])
+def test_served_model_name_rejects_empty_alias_lists(aliases) -> None:
+    with pytest.raises(ValueError, match="non-empty model names"):
+        config.load(None, {"model.served_model_name": aliases})
+
+
+def test_served_model_name_accepts_one_or_more_cli_names() -> None:
+    from argparse import ArgumentParser
+
+    from llm_mini_infer import cli
+
+    parser = cli.serve_args(ArgumentParser())
+    key = "model.served_model_name"
+    one = cli.overrides(parser.parse_args(["--served-model-name", "primary"]))
+    two = cli.overrides(parser.parse_args(["--served-model-name", "primary", "alternate"]))
+    assert one[key] == "primary"
+    assert two[key] == ["primary", "alternate"]
+    assert key not in cli.overrides(parser.parse_args([]))

@@ -18,7 +18,7 @@ This page lists the names and rules that follow the reference, and where the ser
 ## Requests
 
 - **API key.** `VLLM_API_KEY` works beside `LLM_MINI_INFER_API_KEY`, and either key is accepted. vLLM guards only `/v1`, `/v2`, `/inference` and `/cohere`; this server guards every path except `/health`, `/ready`, `/live` and `/metrics`, so `/tokenize`, `/detokenize`, `/server_info` and `/debug/*` need the key, and so does an unknown path (a 401, not a 404). OPTIONS reaches no handler (a 405 or a 404); vLLM answers CORS preflights. The 401 body is OpenAI-shaped, with `WWW-Authenticate: Bearer`; vLLM's is `{"error":"Unauthorized"}`. There is no `--api-key`: the key comes from the environment.
-- **Cache salt.** `cache_salt` takes the reference's checks and texts. It also keys the encoder cache, which the reference (and SGLang) shares across salts.
+- **Cache salt.** `cache_salt` takes the reference's checks and texts. It also keys the encoder cache, which the reference (and SGLang) shares across salts, and the forced-token table of `dev.speculative.draft_overrides` (on by default), which the reference does not have: requests without a salt share it.
 - **Routes.** `/tokenize` and `/detokenize` take and answer vLLM's shapes, and `/server_info` keeps its name.
 - **Request fields.** vLLM's extension fields that the server honours: `top_k`, `min_p`, `repetition_penalty` (with `server.penalties`), `stop_token_ids`, `ignore_eos`, `chat_template_kwargs`, `add_generation_prompt`, `skip_special_tokens`, `include_stop_str_in_output`, `return_token_ids`, `cache_salt`, and `priority` (lower first). `uuid` in an image part is ignored. `structured_outputs`, `guided_*` and `mm_processor_kwargs` are refused as unknown fields. A chat template from the request, `chat_template` or one not null in `chat_template_kwargs`, is always refused with the 400 vLLM gives without `--trust-request-chat-template` (this server has no such setting).
 - **`stop_reason`** is what ended a reply: a `stop` string, one of the request's `stop_token_ids`, or a stop id from the model's generation config. Gemma 4's are `<turn|>` (106, a plain answer's end) and `<|tool_response>` (50, a call turn's), and Qwen3.8's is `<|endoftext|>` (248044). The tokenizer's own EOS gives null (Gemma 4's `<eos>`, Qwen3.8's `<|im_end|>`), and so does a grammar's end. With `ignore_eos`, an EOS listed in `stop_token_ids` is reported.
@@ -48,7 +48,6 @@ Tool calls are the reference's, with `--enable-auto-tool-choice --tool-call-pars
 - a value under a `$ref` into the tool's `$defs` is typed by its definition, where vLLM keeps it a string;
 - an object schema without `properties` and `additionalProperties` takes any keys with any values (a dict);
 - inside such a dict, Gemma 4's bare values are typed by their syntax: integers, numbers, `true`, `false` and `null`;
-- on Gemma 4 under `required` or a named tool, an extra key (`additionalProperties`) is refused when it sorts before a named one. The template writes it there;
 - the grammars enforce `type`, `nullable`, `enum`, `const`, `properties`, `required`, `items`, `additionalProperties`, `anyOf`, `oneOf` and `$ref`. With `properties`, an absent `additionalProperties` allows no other key. They ignore the annotations, and read an `allOf` of one schema as that schema. They take `pattern`, `format`, the length, range and count bounds and `uniqueItems` without enforcing them. Any other keyword is a 400. So are an empty `enum`, a `$ref` cycle that can produce no value, and a schema outside the subset ([structured output](#structured-output)).
 
 ## Reasoning
@@ -122,7 +121,7 @@ Each row gives vLLM's setting (its default) and the server's (its default):
 
 | vLLM | llm-mini-infer |
 |---|---|
-| `--served-model-name` (the model as given) | `model.served_model_name` (the model as given) |
+| `--served-model-name NAME [NAME ...]` (the model as given) | Same flag, or `model.served_model_name` as a string or list; responses and metrics carry the first, as in vLLM. A repeated name is listed once, and an empty list or a blank entry in one refuses the start |
 | `--seed` (0) | `scheduler.seed` (random; the image's file sets 0) |
 | `--structured-outputs-config` `backend`, `disable_any_whitespace` (`auto`, `false`) | `structured_output.backend`, `disable_any_whitespace` (`auto`, `false`; the image's file sets `guidance`, `true`) |
 | `--default-chat-template-kwargs` (none) | `model.chat_template_kwargs` (`{}`) |

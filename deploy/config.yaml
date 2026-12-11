@@ -6,8 +6,9 @@
 # --set, compose's mount and command; a deployment pins its workload's own settings there too.
 model:
   path: /models/checkpoint               # the checkpoint, bind-mounted read-only (compose: LLM_MINI_INFER_MODEL_DIR)
-  # What clients send as "model": the path as given unless model.served_model_name is set (vLLM's rule), so a
-  # repo id as model.path is served under the repo id, and a mounted checkpoint needs the name set (compose's command)
+  # What clients send as "model": the path as given unless model.served_model_name is set (vLLM's rule; a name or a
+  # list, the first is the one responses carry), so a repo id as model.path is served under the repo id, and a mounted
+  # checkpoint needs the name set (compose's command)
 runner:
   kind: cuda                             # the GPU (the default too; fake answers with random tokens: tests, benchmarks)
 scheduler:

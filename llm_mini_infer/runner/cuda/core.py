@@ -126,7 +126,7 @@ class CudaRunnerBase(Runner):
         h.prev_end = self._last_end
         h.result = None
         h.fwd_end = h.plan_events = None
-        fx = self._stage_effects(plan, st)
+        fx = self._stage_effects(plan, st, _internal)
         enc = self.img.stage(plan, st, _internal) if len(plan.enc_key) else None
         lay = self._layout(plan, st)
         self._after_layout(lay, fx, st)

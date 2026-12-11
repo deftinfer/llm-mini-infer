@@ -143,7 +143,7 @@ def saved_on_failure(suite: str, example: Any) -> Iterator[None]:
 
 
 REGRESSIONS = DATA / "fuzz_regressions"  # saved failures kept as tests
-# The precise prefix's settings, removed after 0.8.0 (every prompt is computed and reused on the FP8 path), as a saved
+# The precise prefix's settings, removed after 0.9.0 (every prompt is computed and reused on the FP8 path), as a saved
 # workload names them: none acted on the FP8 path (`precise` "fp8"), and none of its suites is left
 PRECISE_KEYS = ("precise", "refine_after", "refine_min", "precise_cost", "precise_cap", "refine_chunk_tokens",
                 "refine_chunking", "refine_steps")
@@ -170,6 +170,8 @@ def run_example(suite: str, example: Any) -> None:
         from .logprob_workload import run_logprobs_workload as run
     elif suite == "nan":
         from .nan_cases import run_nan_workload as run
+    elif suite == "draft_overrides":
+        from .override_cases import run_override_workload as run
     elif suite in ("structured_window", "structured_hybrid", "structured_window_counts", "structured_hybrid_counts"):
         from .forced_cases import run_switches_workload as run
     elif suite in ("window_mtp", "arena_mtp", "arena_mtp_counts", "gemma_images_mtp"):

@@ -56,7 +56,7 @@ spec:
         nvidia.com/gpu.product: "REPLACE-WITH-THE-GPU-PRODUCT-LABEL"
       containers:
         - name: hostcheck
-          image: ghcr.io/deftinfer/llm-mini-infer:0.8.0  # the release (pyproject's version), as the chart's default
+          image: ghcr.io/deftinfer/llm-mini-infer:0.9.0  # the release (pyproject's version), as the chart's default
           # The model and its assistant (the image's deploy/config.yaml has the rest;
           # tests/deploy/test_deploy_contract.py checks what they serve together); no k: the assistant drafts
           # llm-mini-infer's own default

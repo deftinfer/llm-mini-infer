@@ -37,10 +37,10 @@ into its copy).
 **The host mirror** (`_Mirror`) of `seq_len` is exact without MTP; under it a range [lo, lo + slack], widened by k at
 each launch and closed at `wait`, so a row is planned at most k above its true length with one step in flight. Attention
 is planned for the upper bound and the kernels read the true lengths on the device (`kernels.flashinfer`). The step path
-syncs with the device only in three rare waits: two for a page-locked buffer (the vision tower's attention planning, and
-a draft head's rebuild), and, under MTP, a decode graph's attention plan for rows of several queries (the verify rows)
-that fits no safe split, whose launch waits for the step in flight and reads the rows' exact lengths
-(`step.exact_kv_lens`).
+syncs with the device only in four rare waits: three for a page-locked buffer (the vision tower's attention planning,
+FlashInfer's attention plan into a wrapper's buffer whose last copy is still queued, and a draft head's rebuild), and,
+under MTP, a decode graph's attention plan for rows of several queries (the verify rows) that fits no safe split, whose
+launch waits for the step in flight and reads the rows' exact lengths (`step.exact_kv_lens`).
 
 Block-FP8 checkpoints: `runner.cuda.fp8.Fp8Runtime`, shared with Gemma 4's runner. Images: `runner.cuda.images`.
 Logprobs: `runner.cuda.logprobs`, shared too (the target head's logits kept in its buffer; the LOGPROBS rows' pass after
@@ -122,6 +122,7 @@ from .plan_checks import (
     check_masked,
     check_no_logprobs,
     check_once,
+    check_pages_once,
     check_positions,
     check_vocab,
     sched_rows,
@@ -964,7 +965,9 @@ class CudaRunner(CudaRunnerBase):
     # -- the step path -----------------------------------------------------------------------------------------
 
     def _refuse(self, plan: StepPlan) -> None:
-        """A plan this runner cannot run, refused before any staging: ENCODE without a vision tower."""
+        """A plan this runner cannot run, refused before any staging."""
+        if len(plan.span_sched):
+            raise PlanError(f"step {plan.step_id}: SPANS, but this model's image spans are causal")
         if len(plan.enc_key) and not self.mm:
             raise PlanError(f"step {plan.step_id}: ENCODE, but this runner has no vision tower")
 
@@ -1316,7 +1319,7 @@ class CudaRunner(CudaRunnerBase):
 
     # -- host-side staging -------------------------------------------------------------------------------------
 
-    def _stage_effects(self, plan: StepPlan, st: _Staging) -> _Effects:
+    def _stage_effects(self, plan: StepPlan, st: _Staging, _internal: bool) -> _Effects:
         """FOLD, FREE, ADMIT, PAGES, KV_COPY and STATE_COPY: validate against the mirrors, update them, stage the
         device writes."""
         m, s_max = self.mirror, self.pc.max_num_seqs
@@ -1328,10 +1331,12 @@ class CudaRunner(CudaRunnerBase):
             check_once(plan.step_id, what, a)
         if len(plan.state_copy_dst) > 1 and len(set(plan.state_copy_dst.tolist())) != len(plan.state_copy_dst):
             raise PlanError(f"step {plan.step_id}: two STATE_COPYs into one slot: {plan.state_copy_dst.tolist()}")
-        if len(plan.fold_slot):
+        fold = plan.fold_slot.astype(np.int64)
+        if len(fold):
             if not self.k:
                 raise PlanError(f"step {plan.step_id}: FOLD without MTP")
-            fs, fn = plan.fold_slot.astype(np.int64), plan.fold_n.astype(np.int64)
+            check_once(plan.step_id, "FOLD", fold)
+            fs, fn = fold, plan.fold_n.astype(np.int64)
             if (fs < 1).any() or (fs > s_max).any() or not m.admitted[fs].all() or not np.isin(fs, free).all() or \
                     (fn < FOLD_ALL).any() or (fn > self.L).any():
                 raise PlanError(f"step {plan.step_id}: FOLD {fs.tolist()} {fn.tolist()}: slots must be admitted and "
@@ -1351,6 +1356,8 @@ class CudaRunner(CudaRunnerBase):
             check_admit(plan.step_id, adm, m.admitted, s_max)
             if (ss < 1).any() or (ss >= n_states).any():
                 raise PlanError(f"step {plan.step_id}: ADMIT with an invalid state slot: {ss.tolist()}")
+            if not _internal and (len(np.unique(ss)) != len(ss) or np.isin(ss, m.state_slot[m.admitted]).any()):
+                raise PlanError(f"step {plan.step_id}: ADMIT with a state slot in use: {ss.tolist()}")
             check_admit_seq_len(plan.step_id, seq, self.pc.max_model_len)
             m.admitted[adm], m.sampled[adm], m.seq_len[adm], m.state_slot[adm] = True, False, seq, ss
             m.slack[adm] = 0
@@ -1375,6 +1382,7 @@ class CudaRunner(CudaRunnerBase):
             if (pslot < 1).any() or (pslot > s_max).any() or not m.admitted[pslot].all() or (pidx < 0).any() or \
                     (pidx >= self.max_pages).any() or (pid < 1).any() or (pid >= self.pc.num_pages).any():
                 raise PlanError(f"step {plan.step_id}: PAGES out of range or for a slot that is not admitted")
+            check_pages_once(plan.step_id, pslot, pidx)
             fx.o_pslot, fx.o_pidx, fx.o_pid = st.put(pslot), st.put(pidx), st.put(pid)
         fx.n_kvc, fx.n_sc = len(plan.kv_copy_src), len(plan.state_copy_src)
         if fx.n_kvc:
@@ -1784,7 +1792,7 @@ class CudaRunner(CudaRunnerBase):
         lo[:m] = lb
         n_pages = (kv + ps - 1) // ps
         indptr = np.concatenate([[0], np.cumsum(n_pages)])
-        args = dict(parity=parity, qo_indptr=st.put32(np.arange(rows + 1)), kv_indptr=st.put32(indptr),
+        args = dict(qo_indptr=st.put32(np.arange(rows + 1)), kv_indptr=st.put32(indptr),
                     last_page_len=st.put32(kv - (n_pages - 1) * ps), kv_lens=st.put32(kv), max_q=1, lb=lo)
         if kind == "decode":
             self.chain_attn.plan_graph(cmeta, rows=rows, **args)
@@ -1793,7 +1801,7 @@ class CudaRunner(CudaRunnerBase):
 
             kv_indices = page_indices(self.tables.page_table, st.i(o_slot, m), st.i(o_pages, m),
                                       st.i(o_indptr, m + 1), max_pages, total, self._arange_pages)
-            self.chain_attn.plan(cmeta, kv_indices=kv_indices, **args)
+            self.chain_attn.plan(cmeta, parity=parity, kv_indices=kv_indices, **args)
         return cmeta
 
     def _plan_decode_graph(self, meta: StepMeta, lay: _Layout, st: _Staging, parity: int, rows: int) -> None:
@@ -1816,7 +1824,7 @@ class CudaRunner(CudaRunnerBase):
         def plan(lb: np.ndarray | None, waited: bool = False) -> None:
             n_pages = (kv + ps - 1) // ps
             indptr = np.concatenate([[0], np.cumsum(n_pages)])
-            self.attn.plan_graph(meta, rows=rows, parity=parity, qo_indptr=qo_indptr, kv_indptr=st.put32(indptr),
+            self.attn.plan_graph(meta, rows=rows, qo_indptr=qo_indptr, kv_indptr=st.put32(indptr),
                                  last_page_len=st.put32(kv - (n_pages - 1) * ps), kv_lens=st.put32(kv), max_q=L, lb=lb,
                                  waited=waited)
 

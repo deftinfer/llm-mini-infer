@@ -64,3 +64,5 @@ The setting stays off by default.
 ```bash
 python3 bench/engines/drive.py --out results/engines --model gemma --family K --engines ours --arm ours-k3 --arm ours --arm ours-k7 --arm ours-adaptive --arm ours-k7-adaptive-cap
 ```
+
+That commit had `dev.speculative.draft_overrides` off by default. From a tree where it is on, these arms draft from its table, and their numbers differ from the ones above.

@@ -7,7 +7,7 @@ Struct-of-arrays numpy views, handed to the runner by reference. Sections and th
    (architecture.md, "Speculative decoding"), and set its drafter hidden vector to the last one's. The scheduler folds a
    live slot it donates as a checkpoint (finish, abort, preemption) in the plan that FREEs it: −1 when no step for the
    slot is in flight, 1 when a decode step is (that step folds the previous commit itself and always commits its first
-   token, the pending one). A FOLDed slot must be FREEd in the same plan.
+   token, the pending one). A FOLDed slot occurs once and must be FREEd in the same plan.
 1. **FREE** `free_slot` — clear these slot rows (request finished, aborted or preempted).
 2. **ADMIT** `admit_*` — initialise a slot row: live state slot, starting `seq_len` (0, or the length of the cached
    prefix on a prefix-cache hit), sampling parameters (temperature 0 = greedy; top_p 1, top_k 0 and min_p 0 = off)
@@ -27,9 +27,9 @@ Struct-of-arrays numpy views, handed to the runner by reference. Sections and th
    `admit_bias_ids` [n, w] (distinct, ascending; w the plan's largest count, the rest zero) and `admit_bias_val`. The
    runner counts what follows itself: an explicit token at a position below `prompt_len` is a prompt token, any later
    one (a readmission's recomputed outputs, a forced prefix) and every sample it commits an output token.
-3. **PAGES** `page_slot/page_index/page_id` — set `row[slot][index] = page_id` (set semantics: writing an
-   existing entry replaces it). Page 0 is the null page. Rows of different slots may name the same page: shared
-   pages hold a cached prefix and are read-only.
+3. **PAGES** `page_slot/page_index/page_id` — set `row[slot][index] = page_id`. Each `(slot, index)` occurs at most
+   once in a plan; setting an existing table entry replaces it. Page 0 is the null page. Rows of different slots may
+   name the same page: shared pages hold a cached prefix and are read-only.
 4. **KV_COPY** `kv_copy_src/kv_copy_dst` — copy whole pages (every attention layer): copy-on-write of a shared
    partial last page, when a hit ends inside a page. Then **STATE_COPY** `state_copy_src/state_copy_dst` — copy whole
    state slots (conv and recurrent state of every linear-attention layer): a cached checkpoint into a live slot on a

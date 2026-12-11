@@ -205,7 +205,8 @@ class Metrics:
         self.ckpts_taken = Counter("llm_mini_infer:checkpoints_total",
                                    "Checkpoints created, by source (prefill end, branch point, client hint, decode "
                                    "interval, finish: a request leaving, finished or aborted; preempt: a preempted "
-                                   "request's donation).", base, labels=("source",))
+                                   "request's donation; fork: the deepest fork on a prefill's path, where other cached "
+                                   "prompts leave it).", base, labels=("source",))
         self.ckpt_resumes = Counter("llm_mini_infer:checkpoint_resumes_total",
                                     "Admissions resumed from a checkpoint, by the checkpoint's source (as "
                                     "llm_mini_infer:checkpoints_total): together, "
@@ -261,11 +262,16 @@ class Metrics:
                                                "Eager attention plans made without a KV split (correct, slower): the "
                                                "startup self-check could not read FlashInfer's plan info, or no safe "
                                                "KV chunk size was found for a plan, or the plan made again reported "
-                                               "another chunk size (a guard: not reached with FlashInfer 0.7.2).", base)
+                                               "another chunk size (a guard: not reached with FlashInfer 0.7.7).", base)
         self.vision_plan_waits = Counter("llm_mini_infer:vision_plan_waits_total",
                                          "Vision-tower attention plans that waited on the host for their page-locked "
                                          "buffer's last copy to run: more encoder calls in flight than the tower's "
                                          "plan buffers (four).", base)
+        self.attention_plan_buffer_waits = Counter("llm_mini_infer:attention_plan_buffer_waits_total",
+                                                   "Attention plans that FlashInfer made wait on the host for their "
+                                                   "page-locked buffer's last copy to run: a wrapper planned again "
+                                                   "before its plan two calls back reached the device (a lost overlap "
+                                                   "with the step in flight, never a wrong plan).", base)
         # llm_mini_infer: the grammar-aware heads (architecture.md, "Grammar-aware heads"; `runner.base.HeadCounters`)
         self.grammar_head_steps = Counter("llm_mini_infer:grammar_head_steps_total",
                                           "Steps with grammar-masked rows, by the LM head their sampling ran on: "

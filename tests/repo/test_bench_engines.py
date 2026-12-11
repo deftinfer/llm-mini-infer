@@ -578,10 +578,10 @@ def test_family_k_runs_our_own_draft_counts_on_a1s_loads_scene_between_and_the_m
     out = capsys.readouterr().out
     assert [ln.split(":")[0] for ln in out.splitlines() if ln.startswith("K ")] == [
         "K ours-k0", "K ours-k1", "K ours-k2", "K ours-k3", "K ours", "K ours-adaptive", "K ours-k7",
-        "K ours-k7-adaptive", "K ours-k7-adaptive-cap", "K ours-overrides", "K ours-k7-overrides"]
+        "K ours-k7-adaptive", "K ours-k7-adaptive-cap", "K ours-overrides-off", "K ours-k7-overrides-off"]
     assert "speculative.num_speculative_tokens=0" in out and "speculative.num_speculative_tokens=5" in out
     assert out.count("speculative.num_speculative_tokens=7") == 4
-    assert out.count("dev.speculative.draft_overrides=true") == 2
+    assert out.count("dev.speculative.draft_overrides=false") == 2 and "draft_overrides=true" not in out
     assert out.count("dev.speculative.adaptive=true") == 3 and out.count("adaptive_counts=[1,2,3,5]") == 2
     assert out.count("dev.speculative.adaptive_cap=[24,5]") == 1
     assert out.count("load scene-c1: ") == 11 and out.count("load chat-c64: --workload chat") == 11

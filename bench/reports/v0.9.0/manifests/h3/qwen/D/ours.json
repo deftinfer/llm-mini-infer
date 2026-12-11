@@ -1,0 +1,226 @@
+{
+ "schema": 1,
+ "arm": "ours",
+ "family": "D",
+ "engine": "ours",
+ "model": "Qwen/Qwen3.8-27B-FP8",
+ "drafter": null,
+ "revisions": {
+  "Qwen/Qwen3.8-27B-FP8": "c3a462cc3d38cf351f3b26cbd763469eeb74ef81"
+ },
+ "k": 3,
+ "k_source": "llm-mini-infer's default; SGLang's recipe and its EAGLE default (3 steps, top-k 1, 4 draft tokens)",
+ "batch_invariant": true,
+ "batch_invariant_source": "default",
+ "argv": [
+  "serve.sh",
+  "serve",
+  "--config",
+  "$LLM_MINI_INFER_CONFIG",
+  "--set",
+  "model.path=Qwen/Qwen3.8-27B-FP8",
+  "--set",
+  "model.max_model_len=8184",
+  "--set",
+  "scheduler.max_num_seqs=64",
+  "--set",
+  "server.host=127.0.0.1",
+  "--set",
+  "server.port=8000",
+  "--set",
+  "speculative.num_speculative_tokens=3",
+  "--set",
+  "server.stop_with_parent=true"
+ ],
+ "env_names": [
+  "CUDA_CACHE_PATH",
+  "CUDA_HOME",
+  "CUTE_DSL_CACHE_DIR",
+  "FLASHINFER_DISABLE_JIT",
+  "FLASHINFER_WORKSPACE_BASE",
+  "HF_HOME",
+  "HF_HUB_OFFLINE",
+  "HOME",
+  "LANG",
+  "LD_LIBRARY_PATH",
+  "LLM_MINI_INFER_BUILD",
+  "LLM_MINI_INFER_CONFIG",
+  "LLM_MINI_INFER_KERNEL_PREBUILT",
+  "NVIDIA_DRIVER_CAPABILITIES",
+  "NVIDIA_VISIBLE_DEVICES",
+  "PATH",
+  "PYTHONUNBUFFERED",
+  "TOKENIZERS_PARALLELISM",
+  "TORCHINDUCTOR_CACHE_DIR",
+  "TRITON_CACHE_DIR",
+  "VIRTUAL_ENV"
+ ],
+ "env_inherited": false,
+ "deviations": [
+  "no structured-output validity run (--skip-validity)"
+ ],
+ "status": "ok",
+ "status_line": null,
+ "versions": {},
+ "source": "image venv",
+ "resolved": {
+  "kv_tokens": 501824,
+  "max_running_requests": 64,
+  "prefix_cache": true,
+  "attention_backend": "flashinfer",
+  "fp8_kernel": [
+   {
+    "max_m": 96,
+    "max_n": 1073741824,
+    "backend": "cutlass",
+    "config": 0
+   },
+   {
+    "max_m": 128,
+    "max_n": 8192,
+    "backend": "cutlass",
+    "config": 0
+   },
+   {
+    "max_m": 128,
+    "max_n": 20480,
+    "backend": "cutlass",
+    "config": 2
+   },
+   {
+    "max_m": 128,
+    "max_n": 36864,
+    "backend": "cutlass",
+    "config": 0
+   },
+   {
+    "max_m": 128,
+    "max_n": 1073741824,
+    "backend": "cutlass",
+    "config": 2
+   },
+   {
+    "max_m": 192,
+    "max_n": 1073741824,
+    "backend": "cutlass",
+    "config": 1
+   },
+   {
+    "max_m": 256,
+    "max_n": 16384,
+    "backend": "cutlass",
+    "config": 1
+   },
+   {
+    "max_m": 256,
+    "max_n": 20480,
+    "backend": "cutlass",
+    "config": 2
+   },
+   {
+    "max_m": 256,
+    "max_n": 36864,
+    "backend": "cutlass",
+    "config": 1
+   },
+   {
+    "max_m": 256,
+    "max_n": 1073741824,
+    "backend": "cutlass",
+    "config": 2
+   },
+   {
+    "max_m": 1073741824,
+    "max_n": 1073741824,
+    "backend": "cutlass",
+    "config": 2
+   }
+  ],
+  "chunk_tokens": 2048,
+  "memory_fraction": 0.9,
+  "batch_invariant_active": true,
+  "spec": "mtp k=3",
+  "context": 8184,
+  "cuda_graphs": true,
+  "model_runner": null,
+  "kv_dtype": null,
+  "notes": null
+ },
+ "smoke": {
+  "ok": true,
+  "failures": [],
+  "scene_prompt_tokens": 2964,
+  "scene_completion_tokens": 24,
+  "scene_cached_tokens_second": 2944,
+  "scene_valid": true,
+  "scene_compact": true,
+  "chat_prompt_tokens": 1036,
+  "chat_completion_tokens": 64,
+  "reasoning_free": true,
+  "verify_steps": 43.0,
+  "seconds": 2.26
+ },
+ "startup": {
+  "ready_s": 26.05,
+  "first_answer_s": 26.15,
+  "cold": {
+   "ready_s": 32.57,
+   "first_answer_s": 32.67
+  },
+  "wiped": [
+   {
+    "removed": 4
+   }
+  ],
+  "evicted": [
+   {
+    "files": 83,
+    "bytes": 30890063787,
+    "errors": 0,
+    "resident_before": null,
+    "resident_after": null
+   }
+  ],
+  "stopped": {
+   "signal": "SIGINT",
+   "seconds": 1.32,
+   "port_free": true
+  }
+ },
+ "loads": [
+  {
+   "name": "grammar-cost",
+   "file": "grammar-cost.json",
+   "exit": 0,
+   "seconds": 7.8,
+   "sm_mhz_median": null,
+   "power_w_median": null,
+   "throttle": [],
+   "ok": true,
+   "client": null
+  }
+ ],
+ "host": {
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "power_limit_w": 600.0,
+  "power_max_w": 600.0,
+  "sm_clock_max_mhz": 2430.0,
+  "memory_mib": 97887.0,
+  "driver": "595.112.07",
+  "cuda": "13.2",
+  "cpu": "AMD EPYC 9335 32-Core Processor",
+  "cpus": 128,
+  "cpu_quota": 13.6,
+  "kernel": "6.8.0-149-generic"
+ },
+ "client": {
+  "python": "3.12.3"
+ },
+ "order": [
+  "ours",
+  "vllm"
+ ],
+ "when": "2026-12",
+ "image": "sha256:176210a5f4df8150837d2d6312697abee1987efc207d270d53ef598f80a6edd6",
+ "commit": "a60f84c6d24d9198bd5175e20048da81ff6a262e"
+}

@@ -28,7 +28,7 @@ replicaCount: 1  # one GPU each
 model:
   # Required. A Hugging Face repo id, downloaded at startup into the cache volume (e.g. Qwen/Qwen3.8-27B-FP8), or a
   # checkpoint's path on the cache volume (cache.existingClaim). It is the served name, unless
-  # config.model.served_model_name is set.
+  # config.model.served_model_name sets a name or a list of names (the first is the one responses carry).
   id: ""
   revision: ""  # a branch, tag or commit; "" is main
   hfToken:  # an existing Secret holding Hugging Face's token (the chart creates no secret); "" = no token
