@@ -79,19 +79,12 @@ their tails, beyond the startup bound (`pools.pages_for_one_request`), which can
 Under page pressure
 `share_tails` gives such a locked junction one of its children's pages instead (the same KV below the junction),
 written by no step in flight, with no stamp or record.
-
-**The precise prefix** (architecture.md, "The precise prefix"): what PRECISE rows computed from a precise start lives in
-a namespace of its own, `precise_ns(ns)` beside the request's `ns`. Refining a cached prefix is an insertion there, and
-every rule above holds for it unchanged; the two namespaces share the pools and the eviction heaps. An FP8 continuation
-of a precise hit goes into the FP8 namespace, and its insert adopts the precise copy's pages wherever the tree alone
-holds the FP8 copy's.
 """
 
 from __future__ import annotations
 
 import heapq
 import itertools
-import logging
 from bisect import bisect_right
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass, field
@@ -103,24 +96,9 @@ from .pools import PagePool, StatePool, WindowStore
 
 SOURCE_INDEX = {s: i for i, s in enumerate(CHECKPOINT_SOURCES)}  # `RadixCache.attach`'s source -> Node.ckpt_src
 
-log = logging.getLogger(__name__)
-
 KEY_DTYPE = np.int64
 SPAN_BASE = 1 << 62  # key values from here on are image spans' (`vision.family.KEY_BASE`), not tokens
 KV, CKPT = 1, 2
-PRECISE_NS = "bf16"
-
-
-def precise_ns(ns: Hashable) -> tuple[str, Hashable]:
-    """The namespace of the precise prefix (module docstring) beside the request namespace `ns` (its cache_salt)."""
-    return PRECISE_NS, ns
-
-
-_KEPT_ROOTS = (None, precise_ns(None))  # the namespaces without a cache salt: their roots are never dropped
-
-
-def is_precise(ns: Hashable) -> bool:
-    return isinstance(ns, tuple) and len(ns) == 2 and ns[0] == PRECISE_NS
 
 
 class Spans:
@@ -164,9 +142,8 @@ def _empty_root(root: Node) -> bool:
 
 
 class Node:
-    __slots__ = ("children", "ckpt", "ckpt_ready", "ckpt_src", "ckpt_used", "dead", "demoted", "end", "hits", "id",
-                 "key", "last_used", "lock", "ns", "on_precise", "pages", "parent", "ready", "served", "spans", "start",
-                 "tail", "writer")
+    __slots__ = ("children", "ckpt", "ckpt_ready", "ckpt_src", "ckpt_used", "dead", "demoted", "end", "id", "key",
+                 "last_used", "lock", "ns", "pages", "parent", "ready", "served", "spans", "start", "tail", "writer")
 
     def __init__(self, nid: int, ns: Hashable, parent: Node | None, start: int, end: int, key: np.ndarray):
         self.id = nid
@@ -182,10 +159,8 @@ class Node:
         self.ckpt = 0
         self.ckpt_ready = -1
         self.ckpt_used = 0
-        self.hits = 0  # resumes from its checkpoint since it was attached (the precise prefix's refine rule)
         self.ckpt_src = 0  # its checkpoint's source (a CHECKPOINT_SOURCES index)
-        self.served = 0  # resumes from its checkpoint since it was attached, in either namespace (the counters)
-        self.on_precise = False  # its checkpoint's writer stood on a precise copy (resumed from one, or refined)
+        self.served = 0  # resumes from its checkpoint since it was attached (the counters)
         self.demoted = False  # its checkpoint is evicted before every live one (module docstring, Demoted checkpoints)
         self.ready = -1  # step that writes this node's KV
         self.writer = 0  # admission ID of the writing request
@@ -277,7 +252,6 @@ class RadixCache:
         self.kept_dups = 0  # pages `_adopt` could not swap: another request still referenced the tree's, or it was
         # the request's own unverified page and the tree's was not (module docstring)
         self.shared_tails = 0  # junction tails freed by sharing a child's page (`share_tails`)
-        self._clearing = False  # `clear` runs: its evictions log nothing (`_evicting`)
 
     # -- structure ---------------------------------------------------------------------------------------------
 
@@ -291,8 +265,8 @@ class RadixCache:
 
     def _drop_root(self, root: Node) -> None:
         """A cache salt's root once nothing is left below it (no child, no lock but its own) goes, as a salt per
-        tenant would keep one each; the unsalted namespaces' roots stay. `_root` makes it again on the next insert."""
-        if _empty_root(root) and root.ns not in _KEPT_ROOTS and self.roots.get(root.ns) is root:
+        tenant would keep one each; the unsalted namespace's root stays. `_root` makes it again on the next insert."""
+        if _empty_root(root) and root.ns is not None and self.roots.get(root.ns) is root:
             del self.roots[root.ns]
             self.version += 1
 
@@ -747,10 +721,9 @@ class RadixCache:
             node.demoted = False
             self.num_demoted -= 1
 
-    def attach(self, node: Node, slot: int, step: int, aid: int, source: str, on_precise: bool = False) -> None:
+    def attach(self, node: Node, slot: int, step: int, aid: int, source: str) -> None:
         """Make `slot` (an allocated or donated checkpoint slot, or a window) the state at node.end, written by `step`.
-        `source`: why it was taken (CHECKPOINT_SOURCES). `on_precise`: its writer stood on a precise copy (the precise
-        prefix: its state does not carry an FP8 copy's draw of the prefix below it)."""
+        `source`: why it was taken (CHECKPOINT_SOURCES)."""
         if node.ckpt:
             raise RuntimeError(f"{node} already has a checkpoint")
         if not self.states.is_checkpoint(slot):
@@ -759,9 +732,8 @@ class RadixCache:
         node.ckpt = slot
         node.ckpt_ready = step
         node.ckpt_used = next(self._clock)
-        node.hits = node.served = 0
+        node.served = 0
         node.ckpt_src = SOURCE_INDEX[source]
-        node.on_precise = on_precise
         node.demoted = False
         self.num_ckpts += 1
         self._push_ckpt(node)
@@ -843,12 +815,9 @@ class RadixCache:
 
     def _evicting(self, node: Node) -> None:
         """Count the eviction of node's checkpoint (`evicted_ckpts`, `evicted_by`, `evicted_window_pages`), before it
-        goes. A refined one that served resumes (a shared prefix's precise copy) is also logged."""
+        goes."""
         self.evicted_ckpts += 1
         self.evicted_by[node.ckpt_src][node.served > 0] += 1
-        if node.ckpt_src == SOURCE_INDEX["refine"] and node.served > 0 and not self._clearing:
-            log.warning("evicting a refined checkpoint that served %d resumes (node %d, position %d): a later "
-                        "request on its prefix may refine it again", node.served, node.id, node.end)
         if isinstance(self.states, WindowStore):
             self.evicted_window_pages += self.states.freed_by(node.ckpt)
 
@@ -862,11 +831,7 @@ class RadixCache:
                 if not node.children and node.parent is not None:
                     self._push_leaf(node)  # locked ones too: the pop re-validates (`Node.evictable`)
                 stack.extend(node.children.values())
-        self._clearing = True
-        try:
-            freed = self.evict_pages(1 << 62)
-        finally:
-            self._clearing = False
+        freed = self.evict_pages(1 << 62)
         for root in list(self.roots.values()):  # also one a rollback left empty
             self._drop_root(root)
         return freed

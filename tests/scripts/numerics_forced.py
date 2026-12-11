@@ -27,9 +27,8 @@ setting, as `llm-mini-infer serve --set` does. The defaults are the server's for
 forced answers are grammars; the tiny models have no tokenizer.json); and every run keeps the forced prefix and the
 EOS-free finish on (the server turns the finish off where a grammar ends on several EOS ids). So, as the server's: steps
 of 2,048 tokens, 64 sequences, pages of 16 positions (Gemma 4: window pages of 16, full pages of as many bytes), the
-sparse head, split graphs, PDL, `runner.cuda.fp8_cold_prefill` fp8 (every prompt on the FP8 path; with `reuse` the
-precise prefix acts on cache hits only), the mixed-step bound derived from the profile's step costs (off with
-`dev.runner.cuda.memory_gb` set), images on where the checkpoint has a tower. An arm sets
+sparse head, split graphs, PDL, every prompt on the FP8 path, the mixed-step bound derived from the profile's step costs
+(off with `dev.runner.cuda.memory_gb` set), images on where the checkpoint has a tower. An arm sets
 `dev.runner.cuda.batch_invariant` (`--arm on`, `off`; Gemma 4's five runner switches together, as `make_cuda_runner`
 sets them). Its name, and its folder under `--out`: `<switch>[-kv8|-kv8all|-kvfp8][-cache][-eager]` (`arm_name`): `-kv8`
 with `--kv-dtype`, the KV an FP8 pool would hold (below), `-kvfp8` with `cache.kv_cache_dtype` fp8, the real FP8 pool
@@ -71,9 +70,8 @@ drafter's whole head (`dev.speculative.draft_vocab` 0 unless set), so the in-eng
 reference. `--concurrency 1` runs each request alone; N keeps N in flight (a closed loop). Each
 request's capture goes
 to `<out>/<arm>/r<rid>.pt` (`torch.save`; tensors on the CPU), and `<out>/<arm>/run.json` holds the settings, the whole
-run's counters, each request's acceptance, its admissions (`admission`: the prompt tokens it resumed from the cache,
-from which copy of a prefix, FP8 or precise, and the PRECISE rows of a refine it ran) and the timings; a markdown table
-is printed. An arm's folder name does not record `runner.cuda.fp8_cold_prefill`, the budget or the concurrency: give
+run's counters, each request's acceptance, its admissions (`admission`: the prompt tokens it resumed from the cache)
+and the timings; a markdown table is printed. An arm's folder name does not record the budget or the concurrency: give
 each such arm its own `--out`. A request whose output is not
 its reference (a grammar error) fails the run after run.json is written.
 
@@ -82,7 +80,7 @@ attention reads it, by the written slots rounded through float8_e4m3fn and back 
 scale, round to nearest even); `fp8` on the full-attention layers (Gemma 4's one stored plane, Qwen's K and V and its
 MTP layer's), `fp8-all` on Gemma 4's sliding layers too. Every E4M3 value is a BF16 value, so a kernel that reads an FP8
 pool by converting each tile to BF16 before today's arithmetic (FlashInfer's FP8 prefill does) reads exactly this BF16
-pool: the arm's tokens, hidden states and acceptance are that design's, the drafter's and the precise prefix's included.
+pool: the arm's tokens, hidden states and acceptance are that design's, the drafter's included.
 The scale is 1.0 unless `--kv-scales` sets per-layer powers of two (exact too); Gemma 4's full layers store k / rms(k)
 per head, at most sqrt(512) = 22.6, never saturated. run.json's `kv_fake_quant`: the settings and, per layer and plane,
 the values written, those saturated and the largest magnitude (and the power-of-two scales that would keep them in
@@ -114,8 +112,8 @@ the concurrency); `--head` counts, where states differ, the positions whose fp32
   token (a window there verifies nothing of it), in order, and `accept_pos` int64 [R]: the position of that window's
   first token (the pending token; its drafts sit at accept_pos + 1, ...; the drafter read the hidden state at
   accept_pos − 1);
-- `counters`: the whole run's (the scheduler's spec_drafts, spec_accepted and per position, the forced prefix, cache
-  and precise-prefix counters; the runner's attention plan counters (replans, kept, unsplit) and head counters; steps
+- `counters`: the whole run's (the scheduler's spec_drafts, spec_accepted and per position, the forced prefix and
+  cache counters; the runner's attention plan counters (replans, kept, unsplit) and head counters; steps
   and the bodies they ran: decode or breakable graphs, eager). With `--taps` a capture is written as its request
   finishes (host memory), its counters as of then (`counters["final"]` False); run.json has the final ones;
 - `taps` (eager arms with `--taps` only): `kinds` per layer ("gdn" | "full" | "sliding"), `stream` [L + 1, N, D] (the
@@ -739,8 +737,6 @@ class Engine:
             "window_page_size": cc.page_size if s.window else 0, "num_pages": cc.num_pages,
             "num_state_slots": cc.num_state_slots, "num_live_slots": s.states.n_live,
             "row_tokens": cfg.dev.scheduler.mixed_step_row_tokens,
-            "precise": cfg.runner.cuda.fp8_cold_prefill if caps.precise_rows else "fp8",
-            "precise_cost": s.precise_cost, "refine_chunk_tokens": cc.refine_chunk_tokens or 0,
             "eos_token_ids": list(self.eos), "memory_free_bytes": caps.memory_free_bytes, "images": images,
             "max_soft_tokens": fam.max_soft_tokens if images else None,
             "forced_prefix": s.forced_prefix, "eos_free_finish": s.eos_free_finish,
@@ -793,8 +789,8 @@ class Engine:
         self.sched.check_accounting()
 
     def counters(self) -> dict[str, Any]:
-        """The run's counters: the scheduler's (MTP, the forced prefix and the EOS-free finish, the cache, the precise
-        prefix), the runner's attention plans and heads, and the steps by body."""
+        """The run's counters: the scheduler's (MTP, the forced prefix and the EOS-free finish, the cache), the runner's
+        attention plans and heads, and the steps by body."""
         import msgspec
 
         s, r = self.sched, self.runner
@@ -808,9 +804,7 @@ class Engine:
             "graphs": bool(r.use_graphs), "modes": dict(self.modes), "forced_requests": s.forced_requests,
             "forced_tokens": s.forced_tokens, "forced_declined": s.forced_declined, "eos_free": s.eos_free.tolist(),
             "end_waits": s.end_waits, "preemptions": s.num_preemptions, "prefix_queries": s.prefix_queries,
-            "prefix_hits": s.prefix_hits, "ckpts_taken": dict(s.ckpts_taken), "refines": s.refines,
-            "precise_tokens": s.precise_tokens, "precise_hits": s.precise_hits, "precise_steps": s.precise_steps,
-            "image_cuts": s.image_cuts,
+            "prefix_hits": s.prefix_hits, "ckpts_taken": dict(s.ckpts_taken), "image_cuts": s.image_cuts,
             "grammar_errors": s.grammars.errors if s.grammars is not None else 0, "final": not self.core.busy}
 
     def close(self) -> None:
@@ -821,17 +815,9 @@ class Engine:
 
 def admission(req: Any, step: int, hit: int) -> dict[str, Any]:
     """A request's admission (`Engine.admits`), read off the scheduler's `Req` once it is admitted: the step its first
-    chunk runs in, the tokens it resumed from the cache (`cached`: the scheduler's hit counters' step), which copy of
-    the prefix it resumed from (`from`: None, cold; "fp8", an FP8 checkpoint; "precise", the precise prefix's copy;
-    "refine", it refines: its rows [cached, refine) PRECISE, after the precise copy below them when cached > 0) and
-    the end of its PRECISE rows (`refine`, 0: none; under `fp8_cold_prefill` bf16 a cold prompt's whole length), whether
-    what it computes stands on a precise copy (`base_precise`: a refine, a precise hit, or an FP8 checkpoint whose state
-    was computed on one, `on_precise`)."""
-    refine = int(req.refine)
-    src = "refine" if refine else None if not hit else "precise" if req.plock is not None else "fp8"
-    return {"step": step, "cached": int(hit), "from": src, "refine": refine,
-            "base_precise": bool(getattr(req, "base_precise", False)),
-            "on_precise": bool(getattr(req.lock, "on_precise", False)) if src == "fp8" else False}
+    chunk runs in, the tokens it resumed from the cache (`cached`: the scheduler's hit counters' step) and whether it
+    resumed (`from`: None, cold; "cache", a hit)."""
+    return {"step": step, "cached": int(hit), "from": "cache" if hit else None}
 
 
 # -- the forced grammar ------------------------------------------------------------------------------------------------
@@ -1333,8 +1319,8 @@ class KvFakeQuant:
     layer's attention reads them, so a step's own new keys are rounded too. Graph capture runs the Python once: the
     rounding is in every graph. `fp8`: Gemma 4's full layers (its one stored plane with `attention_k_eq_v`, else K and
     V) and Qwen's every attention layer, the MTP layer included (the pool's last; K after its norm and RoPE, V);
-    `fp8-all`: Gemma 4's sliding layers too. The drafter reads the rounded KV like the target, and the precise prefix
-    and a hit's recomputed KV write through the same methods. Counters per layer and plane stay on the device (no host
+    `fp8-all`: Gemma 4's sliding layers too. The drafter reads the rounded KV like the target, and a hit's recomputed
+    KV writes through the same methods. Counters per layer and plane stay on the device (no host
     sync inside a graph): the values real tokens wrote (padding rows write the null page, 0), those beyond 448 × the
     scale (saturated by the clamp) and the largest magnitude. `scales`: (kind, pool index) -> (K's, V's), each a power
     of two (default 1.0, the engines' default without checkpoint scales; neither checkpoint ships any). Its temporaries
@@ -1600,8 +1586,7 @@ def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, sets: dict[str, A
             summary[rid] = {"rid": rid, "workload": by[rid]["workload"], "index": by[rid]["index"],
                             "prefix": by[rid].get("prefix", 0), "item": by[rid].get("item", by[rid]["index"]),
                             "prompt_len": len(ids), "answer_len": len(answers[rid]), "cached": eng.cached.get(rid, 0),
-                            "from": adm[0]["from"] if adm else None, "refine": adm[0]["refine"] if adm else 0,
-                            "admits": adm,
+                            "from": adm[0]["from"] if adm else None, "admits": adm,
                             "hvalid": int(q.hvalid.sum()) if q.hvalid is not None else 0,
                             "tvalid": int(q.tvalid.sum()) if q.tvalid is not None else None,
                             **accept_summary(q.accept, k)}
@@ -1712,15 +1697,14 @@ def run_tables(res: dict[str, Any]) -> str:
             "tpv": c["tokens_per_verify"], "per_pos": c["accept_per_pos"], "steps": c["steps"],
             "modes": " ".join(f"{k} {v}" for k, v in sorted(c["modes"].items())),
             "plans": f"{a['replans']}/{a['kept']}/{a['unsplit']}", "forced": c["forced_tokens"],
-            "hits": c["prefix_hits"], "refines": c["refines"], "precise_hits": c.get("precise_hits")}
+            "hits": c["prefix_hits"]}
     top = table([head], [("arm", "arm"), ("requests", "requests"), ("tokens", "answer tokens"),
                          ("drafts", "verify steps"), ("tpv", "tokens / verify"), ("per_pos", "accepted by position"),
                          ("steps", "steps"), ("modes", "bodies"), ("plans", "replans/kept/unsplit"),
-                         ("forced", "forced tokens"), ("hits", "cache hits"), ("refines", "refines"),
-                         ("precise_hits", "precise hits")])
+                         ("forced", "forced tokens"), ("hits", "cache hits")])
     per = table(res["requests"], [("rid", "rid"), ("workload", "workload"), ("index", "index"),
                                   ("prefix", "prefix"), ("prompt_len", "prompt"), ("cached", "cached"),
-                                  ("from", "from"), ("refine", "refine"), ("answer_len", "answer"),
+                                  ("from", "from"), ("answer_len", "answer"),
                                   ("verify_steps", "verify"), ("tokens_per_verify", "tokens / verify"),
                                   ("per_pos", "by position"), ("hvalid", "states"), ("tvalid", "taps")])
     kv = res.get("kv_fake_quant")
@@ -1743,7 +1727,7 @@ def _engine_args(p: argparse.ArgumentParser, run: bool = False) -> None:
     g.add_argument("--set", action="append", default=[], metavar="GROUP.KEY=VALUE",
                    help="a setting, as `llm-mini-infer serve --set` takes it (repeatable), over the script's defaults: "
                         + ", ".join(f"{k}={v}" for k, v in own.items()) + "; e.g. dev.runner.cuda.device=cpu, "
-                        "cache.enable_prefix_caching=true, runner.cuda.fp8_cold_prefill=fp8, "
+                        "cache.enable_prefix_caching=true, "
                         "dev.runner.cuda.graphs=false, cache.kv_cache_dtype=fp8")
     g.add_argument("--concurrency", type=int, default=1, help="requests in flight (a closed loop)")
 

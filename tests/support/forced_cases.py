@@ -19,7 +19,6 @@ from llm_mini_infer.sched.scheduler import RUNNING, Inflight, Req, Scheduler
 from .fake_grammar import FakeGrammar, spec
 from .fuzzing import event, nan_write, st
 from .harness import EOS, Harness, Spec, check_nan_invariants, key_of, rope_off_of
-from .precise_cases import refine_options
 from .sched_cases import VOCAB, check_plans, stem
 from .window_mtp import bound
 from .window_mtp import harness as window_harness
@@ -362,11 +361,10 @@ def structured_hybrid_workloads(draw):
     anywhere: the EOS-free finish's donations are hit), or a strict extension of an earlier prompt arriving with it
     (that branch point), each now and then cut to a whole number of grids (its end on the grid); hints, now and then one
     just before the prompt's end (an end-of-chunk checkpoint, the final chunk its last token) or at it (dropped: hints
-    lie inside the prompt); chunk caps on and off the grid (final chunks start and end on and off it); the precise
-    prefix (`fp8`, `bf16`, `reuse`: refine targets end chunks); in one workload in three, Qwen's causal M-RoPE image
-    spans in the prompts (`image_prompt`: chunks may split them; the forced tokens take the text's delta after the last
-    one); priorities, the mixed-step bound and pools from the startup bound up (preemption); the switches drawn on (two
-    workloads in three) or off independently."""
+    lie inside the prompt); chunk caps on and off the grid (final chunks start and end on and off it); in one workload
+    in three, Qwen's causal M-RoPE image spans in the prompts (`image_prompt`: chunks may split them; the forced tokens
+    take the text's delta after the last one); priorities, the mixed-step bound and pools from the startup bound up
+    (preemption); the switches drawn on (two workloads in three) or off independently."""
     k = draw(st.sampled_from([0, 1, 2, 3, 3]))
     page_size = draw(st.sampled_from([1, 2, 4, 8]))
     grid = draw(st.sampled_from([8, 16]))
@@ -413,11 +411,6 @@ def structured_hybrid_workloads(draw):
     max_tokens = draw(st.integers(4 * (1 + k), 96))
     max_num_seqs = draw(st.integers(1, 5))
     need = pages_for_one_request(max_model_len, page_size, reserve_positions(2, k), True)
-    precise = draw(st.sampled_from(["fp8", "fp8", "bf16", "reuse"]))
-    policy = {}
-    if precise == "reuse":
-        policy = dict(refine_after=draw(st.sampled_from([0, 1, 1, 2])), refine_min=draw(st.sampled_from([0, 0, 8, 40])),
-                      **refine_options(draw, grid, max_tokens, max_num_seqs, k))
     return dict(specs=specs, page_size=page_size, grid=grid, max_model_len=max_model_len, mtp_k=k,
                 accept_p=draw(st.sampled_from([0.0, 0.6, 0.9, 1.0])), draft_kv=True, max_num_seqs=max_num_seqs,
                 max_tokens=max_tokens, num_pages=need + 1 + draw(st.sampled_from([0, 1, 2, 3, 5, 8, 13, need])),
@@ -427,8 +420,7 @@ def structured_hybrid_workloads(draw):
                 decode_checkpoint_interval=draw(st.sampled_from([8, 16, 256])),
                 row_tokens=draw(st.sampled_from([0, 0, 40, 160])),
                 prefix_caching=draw(st.sampled_from([True, True, True, False])),
-                report_unsampled=not draw(st.integers(0, 4)), precise=precise,
-                precise_cost=draw(st.sampled_from([1.0, 2.5])) if precise != "fp8" else 1.0, **policy,
+                report_unsampled=not draw(st.integers(0, 4)),
                 forced_prefix=draw(st.integers(0, 2)) > 0, eos_free_finish=draw(st.integers(0, 2)) > 0,
                 **(dict(encoder_rows=draw(st.sampled_from([32, 48, 128])),
                         encoder_budget=draw(st.sampled_from([24, 32, 64]))) if mrope else {}))
@@ -448,24 +440,12 @@ def structured_hybrid_count_workloads(draw):
 def run_switches_workload(w: dict) -> Harness:
     """One workload of either targeted suite, every check: outputs, completion counts and finish reasons are the
     predictions (the sampled path's) wherever no injection fired; each turn's accounting and unreported tokens
-    (`Probe`); the plans; the NaN invariants; the precise prefix's (`check_precise`, every turn) where it is on; no
-    grammar error; the forced-prefix and EOS-free counters against what the probe saw, each zero with its switch off,
-    and neither taken by a request with stop strings; each injection's outcome: one at a position the request samples
-    fails it, one at a position it never samples (a forced token its final chunk took, the EOS an EOS-free finish
-    appended) does not (unless another request's NaN reached it)."""
-    from .harness import check_precise
-
+    (`Probe`); the plans; the NaN invariants; no grammar error; the forced-prefix and EOS-free counters against what the
+    probe saw, each zero with its switch off, and neither taken by a request with stop strings; each injection's
+    outcome: one at a position the request samples fails it, one at a position it never samples (a forced token its
+    final chunk took, the EOS an EOS-free finish appended) does not (unless another request's NaN reached it)."""
     h = Harness(vocab=VOCAB, **w)
     probe = Probe(h)
-    if h.sched.precise != "fp8":
-        orig = h.core.step
-
-        def step(*a: Any, **kw: Any) -> Any:
-            r = orig(*a, **kw)
-            check_precise(h)
-            return r
-
-        h.core.step = step
     h.run(check_every_turn=True)
     check_plans(h)
     check_nan_invariants(h)

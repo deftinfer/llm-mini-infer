@@ -20,7 +20,7 @@ import torch
 
 from llm_mini_infer.runner.base import PlanError
 from llm_mini_infer.runner.cuda.step import check_mirror
-from llm_mini_infer.sched.plan import ADMIT_LOGPROBS, LOGPROBS, MASKED, PRECISE, SAMPLE, STATE_ZERO, PlanBuilder
+from llm_mini_infer.sched.plan import ADMIT_LOGPROBS, LOGPROBS, MASKED, SAMPLE, STATE_ZERO, PlanBuilder
 
 from ..support import tiny_gemma, tiny_qwen
 from ..support.mtp_common import seq
@@ -158,10 +158,6 @@ RAISE = [
           r"^step \d+: explicit tokens out of range$"),
     *both("token-out-of-vocabulary", lambda f: [lambda b: (f.admit(b, 1, 1), row(b, 1, tokens=[1, 2, 3, 4, 600]))],
           r"^step \d+: token out of vocabulary$"),
-    *both("precise-without-block-fp8",
-          lambda f: [lambda b: (f.admit(b, 1, 1), row(b, 1, STATE_ZERO | SAMPLE | PRECISE))],
-          r"^step \d+: PRECISE rows, but this runner computes none \(no block-FP8 projections, or "
-          r"runner\.cuda\.fp8_cold_prefill fp8\)$"),
     *both("masked-without-sample", lambda f: [lambda b: (f.admit(b, 1, 1), row(b, 1, STATE_ZERO | MASKED))],
           r"^step \d+: MASKED on a row without SAMPLE$"),
     *both("logprobs-off", lambda f: [lambda b: (f.admit(b, 1, 1), row(b, 1, STATE_ZERO | SAMPLE | LOGPROBS))],

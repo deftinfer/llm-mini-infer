@@ -15,12 +15,7 @@ from ..cache.pools import size_arena, size_pools
 from ..config import Config, capped_invariance_note
 from ..runner.base import PoolConfig, Runner
 from ..sched.plan import reserve_positions
-from ..sched.scheduler import (
-    Scheduler,
-    derive_mixed_step_row_tokens,
-    derive_precise_cost,
-    derive_refine_chunk_tokens,
-)
+from ..sched.scheduler import Scheduler, derive_mixed_step_row_tokens
 from .core import EngineCore, derive_plan_at_boundary
 
 log = logging.getLogger("llm_mini_infer.engine")
@@ -118,10 +113,9 @@ def size_from(cfg: Config, caps: Any) -> Sizing:
 def scheduler_args(cfg: Config, caps: Any, s: Sizing, *, grammars: Callable[[], Any],
                    images: Callable[[int], Any] | None = None) -> dict[str, Any]:
     """The scheduler's keywords over the configured pools (`s`), deriving what the settings leave to the runner's
-    measured step costs: the mixed-step bound, the precise prefix's cost and a refine's piece; and
-    `engine.plan_at_boundary`, which the engine loop takes, not the scheduler. `images(grid)`, called when images are
-    on: the family's positions (`engine_main` loads the family there); `grammars()`: the engine's grammars or None.
-    Refuses draft counts the runner did not capture."""
+    measured step costs: the mixed-step bound; and `engine.plan_at_boundary`, which the engine loop takes, not the
+    scheduler. `images(grid)`, called when images are on: the family's positions (`engine_main` loads the family
+    there); `grammars()`: the engine's grammars or None. Refuses draft counts the runner did not capture."""
     sc, cc, dsc = cfg.scheduler, cfg.dev.cache, cfg.dev.scheduler
     if dsc.mixed_step_row_tokens is None:
         dsc.mixed_step_row_tokens, cfg.reasons["dev.scheduler.mixed_step_row_tokens"] = derive_mixed_step_row_tokens(
@@ -153,27 +147,6 @@ def scheduler_args(cfg: Config, caps: Any, s: Sizing, *, grammars: Callable[[], 
             raise ValueError("images.enabled: the image family's positions are not given (scheduler_args' images)")
         positions = images(s.grid)
     g = grammars()
-    # The precise prefix (architecture.md, "The precise prefix"): the policy for a runner that computes PRECISE rows (a
-    # block-FP8 model), and their cost in the mixed-step bound (the runner's measured ratio of a PRECISE prefill step to
-    # an FP8 one)
-    precise = cfg.runner.cuda.fp8_cold_prefill if caps.precise_rows else "fp8"
-    precise_cost = derive_precise_cost(caps.precise_step_ms, caps.prefill_step_ms)
-    # A refine's piece, derived unless set (`derive_refine_chunk_tokens`, at `config.mtp_k_max`)
-    piece = cc.refine_chunk_tokens or 0
-    k_max = max(cfg.mtp_k_max, caps.mtp_depth)
-    if precise == "reuse" and not piece:
-        piece, cfg.reasons["dev.cache.refine_chunk_tokens"] = derive_refine_chunk_tokens(
-            max_num_batched_tokens=sc.max_num_batched_tokens, max_num_seqs=sc.max_num_seqs, mtp_k_max=k_max,
-            grid=s.grid, drafter="the assistant" if cfg.speculative.model else None)
-        cc.refine_chunk_tokens = piece
-    if caps.precise_rows:
-        log.info("the precise prefix: %s (a PRECISE token costs %.2f FP8 prefill tokens in the mixed-step bound)",
-                 {"reuse": f"a cached prefix is recomputed with BF16 activations once {cc.refine_after + 1} requests "
-                           f"reused it, if at least {cc.refine_min} tokens (dev.cache.refine_after, refine_min); its "
-                           f"PRECISE rows cut every {piece} tokens from position 0, each piece whole in a step "
-                           "(dev.cache.refine_chunk_tokens)",
-                  "bf16": "every prefill row of a prompt without a cache hit has BF16 activations",
-                  "fp8": "off"}[precise], precise_cost)
     missing = sorted(set(cfg.draft_counts) - set(caps.draft_counts))
     if missing:  # the runner captured fewer counts than the config asks for (`config._derive_draft_counts`)
         have = sorted({caps.mtp_depth, *caps.draft_counts})
@@ -191,8 +164,7 @@ def scheduler_args(cfg: Config, caps: Any, s: Sizing, *, grammars: Callable[[], 
                 encoder_rows=caps.encoder_rows if cfg.images.enabled else 0, encoder_budget=caps.encoder_budget,
                 positions=positions, grammars=g, window=caps.window, window_page_size=s.window_page_size,
                 bidirectional_images=bool(caps.bidirectional_images and cfg.images.enabled), draft_kv=caps.draft_kv,
-                precise=precise, precise_cost=precise_cost, refine_after=cc.refine_after, refine_min=cc.refine_min,
-                refine_chunk_tokens=piece, mtp_k_max=k_max, forced_prefix=bool(dso.forced_prefix),
+                forced_prefix=bool(dso.forced_prefix),
                 eos_free_finish=bool(dso.eos_free_finish), batch_invariant=caps.batch_invariant,
                 logprobs=caps.logprobs, penalties_vocab=caps.vocab_size if caps.penalties else 0,
                 compile_timeout_s=dso.compile_timeout_s,

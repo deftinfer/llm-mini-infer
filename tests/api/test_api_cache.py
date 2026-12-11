@@ -138,9 +138,12 @@ def test_cache_metrics(server) -> None:
     _, text = server.get("/metrics")
     assert b'llm_mini_infer:checkpoints_total{model_name="qwen-test",engine="0",source="hint"}' in text
     assert b'enable_prefix_caching="True"' in text
-    for cause in ("writing", "checkpoint", "page", "precise"):  # the cache's lost tokens, every cause exported
+    for cause in ("writing", "checkpoint", "page"):  # the cache's lost tokens, every cause exported
         series = f'llm_mini_infer:prefix_cache_lost_tokens_total{{model_name="qwen-test",engine="0",cause="{cause}"}}'
         assert series.encode() in text
+    # the precise prefix's series are gone: its cause, its checkpoint source and its counters
+    assert b'cause="precise"' not in text and b'source="refine"' not in text
+    assert b"llm_mini_infer:prefix_cache_refines_total" not in text and b"prefix_cache_precise_" not in text
 
 
 @pytest.mark.parametrize("body", [

@@ -8,8 +8,7 @@ full forward (`GemmaRunner.kept_rows` off), bit for bit, and its fallbacks. CUDA
   launch that holds decode rows folding its merge (`kernels.attn512.FOLD_GROUPS` 1), the kept plan's launches too.
 - **Explicit steps, eagerly** (no logits hook, k = 0, the fixed split at 16 keys): each step's sample rows' final hidden
   states and logits, every row's last token's final hidden state and its NaN flag (`out_nf`), in steps mixing sampling
-  and non-sampling prefill chunks and device rows; with PRECISE rows (`fp8_cold_prefill bf16`) such a step takes the
-  full forward, the others the kept path.
+  and non-sampling prefill chunks and device rows.
 - **Fallbacks** (the full forward): a logits hook and BF16 activations (eager steps); the wave split, BF16 projections
   and FP8 GEMMs off CUTLASS (the whole runner).
 """
@@ -117,13 +116,13 @@ class _Recorder:
         r._check_rows = rec_check
 
 
-def _explicit(fp8_dir, kept: bool, monkeypatch, precise: bool = False, hook: bool = False, bf16: bool = False):
+def _explicit(fp8_dir, kept: bool, monkeypatch, hook: bool = False, bf16: bool = False):
     """Six steps on a fresh eager runner (the fixed split at small sizes), the last layer on the kept rows or not:
-    (each step's records, the steps planned on the kept rows). `precise`: the first step's two prefill rows PRECISE;
-    `hook`: the driver's logits hook kept; `bf16`: every step under BF16 activations."""
+    (each step's records, the steps planned on the kept rows). `hook`: the driver's logits hook kept; `bf16`: every
+    step under BF16 activations."""
     monkeypatch.setattr(GemmaRunner, "kept_rows", kept)
     pc = gemma_pools(max_num_seqs=4, budget=256, page_size=16, num_pages=256)
-    r = cuda_runner(fp8_dir, pc, graphs=False, fp8_cold_prefill="bf16" if precise else "reuse", **SPLIT)
+    r = cuda_runner(fp8_dir, pc, graphs=False, **SPLIT)
     assert (r.attn_k is not None) is kept
     rec = _Recorder(r, logits_too=not hook)
     drv = GDriver(r, pc, window=W)
@@ -131,7 +130,7 @@ def _explicit(fp8_dir, kept: bool, monkeypatch, precise: bool = False, hook: boo
         r.logits_hook = None  # the recorder captures instead
     rng = np.random.default_rng(5)
     a, b, c = (rng.integers(10, 400, n).tolist() for n in (70, 33, 150))
-    steps = [dict(rows=[(1, a[:40], 0, False), (2, b, 0, True, precise), (3, c[:120], 0, False, precise)],
+    steps = [dict(rows=[(1, a[:40], 0, False), (2, b, 0, True), (3, c[:120], 0, False)],
                   admit=[(1, GREEDY), (2, GREEDY), (3, GREEDY)]),
              dict(rows=[(2, None, 33, True), (1, a[40:], 40, True), (3, c[120:], 120, True)])] + \
         [dict(rows=[(1, None, 70 + i, True), (2, None, 34 + i, True), (3, None, 150 + i, True)]) for i in range(4)]
@@ -159,17 +158,15 @@ def _explicit(fp8_dir, kept: bool, monkeypatch, precise: bool = False, hook: boo
 
 
 @pytest.mark.parametrize("folded", [False, True])
-@pytest.mark.parametrize("precise", [False, True])
-def test_the_kept_rows_give_the_stock_bits_in_explicit_eager_steps(precise, folded, fp8_pair, monkeypatch) -> None:
+def test_the_kept_rows_give_the_stock_bits_in_explicit_eager_steps(folded, fp8_pair, monkeypatch) -> None:
     """Every step's sample rows' final hidden states and logits, its rows' last tokens' final hidden states and NaN
-    flags: the same bits with the last layer on the kept rows as with the stock forward; a step holding PRECISE rows
-    takes the full forward."""
+    flags: the same bits with the last layer on the kept rows as with the stock forward."""
     if folded:
         monkeypatch.setattr(am, "FOLD_GROUPS", 1)
     got = {}
     for kept in (False, True):
-        got[kept], n, folds = _explicit(fp8_pair[0], kept, monkeypatch, precise)
-        assert n == (6 - precise if kept else 0), (kept, n)
+        got[kept], n, folds = _explicit(fp8_pair[0], kept, monkeypatch)
+        assert n == (6 if kept else 0), (kept, n)
         # the device rows' groups split: they fold where every launch with decode rows does (here, or a whole run's)
         assert (folds > 0) is (kept and am.FOLD_GROUPS == 1), (kept, folds)
     assert len(got[False]) == len(got[True]) == 6

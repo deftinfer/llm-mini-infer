@@ -55,13 +55,7 @@ SCHED rows:
   uniform `1 + v` query: k unless the scheduler chose fewer, `Capabilities.draft_counts`), else 0;
 - `sched_flags`: `SAMPLE` (sample after the last query token: the final prefill chunk, and every decode row);
   `STATE_ZERO` (start from zero recurrent and conv state: the first chunk of an uncached prompt); `MASKED` (a SAMPLE
-  row whose samples a grammar constrains: below); `PRECISE` (below); `LOGPROBS` (below).
-
-**PRECISE rows** (`Capabilities.precise_rows`; architecture.md, "The precise prefix"): an explicit row whose block-FP8
-projections take BF16 activations against their weights dequantized to BF16, instead of quantizing the activations;
-the step's other rows keep the FP8 path, bit for bit (`kernels.fp8.precise_rows`). The scheduler sets it on the rows
-that compute a shared prefix from a precise start (STATE_ZERO, or a resume from a precise checkpoint). Never on
-device-input rows; a runner that computes none refuses it.
+  row whose samples a grammar constrains: below); `LOGPROBS` (below).
 
 A step moves the device `seq_len` by `n_query` for explicit tokens and by `1 + accepted drafts` for device input; the
 sampled (bonus) token becomes pending. Results come back per SCHED row, in plan order (never by slot): a slot can be
@@ -142,7 +136,6 @@ SAMPLE = 1
 STATE_ZERO = 2
 MASKED = 4  # a SAMPLE row's samples are grammar-constrained (masks in launch_sample)
 MROPE = 8  # the row's request has images (its tokens' M-RoPE deltas are in tok_rope)
-PRECISE = 16  # an explicit row computed with BF16 activations (the precise prefix, above)
 LOGPROBS = 32  # a SAMPLE row whose samples' logprobs the runner returns (above)
 
 # admit_flags

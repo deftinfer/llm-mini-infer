@@ -1,7 +1,7 @@
 """The scheduler's side of batch invariance (`Scheduler.batch_invariant`; architecture.md, "Batch invariance"): on a
 GDN model every prefill chunk is a whole number of grids from where its prompt's computation started (its hit, or the
-last exact cut: a refine's end, an image the step cannot have; a hint cuts nothing), which the strict fake checks on
-every plan, with every resume off the absolute grid; on
+last exact cut: an image the step cannot have; a hint cuts nothing), which the strict fake checks on every plan,
+with every resume off the absolute grid; on
 every model a final chunk takes its forced prefix whole, as many tokens as the request alone decides. Outputs are the
 sampled path's either way (the harness predicts them)."""
 
@@ -188,12 +188,11 @@ def test_the_strict_fake_refuses_a_cut_off_the_grid() -> None:
 @pytest.mark.parametrize("k", [0, 3])
 def test_the_strict_fake_refuses_an_off_grid_resume_from_prefill_rows(k) -> None:
     """The fake's other check: a resume off the absolute grid must continue a state that is off it already (a decode
-    or verify row, a PRECISE row or an exact cut reached it). R0's 20-token prompt ends its request at its first token,
-    and the scheduler made plain (`aligned` off; on in the fake) leaves a finish checkpoint at 20, off the 8-token
-    grid, from which R1, its prompt and 12 more tokens, resumes: the plan fails. Two resumes off the grid pass with
-    batch invariance on: a conversation's next turn (R2 decodes 6 tokens, and R3, its prompt, that answer and more,
-    resumes at 25, the end of what R2 computed in decode or verify rows), and one from PRECISE rows (bf16's cold
-    prompt in chunks of 19: R5 resumes at the precise checkpoint R4's first chunk ends at)."""
+    or verify row or an exact cut reached it). R0's 20-token prompt ends its request at its first token, and the
+    scheduler made plain (`aligned` off; on in the fake) leaves a finish checkpoint at 20, off the 8-token grid, from
+    which R1, its prompt and 12 more tokens, resumes: the plan fails. A resume off the grid passes with batch
+    invariance on: a conversation's next turn (R2 decodes 6 tokens, and R3, its prompt, that answer and more, resumes
+    at 25, the end of what R2 computed in decode or verify rows)."""
     from llm_mini_infer.runner.base import PlanError
 
     p = stem(5, 20)
@@ -211,13 +210,6 @@ def test_the_strict_fake_refuses_an_off_grid_resume_from_prefill_rows(k) -> None
     h.run(check_every_turn=True)
     h.check()
     assert h.runner.aligned and h.results[3].cached == 25  # 20 + 6 answer tokens, less the last one sampled
-    q = stem(6, 20)
-    precise = [Spec(rid=4, prompt_len=0, prompt=q, max_tokens=3, seed=5),
-               Spec(rid=5, prompt_len=0, prompt=[*q[:19], *stem(7, 12)], max_tokens=2, seed=6, arrive=20)]
-    h = Harness(specs=precise, batch_invariant=True, precise="bf16", max_num_seqs=2, **{**kw, "max_tokens": 19})
-    h.run(check_every_turn=True)
-    h.check()
-    assert h.runner.aligned and h.results[5].cached == 19
 
 
 def ckpts(h: Harness) -> list[tuple[str, int]]:

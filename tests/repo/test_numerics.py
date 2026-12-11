@@ -1082,7 +1082,7 @@ def test_kl_summary_selects_the_less_certain_positions() -> None:
 
 @pytest.fixture(scope="module")
 def tiny_gemma_fp8(tmp_path_factory) -> tuple[Path, Path]:
-    """A tiny block-FP8 Gemma 4 and its assistant (CPU dims): its runner computes PRECISE rows."""
+    """A tiny block-FP8 Gemma 4 and its assistant (CPU dims)."""
     from ..support.tiny_gemma import make_tiny_assistant, make_tiny_gemma_fp8
 
     tmp = tmp_path_factory.mktemp("numerics-gemma-fp8")
@@ -1092,11 +1092,9 @@ def tiny_gemma_fp8(tmp_path_factory) -> tuple[Path, Path]:
 
 def test_shared_prefix_runs_record_their_admissions(tiny_gemma_fp8, tmp_path) -> None:
     """Five requests on one 300-token prefix, one at a time with the prefix cache on: run.json records each request's
-    admission. Under `fp8_cold_prefill` fp8 the first two are cold and the rest resume from the FP8 copy the second
-    left where they branch, no refine; under `reuse` (refine_min lowered) the fourth refines that copy (its PRECISE rows
-    from 0) and the fifth resumes from the precise one. `same --common` against the cache-off run compares the
-    positions both computed: the resumed requests' states have the cold bits under fp8 (the chunks before the hit are
-    the cold run's), and differ from the refiner on under reuse."""
+    admission. The first two are cold and the rest resume from the copy the second left where they branch. `same
+    --common` against the cache-off run compares the positions both computed: the resumed requests' states have the
+    cold bits (the chunks before the hit are the cold run's)."""
     target, assistant = tiny_gemma_fp8
     shared = text(300, 7)
     reqs = [dict(rid=i, workload="tiny", index=i, prefix=0, item=i, parts=[shared + text(12, 20 + i)], grammar="",
@@ -1106,33 +1104,23 @@ def test_shared_prefix_runs_record_their_admissions(tiny_gemma_fp8, tmp_path) ->
     for q in refs["requests"]:
         q["answer"] = text(6, 60 + q["rid"])
     (tmp_path / "refs.json").write_text(json.dumps(refs, default=str))
-    cache = {**sets, "cache.enable_prefix_caching": True, "dev.cache.refine_min": 64}
+    cache = {**sets, "cache.enable_prefix_caching": True}
     off = nfo.run_arm(tmp_path / "refs.json", switch="on", sets=sets, out=tmp_path / "off")
-    fp8 = nfo.run_arm(tmp_path / "refs.json", switch="on", sets={**cache, "runner.cuda.fp8_cold_prefill": "fp8"},
-                      out=tmp_path / "fp8")
-    reuse = nfo.run_arm(tmp_path / "refs.json", switch="on",
-                        sets={**cache, "runner.cuda.fp8_cold_prefill": "reuse"}, out=tmp_path / "reuse")
+    fp8 = nfo.run_arm(tmp_path / "refs.json", switch="on", sets=cache, out=tmp_path / "fp8")
     assert [q["from"] for q in off["requests"]] == [None] * 5 and {q["cached"] for q in off["requests"]} == {0}
     # the first request's checkpoints lie past the shared part (its prompt's end): the second is cold too and leaves
     # one where they branch, which the third resumes from
     src = [q["from"] for q in fp8["requests"]]
-    assert src == [None, None, "fp8", "fp8", "fp8"], src
-    assert fp8["counters"]["refines"] == fp8["counters"]["precise_hits"] == 0
+    assert src == [None, None, "cache", "cache", "cache"], src
     hit = fp8["requests"][2]["cached"]
     assert 300 - 16 < hit <= 300 and {q["cached"] for q in fp8["requests"][2:]} == {hit}
-    assert [q["from"] for q in reuse["requests"]] == [None, None, "fp8", "refine", "precise"]
-    assert reuse["counters"]["refines"] == 1 and reuse["counters"]["precise_hits"] == 1
-    assert reuse["requests"][3]["refine"] == hit and reuse["requests"][3]["cached"] == 0
-    assert [q["prefix"] for q in reuse["requests"]] == [0] * 5 and reuse["settings"]["refs"]
+    assert [q["prefix"] for q in fp8["requests"]] == [0] * 5 and fp8["settings"]["refs"]
     same = {r["rid"]: r for r in nfo.same(tmp_path / "off" / "on-eager",
                                           tmp_path / "fp8" / "on-cache-eager", common=True)}
     assert all(r["ok"] for r in same.values()), same
     assert [same[i]["only_a"] for i in range(5)] == [0, 0, hit, hit, hit]  # the resumed ones computed past the hit
     plain = nfo.same(tmp_path / "off" / "on-eager", tmp_path / "fp8" / "on-cache-eager")
     assert [r["masks"] for r in plain] == [True, True, False, False, False]  # not comparable without --common
-    ctl = {r["rid"]: r for r in nfo.same(tmp_path / "off" / "on-eager", tmp_path / "reuse" / "on-cache-eager",
-                                         common=True, accept=False)}
-    assert [ctl[i]["hidden"] for i in range(5)] == [True, True, True, False, False], ctl
 
 
 def test_long_prompts_are_refused_and_recall_turns_chat_around(tiny_qwen: Tiny) -> None:

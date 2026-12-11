@@ -15,7 +15,6 @@ from ..sched.plan import (
     MASKED,
     MAX_LOGIT_BIAS,
     MROPE,
-    PRECISE,
     SAMPLE,
     STATE_ZERO,
     StepPlan,
@@ -141,11 +140,6 @@ class FakeChecks:
                 self._fail(plan, "LOGPROBS on a row without SAMPLE")
             if not self.lp_slot[slots[lpf]].all():
                 self._fail(plan, "LOGPROBS row of an admission without ADMIT_LOGPROBS")
-        if any(f & PRECISE for f in fl):
-            if not self.precise_rows:
-                self._fail(plan, "PRECISE rows, but this runner takes none")
-            if (((flags & PRECISE) != 0) & dev).any():
-                self._fail(plan, "PRECISE on a device-input row")
         di = [i for i in range(n) if devl[i]]
         for i in di:
             self.resumed[sl[i]] = False
@@ -226,12 +220,6 @@ class FakeChecks:
                 self._fail(plan, "LOGPROBS on a row without SAMPLE")
             if not self.lp_slot[slots[lpf]].all():
                 self._fail(plan, "LOGPROBS row of an admission without ADMIT_LOGPROBS")
-        precise = (flags & PRECISE) != 0
-        if precise.any():
-            if not self.precise_rows:
-                self._fail(plan, "PRECISE rows, but this runner takes none")
-            if (precise & dev).any():
-                self._fail(plan, "PRECISE on a device-input row")
         self.resumed[slots[dev]] = False
         if dev.any():
             ds = slots[dev]
@@ -357,15 +345,14 @@ class FakeChecks:
 
     def _check_cut(self, plan: StepPlan, slot: int, end: int, flags: int) -> None:
         """Batch invariance (`aligned`): an explicit row that does not sample ends a whole number of grids past its
-        slot's anchor, or at one of its request's exact cuts, which moves the anchor; a PRECISE row may end anywhere
-        and moves it too (a refine's pieces and end)."""
+        slot's anchor, or at one of its request's exact cuts, which moves the anchor."""
         if flags & SAMPLE:
             return
         off = (end - int(self.anchor[slot])) % self.grid
-        if off and not flags & PRECISE and end not in self.exact_cuts.get(int(self.seed[slot]), ()):
+        if off and end not in self.exact_cuts.get(int(self.seed[slot]), ()):
             self._fail(plan, f"slot {slot}: a prefill cut at {end}, off the {self.grid}-token grid from "
                              f"{int(self.anchor[slot])} (batch invariance)")
-        if flags & PRECISE or off:
+        if off:
             self.anchor[slot] = end
 
     def _check_images(self, plan: StepPlan, i: int, slot: int, q: int, off: int, p0: int, final: bool,
@@ -457,9 +444,9 @@ class FakeChecks:
             return False
         flip = pages[was != kind]
         if kind == 1:
-            self.wkv[flip], self.wkv_bad[flip], self.wkv_prec[flip] = -1, False, False
+            self.wkv[flip], self.wkv_bad[flip] = -1, False
         else:
-            self.kv[flip], self.kv_bad[flip], self.kv_img[flip], self.kv_prec[flip] = -1, False, -1, False
+            self.kv[flip], self.kv_bad[flip], self.kv_img[flip] = -1, False, -1
         self.counts["kind_switch"] += int(np.count_nonzero(self.kind[flip]))
         self.kind[flip] = kind
         return True
@@ -494,16 +481,15 @@ class FakeChecks:
         return hist, imgs
 
     def _check_kv(self, plan: StepPlan, slot: int, pos0: int, nq: int, inputs: np.ndarray | None,
-                  garbage: int = 0, img: np.ndarray | None = None, precise: bool = False) -> bool:
+                  garbage: int = 0, img: np.ndarray | None = None) -> bool:
         """Strict mode: write this row's input tokens to the fake KV and check the whole context still holds this
         request's tokens (`_kv_history`: a resumed slot's cached prefix). Returns whether the row read poisoned KV. An
         MTP decode row passes its committed tokens and the number of rejected positions after them (`garbage`): their
         KV holds tokens of no sequence until rewritten. `img`: the inputs' image token indices (−1: text), kept next to
-        the KV. `precise`: a PRECISE row, which must read only KV that PRECISE rows wrote (the precise prefix), and
-        whose writes are marked so. `full_checks` runs the reference implementation instead (`_check_kv_full`), with
-        the same results and errors."""
+        the KV. `full_checks` runs the reference implementation instead (`_check_kv_full`), with the same results and
+        errors."""
         if self.full_checks:
-            return self._check_kv_full(plan, slot, pos0, nq, inputs, garbage, img, precise)
+            return self._check_kv_full(plan, slot, pos0, nq, inputs, garbage, img)
         ps, end, f = self.ps, pos0 + nq - garbage, self.flat
         hist, imgs = self._kv_history(plan, slot, pos0, inputs, img)
         pages = self.rows[slot][self._pdiv[:end + garbage]]
@@ -514,16 +500,10 @@ class FakeChecks:
             self._fail(plan, f"slot {slot}: KV write at position {bad} into page {int(self.rows[slot, bad // ps])}, "
                              f"which another slot shares")
         read_bad = bool(f["kv_bad"][at[:pos0]].any())
-        if precise:
-            prec = f["kv_prec"][at[:pos0]]
-            if not prec.all():
-                self._fail(plan, f"slot {slot}: a PRECISE row reads KV at position {int(prec.argmin())} that no "
-                                 "PRECISE row wrote")
         self._become(wpages, 1)
         f["kv"][wat] = hist[pos0:end] + [-2] * garbage
         f["kv_img"][wat] = imgs[pos0:end] + [-1] * garbage
         f["kv_bad"][wat] = False
-        f["kv_prec"][wat] = precise
         got = f["kv"][at[:end]].tolist()
         if got != hist[:end]:
             self._fail(plan, f"slot {slot}: KV at position {_first_diff(got, hist)} was overwritten by another request")
@@ -544,15 +524,9 @@ class FakeChecks:
                                  f"{int(self.wkv[self.wrows[slot, bad // wps], bad % wps])}, not its token "
                                  f"{hist[bad]}: a wrong window, or a page released while still in view")
             read_bad |= bool(f["wkv_bad"][wat[:n]].any())
-            if precise:
-                prec = f["wkv_prec"][wat[:n]]
-                if not prec.all():
-                    self._fail(plan, f"slot {slot}: a PRECISE row reads window KV at position "
-                                     f"{lo + int(prec.argmin())} that no PRECISE row wrote")
             flipped = self._become(wpages[n:], 2)
             f["wkv"][wat[n:]] = hist[pos0:end] + [-2] * garbage
             f["wkv_bad"][wat[n:]] = False
-            f["wkv_prec"][wat[n:]] = precise
             if flipped:  # its full pages were not overwritten as window pages (nothing else rewrites them here)
                 got = f["kv"][at[:end]].tolist()
                 if got != hist[:end]:
@@ -561,7 +535,7 @@ class FakeChecks:
         return read_bad
 
     def _check_kv_full(self, plan: StepPlan, slot: int, pos0: int, nq: int, inputs: np.ndarray | None,
-                       garbage: int = 0, img: np.ndarray | None = None, precise: bool = False) -> bool:
+                       garbage: int = 0, img: np.ndarray | None = None) -> bool:
         """`_check_kv`'s reference implementation (`full_checks`): every array indexed by (page, offset), the whole
         context re-read after the window writes too."""
         ps, end = self.ps, pos0 + nq - garbage
@@ -574,14 +548,10 @@ class FakeChecks:
             self._fail(plan, f"slot {slot}: KV write at position {bad} into page {int(self.rows[slot, bad // ps])}, "
                              f"which another slot shares")
         read_bad = bool(self.kv_bad[self.rows[slot, pos[:pos0] // ps], pos[:pos0] % ps].any())
-        if precise and not self.kv_prec[self.rows[slot, pos[:pos0] // ps], pos[:pos0] % ps].all():
-            bad = int(np.flatnonzero(~self.kv_prec[self.rows[slot, pos[:pos0] // ps], pos[:pos0] % ps])[0])
-            self._fail(plan, f"slot {slot}: a PRECISE row reads KV at position {bad} that no PRECISE row wrote")
         self._become(wpages, 1)
         self.kv[wpages, wpos % ps] = hist[pos0:end] + [-2] * garbage
         self.kv_img[wpages, wpos % ps] = imgs[pos0:end] + [-1] * garbage
         self.kv_bad[wpages, wpos % ps] = False
-        self.kv_prec[wpages, wpos % ps] = precise
         got = self.kv[self.rows[slot, pos // ps], pos % ps]
         want = np.asarray(hist[:end], np.int64)
         if not np.array_equal(got, want):
@@ -604,14 +574,9 @@ class FakeChecks:
                                  f"{int(self.wkv[self.wrows[slot, bad // wps], bad % wps])}, not its token "
                                  f"{int(want[bad])}: a wrong window, or a page released while still in view")
             read_bad |= bool(self.wkv_bad[sp, seen % wps].any())
-            if precise and not self.wkv_prec[sp, seen % wps].all():
-                bad = int(seen[np.flatnonzero(~self.wkv_prec[sp, seen % wps])[0]])
-                self._fail(plan, f"slot {slot}: a PRECISE row reads window KV at position {bad} that no PRECISE row "
-                                 "wrote")
             self._become(wp, 2)
             self.wkv[wp, wpos % wps] = hist[pos0:end] + [-2] * garbage
             self.wkv_bad[wp, wpos % wps] = False
-            self.wkv_prec[wp, wpos % wps] = precise
             got = self.kv[self.rows[slot, pos // ps], pos % ps]  # its full pages were not overwritten as window pages
             if not np.array_equal(got, want):
                 bad = int(np.flatnonzero(got != want)[0])

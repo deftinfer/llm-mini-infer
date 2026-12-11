@@ -92,7 +92,7 @@ import numpy as np
 from llm_mini_infer.engine.core import PHASES, EngineCore
 from llm_mini_infer.engine.messages import Abort, AddRequest
 from llm_mini_infer.grammar.engine import Grammars, words
-from llm_mini_infer.sched.plan import MASKED, PRECISE, SAMPLE
+from llm_mini_infer.sched.plan import MASKED, SAMPLE
 from llm_mini_infer.sched.scheduler import Scheduler
 
 GRAMMAR = "allow-all"  # every request's grammar text (AllowAll compiles any text)
@@ -653,7 +653,7 @@ def plan_shape(plan: Any) -> dict[str, Any]:
     flags = plan.sched_flags
     return {"rows": int(plan.n_sched), "device": int((plan.sched_tok_off < 0).sum()),
             "sample": int(((flags & SAMPLE) != 0).sum()), "masked": int(((flags & MASKED) != 0).sum()),
-            "precise": int(((flags & PRECISE) != 0).sum()), "drafts": sorted(set(plan.sched_n_draft.tolist())),
+            "drafts": sorted(set(plan.sched_n_draft.tolist())),
             "tokens": int(plan.n_query_tokens), "admit": len(plan.admit_slot), "free": len(plan.free_slot),
             "fold": len(plan.fold_slot), "copies": len(plan.kv_copy_src) + len(plan.wkv_copy_src) +
             len(plan.state_copy_src), "ckpt": len(plan.ckpt_sched), "encode": len(plan.enc_key),
@@ -663,7 +663,7 @@ def plan_shape(plan: Any) -> dict[str, Any]:
 def verify_problems(shape: dict[str, Any], n: int, k: int) -> list[str]:
     """How a plan's shape differs from a verify step of exactly n device rows, all MASKED, each verifying k drafts,
     and nothing else (page growth and window releases are allowed)."""
-    want = {"rows": n, "device": n, "sample": n, "masked": n, "precise": 0, "drafts": [k] if n else [],
+    want = {"rows": n, "device": n, "sample": n, "masked": n, "drafts": [k] if n else [],
             "tokens": n * (1 + k), "admit": 0, "free": 0, "fold": 0, "copies": 0, "ckpt": 0, "encode": 0, "spans": 0}
     return [f"{key} {shape[key]} (want {v})" for key, v in want.items() if shape[key] != v]
 
@@ -824,8 +824,8 @@ def eos_ids(model: Path) -> tuple[int, ...]:
 
 class Harness:
     """The engine loop over a runner with the harness's own scheduler (window mode, prefix caching, MTP, the permissive
-    grammar or `grammar`'s: `grammar_backend`; not the server's `engine.startup.scheduler_args`: no precise prefix,
-    mixed-step bound or forced prefix, which decode steps on a shared prefix do not take), in-process: requests by rid,
+    grammar or `grammar`'s: `grammar_backend`; not the server's `engine.startup.scheduler_args`: no mixed-step bound
+    or forced prefix, which decode steps on a shared prefix do not take), in-process: requests by rid,
     the tokens delivered to each, and each one's prompt tokens served from the cache. With the runner's draft overrides
     (`dev.speculative.draft_overrides`) it learns and stages them as the server does: under `subset:<U>` no mask allows
     one token, so the table stays empty while every row stages its grammar's id, the override's whole cost."""

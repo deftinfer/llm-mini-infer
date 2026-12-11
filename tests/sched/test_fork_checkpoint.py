@@ -9,7 +9,6 @@ from collections import Counter
 
 import pytest
 
-from llm_mini_infer.cache.radix import is_precise
 from llm_mini_infer.engine.messages import CHECKPOINT_SOURCES
 from llm_mini_infer.sched.scheduler import Admit
 
@@ -28,7 +27,7 @@ def run(specs: list[Spec], *, window: bool = False, fork: bool = True, evict: in
     either), evicting every checkpoint but those `keep(node)` names at loop turn `evict` (`idle`: with nothing running)
     while the KV stays; `hook(h)` runs before every turn. `fork` False runs main's targets, without the fork (the
     comparison). The harness gets `events`: every admission, ("admit", step, rid, hit), and every checkpoint attached,
-    ("ckpt", step, rid, source, position, precise namespace), in order; `forks_by_aid`: the fork checkpoints of each
+    ("ckpt", step, rid, source, position), in order; `forks_by_aid`: the fork checkpoints of each
     admission; `fork_nodes`: their nodes; `demoted`: the nodes whose checkpoint was demoted; `evicted`: the nodes and
     the checkpoints evicted before the end (the eviction at `evict` aside)."""
     if window:
@@ -49,13 +48,13 @@ def run(specs: list[Spec], *, window: bool = False, fork: bool = True, evict: in
         return done
 
 
-    def logged_attach(node, slot, st, aid, source, on_precise=False):
+    def logged_attach(node, slot, st, aid, source):
         rid = next((r.rid for r in s.slot_req if r is not None and int(s.aid[r.slot]) == aid), None)
-        h.events.append(("ckpt", st, rid, source, node.end, is_precise(node.ns)))
+        h.events.append(("ckpt", st, rid, source, node.end))
         h.forks_by_aid[aid] += source == "fork"
         if source == "fork":
             h.fork_nodes.append(node)
-        return attach(node, slot, st, aid, source, on_precise=on_precise)
+        return attach(node, slot, st, aid, source)
 
     def logged_admit(req):
         out = admit_one(req)
@@ -105,13 +104,13 @@ def served(h: Harness) -> dict[str, int]:
     return {CHECKPOINT_SOURCES[i]: n for i, n in enumerate(h.sched.ckpt_resumes) if n}
 
 
-def forks(h: Harness) -> list[tuple[int, int, bool]]:
-    """The fork checkpoints taken: (rid, position, precise namespace)."""
-    return [(e[2], e[4], e[5]) for e in h.events if e[0] == "ckpt" and e[3] == "fork"]
+def forks(h: Harness) -> list[tuple[int, int]]:
+    """The fork checkpoints taken: (rid, position)."""
+    return [(e[2], e[4]) for e in h.events if e[0] == "ckpt" and e[3] == "fork"]
 
 
-def ckpts(h: Harness, rid: int) -> list[tuple[str, int, bool]]:
-    return [(e[3], e[4], e[5]) for e in h.events if e[0] == "ckpt" and e[2] == rid]
+def ckpts(h: Harness, rid: int) -> list[tuple[str, int]]:
+    return [(e[3], e[4]) for e in h.events if e[0] == "ckpt" and e[2] == rid]
 
 
 def rows(h: Harness, rid: int) -> list[tuple[int, int]]:
@@ -153,7 +152,7 @@ def test_a_repeat_takes_the_shared_prefix_checkpoint_again(window: bool, keep: i
     shared prefix, and the next two resume there. Without the fork's target (main) they run cold."""
     h = run(family(100, 10, keep), window=window)
     assert hits(h, 6) == [0, 0, 100, 0, 100, 100]
-    assert forks(h) == [(3, 100, False)] and served(h).get("fork") == 2
+    assert forks(h) == [(3, 100)] and served(h).get("fork") == 2
     assert hits(run(family(100, 10, keep), window=window, fork=False), 6) == [0, 0, 100, 0, 0, 0]
 
 
@@ -164,7 +163,7 @@ def test_the_fork_window_lies_far_below_its_chunks_end(window: bool) -> None:
     h = run(family(100, 200), window=window, max_model_len=512, max_tokens=512,
             **({} if window else {"num_pages": 512}))
     assert rows(h, 3)[0] == (0, 300)
-    assert hits(h, 6) == [0, 0, 100, 0, 100, 100] and forks(h) == [(3, 100, False)]
+    assert hits(h, 6) == [0, 0, 100, 0, 100, 100] and forks(h) == [(3, 100)]
 
 
 @pytest.mark.parametrize("invariant", [True, False], ids=["invariant", "plain"])
@@ -182,7 +181,7 @@ def test_the_fork_checkpoint_goes_on_its_chunks_grid(invariant: bool, hint: int)
     specs = family(100, 30, hints=[hint] if hint else [])
     keep = lambda n: CHECKPOINT_SOURCES[n.ckpt_src] == "hint"  # noqa: E731
     h, main = (run(specs, keep=keep, fork=f, **kw) for f in (True, False))
-    assert forks(h) == [(3, want, False)] and (want - at) % 16 == 0 and 100 - want < 16
+    assert forks(h) == [(3, want)] and (want - at) % 16 == 0 and 100 - want < 16
     assert hits(h, 6) == [0, at, want, at, want, want] and hits(main, 6)[3:] == [at] * 3
     assert rows(h, 3) == rows(main, 3)  # the repeat's chunks: the same cuts
 
@@ -192,7 +191,7 @@ def test_a_budget_cut_just_below_the_fork_takes_it_at_the_chunk_end() -> None:
     than G past that cut, where the next chunk could place it only at its own start. The cut takes it as an
     end-of-chunk checkpoint, once: the next chunk passes it over, and the repeats after it resume at 96."""
     h = run(family(100, 100), grid=16, max_tokens=97, max_num_seqs=1)
-    assert forks(h) == [(3, 96, False)] and taken(h).get("fork") == 1
+    assert forks(h) == [(3, 96)] and taken(h).get("fork") == 1
     assert rows(h, 3)[0] == (0, 96) and hits(h, 6) == [0, 0, 96, 0, 96, 96]
 
 
@@ -203,76 +202,7 @@ def test_a_fork_where_the_prompt_ends_keeps_the_prefill_label(n_suffix: int, gri
     "prefill"; the fork adds nothing, and every plan is main's."""
     h, main = (run(family(100, n_suffix), grid=grid, fork=f) for f in (True, False))
     assert not forks(h) and taken(h) == taken(main) and h.plans == main.plans and h.events == main.events
-    assert ("prefill", 100 // grid * grid, False) in ckpts(h, 3)
-
-
-def test_under_bf16_a_repeat_from_a_precise_hint_checkpoints_the_fp8_fork() -> None:
-    """`fp8_cold_prefill: bf16`: cold prompts are computed in PRECISE rows into the precise namespace, and a request
-    with a hit continues in FP8 rows into the FP8 one. Three prompts with a hint at 36 share 100 tokens: the first runs
-    cold (its hint's checkpoint is precise), the second resumes at the hint and continues in FP8, taking the branch
-    checkpoint at 100 there, and the third resumes at 100: the shared prefix forks at 100 in the FP8 tree. After the
-    eviction (the hint's checkpoint kept), a repeat of the first resumes at the precise hint and computes [36, 110) in
-    FP8 rows; its fork's checkpoint goes into the FP8 namespace, and the next repeats resume there."""
-    specs = family(100, 10, hints=[36])
-    keep = lambda n: CHECKPOINT_SOURCES[n.ckpt_src] == "hint"  # noqa: E731
-    h, main = (run(specs, precise="bf16", keep=keep, fork=f) for f in (True, False))
-    assert forks(h) == [(3, 100, False)]
-    assert hits(h, 6) == [0, 36, 100, 36, 100, 100] and hits(main, 6) == [0, 36, 100, 36, 36, 36]
-
-
-def test_a_fork_only_the_precise_tree_holds_is_checkpointed_where_the_request_computes() -> None:
-    """`fp8_cold_prefill: bf16`: A and B share 100 tokens and run cold, in PRECISE rows, and D shares their first 50
-    and marks a hint at 36 (a precise checkpoint). Each one's decode continues in FP8 rows, whose insert adopts the
-    precise copy: the FP8 tree holds every finished path, so both trees fork at 100. Then the FP8 copies of B's and
-    D's branches go (page eviction takes FP8 and precise nodes apart) and every checkpoint but the hint: only the
-    precise tree forks at 100. A repeat of A resumes at the precise hint and computes [36, 110) in FP8 rows: the fork
-    it passes is the precise tree's (`max(m.fork, pm.fork)`), and its checkpoint goes into the FP8 namespace, where it
-    computes; a repeat of B resumes there, deeper than the precise hint. The FP8 tree's own fork would be none."""
-    a, b = shared(100, 10, 0), shared(100, 10, 1)
-    d = stem(0, 50) + [(j * 13 + 7) % 997 for j in range(60)]
-    specs = [Spec(rid=0, prompt_len=0, prompt=a, max_tokens=3, seed=2100, arrive=0),
-             Spec(rid=1, prompt_len=0, prompt=b, max_tokens=3, seed=2101, arrive=20),
-             Spec(rid=2, prompt_len=0, prompt=d, max_tokens=3, seed=2102, arrive=40, hints=[36]),
-             Spec(rid=3, prompt_len=0, prompt=a, max_tokens=3, seed=2103, arrive=EVICT + 20),
-             Spec(rid=4, prompt_len=0, prompt=b, max_tokens=3, seed=2104, arrive=EVICT + 40)]
-    keep = lambda n: CHECKPOINT_SOURCES[n.ckpt_src] == "hint"  # noqa: E731
-
-    def prune_fp8(h: Harness) -> None:  # the FP8 tree keeps A's path only
-        if h.turn != EVICT:
-            return
-        cache, node, pos = h.sched.cache, h.sched.cache.roots[None], 0
-        while node is not None and pos < len(a):
-            on = None
-            for child in list(node.children.values()):
-                if int(child.key[0]) == a[pos]:
-                    on = child
-                else:
-                    cache.remove_subtree(child)
-            node, pos = on, on.end if on is not None else pos
-
-    h, main = (run(specs, precise="bf16", keep=keep, fork=f, hook=prune_fp8) for f in (True, False))
-    assert ("branch", 100, True) in ckpts(h, 1)  # the precise tree's branch point, before the eviction
-    assert forks(h) == [(3, 100, False)]
-    assert hits(h, 5) == [0, 0, 0, 36, 100] and hits(main, 5) == [0, 0, 0, 36, 36]
-
-
-@pytest.mark.parametrize("hint, fork_ckpt", [(97, False), (96, True)], ids=["within-a-grid", "a-grid-below"])
-def test_a_checkpoint_less_than_a_grid_below_the_fork_covers_it(hint: int, fork_ckpt: bool) -> None:
-    """`fp8_cold_prefill: reuse` (a 4-token grid): A marks a hint at 97 or 96, an FP8 checkpoint on the shared prefix
-    below the fork (100); B resumes there; a repeat of A resumes at A's end of prefill, which then has served a resume.
-    After the eviction of every checkpoint at 100, a repeat of A without the hint refines A's end of prefill: its hit
-    is its precise start (0), below the hint's FP8 checkpoint. At 97 (less than a grid below the fork) that checkpoint
-    covers the fork, so the refiner takes none; at 96 (a grid below) it takes the fork's, in its PRECISE rows."""
-    a = shared(100, 10, 0)
-    specs = [Spec(rid=0, prompt_len=0, prompt=a, max_tokens=3, seed=2200, arrive=0, hints=[hint]),
-             Spec(rid=1, prompt_len=0, prompt=shared(100, 10, 1), max_tokens=3, seed=2201, arrive=20),
-             Spec(rid=2, prompt_len=0, prompt=a, max_tokens=3, seed=2202, arrive=40),
-             Spec(rid=3, prompt_len=0, prompt=a, max_tokens=3, seed=2203, arrive=EVICT + 20)]
-    keep = lambda n: n.end != 100  # noqa: E731
-    h, main = (run(specs, precise="reuse", keep=keep, fork=f) for f in (True, False))
-    assert hits(h, 4)[1] == hint and h.sched.refines == main.sched.refines == 1
-    assert forks(h) == ([(3, 100, True)] if fork_ckpt else [])
-    assert fork_ckpt or (h.plans == main.plans and h.events == main.events)
+    assert ("prefill", 100 // grid * grid) in ckpts(h, 3)
 
 
 @pytest.mark.parametrize("pruned", [True, False], ids=["other-paths-evicted", "fork-kept"])
@@ -289,48 +219,8 @@ def test_a_fork_checkpoint_is_demoted_once_the_tree_no_longer_forks_there(pruned
             assert len(h.fork_nodes[0].children) == 1
 
     h = run(family(100, 10)[:4], hook=prune)
-    assert forks(h) == [(3, 100, False)] and getattr(h, "pruned", False) == pruned
+    assert forks(h) == [(3, 100)] and getattr(h, "pruned", False) == pruned
     assert (h.fork_nodes[0] in h.demoted) == pruned
-
-
-def test_a_refiners_fork_below_its_refine_goes_into_the_precise_copy() -> None:
-    """`fp8_cold_prefill: reuse`: a repeat resumes from the first prompt's end-of-prefill checkpoint (108), which then
-    has served a resume. The fork's checkpoint (100) is evicted, the rest kept. The next repeat refines 108: its PRECISE
-    rows [0, 108) take the fork's checkpoint at 100 in the precise namespace, and a new sibling resumes there."""
-    a, b, c = (shared(100, 10, i) for i in range(3))
-    specs = [Spec(rid=i, prompt_len=0, prompt=p, max_tokens=3, seed=2000 + i, arrive=t)
-             for i, (p, t) in enumerate([(a, 0), (b, 20), (a, 40), (a, EVICT + 20), (c, EVICT + 40)])]
-    keep = lambda n: n.end != 100  # noqa: E731
-    h, main = (run(specs, precise="reuse", keep=keep, fork=f) for f in (True, False))
-    assert forks(h) == [(3, 100, True)] and taken(h)["refine"] == taken(main)["refine"] == 1
-    assert ("refine", 108, True) in ckpts(h, 3)
-    assert hits(h, 5) == [0, 0, 108, 0, 100] and hits(main, 5) == [0, 0, 108, 0, 0]
-
-
-def test_a_fork_at_the_refine_is_the_refines_checkpoint() -> None:
-    """`fp8_cold_prefill: reuse`: the shared prefix's branch checkpoint (100) has served a resume and is kept, every
-    other one evicted. A repeat resumes there and refines it: its fork is its refine, which keeps the "refine" label;
-    the fork adds nothing, and every plan is main's."""
-    keep = lambda n: n.end == 100  # noqa: E731
-    h, main = (run(family(100, 10), precise="reuse", keep=keep, fork=f) for f in (True, False))
-    assert not forks(h) and ("refine", 100, True) in ckpts(h, 3)
-    assert h.plans == main.plans and h.events == main.events
-
-
-def test_a_refiner_adds_nothing_at_a_fork_whose_fp8_checkpoint_is_live() -> None:
-    """`fp8_cold_prefill: reuse`: A and B share 40 tokens (B's branch checkpoint at 40, in the FP8 namespace, stays
-    live); A2 extends A and resumes at A's end (60); D extends A otherwise and refines 60, so its hit is its precise
-    start, 0, below the fork. The fork already holds a checkpoint (the FP8 one at 40, which D's hit passes over): D's
-    targets are main's, and a new sibling resumes from that FP8 checkpoint as on main."""
-    a = shared(40, 20, 0)
-    a2, d = (a + [(j * k + 3) % 997 for j in range(8)] for k in (7, 11))
-    prompts = [a, shared(40, 20, 1), a2, d, shared(40, 20, 3)]
-    specs = [Spec(rid=i, prompt_len=0, prompt=p, max_tokens=1, seed=5000 + i, arrive=20 * i)
-             for i, p in enumerate(prompts)]
-    kw = dict(precise="reuse", checkpoint_slots=16, max_tokens=128, evict=-1)
-    h, main = (run(specs, fork=f, **kw) for f in (True, False))
-    assert h.sched.refines == 1 and not forks(h) and h.plans == main.plans and h.events == main.events
-    assert ("branch", 40, False) in ckpts(h, 1) and hits(h, 5) == [0, 0, 60, 0, 40]
 
 
 @pytest.mark.parametrize("invariant", [True, False], ids=["invariant", "plain"])
@@ -344,10 +234,10 @@ def test_a_hint_after_the_fork_keeps_its_place(invariant: bool) -> None:
     h, main = (run(family(100, 10, hints=[106]), fork=f, **kw) for f in (True, False))
     assert rows(h, 3) == rows(main, 3) and hits(h, 6)[3:] == [0, 96, 96]
     if invariant:
-        assert not forks(h) and ("hint", 96, False) in ckpts(h, 3) and rows(h, 3) == [(0, 110)]
+        assert not forks(h) and ("hint", 96) in ckpts(h, 3) and rows(h, 3) == [(0, 110)]
         assert hits(h, 6) == hits(main, 6) == [0, 96, 96, 0, 96, 96]
     else:
-        assert forks(h) == [(3, 96, False)] and ("hint", 106, False) in ckpts(h, 3) and rows(h, 3)[0] == (0, 106)
+        assert forks(h) == [(3, 96)] and ("hint", 106) in ckpts(h, 3) and rows(h, 3)[0] == (0, 106)
 
 
 def test_two_forks_on_one_path_take_only_the_deeper() -> None:
@@ -361,7 +251,7 @@ def test_two_forks_on_one_path_take_only_the_deeper() -> None:
     specs = [Spec(rid=i, prompt_len=0, prompt=p, max_tokens=3, seed=3000 + i, arrive=20 * i + (EVICT if i >= 5 else 0))
              for i, p in enumerate(order)]
     h, main = (run(specs, fork=f) for f in (True, False))
-    assert forks(h) == [(5, 100, False)]
+    assert forks(h) == [(5, 100)]
     assert hits(h, 10)[5:] == [0, 0, 100, 48, 48] and hits(main, 10)[5:] == [0, 0, 48, 48, 48]
 
 
@@ -398,8 +288,8 @@ def test_a_fork_adds_one_checkpoint_at_most_and_changes_nothing_else(window: boo
     """Random families of prompts at up to three in flight, every checkpoint evicted once mid-run with the KV kept,
     pools with room for every entry (no pressure evicts anything else). Each admission takes at most one fork
     checkpoint. Against main (the same run without the fork's target), every admission is the same, in order, up to
-    the first whose hit differs, and every step before it attaches main's checkpoints (by namespace and position:
-    another request of the step may take one as its fork's) and fork ones only; that hit is deeper, at a fork
+    the first whose hit differs, and every step before it attaches main's checkpoints (by position: another request of
+    the step may take one as its fork's) and fork ones only; that hit is deeper, at a fork
     checkpoint taken before it. No request's hit is shallower than main's."""
     at = random.Random(seed).randrange(EVICT // 2, EVICT * 3 // 2)
     kw = dict(window=window, max_num_seqs=3, idle=False, evict=at, num_pages=4096,
@@ -413,8 +303,8 @@ def test_a_fork_adds_one_checkpoint_at_most_and_changes_nothing_else(window: boo
     k = next((i for i, (x, y) in enumerate(zip(mine, theirs)) if x != y), None)
     until = min(mine[k][1], theirs[k][1]) if k is not None else 1 << 62
     for st in sorted({e[1] for e in h.events + main.events if e[1] < until}):
-        a, b = (Counter((e[5], e[4]) for e in x.events if e[0] == "ckpt" and e[1] == st) for x in (h, main))
-        extra = Counter((e[5], e[4]) for e in h.events if e[0] == "ckpt" and e[1] == st and e[3] == "fork")
+        a, b = (Counter(e[4] for e in x.events if e[0] == "ckpt" and e[1] == st) for x in (h, main))
+        extra = Counter(e[4] for e in h.events if e[0] == "ckpt" and e[1] == st and e[3] == "fork")
         assert not b - a and not a - b - extra, (st, a, b)
     if k is None:
         assert len(mine) == len(theirs)

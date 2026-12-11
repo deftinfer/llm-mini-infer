@@ -14,7 +14,7 @@ import torch
 from llm_mini_infer.runner.base import PoolConfig, StepResult
 from llm_mini_infer.runner.cuda.runner import CudaRunner
 from llm_mini_infer.runner.cuda.step import LogitsChunk
-from llm_mini_infer.sched.plan import PRECISE, SAMPLE, STATE_ZERO, PlanBuilder, StepPlan
+from llm_mini_infer.sched.plan import SAMPLE, STATE_ZERO, PlanBuilder, StepPlan
 
 LAYERS = ("linear_attention", "full_attention", "linear_attention", "full_attention")
 CPU_DIMS = dict(hidden_size=64, intermediate_size=128, num_attention_heads=4, num_key_value_heads=2, head_dim=32,
@@ -307,7 +307,6 @@ class Row:
     pos0: int  # for device rows: the position the runner reads from its seq_len (used for page coverage)
     sample: bool = True
     next_tok: int = -1  # MTP: the token after a non-final chunk
-    precise: bool = False  # PRECISE: BF16 activations (the precise prefix)
 
 
 @dataclass
@@ -392,8 +391,7 @@ class Driver:
                 continue
             self._cover(r.slot, r.pos0 + len(r.tokens) + (2 * k + 1 if k and r.sample else 0))
             b.add_explicit_row(r.slot, np.asarray(r.tokens, np.int32), r.pos0,
-                               (STATE_ZERO if r.pos0 == 0 else 0) | (SAMPLE if r.sample else 0) |
-                               (PRECISE if r.precise else 0),
+                               (STATE_ZERO if r.pos0 == 0 else 0) | (SAMPLE if r.sample else 0),
                                -1 if r.sample or not k else int(r.next_tok))
             self._slots.append(r.slot)
         for row, off, dst in step.ckpt:

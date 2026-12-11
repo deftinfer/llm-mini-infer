@@ -1,21 +1,16 @@
 """The engine's start-up assembly (`engine.startup`): the pools from capabilities for a sliding-window layout (Gemma 4's
-one KV arena) and a hybrid one (Qwen3.8's state slots), what the scheduler is refused, and the derived refine piece
-through `build_core` as the server builds it."""
+one KV arena) and a hybrid one (Qwen3.8's state slots), and what the scheduler is refused."""
 
 from __future__ import annotations
-
-import json
 
 import msgspec
 import pytest
 
 from llm_mini_infer import config
-from llm_mini_infer.engine.process import build_runner
-from llm_mini_infer.engine.startup import build_core, scheduler_args, size, size_from
+from llm_mini_infer.engine.startup import scheduler_args, size, size_from
 from llm_mini_infer.runner.base import Capabilities
 
 from ..support.config_cases import _model
-from ..support.paths import MODELS_DIR
 
 GIB = 1 << 30
 # Gemma 4 31B's geometry: full layers store V alone (40 KiB a position), a window page of 16 positions is 12.5 MiB
@@ -110,33 +105,4 @@ def test_draft_counts_the_runner_did_not_capture_are_refused(tmp_path) -> None:
         scheduler_args(cfg, caps, s, grammars=lambda: built.append(1))
     assert built == [1]
     kw = scheduler_args(cfg, msgspec.structs.replace(caps, draft_counts=(1, 2, 3, 5)), s, grammars=lambda: None)
-    assert (kw["mtp_k"], kw["draft_counts"], kw["draft_cap"], kw["mtp_k_max"]) == (7, (1, 2, 3, 5), (24, 5), 7)
-
-
-def test_the_derived_piece_with_an_assistant(tmp_path) -> None:
-    """Gemma 4 with its assistant at k = 3 on the fake runner taking PRECISE rows, built as the server builds it: the
-    refine piece leaves room for decode rows of the assistant's largest k, 7, so it is 1,536 (2,048 - 64 rows x 8 on
-    the 16-token window grid) at this k as at the default 5 or any other; derived from k = 3 itself, it would be
-    1,792."""
-    gemma = MODELS_DIR / "gemma-4-31b-it"
-    if not (gemma / "config.json").exists():
-        pytest.skip("tests/.fixtures/models/gemma-4-31b-it is absent: uv run tests/scripts/fetch_fixtures.py")
-    (tmp_path / "assistant").mkdir()
-    (tmp_path / "assistant" / "config.json").write_text(json.dumps({"model_type": "gemma4_assistant",
-                                                                    "text_config": {"model_type": "gemma4_text"}}))
-    cfg = config.derive(config.load(None, {
-        "model.path": str(gemma), "speculative.model": str(tmp_path / "assistant"),
-        "speculative.num_speculative_tokens": 3, "runner.kind": "fake", "images.enabled": False,
-        "runner.cuda.fp8_cold_prefill": "reuse",
-        "dev.runner.fake": {"step_ms": 1.0, "strict": True, "precise_rows": True}}))
-    runner = build_runner(cfg)
-    try:
-        core = build_core(cfg, runner, runner.capabilities(), grammars=lambda: None)
-        assert cfg.speculative.num_speculative_tokens == 3 and cfg.mtp_k_max == 7
-        assert cfg.dev.cache.refine_chunk_tokens == 1536 == core.sched.piece
-        assert cfg.reasons["dev.cache.refine_chunk_tokens"] == (
-            "1,536: min(2,048, max_num_batched_tokens 2,048 - 64 rows x 8 (1 + the assistant's largest k, 7)) on the "
-            "16-token grid: a piece fits next to a full batch of decode rows at any k, so k never changes the precise "
-            "copy")
-    finally:
-        runner.shutdown()
+    assert (kw["mtp_k"], kw["draft_counts"], kw["draft_cap"]) == (7, (1, 2, 3, 5), (24, 5))

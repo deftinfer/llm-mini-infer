@@ -195,8 +195,6 @@ class EngineLoop:
                            ckpt_hits=s.ckpt_hits, ckpt_misses=s.ckpt_misses,
                            ckpts_taken=[s.ckpts_taken[k] for k in CHECKPOINT_SOURCES], ckpts_skipped=s.ckpts_skipped,
                            cache_waits=s.cache_waits, lost_tokens=[s.lost_tokens[k] for k in LOST_CAUSES],
-                           refines=s.refines, precise_tokens=s.precise_tokens,
-                           precise_hits=s.precise_hits, precise_steps=s.precise_steps,
                            evicted_pages=cache.evicted_pages if cache else 0,
                            evicted_ckpts=cache.evicted_ckpts if cache else 0, num_failed=s.num_failed,
                            ckpt_resumes=list(s.ckpt_resumes),

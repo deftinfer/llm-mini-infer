@@ -102,7 +102,7 @@ its markdown tables):
     python3 -m tests.scripts.numerics_fp32 layers <run>/on-eager <run>/off-eager
     python3 -m tests.scripts.numerics_fp32 drafter <run> --chain <a chain's --out> [--k 3]
     python3 -m tests.scripts.numerics_fp32 pairs <run> [--pair on-eager:on] [--chain <a chain's --out>]
-    python3 -m tests.scripts.numerics_fp32 kl <fp8>/on <precise>/on-cache --chain <a chain's --out> \\
+    python3 -m tests.scripts.numerics_fp32 kl <run>/on <cached>/on-cache --chain <a chain's --out> \\
         --ratio on-cache:on --min-item 4 [--project 16,24,32] [--p-top-below 0.9]
     python3 -m tests.scripts.numerics_fp32 report <out>
 
@@ -111,9 +111,9 @@ The function API (tests/repo/test_numerics.py drives it on the tiny models, CPU,
 return the drafts.
 
 **Fixed differences from the engine:** the cos/sin caches in fp32 (BF16 there); Gemma's full-layer keys from the fp32
-stored plane (from the BF16-rounded V there); every projection on fp32 activations (FP8 there, BF16 on PRECISE rows);
-the drafter's full head (a reduced draft head there: setting `draft_vocab`). On a CPU fp32 engine whose checkpoint
-has no FP8 projection the reference is the engine's own arithmetic, up to summation order.
+stored plane (from the BF16-rounded V there); every projection on fp32 activations (FP8 there); the drafter's full head
+(a reduced draft head there: setting `draft_vocab`). On a CPU fp32 engine whose checkpoint has no FP8 projection the
+reference is the engine's own arithmetic, up to summation order.
 """
 
 from __future__ import annotations
@@ -1936,7 +1936,7 @@ def main(argv: list[str] | None = None) -> None:
             p.add_argument("--refs", type=Path, help="the references' refs.json, for each request's grammar (default: "
                            "the one the captures' run recorded)")
             p.add_argument("--ratio", action="append", default=[], metavar="A:B",
-                           help="rho = 1 - ΣKL(A) / ΣKL(B), arms by name (repeatable), e.g. precise:fp8")
+                           help="rho = 1 - ΣKL(A) / ΣKL(B), arms by name (repeatable), e.g. on-cache:on")
             p.add_argument("--min-item", type=int, default=0,
                            help="score a prefix's requests from this item on (the ones before it warm the cache)")
             p.add_argument("--project", default="", help="rho's 95%% half-width were M prefixes drawn from these, "

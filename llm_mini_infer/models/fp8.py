@@ -147,8 +147,8 @@ def fused_fp8(q: QuantConfig | None, name: str, parts: list[str], full: Iterable
 class Fp8Linear(nn.Module):
     """A block-FP8 projection (no bias): `weight` [N, K] e4m3 and `weight_scale` [N / 128, K / 128] fp32 (the
     checkpoint's `weight_scale_inv` or `weight_scale`, widened to FP32 when stored in BF16). Takes a BF16 tensor
-    (quantized here), a `QuantAct` from a quantizing producer, or a `SplitAct`; returns BF16. In a step with PRECISE
-    rows, the last `fp8.bf16_rows` rows take the BF16 path (`kernels.fp8`, "BF16 activations")."""
+    (quantized here) or a `QuantAct` from a quantizing producer; returns BF16. With every activation in BF16
+    (`fp8.bf16_rows`), a BF16 tensor takes the BF16 path (`kernels.fp8`, "BF16 activations")."""
 
     def __init__(self, in_features: int, out_features: int, dtype: torch.dtype = torch.bfloat16):
         super().__init__()
@@ -161,29 +161,16 @@ class Fp8Linear(nn.Module):
         self.weight_scale = nn.Parameter(torch.empty(out_features // fp8.GROUP, in_features // fp8.GROUP,
                                                      dtype=torch.float32), requires_grad=False)
 
-    def forward(self, x: torch.Tensor | QuantAct | fp8.SplitAct) -> torch.Tensor:
+    def forward(self, x: torch.Tensor | QuantAct) -> torch.Tensor:
         w, ws = self.weight, self.weight_scale
-        if isinstance(x, fp8.SplitAct):
-            f = x.head.m
-            out = torch.empty((x.m, self.out_features), dtype=self.out_dtype, device=x.tail.device)
-            fp8.gemm(x.head, w, ws, out_dtype=self.out_dtype, out=out[:f])
-            fp8.linear_bf16(x.tail, w, ws, self.out_dtype, out=out[f:])
-            return out
         if isinstance(x, QuantAct):
             if fp8.bf16_rows(x.m):
                 raise ValueError("a quantized activation for rows that take BF16")
             return fp8.gemm(x, w, ws, out_dtype=self.out_dtype)
         m = x.shape[0]
-        nb = fp8.bf16_rows(m)
-        if nb == m:
+        if fp8.bf16_rows(m) == m:
             return fp8.linear_bf16(x, w, ws, self.out_dtype)
-        if not nb:
-            return fp8.gemm(ops.quant_fp8(x), w, ws, out_dtype=self.out_dtype)
-        f = m - nb  # the step's FP8 rows first, its PRECISE rows after them
-        out = torch.empty((m, self.out_features), dtype=self.out_dtype, device=x.device)
-        fp8.gemm(ops.quant_fp8(x[:f]), w, ws, out_dtype=self.out_dtype, out=out[:f])
-        fp8.linear_bf16(x[f:], w, ws, self.out_dtype, out=out[f:])
-        return out
+        return fp8.gemm(ops.quant_fp8(x), w, ws, out_dtype=self.out_dtype)
 
     def extra_repr(self) -> str:
         return f"in_features={self.in_features}, out_features={self.out_features}, block-FP8"

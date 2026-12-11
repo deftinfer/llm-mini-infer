@@ -13,7 +13,7 @@ from llm_mini_infer.grammar.engine import Grammars
 from llm_mini_infer.runner.base import PoolConfig
 from llm_mini_infer.runner.fake import FakeRunner, fake_generate
 from llm_mini_infer.sched.forced_table import CONTEXT
-from llm_mini_infer.sched.plan import MASKED, PRECISE, SAMPLE, StepPlan
+from llm_mini_infer.sched.plan import MASKED, SAMPLE, StepPlan
 from llm_mini_infer.sched.scheduler import RUNNING, Scheduler
 from llm_mini_infer.vision.family import KEY_BASE, ImageSize, Span
 from llm_mini_infer.vision.qwen import QwenVision
@@ -122,25 +122,19 @@ class Harness:
                  grid: int = 64, strict: bool = True, mtp_k: int = 0,
                  accept_p: float = 0.8, encoder_rows: int = 0, encoder_budget: int = 0,
                  window: int = 0, window_page_size: int = 0, row_tokens: int = 0, bidirectional: bool = False,
-                 draft_kv: bool = True, precise: str = "fp8", refine_after: int = 1, precise_cost: float = 1.0,
-                 refine_min: int = 0, report_unsampled: bool = False, refine_chunk_tokens: int = 0,
-                 precise_cap: int = 0, forced_prefix: bool = False, eos_free_finish: bool = False,
-                 batch_invariant: bool | None = None, count_schedule: tuple[int, ...] | list[int] = (),
+                 draft_kv: bool = True, report_unsampled: bool = False, forced_prefix: bool = False,
+                 eos_free_finish: bool = False, batch_invariant: bool | None = None,
+                 count_schedule: tuple[int, ...] | list[int] = (),
                  adaptive: bool = False, mixed_draft_counts: bool = True,
                  adaptive_cap: tuple[int, int] | None = None, draft_overrides: bool = False):
         """`bidirectional` (Gemma 4's images): image spans attend bidirectionally, positions are 1-D (no M-RoPE).
-        `draft_kv` (MTP): False for a drafter that writes no KV (Gemma 4's assistant). `precise`, `refine_after`,
-        `precise_cost`, `refine_min`: the precise prefix's policy (the fake takes PRECISE rows unless it is "fp8");
-        `refine_min` 0 here (the scheduler's default is 256), so the workloads' short prompts refine too.
-        `report_unsampled`: the fake reports NONFINITE on rows that do not sample too (a runner checking every row, as
-        Gemma 4's CUDA runner checks its explicit rows; by default, as Qwen's, only SAMPLE rows report it).
-        `refine_chunk_tokens`: a refine's piece size (0: derived, as the scheduler's default); `precise_cap`: the
-        scheduler's cap on PRECISE chunks (0: none; a refine's piece size when set), with which harnesses vary the
-        precise copy's chunking. `forced_prefix`, `eos_free_finish`: the scheduler's grammar switches (off by default,
-        as its own). `batch_invariant`: the scheduler's batch invariance (its cuts, the strict fake checking them
-        against the requests' image cuts, and its resumes against the absolute grid); None: off, unless
-        `BATCH_INVARIANT_ENV` asks for it wherever the workload's budget lets a prefill progress under it (a pass of
-        the fuzz campaign or the plan-diff harness with it on).
+        `draft_kv` (MTP): False for a drafter that writes no KV (Gemma 4's assistant). `report_unsampled`: the fake
+        reports NONFINITE on rows that do not sample too (a runner checking every row, as Gemma 4's CUDA runner checks
+        its explicit rows; by default, as Qwen's, only SAMPLE rows report it). `forced_prefix`, `eos_free_finish`: the
+        scheduler's grammar switches (off by default, as its own). `batch_invariant`: the scheduler's batch invariance
+        (its cuts, the strict fake checking them against the requests' image cuts, and its resumes against the
+        absolute grid); None: off, unless `BATCH_INVARIANT_ENV` asks for it wherever the workload's budget lets a
+        prefill progress under it (a pass of the fuzz campaign or the plan-diff harness with it on).
         `count_schedule` (MTP): the scheduler's dev schedule of draft counts; `adaptive`: its policy over every count
         below k (`sched.draft_counts`), which the fake takes all of, and `adaptive_cap` its cap (rows, count);
         `mixed_draft_counts`: plans with explicit rows draft the count too (the fake's and the scheduler's; False: they
@@ -183,9 +177,8 @@ class Harness:
                              encoder_budget=encoder_budget, positions=QWEN.positions if self.mrope else None,
                              grammars=Grammars(self.grammar), window=window, window_page_size=wps,
                              mixed_step_row_tokens=row_tokens, bidirectional_images=bidirectional,
-                             draft_kv=draft_kv, precise=precise, refine_after=refine_after, refine_min=refine_min,
-                             precise_cost=precise_cost, refine_chunk_tokens=refine_chunk_tokens,
-                             forced_prefix=forced_prefix, eos_free_finish=eos_free_finish, batch_invariant=inv,
+                             draft_kv=draft_kv, forced_prefix=forced_prefix, eos_free_finish=eos_free_finish,
+                             batch_invariant=inv,
                              logprobs=True, penalties_vocab=vocab, count_schedule=tuple(count_schedule),
                              draft_counts=tuple(range(1, mtp_k)) if adaptive else (),
                              mixed_draft_counts=mixed_draft_counts and mtp_k > 1, draft_cap=adaptive_cap,
@@ -228,7 +221,7 @@ class Harness:
                                  accept_p=accept_p, encoder_rows=encoder_rows, encoder_budget=encoder_budget,
                                  window=window, window_kv_bytes_per_token=819_200 if window else 0,
                                  bidirectional_images=bidirectional, draft_kv=draft_kv,
-                                 precise_rows=precise != "fp8", nonfinite_write_at=nonfinite_write_at,
+                                 nonfinite_write_at=nonfinite_write_at,
                                  report_unsampled=report_unsampled, mask_empty_at=mask_empty_at,
                                  nonfinite_once=[s.seed for s in self.specs.values() if s.nonfinite_once],
                                  batch_invariant=self.batch_invariant, full_checks=self.full_checks,
@@ -239,7 +232,6 @@ class Harness:
                                          max_num_seqs=max_num_seqs, max_num_batched_tokens=max_tokens,
                                          max_model_len=max_model_len, eos_token_ids=(EOS,), mtp_k=mtp_k,
                                          window_page_size=wps))
-        self.sched.precise_cap = precise_cap
         if any(sp.preempt_at is not None for sp in self.specs.values()):
             plan = self.sched._schedule
 
@@ -272,7 +264,7 @@ class Harness:
                 "encode": plan.enc_tokens.tolist(), "next_emb": plan.sched_next_emb.tolist(),
                 "image_tokens": int((plan.tok_emb >= 0).sum()) if len(plan.tok_emb) else 0,
                 "spans": list(zip(plan.span_sched.tolist(), plan.span_start.tolist(), plan.span_end.tolist())),
-                "masked": [bool(f & MASKED) for f in flags], "precise": [bool(f & PRECISE) for f in flags]})
+                "masked": [bool(f & MASKED) for f in flags]})
             return orig(plan)
 
         self.runner.launch_forward = record
@@ -437,43 +429,6 @@ class Harness:
             assert after_first == counted and (rows, toks) == (s.spec_drafts, verified), why
         else:
             assert after_first <= counted and rows <= s.spec_drafts and toks <= verified, why
-
-
-def check_precise(h: Harness) -> int:
-    """The precise prefix's invariant: every node of a precise namespace holds KV that PRECISE rows wrote (strict
-    mode), and every checkpoint there was computed by PRECISE rows from a precise start (window models: its window's
-    KV). Returns the precise nodes checked."""
-    from llm_mini_infer.cache.radix import is_precise
-
-    s, r = h.sched, h.runner
-    cache = s.cache
-    if cache is None:
-        return 0
-    ps, n = s.ps, 0
-    for ns, root in cache.roots.items():
-        if not is_precise(ns):
-            continue
-        stack = list(root.children.values())
-        while stack:
-            node = stack.pop()
-            stack.extend(node.children.values())
-            n += 1
-            if r.strict:
-                for pos in range(node.start, node.end):
-                    i = pos // ps
-                    page = node.pages[i - node.start // ps] if i < node.end // ps else node.tail
-                    assert r.kv_prec[page, pos % ps], f"precise node {node}: KV at {pos} not written by a PRECISE row"
-            if not node.ckpt:
-                continue
-            if s.window:
-                lo, pages = s.windows.get(node.ckpt)
-                wps = s.wps
-                for pos in range(max(0, node.end - s.window + 1), node.end):
-                    page = pages[pos // wps - lo]
-                    assert r.wkv_prec[page, pos % wps], f"precise window at {node.end}: position {pos} not precise"
-            else:
-                assert r.fp_prec[node.ckpt], f"precise node {node}: its checkpoint is not precise"
-    return n
 
 
 def poisoned_entries(h: Harness) -> list[str]:

@@ -608,10 +608,6 @@ class EngineClient:
         m.cache_waits.set_total(s.cache_waits)
         for cause, n in zip(LOST_CAUSES, s.lost_tokens):
             m.lost_tokens.set_total(n, cause)
-        m.refines.set_total(s.refines)
-        m.precise_tokens.set_total(s.precise_tokens)
-        m.precise_hits.set_total(s.precise_hits)
-        m.precise_steps.set_total(s.precise_steps)
         m.evicted_pages.set_total(s.evicted_pages)
         m.evicted_ckpts.set_total(s.evicted_ckpts)
         m.evicted_window_pages.set_total(s.evicted_window_pages)

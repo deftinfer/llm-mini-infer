@@ -97,16 +97,16 @@ class Shutdown(_Msg):
 
 
 # A checkpoint's source (`RadixCache.attach`), in EngineStats.ckpts_taken, ckpt_resumes and ckpts_evicted order: a
-# prefill's end, a branch point, a client's hint, a decode interval, a request leaving (finished or aborted), a refine,
-# a preempted request's donation, the deepest fork on a prefill's path (where other cached paths leave it)
-CHECKPOINT_SOURCES = ("prefill", "branch", "hint", "decode", "finish", "refine", "preempt", "fork")
+# prefill's end, a branch point, a client's hint, a decode interval, a request leaving (finished or aborted), a
+# preempted request's donation, the deepest fork on a prefill's path (where other cached paths leave it)
+CHECKPOINT_SOURCES = ("prefill", "branch", "hint", "decode", "finish", "preempt", "fork")
 # Abort.reason, EngineStats.aborts order: the client left, a stop string ended the request in the frontend, the
 # frontend failed it (the engine stopped, a drain timed out), or the engine shut down
 ABORT_REASONS = ("disconnect", "stop", "failed", "shutdown")
 ABORT_DISCONNECT, ABORT_STOP, ABORT_FAILED, ABORT_SHUTDOWN = range(4)
 # EngineStats.lost_tokens order: why an admission recomputed what the prefix cache held for it (`cache.radix`, Lost
-# tokens; `precise`: `sched.scheduler._count_lost`)
-LOST_CAUSES = ("writing", "checkpoint", "page", "precise")
+# tokens)
+LOST_CAUSES = ("writing", "checkpoint", "page")
 
 
 class EngineStats(_Msg):
@@ -141,13 +141,6 @@ class EngineStats(_Msg):
     cache_waits: int = 0  # admissions deferred one step for KV or a checkpoint being written
     lost_tokens: list[int] = []  # prompt tokens the cache held for an admission but it recomputed, per LOST_CAUSES
     aborts: list[int] = []  # num_aborts per ABORT_REASONS
-    # the precise prefix: admissions that recomputed a cached prefix with BF16 activations, tokens of PRECISE rows
-    # scheduled, admissions resumed from a precise checkpoint
-    refines: int = 0
-    precise_tokens: int = 0
-    precise_hits: int = 0
-    # ... and steps that carried PRECISE rows
-    precise_steps: int = 0
     evicted_pages: int = 0
     evicted_ckpts: int = 0
     # checkpoints by source (CHECKPOINT_SOURCES): the resumes each served, and those evicted (cumulative), two per

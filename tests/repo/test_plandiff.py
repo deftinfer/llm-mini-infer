@@ -158,13 +158,12 @@ def fixed_workloads(monkeypatch, tmp_path):
 @needs_git
 def test_a_planted_decision_is_flagged_with_its_fields(trees, fixed_workloads, tmp_path) -> None:
     clean, planted = trees
-    # Two suites that reach the bound on fixed workloads (not window_precise: its refines go in fixed pieces, which pass
-    # the bound whole), and radix, which draws its own. If the fixed ones stop reaching it (the scheduler or the example
-    # format moved), draw new ones: unpack HEAD twice (`git archive`), make the `trees` fixture's edit in one copy,
-    # and run `python -m tests.scripts.plandiff --base <clean> --new <planted> --suites <suite> --seed <s>` per suite
-    # with seeds until it reports a change. Then take from its --out the smallest changed line of
-    # examples-<suite>.jsonl (summary.json's changed_examples names them) and the smallest unchanged one, and add the
-    # suite's name to each as "suite"
+    # Two suites that reach the bound on fixed workloads, and radix, which draws its own. If the fixed ones stop
+    # reaching it (the scheduler or the example format moved), draw new ones: unpack HEAD twice (`git archive`), make
+    # the `trees` fixture's edit in one copy, and run `python -m tests.scripts.plandiff --base <clean> --new <planted>
+    # --suites <suite> --seed <s>` per suite with seeds until it reports a change. Then take from its --out the smallest
+    # changed line of examples-<suite>.jsonl (summary.json's changed_examples names them) and the smallest unchanged
+    # one, and add the suite's name to each as "suite"
     suites = ("arena_hits", "gemma_images_mtp", "radix")
     assert fixed_workloads == suites[:2], fixed_workloads
     status, summary, report = _run(tmp_path / "unexpected", "--base", str(clean), "--new", str(planted), "--suites",

@@ -1,6 +1,6 @@
 """Long fuzz campaigns in one command (see `tests/support/fuzzing.py`).
 
-    uv run python -m tests.scripts.fuzz_campaign                   # 28 suites × seeds 11, 22, 33, 44 × 20,000 workloads
+    uv run python -m tests.scripts.fuzz_campaign                   # 26 suites × seeds 11, 22, 33, 44 × 20,000 workloads
     uv run python -m tests.scripts.fuzz_campaign --examples 2000 --seeds 1 2 --suites cache_sched
     uv run python -m tests.scripts.fuzz_campaign --replay results/fuzz/<time>/failures/cache_sched-0123abcd4567.json
 
@@ -42,8 +42,6 @@ SUITES = {
     "window_mtp": "tests/sched/test_window_mtp.py::test_random_window_mtp_workloads",
     "arena_mtp": "tests/sched/test_window_mtp.py::test_random_arena_mtp_workloads",
     "gemma_images_mtp": "tests/sched/test_window_mtp.py::test_random_gemma_images_mtp_workloads",
-    "precise": "tests/sched/test_precise_prefix.py::test_random_precise_workloads",
-    "window_precise": "tests/sched/test_precise_prefix.py::test_random_window_precise_workloads",
     "nan": "tests/sched/test_nan_safety.py::test_random_nan_workloads",
     "structured_window": "tests/sched/test_forced_tokens.py::test_random_structured_window_workloads",
     "structured_hybrid": "tests/sched/test_forced_tokens.py::test_random_structured_hybrid_workloads",

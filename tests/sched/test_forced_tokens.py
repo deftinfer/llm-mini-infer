@@ -1203,36 +1203,6 @@ def test_a_high_priority_request_never_waits_for_its_forced_tokens() -> None:
     assert turns[True] <= turns[False] + 2, turns
 
 
-def test_a_precise_final_chunk_keeps_its_forced_tokens_within_the_bound() -> None:
-    """With the precise prefix (`precise="bf16"`): a cold prompt's final chunk is PRECISE, and its forced tokens count
-    at the PRECISE cost against the mixed-step bound (precise_cost x PRECISE + FP8 <= K / rows), as the chunk's own
-    tokens do: here none fit beside the chunk, which the bound already fills, and the request samples them."""
-    from ..support.harness import check_precise
-
-    for forced in (False, True):
-        long = Spec(rid=0, prompt_len=0, prompt=stem(7, 20), max_tokens=60, seed=5, ignore_eos=True)
-        cold = Spec(rid=1, prompt_len=0, prompt=stem(9, 100), max_tokens=10, seed=6, arrive=6,
-                    grammar=spec(3, 8, 8, lead=4))
-        h = Harness(specs=[long, cold], vocab=VOCAB, max_num_seqs=2, max_tokens=512, page_size=4, num_pages=400,
-                    grid=16, max_model_len=256, row_tokens=200, precise="bf16", precise_cost=2.0, hybrid=False,
-                    forced_prefix=forced)
-        orig = h.core.step
-
-        def step(*a, orig=orig, h=h, **kw):
-            r = orig(*a, **kw)
-            check_precise(h)
-            return r
-
-        h.core.step = step
-        h.run(check_every_turn=True)
-        h.check()
-        for p in h.plans:
-            dec = sum(p["device"])
-            if dec:
-                pre = sum(q for q, pr in zip(p["n_query"], p["precise"]) if pr)
-                assert 2 * pre + p["n_tokens"] - pre - dec <= max(16, 200 // dec), (forced, p["step"])
-
-
 @pytest.mark.parametrize("k", [0, 5])
 @pytest.mark.parametrize("fail", [{"mask_empty_after": 3}, {"nonfinite_after": 3}])
 def test_a_failing_final_chunk_sends_its_forced_tokens_first(k, fail) -> None:

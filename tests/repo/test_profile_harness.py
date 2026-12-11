@@ -282,7 +282,7 @@ def test_ncu_mode_brackets_exactly_the_measured_steps(pair, monkeypatch) -> None
 
 
 def test_plan_problems_name_what_differs() -> None:
-    good = {"rows": 4, "device": 4, "sample": 4, "masked": 4, "precise": 0, "drafts": [3], "tokens": 16, "admit": 0,
+    good = {"rows": 4, "device": 4, "sample": 4, "masked": 4, "drafts": [3], "tokens": 16, "admit": 0,
             "free": 0, "fold": 0, "copies": 0, "ckpt": 0, "encode": 0, "spans": 0, "pages": 2, "wpages": 3}
     assert pv.verify_problems(good, 4, 3) == []
     assert pv.verify_problems({**good, "masked": 3, "free": 1}, 4, 3) == ["masked 3 (want 4)", "free 1 (want 0)"]
