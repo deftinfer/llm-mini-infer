@@ -59,7 +59,8 @@ it: `runner.base`). What the request wrote in that step and in the steps still i
 checkpoints the request attached meanwhile: nothing it only shared, unless page pressure made the tree take its pages.
 Running requests that resumed from a rolled-back write fail too (`deps`, `_fail_cascade`); one that only locked a
 removed node runs on but caches nothing more (`nocache`). An abort removes the request's unverified writes, and a
-readmission keeps those it reads (`_readmit_unverified`). An empty grammar mask (MASK_EMPTY) fails its request alone:
+readmission keeps those it reads (`_readmit_unverified`); the checkpoints they demoted are live again once they go
+(`Req.unv_demoted`), as a failure's are. An empty grammar mask (MASK_EMPTY) fails its request alone:
 its token is invalid, not what it computed.
 
 **The precise prefix** (`precise`: `runner.cuda.fp8_cold_prefill` on a runner with PRECISE rows; architecture.md, "The
@@ -258,6 +259,7 @@ class Req:
         "unv",
         "unv_aids",
         "unv_ckpts",
+        "unv_demoted",
         "unv_ns",
         "unv_pages",
         "verify_rows",
@@ -348,12 +350,15 @@ class Req:
         # Its unverified writes (module docstring, Rollback): the start of the first of its prefill chunks that no
         # finite SAMPLE row of it has read yet (-1: none; with `cow_unv`, its admission's copy of the page below its hit
         # is one of them too), the namespaces they went into, the admissions (aid) that wrote them, the pages those
-        # marked (RadixCache.unverified) and the checkpoints computed from them: (node, slot, stamp)
+        # marked (RadixCache.unverified) and the checkpoints computed from them: (node, slot, stamp); and the
+        # checkpoints it demoted meanwhile (`Scheduler._supersede`), each with the node of the checkpoint that demoted
+        # it: live again if that one is removed with them, kept across its admissions (`Scheduler._remove_unverified`)
         self.unv = -1
         self.unv_ns: set = set()
         self.unv_aids: list[int] = []
         self.unv_pages: list[int] = []
         self.unv_ckpts: list[tuple[Node, int, int]] = []
+        self.unv_demoted: list[tuple[Node, tuple[Node, int, int]]] = []
         # Images: spans [sp_start, sp_end) in the prompt with their radix keys, and as the radix tree checks them (with
         # their images' full digests: `cache.radix`, Image spans); each image's identity in the encoder cache (its key,
         # its digest and the request's cache_salt, last: two salts share no entry); the encoder-cache entries this
@@ -472,7 +477,8 @@ class Orphan(NamedTuple):
     """Unverified writes that a request left with, or that its readmission will not read (`_orphan_unverified`,
     `_readmit_unverified`), removed at the next `process` (`_remove_unverified`'s arguments): the namespaces, the
     request's own, its key, the admissions that wrote them, the checkpoints they attached, the position each namespace
-    is removed from (none: 0), the pages whose marks then go (None: none) and its image spans."""
+    is removed from (none: 0), the pages whose marks then go (None: none), its image spans and the checkpoints its
+    unverified writes demoted (`Req.unv_demoted`)."""
 
     nss: set
     ns: Hashable
@@ -482,6 +488,7 @@ class Orphan(NamedTuple):
     lo: dict
     pages: list[int] | None
     spans: Spans | None
+    demoted: list
 
 # The waiting a step's prefill may add to the requests decoding in it, summed over them (architecture.md, "The
 # scheduler")
@@ -832,6 +839,7 @@ class Scheduler:
         self.last_step = np.zeros(s, np.int64)  # last step that computed tokens for the slot's admission
         self.num_sched = np.zeros(s, np.int64)  # prompt (+ recomputed output) tokens scheduled or cached so far
         self.total = np.zeros(s, np.int64)  # tokens to prefill for this admission
+        self.pf_end = np.zeros(s, np.int64)  # ... and where its prefill rows end: a final chunk's forced tokens too
         self.n_out = np.zeros(s, np.int64)  # tokens generated so far (all admissions)
         self.max_out = np.zeros(s, np.int64)
         self.pending = np.zeros(s, np.int64)  # in-flight SAMPLE steps
@@ -897,6 +905,7 @@ class Scheduler:
         self.ckpts_taken: dict[str, int] = dict.fromkeys(CHECKPOINT_SOURCES, 0)
         self.ckpt_resumes = [0] * len(CHECKPOINT_SOURCES)  # admissions resumed from a checkpoint, by its source
         self.ckpts_skipped = 0  # wanted, but no checkpoint slot could be freed
+        self.ckpts_off_grid = 0  # finish or preemption checkpoints not taken off the grid at a prefill's end (`_keep`)
         self.cache_waits = 0  # admissions deferred one step for KV or a checkpoint being written
         # Prompt tokens the tree held for an admission but it recomputed, by cause (`_count_lost`)
         self.lost_tokens: dict[str, int] = dict.fromkeys(LOST_CAUSES, 0)
@@ -1914,7 +1923,7 @@ class Scheduler:
         self.fe_rid[slot] = req.rid
         self.mirror[slot] = self.num_sched[slot] = hit  # its chunk's row moves both (`_chunk_row`)
         self.dev_inflight[slot] = 0
-        self.total[slot] = total
+        self.total[slot] = self.pf_end[slot] = total
         self.n_out[slot] = req.n_out
         self.max_out[slot] = req.max_out
         self.next_ckpt[slot] = (total // self.ckpt_interval + 1) * self.ckpt_interval if self.ckpt_interval else 1 << 62
@@ -2077,9 +2086,9 @@ class Scheduler:
         start). A row with one off the grid there keeps the sampled path's shape, and its request samples its forced
         tokens, whose budget and pages it holds anyway; so does one whose matcher refuses them (`_force`). Only an
         end-of-chunk checkpoint can be off the grid, and only a branch point that a request admitted after it in this
-        plan waits for (`_branch_wait`) puts one at a final row's prompt end: hints lie strictly inside the prompt
-        (`Req.hints`), and a final chunk's own checkpoints on the grid below its end. The test stays general, as a
-        safeguard."""
+        plan waits for (`_branch_wait`) puts one at a final row's prompt end, but under batch invariance (`aligned`),
+        where it goes on the grid below: hints lie strictly inside the prompt (`Req.hints`), and a final chunk's own
+        checkpoints on the grid below its end. The test stays general, as a safeguard."""
         b, g = self.builder, self.grid
         rows, offs = b.b.ckpt_sched[:b.n_ckpt], b.b.ckpt_offset[:b.n_ckpt]
         for row, slot, req, nf in self._tails:
@@ -2092,6 +2101,7 @@ class Scheduler:
                 continue
             b.extend_row(row, toks, None if req.rope is None else np.full((3, nf), req.rope_off, np.int32))
             self.mirror[slot] += nf
+            self.pf_end[slot] += nf
             if self.masked[slot] and not req.ignore_eos:  # its first token: an EOS if the forced tokens end its grammar
                 self.end_at[slot] = 0 if req.matcher.is_stopped() else NEVER_ENDS
         self._tails.clear()
@@ -2642,10 +2652,12 @@ class Scheduler:
 
     def _targets(self, req: Req, hit: int, kv_len: int, total: int, fork: int = 0) -> list[tuple[int, str]]:
         """Desired checkpoint positions of this prefill (architecture.md, "Checkpoints": the end of a prompt, a branch
-        point, a client hint), with their source: (position, "prefill" | "branch" | "fork" | "hint" | "refine"). Hints
-        and a refiner's target (`req.refine`, the FP8 checkpoint it recomputes: its PRECISE rows end there) are exact;
-        `_cache_chunk` places the others. `fork`: the deepest fork on the request's path in either namespace
-        (`Match.fork`), as `kv_len` is its deeper match: a resume takes the deeper hit of the two."""
+        point, a client hint), with their source: (position, "prefill" | "branch" | "fork" | "hint" | "refine"). A
+        refiner's target (`req.refine`, the FP8 checkpoint it recomputes: its PRECISE rows end there) is exact, and so
+        are hints unless `aligned`: under batch invariance on a GDN model a hint is placed as the other targets are, on
+        the grid at or below it, and cuts nothing (architecture.md, "Batch invariance"); `_cache_chunk` places them.
+        `fork`: the deepest fork on the request's path in either namespace (`Match.fork`), as `kv_len` is its deeper
+        match: a resume takes the deeper hit of the two."""
         if not self.hybrid or self.cache is None:
             return []
         out: dict[int, str] = {}
@@ -2666,21 +2678,27 @@ class Scheduler:
         return sorted(out.items())
 
     def _grid_point(self, start: int, end: int, d: int) -> int:
-        """Where a chunk [start, end) can checkpoint a non-hint target desired at d (start < d ≤ end): the deepest
-        position at or below d among start + k·G (mid-chunk) and end (end of chunk). `start` itself means none."""
+        """Where a chunk [start, end) can checkpoint a target desired at d (start < d ≤ end) that is not exact
+        (`_exact`): the deepest position at or below d among start + k·G (mid-chunk) and end (end of chunk). `start`
+        itself means none."""
         return end if d >= end else start + (d - start) // self.grid * self.grid
+
+    def _exact(self, src: str) -> bool:
+        """Whether a target of this source is taken exactly where it is desired (`_targets`): a refiner's, and a hint
+        unless `aligned`."""
+        return src == "refine" or (src == "hint" and not self.aligned)
 
     def _chunk_end(self, req: Req, start: int, total: int, avail: int) -> int:
         """End of the next chunk of [start, total) given `avail` tokens of budget (architecture.md, "The scheduler"). A
-        refiner's PRECISE rows end exactly at its target (the precise prefix), unless a hint before it ends them
-        first."""
+        refiner's PRECISE rows end exactly at its target (the precise prefix), unless a hint before it ends them first
+        (not under batch invariance on a GDN model, `aligned`, where a hint cuts nothing)."""
         end = start + avail
         r = req.refine
         cut = start < r < total and r <= end
         if cut:
             end = r
         g = self.grid
-        for c, src in req.targets:
+        for c, src in () if self.aligned else req.targets:
             if c <= start:
                 continue
             if c >= end:
@@ -2770,20 +2788,21 @@ class Scheduler:
             req.dup, req.dup_swaps = True, cache.swaps
         self._relock(req, deep)
         fork = 0
+        placed: list[tuple[int, str]] = []  # in position order: placements follow the targets'
         for d, src in req.targets:
             if d <= start:
                 continue
-            exact = src in ("hint", "refine")
+            exact = self._exact(src)
             if d > end:
-                # The chunk that contains a non-hint target less than G past this chunk's end can place it only at
-                # its own start, this chunk's end, which is then taken here: after a budget cut rounded down to the
-                # grid, nothing else makes it a checkpoint. (A hint, or a refiner's target, ends its own chunk, so
-                # targets after one do not start at this end.)
+                # The chunk that contains a target that is not exact less than G past this chunk's end can place it
+                # only at its own start, this chunk's end, which is then taken here: after a budget cut rounded down
+                # to the grid, nothing else makes it a checkpoint. (An exact target ends its own chunk, so targets
+                # after one do not start at this end.)
                 if exact or d - end >= self.grid:
                     break
                 c = end
             else:
-                c = d if exact else self._grid_point(start, end, d)  # a hint inside is on the grid
+                c = d if exact else self._grid_point(start, end, d)  # an exact hint inside is on the grid
             if self.bidi:
                 c = self._ckpt_pos(req, c, start, end, d)
             if c <= start:
@@ -2791,6 +2810,13 @@ class Scheduler:
             if src == "fork":
                 fork = c  # after the chunk's other targets: where none of them lands, and never in place of one
                 continue
+            if src == "hint" and self.aligned and any(x == c for x, _ in placed):
+                # a hint placed where an end-of-prefill or branch target is takes its label (it is not demoted:
+                # `_supersede`); a refine's end keeps its own
+                placed = [(x, "hint" if x == c and y in ("prefill", "branch") else y) for x, y in placed]
+                continue
+            placed.append((c, src))
+        for c, src in placed:
             self._take_ckpt(req, deep, c, src, row, start, step, aid)
         if fork:
             self._take_ckpt(req, deep, fork, "fork", row, start, step, aid)
@@ -2848,8 +2874,8 @@ class Scheduler:
             self.count_policy.observe_cost(len(slots), self._v(inf), self._d(inf), gpu_busy_ns, inf.expected,
                                            inf.bucket or None)
         if self._orphans:  # unverified writes nothing will verify (`_admit_one`); the plans that read them are built
-            for nss, ns, key, aids, ckpts, lo, pages, spans in self._orphans:
-                self._remove_unverified(nss, ns, key, aids, ckpts, lo, spans)
+            for nss, ns, key, aids, ckpts, lo, pages, spans, demoted in self._orphans:
+                self._remove_unverified(nss, ns, key, aids, ckpts, lo, spans, demoted)
                 if pages is not None:
                     self._unmark(pages, aids)
             self._orphans.clear()
@@ -3484,7 +3510,7 @@ class Scheduler:
             self._unmark(req.unv_pages, req.unv_aids)
         req.unv = -1
         req.unv_ns.clear()
-        req.unv_aids, req.unv_pages, req.unv_ckpts = [], [], []
+        req.unv_aids, req.unv_pages, req.unv_ckpts, req.unv_demoted = [], [], [], []
         self._n_unv -= 1
 
     def _unmark(self, pages: list[int], aids: list[int]) -> None:
@@ -3514,14 +3540,15 @@ class Scheduler:
         """Remove the request's unverified writes (module docstring, Rollback): its row that would verify them is NaN,
         or none will come (an abort). Never while a plan is built (`_orphan_unverified`)."""
         if req.unv >= 0:
-            self._remove_unverified(req.unv_ns, req.ns, self._key(req), req.unv_aids, req.unv_ckpts, spans=req.spans)
+            self._remove_unverified(req.unv_ns, req.ns, self._key(req), req.unv_aids, req.unv_ckpts, spans=req.spans,
+                                    demoted=req.unv_demoted)
             self._clear_unverified(req)
 
     def _orphan_unverified(self, req: Req) -> None:
         """The request failed while a plan is built, which may read its unverified writes: they are removed at the next
         `process`."""
         self._orphans.append(Orphan(set(req.unv_ns), req.ns, self._key(req).copy(), req.unv_aids, req.unv_ckpts, {},
-                                    req.unv_pages, req.spans))
+                                    req.unv_pages, req.spans, req.unv_demoted))
         self._clear_unverified(req, unmark=False)
 
     def _readmit_unverified(self, req: Req, precise: bool, hit: int, node: Node | None) -> None:
@@ -3535,24 +3562,31 @@ class Scheduler:
                                        for n, s, t in req.unv_ckpts)
         ns, other = (precise_ns(req.ns), req.ns) if precise else (req.ns, precise_ns(req.ns))
         keep = [c for c in req.unv_ckpts if own and c[0].end <= hit]
+        kept = [d for d in req.unv_demoted if any(d[0] is c[0] for c in keep)]  # demoted by a checkpoint it keeps
         self._orphans.append(Orphan(set(req.unv_ns), req.ns, self._key(req).copy(), list(req.unv_aids),
                                     [c for c in req.unv_ckpts if not (own and c[0].end <= hit)],
-                                    {ns: hit, other: hit if own else 0}, None, req.spans))
-        req.unv_ckpts = keep
+                                    {ns: hit, other: hit if own else 0}, None, req.spans,
+                                    [d for d in req.unv_demoted if not any(d[0] is c[0] for c in keep)]))
+        req.unv_ckpts, req.unv_demoted = keep, kept
 
     def _remove_unverified(self, nss: set, ns: Hashable, key: np.ndarray, aids: list[int], ckpts: list,
-                           lo: dict | None = None, spans: Spans | None = None) -> None:
+                           lo: dict | None = None, spans: Spans | None = None, demoted: list = ()) -> None:
         """Remove what the admissions `aids` wrote unverified along `key`'s path in the namespaces `nss`, from the
         position `lo` gives each (`RadixCache.remove_unverified`), and the checkpoints `ckpts` they attached, if still
         there. A precise namespace's FP8 sibling `ns` too: an FP8 continuation of a precise hit inserts the precise
         pages below its hit there. The FP8 namespace goes first: the order pages are freed in, and so the plans after,
-        never depend on the hash seed."""
+        never depend on the hash seed. A checkpoint that one of `ckpts` demoted (`demoted`: `Req.unv_demoted`) is live
+        again once that one is gone, if its node still holds it, as `_fail` undoes its in-flight writes' demotions."""
         if any(is_precise(x) for x in nss):
             nss = nss | {ns}
         for x in sorted(nss, key=is_precise):
             self._removed |= self.cache.remove_unverified(x, key, aids, lo.get(x, 0) if lo else 0, spans) > 0
         for node, slot, step in ckpts:
             self.cache.drop_checkpoint(node, slot, step)
+        cache = self.cache
+        for cause, (node, slot, step) in demoted:
+            if cache._owns(node, slot, step) and any(n is cause and not cache._owns(n, s, t) for n, s, t in ckpts):
+                cache.promote(node)
 
     def _release(self, req: Req, keep: bool = False, source: str = "finish") -> None:
         """Free a running request's slot, state slot and pages; FREE its slot in the next plan. With `keep` (finish,
@@ -3616,7 +3650,13 @@ class Scheduler:
         live slot was donated. During plan construction (a preemption), the slot it may evict for the donation is
         never one the plan reads (pinned) or writes with a stamp of its own step. A checkpoint an earlier donation of
         the same construction made is stamped with its earlier step: it can go, though its FOLD is in this plan (it is
-        the most recently used, so only if nothing else can); the node then simply loses it."""
+        the most recently used, so only if nothing else can); the node then simply loses it. Under batch invariance
+        on a GDN model (`aligned`) none goes off the grid at the end of its prefill rows (a final chunk's forced tokens
+        included) before any decode row: the first token ended the request (max_tokens, EOS, a stop), or it left
+        before its first decode step. A prompt that extends this one could resume there and count its chunks from
+        there, unlike its cold run (architecture.md, "Batch invariance"); its readmission or the next turn resumes on
+        the grid below, at most G − 1 tokens lower. A chunk's end before the prompt's is on the grid, or follows a
+        state that is off it already (an image cut, PRECISE rows, an off-grid hit)."""
         cache = self.cache
         end = int(self.mirror[slot] + self.dev_inflight[slot])  # positions computed once the in-flight steps ran
         step = int(self.last_step[slot])
@@ -3632,6 +3672,9 @@ class Scheduler:
         deep = cache.insert(ns, key, end, req.pages, step, aid, req.cow, req.hit, req.spans)
         self._relock(req, deep)
         if not self.hybrid or self.overrun[slot]:
+            return False
+        if self.aligned and end % self.grid and self.total[slot] <= end <= self.pf_end[slot]:
+            self.ckpts_off_grid += 1  # its state slot is released (`_release`)
             return False
         node = cache.node_ending_at(deep, end)
         if node.ckpt:
@@ -3649,6 +3692,7 @@ class Scheduler:
                                                             self.states.donate(req.state_slot)):
             for n in demoted:  # nothing deeper after all: they stay its conversation's latest
                 cache.promote(n)
+            req.unv_demoted = [d for d in req.unv_demoted if d[0] is not node]
             self.ckpts_skipped += 1
             return False
         cache.attach(node, req.state_slot, step, aid, source, on_precise=req.base_precise)
@@ -3693,6 +3737,8 @@ class Scheduler:
                     and not cache.forks(node) and cache.demote(node)):
                 out.append(node)
                 req.demoted.append(c)
+                if req.unv >= 0:  # undone if `deep`'s checkpoint is among its unverified writes and they go
+                    req.unv_demoted.append((deep, c))
         return out
 
     @staticmethod
@@ -3946,6 +3992,7 @@ class Scheduler:
         n_ckpts = self.cache.num_ckpts if self.cache is not None and not self.window else 0
         assert len(used - live - self._ckpt_inflight) == n_ckpts, "state slots leaked"
         assert self._n_unv == sum(r.unv >= 0 for r in self.reqs.values()), "unverified writes out of sync"
+        assert all(r.unv >= 0 or not r.unv_demoted for r in self.reqs.values()), "demotions kept past their writes"
         assert all(r.status == RUNNING or (r.resumed is None and not r.own_ckpts) for r in self.reqs.values()), \
             "a request out of its slot holds checkpoints to supersede"
         # The COMPILING requests (module docstring, A request's state): each in the compiling set with its build's

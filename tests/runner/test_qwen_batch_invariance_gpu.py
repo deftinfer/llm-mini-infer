@@ -18,8 +18,11 @@ serves them, and their in_proj_ba is BF16 as the real checkpoints'.
   with and without the prefix cache.
 - **A prefix hit on a checkpoint its prefill wrote:** a request that resumes at 64 from an earlier request's
   checkpoint against the same request computed from position 0.
-- **A hit on another request's off-grid hint** (a documented limit): a request without a hint that resumes from the
-  exact checkpoint another request's hint left at 100 gets other bits than alone.
+- **Cache hints off the grid:** their checkpoints lie on the grid below them, and they cut no chunk. A request that
+  resumes below another request's hint at 100, a hinted request that resumes past its hint on another request's
+  path, and two requests with hints at 100 and 120 on one prefix each get their cold bits.
+- **A prompt's end off the grid:** a request that ends at its first token leaves no checkpoint there, so a request
+  that extends its prompt resumes on the grid below it and gets its cold bits.
 - **The forced prefix** (an answer's first tokens forced): taken whole by the final chunk, alone and beside.
 - **The dense head** (the sparse head off): its GEMM runs at each step's M; an expected failure that records whether
   its logits' bits move.
@@ -54,7 +57,10 @@ def tokens(n: int, seed: int) -> list[int]:
 
 
 SHARED = tokens(72, 99)  # a shared prefix: an earlier request's prefill leaves a checkpoint at 64 in it
-HINTED = tokens(200, 98)
+HINTED = tokens(120, 98)  # the end of prefill of a request that extends it by 30 tokens (128) lies past it
+UNDER = tokens(200, 97)  # ... by 30 tokens: at 192, inside it
+PAIR = tokens(125, 96)
+ENDED = tokens(100, 95)
 CASES = {  # each request's prompt (its parts) and forced answer
     "text": ({0: [tokens(300, 1)], 1: [tokens(120, 2)], 2: [tokens(35, 3)], 3: [tokens(90, 4)]},
              {r: tokens(30 + 7 * r, 10 + r) for r in range(4)}),
@@ -67,11 +73,18 @@ CASES = {  # each request's prompt (its parts) and forced answer
              {r: tokens(20 + 3 * r, 50 + r) for r in range(4)}),
     "hit": ({0: [SHARED + tokens(40, 9)], 1: [tokens(30, 10)], 2: [tokens(50, 11)], 3: [SHARED + tokens(9, 12)]},
             {r: tokens(25, 60 + r) for r in range(4)}),
-    # request 0 marks 100 (off the grid) with a cache hint in the 200 tokens it shares with request 3, which has none
+    # request 0 marks 100 (off the grid) with a cache hint in the 120 tokens it shares with request 3, which has none
     "hint": ({0: [HINTED + tokens(30, 13)], 1: [tokens(30, 14)], 2: [tokens(40, 15)], 3: [HINTED + tokens(25, 16)]},
              {r: tokens(25, 70 + r) for r in range(4)}),
+    # request 3 marks 100 in the 200 tokens it shares with request 0, which has none
+    "hint-under": ({0: [UNDER + tokens(30, 17)], 3: [UNDER + tokens(25, 18)]}, {r: tokens(25, 80 + r) for r in (0, 3)}),
+    # requests 0 and 3 mark 100 and 120 in the 125 tokens they share
+    "hints": ({0: [PAIR + tokens(5, 19)], 3: [PAIR + tokens(20, 20)]}, {r: tokens(25, 90 + r) for r in (0, 3)}),
+    # request 0's answer is its EOS alone: it ends at its first token, at its prompt's end (100, off the grid)
+    "end": ({0: [ENDED], 3: [ENDED + tokens(40, 21)]}, {0: [], 3: tokens(25, 93)}),
 }
 HINT = 100
+HINTS = {"hint": {0: [HINT]}, "hint-under": {3: [HINT]}, "hints": {0: [HINT], 3: [120]}, "end": {}}
 
 
 @pytest.fixture(scope="module")
@@ -84,11 +97,12 @@ def vl_model(tmp_path_factory):
     return make_tiny_vl_fp8_model(tmp_path_factory.mktemp("qbinvmm"), seed=6, mtp=True)
 
 
-def run(model, case: str, arm: str, forced: int = 0, cap: int = 0, caching: bool = True,
+def run(model, case: str, arm: str, forced: int = 0, cap: int = 0, caching: bool = True, who: int | None = None,
         **switches) -> Bits:
-    """Request 0's forced answer (or, in the hit case, request 3's): `arm` alone or beside the others; `cap`: the
-    scheduler's chunk cap (long_prefill_token_threshold); `forced`: the forced prefix's tokens; `caching`: the prefix
-    cache (without it no checkpoint target rounds a cut to the grid: only batch invariance does)."""
+    """Request 0's forced answer (or, in the hit and hint cases, request 3's; `who`: this one's), with the hits the
+    requests reported: `arm` alone or beside the others; `cap`: the scheduler's chunk cap
+    (long_prefill_token_threshold); `forced`: the forced prefix's tokens; `caching`: the prefix cache (without it no
+    checkpoint target rounds a cut to the grid: only batch invariance does)."""
     prompts, answers = CASES[case]
     f = QwenForcedRun(model, prompts, answers, device="cuda", arena=case == "image", forced=forced,
                       max_num_seqs=8, budget=256, num_pages=2048, page_size=16, caching=caching, ckpt_slots=8,
@@ -98,17 +112,21 @@ def run(model, case: str, arm: str, forced: int = 0, cap: int = 0, caching: bool
         assert (a.split_keys, (a.prefill_from, a.prefill_keys)) == (switches["attn_split_keys"],
                                                                      switches["attn_prefill"])
     f.run.sched.chunk_cap = cap
-    subject = 3 if case in ("hit", "hint") else 0
+    subject = who if who is not None else 3 if case == "hit" or case in HINTS else 0
     if case == "hit":  # request 0 writes the shared prefix's checkpoint at 64 first; then 3 resumes there (or not)
         if arm == "hit":
             f.add(0)
             f.steps(40)
         f.add(3)
-    elif case == "hint":  # request 0 runs first with its hint (or not at all); then 3, with none
-        if arm == "hit":
-            f.add(0, hints=[HINT])
-            f.finish(0)
-        f.add(3)
+    elif case in HINTS:  # request 0 runs first with its hints (or not at all), then 3 with its own; "bare": 0 alone
+        hints = HINTS[case]  # without them
+        if arm == "bare":
+            f.add(0)
+        else:
+            if arm == "hit":
+                f.add(0, hints=hints.get(0, []))
+                f.finish(0)
+            f.add(3, hints=hints.get(3, []))
     elif arm == "alone":
         f.add(0)
     elif case == "image":  # 0's image and 1's in one ENCODE (a tower call each) and one prefill beside 2's decode
@@ -135,8 +153,9 @@ def run(model, case: str, arm: str, forced: int = 0, cap: int = 0, caching: bool
         f.steps(4)
         f.add(3)
     bits = f.bits(subject)
-    if case in ("hit", "hint"):
-        assert f.run.cached[3] == ((64 if case == "hit" else HINT) if arm == "hit" else 0), f.run.cached
+    bits.cached.update(f.run.cached)
+    if case == "hit":
+        assert f.run.cached[3] == (64 if arm == "hit" else 0), f.run.cached
     return bits
 
 
@@ -204,17 +223,41 @@ def test_a_hit_on_a_checkpoint_its_prefill_wrote_gives_the_cold_bits(runs) -> No
     same_bits(runs("hit", "cold"), runs("hit", "hit"), len(CASES["hit"][1][3]))
 
 
-def test_a_hit_on_another_requests_off_grid_hint_moves_the_bits(runs) -> None:
-    """A documented limit (architecture.md, "Batch invariance"): request 0 carries a cache hint at 100, off the
-    64-token grid, in the 200 tokens it shares with request 3, which carries none; 3 resumes from the exact checkpoint
-    0's hint left, so its GDN chunks count from 100, not from the grid, and its bits are not those it gets alone. A
-    fix (a resume from the last on-grid checkpoint below such a hint) makes this test fail: it then asserts the cold
-    bits."""
+def test_a_hit_below_another_requests_off_grid_hint_gives_the_cold_bits(runs) -> None:
+    """Request 0 carries a cache hint at 100, off the 64-token grid, in the 120 tokens it shares with request 3, which
+    carries none. The hint's checkpoint lies on the grid below it (64) and cuts nothing, so 3 resumes at 64, its GDN
+    chunks count from the grid, and its bits are those it gets alone (architecture.md, "Cache hints"). 0's end of
+    prefill (128) lies past the shared tokens."""
     cold, hit = runs("hint", "cold"), runs("hint", "hit")
-    common = sorted(set(cold.hidden) & set(hit.hidden))
-    assert len(common) >= len(CASES["hint"][1][3])
-    assert any(not np.array_equal(cold.hidden[p], hit.hidden[p]) for p in common), \
-        "request 3 kept its cold bits after resuming from another request's off-grid hint"
+    same_bits(cold, hit, len(CASES["hint"][1][3]))
+    assert (cold.cached[3], hit.cached[3]) == (0, 64), hit.cached
+
+
+def test_a_hinted_request_that_resumes_past_its_hint_gets_its_cold_bits(runs) -> None:
+    """Request 3 carries a cache hint at 100 in the 200 tokens it shares with request 0, which carries none and ran
+    first: 3 resumes at 0's end-of-prefill checkpoint (192), past its hint. Alone it checkpoints at 64 for its hint and
+    cuts nowhere, so both runs compute its prompt on the grid and its bits agree."""
+    cold, hit = runs("hint-under", "cold"), runs("hint-under", "hit")
+    same_bits(cold, hit, len(CASES["hint-under"][1][3]))
+    assert (cold.cached[3], hit.cached[3]) == (0, 192), hit.cached
+
+
+def test_two_requests_hinting_one_prefix_off_the_grid_get_their_cold_bits(runs) -> None:
+    """Requests 0 and 3 mark 100 and 120 in the 125 tokens they share: both hints' checkpoints lie at 64, 3 resumes
+    from 0's, and each request's bits are those it gets alone (0's without its hint: a hint changes no bits)."""
+    cold, hit = runs("hints", "cold"), runs("hints", "hit")
+    same_bits(cold, hit, len(CASES["hints"][1][3]))
+    assert (cold.cached[3], hit.cached[3]) == (0, 64), hit.cached
+    same_bits(runs("hints", "bare", who=0), runs("hints", "hit", who=0), len(CASES["hints"][1][0]))
+
+
+def test_a_prompt_that_extends_one_whose_request_ended_at_its_first_token_gets_its_cold_bits(runs) -> None:
+    """Request 0's answer is its EOS alone, at the end of its 100-token prompt, off the 64-token grid: it leaves no
+    checkpoint there, so request 3, its prompt and 40 more tokens, resumes at 0's end-of-prefill checkpoint below it
+    (64) and gets the bits it gets alone."""
+    cold, hit = runs("end", "cold"), runs("end", "hit")
+    same_bits(cold, hit, len(CASES["end"][1][3]))
+    assert (cold.cached[3], hit.cached[3]) == (0, 64), hit.cached
 
 
 def test_the_forced_prefix_is_taken_whole(runs) -> None:

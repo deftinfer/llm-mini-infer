@@ -76,7 +76,10 @@ from a precise start. A PRECISE row that continues an imprecise state, or reads 
 `pos0` equal to the device `seq_len`; device input only after a SAMPLE step of the same admission; pages covering every
 position written; no slot twice in SCHED; the token budget; slot and state-slot ownership; copies and checkpoints into
 valid slots; checkpoint offsets on the grid; under batch invariance on a GDN model with the requests' exact cuts given
-(`exact_cuts`), every prefill cut on the grid from where its computation started (`_check_cut`). With `strict`, the fake
+(`exact_cuts`: image cuts), every prefill cut on the grid from where its computation started (`_check_cut`), and every
+resume off the absolute grid from a state that a decode or verify row, a PRECISE row or an exact cut reached (`fp_off`:
+prefill rows on the grid from position 0 alone give no state there that a cold run of a longer prompt computes, so a
+resume there would count its chunks from another start than that run). With `strict`, the fake
 also stores the token written at every KV position and checks, at every step, that the pages of each scheduled request
 still hold its own tokens and that no row writes into a page another admitted slot names. `full_checks` runs the
 reference implementations of the SCHED and KV checks: slower, with the same results and errors
@@ -355,7 +358,8 @@ class FakeRunner(FakeChecks, Runner):
                                   mixed_draft_counts=self.mixed_draft_counts, draft_overrides=self.ov_n)
         # Batch invariance on a GDN model (module docstring, Validation): every prefill cut a whole number of grids from
         # where the prompt's computation started, but at a SAMPLE row, a PRECISE row or one of `exact_cuts` (a
-        # request's hints and image cuts, by seed; checked only when given)
+        # request's image cuts, by seed; checked only when given), and a resume off the absolute grid only from a state
+        # already off it (`fp_off`)
         self.aligned = batch_invariant and state_slot_bytes > 0 and not window and exact_cuts is not None
         self.exact_cuts = {int(s): {int(p) for p in ps} for s, ps in (exact_cuts or {}).items()}
         self.step_s = step_ms / 1e3
@@ -406,6 +410,9 @@ class FakeRunner(FakeChecks, Runner):
         self.fp_hash = np.zeros(n_states, _U64)
         self.fp_bad = np.zeros(n_states, bool)
         self.fp_prec = np.zeros(n_states, bool)  # the state was computed by PRECISE rows alone, from position 0
+        # a decode or verify row, a PRECISE row or a non-sampling row ending off the absolute grid (an exact cut)
+        # reached the state: prefill rows on the grid from position 0 did not compute all of it (Validation)
+        self.fp_off = np.zeros(n_states, bool)
         self.page_users = np.zeros(pools.num_pages, np.int32)  # admitted rows naming each page
         if self.window:  # the window pages' table and users, over the arena's ids
             if not pools.window_page_size:
@@ -489,12 +496,15 @@ class FakeRunner(FakeChecks, Runner):
         h, ln = context_hash(self.rec_tok[slot][:n], int(self.fp_hash[ss])), self.fp_len[ss] + n
         bad = bool(self.fp_bad[ss] or (n and self.rec_bad[slot]))
         prec = bool(self.fp_prec[ss]) and not n  # a decode row's commit is never PRECISE
+        off = bool(self.fp_off[ss] or n)  # ... and is off the grid
         if dst is None:
-            self.fp_hash[ss], self.fp_len[ss], self.fp_bad[ss], self.fp_prec[ss] = h, ln, bad, prec
+            self.fp_hash[ss], self.fp_len[ss], self.fp_bad[ss] = h, ln, bad
+            self.fp_prec[ss], self.fp_off[ss] = prec, off
             self.rec_tok[slot] = self.rec_tok[slot][n:]
             self.fold_n[slot] -= n
         else:
-            self.fp_hash[dst], self.fp_len[dst], self.fp_bad[dst], self.fp_prec[dst] = h, ln, bad, prec
+            self.fp_hash[dst], self.fp_len[dst], self.fp_bad[dst], self.fp_prec[dst], self.fp_off[dst] = \
+                h, ln, bad, prec, off
 
     def _apply_tables(self, plan: StepPlan) -> set[int]:
         nseq, n_states = self.pools.max_num_seqs, self.pools.num_state_slots
@@ -651,9 +661,18 @@ class FakeRunner(FakeChecks, Runner):
                 if owner and owner not in admitted_now:
                     self._fail(plan, f"STATE_COPY into state slot {d}, the live state of running slot {owner}")
             # gather, then scatter: every source is read before any destination is written
-            self.fp_len[dst], self.fp_hash[dst], self.fp_bad[dst], self.fp_prec[dst] = (
-                self.fp_len[src].copy(), self.fp_hash[src].copy(), self.fp_bad[src].copy(), self.fp_prec[src].copy())
+            self.fp_len[dst], self.fp_hash[dst], self.fp_bad[dst], self.fp_prec[dst], self.fp_off[dst] = (
+                self.fp_len[src].copy(), self.fp_hash[src].copy(), self.fp_bad[src].copy(), self.fp_prec[src].copy(),
+                self.fp_off[src].copy())
             self.counts["state_copy"] += len(dst)
+        if self.aligned:
+            # Batch invariance: a resume off the absolute grid continues a state already off it (Validation); a
+            # resume without its STATE_COPY fails at its row (`_check_explicit`)
+            for slot in sorted(admitted_now):
+                h, ss = int(self.seq_len[slot]), int(self.state_slot[slot])
+                if h % self.grid and not self.fp_off[ss] and self.fp_len[ss] == h:
+                    self._fail(plan, f"slot {slot}: a resume at {h}, off the {self.grid}-token grid, from a state that "
+                                     "prefill rows on the grid computed (batch invariance)")
         if len(plan.enc_key):
             self._encode(plan)
         self._eff = self._effective(plan)
@@ -852,18 +871,24 @@ class FakeRunner(FakeChecks, Runner):
                 self.fp_len[ss] += 1
                 self.fp_bad[ss] = bad[i]
                 self.fp_prec[ss] = False
+                self.fp_off[ss] = True
             for i in explicit:
                 ss, p0, q = int(live[i]), p0l[i], nql[i]
                 toks = self._eff[offl[i]:offl[i] + q]
                 h0 = _U64(0) if zero[i] else self.fp_hash[ss]
+                # off the grid (`fp_off`): from such a state, or PRECISE; at its end also an exact cut, a row that does
+                # not sample ending off the absolute grid (`_check_cut` allowed it)
+                row_off = bool(precise[i] or (not zero[i] and self.fp_off[ss]))
                 for off, d in ck_by_row.get(i, ()):
                     if 0 < off < q:
                         self.fp_len[d], self.fp_hash[d], self.fp_bad[d] = p0 + off, self._extend(h0, toks[:off]), bad[i]
                         self.fp_prec[d] = row_prec[i]
+                        self.fp_off[d] = row_off
                 self.fp_hash[ss] = self._extend(h0, toks)
                 self.fp_len[ss] = p0 + q
                 self.fp_bad[ss] = bad[i]
                 self.fp_prec[ss] = row_prec[i]
+                self.fp_off[ss] = row_off or bool(not sample[i] and (p0 + q) % self.grid)
             if self.strict and (bad & ~mtp).any():  # NaNs spread to the KV the row wrote
                 for i in np.flatnonzero(bad & ~mtp).tolist():
                     self._poison_kv(sl[i], p0l[i], nql[i])
@@ -878,7 +903,7 @@ class FakeRunner(FakeChecks, Runner):
                         self._fail(plan, "an MTP decode row checkpoints only at the end of the step")
                     if off == nql[i]:
                         self.fp_len[d], self.fp_hash[d], self.fp_bad[d] = self.fp_len[ss], self.fp_hash[ss], bad[i]
-                        self.fp_prec[d] = self.fp_prec[ss]
+                        self.fp_prec[d], self.fp_off[d] = self.fp_prec[ss], self.fp_off[ss]
                     elif off == CKPT_END_OF_STEP:
                         h.end_ckpts.append((ss, d, sl[i] if mtp[i] else 0))
         start = max(now, self._stream_end)
@@ -1003,7 +1028,7 @@ class FakeRunner(FakeChecks, Runner):
                     self._fold(slot, int(self.fold_n[slot]), d)
                 else:
                     self.fp_len[d], self.fp_hash[d], self.fp_bad[d] = self.fp_len[ss], self.fp_hash[ss], self.fp_bad[ss]
-                    self.fp_prec[d] = self.fp_prec[ss]
+                    self.fp_prec[d], self.fp_off[d] = self.fp_prec[ss], self.fp_off[ss]
         start = max(now, handle.fwd_end)
         handle.idle_inside = start - handle.fwd_end
         handle.deadline = start + self.sample_s
