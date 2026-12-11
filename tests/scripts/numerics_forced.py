@@ -128,6 +128,8 @@ the concurrency); `--head` counts, where states differ, the positions whose fp32
   after its norm and RoPE, k and v as written to the KV pool, o the attention's output before Qwen's gate; Gemma 4's
   full layers store V alone, `attention_k_eq_v`: `v` is that plane and `k` is absent, K = RoPE(v ⊙ k_norm.weight)).
   Gemma 4's sliding layers have no core capture (FlashInfer rewrites an image span's rows in a second pass).
+  `--embeds` instead keeps `stream` [1, N, D] alone (`mixer` and `mlp` empty): the embeddings with the image rows,
+  which tests/scripts/numerics_fp32.py's chain starts from, at N × D values a request.
 
 **Taps** replace module methods on the instances (eager only: a graph replay runs no Python), so every value is the
 engine's own. Qwen (`models/qwen3_5/model.py` DecoderLayer): the stream entering layer l is the residual that
@@ -931,14 +933,17 @@ class Recorder:
     included). The captured steps are drained on the host once their results are back; a finished request's captures go
     to `on_ready(rid, request)` once no step of it is in flight (None: they stay in `reqs`)."""
 
-    def __init__(self, engine: Engine, true: dict[int, list[int]], *, taps: bool = False,
+    def __init__(self, engine: Engine, true: dict[int, list[int]], *, taps: bool = False, embeds: bool = False,
                  core_layers: Sequence[int] = (), on_ready: Callable[[int, Request], None] | None = None,
                  hid_out: bool | None = None):
         r = engine.runner
         self.engine, self.r, self.sched = engine, r, engine.sched
         self.eager = not r.use_graphs
-        if (taps or core_layers) and not self.eager:
-            raise ValueError("taps and core layers need eager steps (graphs off): a graph replay runs no Python")
+        if taps and embeds:
+            raise ValueError("taps or embeds: the embeddings are the taps' stream[0]")
+        if (taps or embeds or core_layers) and not self.eager:
+            raise ValueError("taps, embeds and core layers need eager steps (graphs off): a graph replay runs no "
+                             "Python")
         self.hid_out = not self.eager if hid_out is None else hid_out
         if not (self.hid_out or self.eager):
             raise ValueError("the forward's states need eager steps (graphs off)")
@@ -946,6 +951,7 @@ class Recorder:
         self.true = {rid: q.true for rid, q in self.reqs.items()}
         self.every = engine.kind == "qwen"  # `hid_out` holds every token's state (Qwen under MTP), else the samples'
         self.layers = len(r.model.layers)
+        self.tap_layers = 0 if embeds else self.layers  # the layers whose mixer and MLP the taps hold (stream: + 1)
         self.on_ready = on_ready
         self.rids: dict[int, dict[int, int]] = {}  # step -> slot -> rid
         self.rows: dict[int, list[tuple[int, int]]] = {}  # step -> (slot, drafts) until its wait
@@ -958,12 +964,12 @@ class Recorder:
         self.vmap: dict[int, tuple[int, int]] = {}  # this forward's token -> (rid, position), reference tokens only
         self.kinds = self._kinds()
         self._wrap_steps()
-        if self.eager and not (self.hid_out and not taps and not core_layers):  # one host sync a step
+        if self.eager and not (self.hid_out and not taps and not embeds and not core_layers):  # a host sync a step
             if getattr(r, "attn_k", None) is not None:  # Gemma 4: every token through the model's own forward, not
                 r.attn_k = None  # its last layer on the kept rows (`runner.cuda.gemma`), whose layers the taps miss
             self._wrap_forward()
-        if taps:
-            self._wrap_layers()
+        if taps or embeds:
+            self._wrap_layers(embeds)
         if core_layers:
             self._wrap_core(core_layers)
 
@@ -1101,7 +1107,7 @@ class Recorder:
             if name == "hidden":
                 self.reqs[rid].put_hidden(ps, part)
             else:
-                self.reqs[rid].put_tap(name, layer, ps, part, self.layers)
+                self.reqs[rid].put_tap(name, layer, ps, part, self.tap_layers)
 
     def _out_tap(self, f: Callable[..., Any], name: str, i: int) -> Callable[..., Any]:
         def tapped(*a: Any) -> Any:
@@ -1111,10 +1117,17 @@ class Recorder:
 
         return tapped
 
-    def _wrap_layers(self) -> None:
-        """The taps (module docstring): each layer's stream, mixer and MLP outputs, by methods on the instances."""
+    def _wrap_layers(self, embeds: bool = False) -> None:
+        """The taps (module docstring): each layer's stream, mixer and MLP outputs, by methods on the instances;
+        `embeds`: layer 0's stream alone (the embeddings, image rows included)."""
         model, layers = self.r.model, self.r.model.layers
         last = len(layers) - 1
+        if embeds:
+            if self.engine.kind == "qwen":
+                layers[0].input_layernorm.apply = self._qwen_stream(layers[0].input_layernorm.apply, 0)
+            else:
+                layers[0].forward = self._gemma_stream(layers[0], layers[0].forward, 0, None)
+            return
         for i, layer in enumerate(layers):
             mixer = layer.self_attn if self.kinds[i] != "gdn" else layer.linear_attn
             mixer.forward = self._out_tap(mixer.forward, "mixer", i)
@@ -1489,7 +1502,7 @@ def make_refs(model: str | Path, requests: Sequence[dict[str, Any]], *, assistan
 
 
 def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, sets: dict[str, Any] | None = None,
-            taps: bool = False, core_layers: Sequence[int] = (), concurrency: int = 1,
+            taps: bool = False, embeds: bool = False, core_layers: Sequence[int] = (), concurrency: int = 1,
             rids: Sequence[int] | None = None, out: str | Path | None = None,
             model: str | Path | None = None, assistant: str | Path | None = None,
             hid_out: bool | None = None, kv_dtype: str | None = None,
@@ -1497,8 +1510,9 @@ def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, sets: dict[str, A
     """One arm's forced run of the references (`refs`: refs.json's content or its path; module docstring): its captures
     to `<out>/<arm>/r<rid>.pt` and `<out>/<arm>/run.json` (`out` default: the references' folder). `sets`: the engine's
     settings (`--set`; `model.max_model_len` the references' unless set, `dev.speculative.draft_vocab` 0: the whole
-    head), always with free drafts (no draft universe, no draft overrides) and the references' image budget. `taps`
-    and `core_layers` (which needs `taps`) run with graphs off (`dev.runner.cuda.graphs` false). `model`, `assistant`:
+    head), always with free drafts (no draft universe, no draft overrides) and the references' image budget. `taps`,
+    `embeds` (the taps' stream[0] alone) and `core_layers` (which needs `taps`) run with graphs off
+    (`dev.runner.cuda.graphs` false). `model`, `assistant`:
     other folders of the same checkpoints. `hid_out`: where the final states
     come from (`Recorder`; None: `hid_out` with graphs, the forward's output eagerly). `kv_dtype`, `kv_scales`: the KV
     fake-quant (`KvFakeQuant`), its counters in run.json's `kv_fake_quant`. Returns run.json's content; raises after
@@ -1513,6 +1527,8 @@ def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, sets: dict[str, A
         refs = json.loads(src.read_text())
     if core_layers and not taps:
         raise ValueError("core layers need taps (--taps): their captures live in the taps (taps.core)")
+    if taps and embeds:
+        raise ValueError("taps or embeds: the embeddings are the taps' stream[0]")
     model_dir = resolve(model) if model else Path(refs["model_dir"])
     asst = resolve(assistant) if assistant else Path(refs["assistant_dir"]) if refs.get("assistant_dir") else None
     if kv_dtype == "fp8-all" and model_kind(model_dir) != "gemma":
@@ -1530,8 +1546,8 @@ def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, sets: dict[str, A
                         fixed={"dev.speculative.draft_universe": False, "dev.speculative.draft_overrides": False,
                                **budget})
     graphs = bool(cfg.dev.runner.cuda.graphs)
-    if taps and graphs:
-        raise ValueError("taps and core layers need eager steps: --set dev.runner.cuda.graphs=false")
+    if (taps or embeds) and graphs:
+        raise ValueError("taps, embeds and core layers need eager steps: --set dev.runner.cuda.graphs=false")
     if kv_dtype is not None and cfg.cache.kv_cache_dtype != "auto":
         raise ValueError("--kv-dtype rounds a BF16 pool's KV as an FP8 pool would hold it; with cache.kv_cache_dtype "
                          "fp8 the pool is FP8 already")
@@ -1555,7 +1571,7 @@ def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, sets: dict[str, A
         if kvq is not None:
             kvq.uninstall()
         raise
-    early = taps  # big captures go to disk as their requests finish
+    early = taps or embeds  # captures with taps go to disk as their requests finish
     k = cfg.speculative.num_speculative_tokens
     summary: dict[str, Any] = {}
     try:
@@ -1569,6 +1585,7 @@ def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, sets: dict[str, A
                                  "checkpoint, tokenizer or image budget?)")
 
         conf = {**eng.settings, "arm": arm, "refs": str(src.resolve()) if src else None, "taps": taps,
+                "embeds": embeds,
                 "core_layers": list(core_layers),
                 "concurrency": concurrency, "teacher_forced": True,
                 "kv_fake_quant": kvq.settings() if kvq is not None else None}
@@ -1576,7 +1593,7 @@ def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, sets: dict[str, A
         def save(rid: int, q: Request) -> None:
             ids, images = prompts[rid]
             cap = capture(eng, q, arm, conf, ids, images, forced=int(by[rid]["forced"]),
-                          kinds=rec.kinds if taps else None, final=not early)
+                          kinds=rec.kinds if taps or embeds else None, final=not early, embeds=embeds)
             torch.save(cap, folder / arm / f"r{rid}.pt")
             adm = eng.admits.get(rid, [])
             summary[rid] = {"rid": rid, "workload": by[rid]["workload"], "index": by[rid]["index"],
@@ -1589,7 +1606,7 @@ def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, sets: dict[str, A
                             **accept_summary(q.accept, k)}
 
         rec = Recorder(eng, {rid: ids + answers[rid] for rid, (ids, _) in prompts.items()}, taps=taps,
-                       core_layers=core_layers, on_ready=save if early else None, hid_out=hid_out)
+                       embeds=embeds, core_layers=core_layers, on_ready=save if early else None, hid_out=hid_out)
         t0 = time.perf_counter()
 
         def add(rid: int) -> None:
@@ -1631,8 +1648,8 @@ def run_arm(refs: dict[str, Any] | str | Path, *, switch: str, sets: dict[str, A
 
 
 def capture(eng: Engine, q: Request, arm: str, conf: dict[str, Any], ids: list[int], images: list[Any], *,
-            forced: int, kinds: list[str] | None, final: bool) -> dict[str, Any]:
-    """A request's capture (module docstring)."""
+            forced: int, kinds: list[str] | None, final: bool, embeds: bool = False) -> dict[str, Any]:
+    """A request's capture (module docstring); `embeds`: its taps hold stream[0] alone."""
     import torch
 
     from llm_mini_infer.vision.family import ImageSize, Span
@@ -1658,7 +1675,7 @@ def capture(eng: Engine, q: Request, arm: str, conf: dict[str, Any], ids: list[i
     if kinds is not None:
         taps = q.taps or {}
         if not taps:  # no step of it ran eagerly with a reference input (never: its prompt is the reference's)
-            d, L = r.cfg.hidden_size, len(kinds)
+            d, L = r.cfg.hidden_size, 0 if embeds else len(kinds)
             taps = {"stream": torch.zeros((L + 1, n, d), dtype=r.dtype),
                     "mixer": torch.zeros((L, n, d), dtype=r.dtype), "mlp": torch.zeros((L, n, d), dtype=r.dtype)}
         core: dict[int, dict[str, Any]] = {}
@@ -1764,7 +1781,7 @@ def cmd_refs(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
 def cmd_run(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     if args.kv_scales is not None and args.kv_dtype is None:
         raise SystemExit("--kv-scales needs --kv-dtype")
-    res = run_arm(args.refs, switch=args.arm, sets=_sets(p, args), taps=args.taps,
+    res = run_arm(args.refs, switch=args.arm, sets=_sets(p, args), taps=args.taps, embeds=args.embeds,
                   core_layers=parse_ids(args.core_layers), concurrency=args.concurrency,
                   rids=parse_ids(args.rids) if args.rids else None, out=args.out, model=args.model,
                   assistant=args.assistant, kv_dtype=args.kv_dtype,
@@ -1895,6 +1912,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--model", default=None, help="the references' checkpoint in another folder")
     p.add_argument("--taps", action="store_true",
                    help="each layer's stream, mixer and MLP outputs (with --set dev.runner.cuda.graphs=false)")
+    p.add_argument("--embeds", action="store_true",
+                   help="the taps' stream[0] alone, the embeddings with the image rows the fp32 chain starts "
+                   "from (with --set dev.runner.cuda.graphs=false; not with --taps)")
     p.add_argument("--core-layers", default="",
                    help="model layers whose kernels' inputs and outputs to keep (--taps), e.g. 3,31")
     p.add_argument("--rids", default="", help="the references to force (default: all), e.g. 0-3")
