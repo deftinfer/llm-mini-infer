@@ -184,21 +184,35 @@ def run_example(suite: str, example: Any) -> None:
     run(example)
 
 
+def _without_precise(x: Any, path: str | Path) -> None:
+    """Strip the precise prefix's settings (`PRECISE_KEYS`) from every mapping of a saved example, at any depth (a
+    logprobs example wraps another suite's workload under `workload`); `precise` "reuse" or "bf16" anywhere refuses
+    the example."""
+    if isinstance(x, dict):
+        precise = x.get("precise", "fp8")
+        if precise != "fp8":
+            raise ValueError(f"{path}: precise {precise!r}: the precise prefix is removed, so its plans would not "
+                             "replay")
+        for key in PRECISE_KEYS:
+            x.pop(key, None)
+        for v in x.values():
+            _without_precise(v, path)
+    elif isinstance(x, list):
+        for v in x:
+            _without_precise(v, path)
+
+
 def load_example(path: str | Path) -> tuple[str, Any]:
     """A saved failure: (suite, example rebuilt as the test receives it). One that ran on the FP8 path replays without
-    the precise prefix's settings (`PRECISE_KEYS`); one that ran the precise prefix (`precise` "reuse" or "bf16"), or
-    one of its suites, is refused: its plans would not replay."""
+    the precise prefix's settings (`PRECISE_KEYS`, at any depth); one that ran the precise prefix (`precise` "reuse" or
+    "bf16", at any depth), or one of its suites, is refused: its plans would not replay."""
     from .harness import Spec
 
     data = json.loads(Path(path).read_text())
     suite, ex = data["suite"], data["example"]
     if suite in ("precise", "window_precise"):
         raise ValueError(f"{path}: the {suite} suite went with the precise prefix")
-    precise = ex.get("precise", "fp8")
-    if precise != "fp8":
-        raise ValueError(f"{path}: precise {precise!r}: the precise prefix is removed, so its plans would not replay")
-    for key in PRECISE_KEYS:
-        ex.pop(key, None)
+    _without_precise(ex, path)
     if "specs" in ex:
         ex["specs"] = [Spec(**s) for s in ex["specs"]]
     if isinstance(ex.get("workload"), dict) and "specs" in ex["workload"]:  # a logprobs example wraps another suite's
