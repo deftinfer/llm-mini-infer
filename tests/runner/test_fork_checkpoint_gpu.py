@@ -5,9 +5,10 @@ checkpoint is evicted and the KV stays, which the cache's counters show. Then a 
 the fork along its own earlier copy and takes the fork's checkpoint, a near-repeat of the second and a repeat of the
 third, one at a time: the last two resume at the fork's checkpoint, placed on the grid of the repeat's chunk (Gemma 4:
 the window page, 16 here; Qwen3.8: 64), and every request has the bits of its cold run, the same request alone on an
-empty cache. Without the fork's target the last two run cold. Variants: each prompt marks a hint after the fork (an
-exact cut that ends the repeat's chunk), and on Qwen3.8 a hint at 37 in the shared prompt, which the eviction keeps, so
-the repeat resumes off the grid and places the fork's checkpoint on its chunk's grid from there (37 + 4·64 = 293).
+empty cache. Without the fork's target the last two run cold. A variant on Gemma 4: each prompt marks a hint after
+the fork (an exact cut that ends the repeat's chunk). On Qwen3.8 batch invariance places a hint on the grid below it
+and cuts nothing (architecture.md, "Cache hints"), so a hint there checkpoints where a fork or a branch point would
+(tests/sched/test_fork_checkpoint.py places them with and without it).
 
 CUDA, the kernel library, the CUTLASS library and FlashInfer only."""
 
@@ -46,10 +47,9 @@ TAILS = [tokens(120, 300 + i) for i in range(3)]  # each prompt's end lies more 
 PROMPTS = {0: SHARED + TAILS[0], 1: SHARED + TAILS[1], 2: SHARED + TAILS[2], 3: SHARED + TAILS[0],
            4: SHARED + TAILS[1][:10] + tokens(30, 400), 5: SHARED + TAILS[2]}
 ANSWERS = {i: tokens(24, 500 + i) for i in range(N)}
-HINTS = {"plain": [], "hint-after": [307], "off-grid": [37]}
+HINTS = {"plain": [], "hint-after": [307]}
 # (model, variant): the repeat's hit (0: it runs cold) and where it places the fork's checkpoint
-WANT = {("gemma", "plain"): (0, 288), ("gemma", "hint-after"): (0, 288), ("qwen", "plain"): (0, 256),
-        ("qwen", "hint-after"): (0, 256), ("qwen", "off-grid"): (37, 293)}
+WANT = {("gemma", "plain"): (0, 288), ("gemma", "hint-after"): (0, 288), ("qwen", "plain"): (0, 256)}
 
 
 @pytest.fixture(scope="module")
@@ -82,13 +82,10 @@ def fork_run(model: Any, case: str, variant: str, warm: bool, device: str = "cud
     for i in range(N):
         if not warm:
             cache.clear()  # alone on an empty cache
-        elif i == 3:  # every checkpoint evicted but a hint's (the off-grid variant's), the KV kept
-            kept = [n.ckpt for n in nodes(cache) if n.ckpt and variant == "off-grid" and n.ckpt_src == HINT]
-            counts = dict(ckpts=cache.num_ckpts, kept=len(kept), nodes=cache.num_nodes, pages=cache.cached_pages,
+        elif i == 3:  # every checkpoint evicted, the KV kept
+            counts = dict(ckpts=cache.num_ckpts, nodes=cache.num_nodes, pages=cache.cached_pages,
                           evicted_nodes=cache.evicted_nodes, evicted_ckpts=cache.evicted_ckpts)
-            cache._pinned.update(kept)
             cache.evict_checkpoints(1 << 62, s.step_id + 1)
-            cache.unpin_checkpoints()
             counts.update(after_ckpts=cache.num_ckpts, after_nodes=cache.num_nodes, after_pages=cache.cached_pages,
                           after_evicted_nodes=cache.evicted_nodes, after_evicted_ckpts=cache.evicted_ckpts)
         f.add(i, hints=HINTS[variant])
@@ -96,16 +93,7 @@ def fork_run(model: Any, case: str, variant: str, warm: bool, device: str = "cud
     return f.all_bits(list(range(N))), admits, s, counts
 
 
-def nodes(cache: Any) -> list:
-    out, stack = [], list(cache.roots.values())
-    while stack:
-        n = stack.pop()
-        out.append(n)
-        stack.extend(n.children.values())
-    return out
-
-
-HINT, FORK = CHECKPOINT_SOURCES.index("hint"), CHECKPOINT_SOURCES.index("fork")
+FORK = CHECKPOINT_SOURCES.index("fork")
 
 
 @pytest.fixture(scope="module")
@@ -133,9 +121,9 @@ def assert_same(a: Bits, b: Bits, rid: int) -> None:
 
 
 def check_turnover(counts: dict[str, int]) -> None:
-    """The eviction took every checkpoint but the kept ones and kept every node and its KV."""
-    assert counts["ckpts"] > counts["kept"] and counts["after_ckpts"] == counts["kept"], counts
-    assert counts["after_evicted_ckpts"] - counts["evicted_ckpts"] == counts["ckpts"] - counts["kept"], counts
+    """The eviction took every checkpoint and kept every node and its KV."""
+    assert counts["ckpts"] > 0 and counts["after_ckpts"] == 0, counts
+    assert counts["after_evicted_ckpts"] - counts["evicted_ckpts"] == counts["ckpts"], counts
     assert counts["after_nodes"] == counts["nodes"] and counts["after_pages"] == counts["pages"] > 0, counts
     assert counts["after_evicted_nodes"] == counts["evicted_nodes"], counts
 
@@ -143,7 +131,7 @@ def check_turnover(counts: dict[str, int]) -> None:
 @pytest.mark.parametrize("case, variant", sorted(WANT))
 def test_a_resume_at_the_fork_after_turnover_has_its_cold_bits(runs, case, variant) -> None:
     """The warm run's admissions: the first three as before the eviction (the third resumes at the branch point), the
-    turnover by the counters, then the repeat at its hit (cold, or the kept hint), taking the fork's checkpoint, and
+    turnover by the counters, then the repeat, cold, taking the fork's checkpoint, and
     the near-repeat and the last repeat resumed there; every request's bits are its cold run's."""
     cold, cold_admits, _, _ = runs(case, variant, False)
     warm, admits, s, counts = runs(case, variant, True)

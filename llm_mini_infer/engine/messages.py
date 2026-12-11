@@ -62,7 +62,7 @@ class AddRequest(_Msg):
     priority: int = 0  # lower runs first
     cache_salt: str | None = None  # a separate prefix-cache namespace
     t_recv_ns: int = 0  # when the frontend received the HTTP request
-    cache_hints: list[int] = []  # prompt offsets where a message marked with cache_control ends (exact checkpoints)
+    cache_hints: list[int] = []  # prompt offsets where a message marked with cache_control ends (checkpoint targets)
     images: list[ImageRef] = []  # in prompt order; their pixels stay valid until the engine releases the request
     grammar: str = ""  # structured output: the grammar text the engine compiles (grammar.spec); "" = none
     request_id: str = ""  # the request's id (X-Request-Id, or the frontend's), for the engine's log lines

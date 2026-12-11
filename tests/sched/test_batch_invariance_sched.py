@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import pytest
 
+from llm_mini_infer.engine.messages import CHECKPOINT_SOURCES, FinishReason
 from llm_mini_infer.sched.plan import reserve_positions
 from llm_mini_infer.sched.scheduler import Scheduler
 
 from ..support.fake_grammar import spec
 from ..support.forced_cases import MODES, Probe, forced_of, make, row_at, run
 from ..support.harness import Harness, Spec
-from ..support.sched_cases import VOCAB, stem
+from ..support.sched_cases import VOCAB, output_of, stem
+from ..support.window_workloads import harness as window_harness
 
 
 def cuts(h: Harness) -> dict[int, list[tuple[int, int]]]:
@@ -181,3 +183,150 @@ def test_the_strict_fake_refuses_a_cut_off_the_grid() -> None:
     h.runner.aligned = True  # the fake checks; the scheduler cuts at 20 tokens a step
     with pytest.raises(PlanError, match="a prefill cut at 20, off the 16-token grid from 0"):
         h.run()
+
+
+def test_the_strict_fake_refuses_an_off_grid_resume_from_prefill_rows() -> None:
+    """The fake's other check: a resume off the absolute grid must continue a state that is off it already (a decode
+    or verify row, a PRECISE row or an exact cut reached it). R0's 20-token prompt ends its request at its first token,
+    and the scheduler made plain (`aligned` off; on in the fake) leaves a finish checkpoint at 20, off the 8-token
+    grid, from which R1, its prompt and 12 more tokens, resumes: the plan fails. A conversation's next turn may resume
+    off the grid: R2 decodes its answer, and R3, its prompt, that answer and more, resumes at the end of what R2
+    computed, in decode rows."""
+    from llm_mini_infer.runner.base import PlanError
+
+    p = stem(5, 20)
+    two = [Spec(rid=0, prompt_len=0, prompt=p, max_tokens=1, seed=1),
+           Spec(rid=1, prompt_len=0, prompt=[*p, *stem(9, 12)], max_tokens=2, seed=2, arrive=10)]
+    h = Harness(specs=two, vocab=VOCAB, max_tokens=64, page_size=4, num_pages=100, checkpoint_slots=4, grid=8,
+                max_model_len=128)
+    h.runner.aligned = True
+    with pytest.raises(PlanError, match="a resume at 20, off the 8-token grid, from a state that prefill rows on the"):
+        h.run()
+    r2 = Spec(rid=2, prompt_len=0, prompt=p, max_tokens=5, seed=3)
+    turn = [r2, Spec(rid=3, prompt_len=0, prompt=[*p, *output_of(r2), *stem(9, 12)], max_tokens=2, seed=4, arrive=20)]
+    h = Harness(specs=turn, vocab=VOCAB, max_tokens=64, page_size=4, num_pages=100, checkpoint_slots=4, grid=8,
+                max_model_len=128, batch_invariant=True)
+    h.run(check_every_turn=True)
+    h.check()
+    assert h.runner.aligned and h.results[3].cached == 24  # 20 + 5 answer tokens, less the last one sampled
+
+
+def ckpts(h: Harness) -> list[tuple[str, int]]:
+    """The checkpoints the cache held at the end (`qwen`), or holds: (source, position), by position."""
+    if hasattr(h, "ckpts"):
+        return h.ckpts
+    out, stack = [], list(h.sched.cache.roots.values())
+    while stack:
+        n = stack.pop()
+        if n.parent is not None and n.ckpt:
+            out.append((CHECKPOINT_SOURCES[n.ckpt_src], n.end))
+        stack.extend(n.children.values())
+    return sorted(out, key=lambda c: c[1])
+
+
+def qwen(specs: list[Spec], on: bool, window: bool = False) -> Harness:
+    """Qwen3.8's geometry (a 64-token grid, a budget of 256, pages of 16), or Gemma 4's window mode, run and checked;
+    `ckpts` the checkpoints its cache held at the end."""
+    if window:
+        h = window_harness(specs, window=16, page_size=16, max_tokens=256, batch_invariant=on)
+    else:
+        h = Harness(specs=specs, vocab=VOCAB, max_tokens=256, page_size=16, num_pages=200, checkpoint_slots=8,
+                    grid=64, max_model_len=512, max_num_seqs=8, batch_invariant=on)
+    h.run(check_every_turn=True)
+    h.ckpts = ckpts(h)
+    h.check()
+    return h
+
+
+HINTED = stem(11, 200)
+
+
+@pytest.mark.parametrize("on", [True, False], ids=["invariant", "plain"])
+def test_a_hint_off_the_grid_checkpoints_on_the_grid_below_it(on: bool) -> None:
+    """The GPU pinning test's case (tests/runner/test_qwen_batch_invariance_gpu.py): request 0 marks 100 with a cache
+    hint in the 120 tokens it shares with request 3, which has none; 0's end-of-prefill checkpoint (128) lies past
+    the shared part. With batch invariance the hint cuts nothing and checkpoints at 64, the grid point below it, so 3
+    resumes there and counts its chunks from the grid; without it the hint is exact (a cut and a checkpoint at 100),
+    and so it is on Gemma 4's window mode, which no cut changes."""
+    specs = [Spec(rid=0, prompt_len=0, prompt=[*HINTED[:120], *stem(12, 30)], max_tokens=4, seed=1, hints=[100]),
+             Spec(rid=3, prompt_len=0, prompt=[*HINTED[:120], *stem(13, 25)], max_tokens=4, seed=2, arrive=20)]
+    h = qwen(specs, on)
+    assert h.results[3].cached == (64 if on else 100)
+    assert [c for c in ckpts(h) if c[0] in ("hint", "prefill")] == (  # 0's and 3's ends of prefill at 128 (0's 149
+        [("hint", 64), ("prefill", 128), ("prefill", 128)] if on else [("hint", 100)])  # lies within G of 100 plain)
+    assert cuts(h).get(1, []) == ([] if on else [(0, 100)])  # request 0's slot: its one cut
+    if on:
+        w = qwen(specs, on, window=True)
+        assert w.results[3].cached == 100 and ("hint", 100) in ckpts(w)
+
+
+@pytest.mark.parametrize("on", [True, False], ids=["invariant", "plain"])
+def test_a_hinted_request_resumes_on_the_grid_past_its_hint(on: bool) -> None:
+    """The reverse: request 0, without a hint, leaves its end-of-prefill checkpoint at 192 in the 200 tokens it shares
+    with request 3, which marks 100. 3 resumes at 192 and its chunks stay on the grid; alone, it would have cut
+    nowhere either under batch invariance (its hint's checkpoint at 64), so both runs compute the same chunks. Without
+    batch invariance it cuts at 100 alone."""
+    specs = [Spec(rid=0, prompt_len=0, prompt=[*HINTED, *stem(14, 30)], max_tokens=4, seed=1),
+             Spec(rid=3, prompt_len=0, prompt=[*HINTED, *stem(15, 25)], max_tokens=4, seed=2, hints=[100], arrive=20)]
+    h = qwen(specs, on)
+    assert h.results[3].cached == 192 and anchored(h, 64, set())
+    alone = qwen(specs[1:], on)
+    assert cuts(alone).get(1, []) == ([] if on else [(0, 100)])
+    assert ("hint", 64 if on else 100) in ckpts(alone)
+
+
+def test_two_off_grid_hints_on_one_prefix_share_their_grid_checkpoint() -> None:
+    """Two requests share 125 tokens and mark 100 and 120 in them: both hints snap to 64, the second request resumes
+    from the first one's hint checkpoint there, and its own adds nothing (it lies at its hit)."""
+    specs = [Spec(rid=0, prompt_len=0, prompt=[*HINTED[:125], *stem(16, 5)], max_tokens=4, seed=1, hints=[100]),
+             Spec(rid=1, prompt_len=0, prompt=[*HINTED[:125], *stem(17, 20)], max_tokens=4, seed=2, hints=[120],
+                  arrive=20)]
+    h = qwen(specs, True)
+    assert h.results[1].cached == 64 and h.sched.ckpts_taken["hint"] == 1
+    assert [c for c in ckpts(h) if c[0] in ("hint", "prefill")] == [("hint", 64), ("prefill", 128), ("prefill", 128)]
+
+
+@pytest.mark.parametrize("on", [True, False], ids=["invariant", "plain"])
+def test_where_a_hint_lands(on: bool) -> None:
+    """An on-grid hint (128) is taken where it is either way, mid-chunk, with no cut. A hint whose grid point lies at
+    the request's hit (195, the hit 192) adds nothing. A hint that snaps where the request's branch point and its
+    prompt's end land too (140, beside 150 and 189: all at 128) takes that one checkpoint, labelled "hint"; without
+    batch invariance it is exact, and it cuts there."""
+    grid = Spec(rid=0, prompt_len=0, prompt=[*HINTED, *stem(18, 30)], max_tokens=2, seed=1, hints=[128])
+    h = qwen([grid], on)
+    assert ("hint", 128) in ckpts(h) and cuts(h).get(1, []) == []
+    hit = [Spec(rid=0, prompt_len=0, prompt=[*HINTED, *stem(19, 30)], max_tokens=2, seed=1),
+           Spec(rid=1, prompt_len=0, prompt=[*HINTED, *stem(20, 25)], max_tokens=2, seed=2, hints=[195], arrive=20)]
+    h = qwen(hit, on)
+    assert h.results[1].cached == 192 and h.sched.ckpts_taken["hint"] == (0 if on else 1)
+    same = [Spec(rid=0, prompt_len=0, prompt=[*HINTED[:150], *stem(21, 50)], max_tokens=2, seed=1),
+            Spec(rid=1, prompt_len=0, prompt=[*HINTED[:150], *stem(22, 40)], max_tokens=2, seed=2, hints=[140],
+                 arrive=20)]
+    h = qwen(same, on)
+    assert h.results[1].cached == 0
+    taken = {k: v for k, v in h.sched.ckpts_taken.items() if v and k in ("hint", "branch", "prefill")}
+    assert taken == {"hint": 1, "prefill": 1}  # request 0's end of prefill (192), request 1's one at 128 (or 140)
+    assert ("hint", 128 if on else 140) in ckpts(h)
+
+
+@pytest.mark.parametrize("k", [0, 3])
+@pytest.mark.parametrize("how", ["finish", "preempt", "abort"])
+def test_no_checkpoint_off_the_grid_where_a_prefill_ends(how: str, k: int) -> None:
+    """R0's 20-token prompt (an 8-token grid) leaves no checkpoint at 20 with batch invariance when it leaves before
+    any decode row: its first token ends it (max_tokens 1), it is preempted with its final chunk's sample in flight
+    (and readmitted), or aborted after its one-chunk prompt. R1, R0's prompt and 12 more tokens, then resumes at the
+    prefill's grid checkpoint below it (16), not at 20, where it would count its chunks from another start than alone.
+    Without batch invariance the checkpoint at 20 is kept. MTP or not."""
+    p = stem(5, 20)
+    kw = {"finish": dict(max_tokens=1), "preempt": dict(max_tokens=3, preempt_at=1),
+          "abort": dict(max_tokens=30, abort_at=1)}[how]
+    for on in (True, False):
+        specs = [Spec(rid=0, prompt_len=0, prompt=p, seed=1, **kw),
+                 Spec(rid=1, prompt_len=0, prompt=[*p, *stem(9, 12)], max_tokens=2, seed=2, arrive=20)]
+        h = Harness(specs=specs, vocab=VOCAB, max_tokens=64, page_size=4, num_pages=100, checkpoint_slots=4, grid=8,
+                    max_model_len=128, mtp_k=k, batch_invariant=on)
+        h.run(check_every_turn=True)
+        h.check()
+        assert h.results[1].cached == (16 if on else 20)
+        assert h.sched.ckpts_off_grid == on and h.sched.num_preemptions == (how == "preempt")
+        assert h.results[0].finish == (FinishReason.ABORT if how == "abort" else FinishReason.LENGTH)
