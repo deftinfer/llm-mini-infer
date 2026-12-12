@@ -8,7 +8,8 @@ tests/models/test_gemma4_assistant_fp8.py). CUDA, the kernel library and CUTLASS
   count a server can run.
 - **Forced runs** (`numerics_forced`, the tiny FP8 pair, MTP k = 3): with graphs the target's states are the
   unconverted drafter's bit for bit, and graphs give the eager run's states and acceptance; under the KV fake-quant
-  (`--kv-dtype fp8`) a graph run is its eager twin bit for bit (the last layer's kept rows round their V too).
+  (`--kv-dtype fp8`) a graph run is its eager twin bit for bit (while the fake-quant is installed the last layer runs
+  the whole forward, so its V is rounded too).
 """
 
 from __future__ import annotations
@@ -145,15 +146,16 @@ def forced(fp8_pair, tmp_path_factory):
 
 def test_graphs_keep_the_targets_states_and_the_eager_drafts(forced) -> None:
     """With graphs, the FP8 drafter's run has the BF16 drafter's target states bit for bit (`same`, the hidden states
-    only), and the eager run's states and acceptance at every verify step (the drafts' graphs are their eager steps).
-    The FP8 path ran: the stats count the converted projections and the head's copy."""
+    only), and the eager run's tokens, states and acceptance at every verify step (`same --common`: a graph run keeps
+    the answer's states, an eager run the prompt's too), so its drafts' graphs give their eager steps' drafts. The FP8
+    path ran: the stats count the converted projections and the head's copy."""
     (fp8_dir, fp8_run), (bf16_dir, bf16_run), (eager_dir, _) = forced("fp8"), forced("bf16"), forced("eager")
     st, sb = fp8_run["settings"]["runner"], bf16_run["settings"]["runner"]
     assert st["graphs"] and st["assistant_fp8_projections"] == 9 and st["draft_head"].endswith("block FP8")
     assert sb["assistant_fp8_projections"] == 0 and sb["draft_head_bytes"] == 0
     res = nfo.same(fp8_dir, bf16_dir, accept=False)
     assert res and all(r["ok"] for r in res), res
-    res = nfo.same(fp8_dir, eager_dir)
+    res = nfo.same(fp8_dir, eager_dir, common=True)
     assert res and all(r["ok"] for r in res), res
 
 

@@ -30,8 +30,9 @@ block-FP8 target its whole-vocabulary GEMM runs on a block-FP8 copy of this tabl
 **Block FP8 beside a block-FP8 target** (`to_fp8`, called by the CUDA runner; `build_assistant` always returns the
 checkpoint's BF16 model): the projections of the kinds in `FP8_KINDS` (q_proj, gate_up_proj, post_projection) become
 `Fp8Linear`s quantized at load from the BF16 weights (128 × 128 blocks, absmax / 448, no data), each quantizing its own
-BF16 input; pre_projection, o_proj and down_proj stay BF16. Drafts change acceptance, never the token the target
-samples (verification keeps the target's samples). Every projection runs through `model.project`. With every
+BF16 input; pre_projection, o_proj and down_proj stay BF16. Drafts change acceptance, and with batch invariance never
+the token the target samples (verification keeps the target's samples; without it a change in acceptance can move the
+target's rounding). Every projection runs through `model.project`. With every
 activation in BF16 (`kernels.fp8.bf16_activations`) a converted projection multiplies its dequantized FP8 weight, not
 the checkpoint's BF16 one.
 

@@ -2,7 +2,7 @@
 FP8 copy in `runner.cuda.draft_head`, `GemmaRunner.draft_fp8`) on tiny random models (CPU, fp32, the reference ops):
 without a conversion the assistant is the checkpoint's, bit for bit; the converted call sites are the block-FP8
 definition and the others BF16; the whole-vocabulary head scores on its FP8 copy, a reduced head and the universe head
-on the BF16 table; in the engine the drafts change and the target's states do not."""
+on the BF16 table; in the engine the drafter runs on them and the target's states do not change."""
 
 from __future__ import annotations
 

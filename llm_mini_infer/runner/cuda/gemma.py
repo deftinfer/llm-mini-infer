@@ -507,8 +507,10 @@ class GemmaRunner(CudaRunnerBase):
                 torch.cuda.synchronize()
             self.stats.update(draft_head=self.draft_head.describe(), draft_head_bytes=self.draft_head.bytes,
                               assistant_fp8_projections=len(fp8_proj))
+            if self.draft_head.q8 is not None:  # the head's copy (a reduced head's ranking is not the conversion's)
+                fp8_s += time.perf_counter() - t2
             if fp8_proj or self.draft_head.q8 is not None:  # a start-up part of its own (within load_s)
-                self.stats["draft_fp8_s"] = round(fp8_s + time.perf_counter() - t2, 2)
+                self.stats["draft_fp8_s"] = round(fp8_s, 2)
                 kinds = ", ".join(dict.fromkeys(n.rsplit(".", 1)[-1] for n in fp8_proj))
                 copy = " with its head's copy" if self.draft_head.q8 is not None else ""
                 fp8_note = (f"; {len(fp8_proj)} of its projections in block FP8 ({kinds or 'none'}), quantized"
