@@ -166,6 +166,19 @@ def quantize_weight(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q, scale
 
 
+def quantize_weight_rows(w: torch.Tensor, rows: int = 16384) -> tuple[torch.Tensor, torch.Tensor]:
+    """`quantize_weight` of w [N, K], `rows` rows at a time (a multiple of 128: whole blocks, so the same result), into
+    tensors allocated once: the fp32 temporaries stay a chunk's size beside a large weight (a 262,144-row head)."""
+    n, k = w.shape
+    if rows % GROUP or n % GROUP or k % GROUP:
+        raise ValueError(f"block quantization of {n} x {k} in chunks of {rows} rows: multiples of {GROUP}")
+    q = torch.empty((n, k), dtype=FP8, device=w.device)
+    scale = torch.empty((n // GROUP, k // GROUP), dtype=torch.float32, device=w.device)
+    for r in range(0, n, rows):
+        q[r:r + rows], scale[r // GROUP:(r + rows) // GROUP] = quantize_weight(w[r:r + rows])
+    return q, scale
+
+
 # -- backends -------------------------------------------------------------------------------------------------------
 
 _table: list[tuple[int, int, str, int]] = list(DEFAULT_TABLE)

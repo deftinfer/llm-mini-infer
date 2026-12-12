@@ -12,6 +12,10 @@ drafter may score them with a cheaper head than the target's (on Qwen3.8-27B, 24
   and punctuation (`structural_token_ids`). When too many emitted tokens fall outside the head, the ranking is redone
   and the head rebuilt in place, between steps on the compute stream (`apply`). A target token outside the head is
   never drafted, which costs acceptance at that position, never a wrong token.
+- **A block-FP8 copy of the whole head** (`fp8_copy`: Gemma 4's assistant beside a block-FP8 target,
+  `models.gemma4.assistant`): quantized at load (128 × 128 blocks, absmax / 448), it halves the bytes the head's GEMM
+  reads at decode rows. The BF16 table stays: the heads over a few rows gather from it (a reduced head, the grammar
+  universe's `SubsetHead`). A reduced head has no copy.
 
 The sampler draws each draft with the noise of its true token id (`ids`, ascending, so ties still go to the lowest
 id), so a draft and the target's sample at a position share their noise as with the whole vocabulary.
@@ -29,7 +33,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ...kernels import fp8
+from ...kernels import fp8, ops
 from . import sync_check as sync_checks
 
 log = logging.getLogger(__name__)
@@ -73,9 +77,11 @@ def special_token_ids(model_dir: Path) -> list[int]:
 
 class DraftHead:
     """The drafter's head: `logits(hidden)` [n, size] fp32 over `ids` (int32 [size], ascending; None: the whole
-    vocabulary in order). `head` is the drafter's head [V, hidden] (Qwen's MTP layer: the target's), kept as is."""
+    vocabulary in order). `head` is the drafter's head [V, hidden] (Qwen's MTP layer: the target's), kept as is.
+    `fp8_copy`: the whole head's GEMM on a block-FP8 copy (the module docstring), when it is whole and both its dims are
+    multiples of 128 (`q8`; else None)."""
 
-    def __init__(self, head: torch.Tensor, *, size: int = 0, special: Iterable[int] = ()):
+    def __init__(self, head: torch.Tensor, *, size: int = 0, special: Iterable[int] = (), fp8_copy: bool = False):
         self.full = head
         self.V, self.hidden = head.shape
         size = -(-size // fp8.GROUP) * fp8.GROUP if size else 0  # whole 128-row blocks
@@ -84,6 +90,10 @@ class DraftHead:
         dev = head.device
         self.rebuilds = 0
         self.w = self.ids = None
+        self.q8: tuple[torch.Tensor, torch.Tensor] | None = None  # the FP8 copy: e4m3 [V, hidden], fp32 block scales
+        if fp8_copy and not self.reduced and not (self.V % fp8.GROUP or self.hidden % fp8.GROUP):
+            with torch.inference_mode():
+                self.q8 = fp8.quantize_weight_rows(head)
         if self.reduced:
             self.w = torch.empty((self.size, self.hidden), dtype=head.dtype, device=dev)
         if not self.reduced:
@@ -103,16 +113,20 @@ class DraftHead:
 
     @property
     def bytes(self) -> int:
-        return sum(t.numel() * t.element_size() for t in (self.w, self.ids) if t is not None)
+        return sum(t.numel() * t.element_size() for t in (self.w, self.ids, *(self.q8 or ())) if t is not None)
 
     def describe(self) -> str:
         what = f"{self.size:,} of {self.V:,} tokens" if self.reduced else "the whole vocabulary"
-        return f"{what}, {str(self.full.dtype).removeprefix('torch.')}"
+        return f"{what}, {'block FP8' if self.q8 is not None else str(self.full.dtype).removeprefix('torch.')}"
 
     # -- the step path ---------------------------------------------------------------------------------------------
 
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
-        """[n, size] fp32: a GEMM in the model dtype, then fp32."""
+        """[n, size] fp32: a GEMM in the model dtype, then fp32. With the FP8 copy, the block-FP8 GEMM of the hidden
+        quantized per token and group of 128 (`kernels.fp8`); with every activation in BF16
+        (`kernels.fp8.bf16_activations`), the BF16 table's GEMM."""
+        if self.q8 is not None and fp8.activation_quant():
+            return fp8.gemm(ops.quant_fp8(hidden), *self.q8, out_dtype=hidden.dtype).float()
         return F.linear(hidden, self.w if self.reduced else self.full).float()
 
     # -- the ranking (host) ------------------------------------------------------------------------------------------

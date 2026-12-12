@@ -48,7 +48,8 @@ capture, the FP8 path, the image path and the grammar-aware heads are the shared
 rejected positions stays in the pages past `seq_len`, which no query reads and the next window overwrites. The drafter
 runs after the verification, inside the same body (`_draft`): k assistant steps from each sample row's last committed
 position p, all at RoPE position p (p + 1 with `draft_query_next`), over the target's KV of [0, p], with attention plans
-of its own (`_drafter_meta`).
+of its own (`_drafter_meta`). Beside a block-FP8 target the assistant's wide projections and its head's whole-vocabulary
+GEMM run in block FP8, quantized at load (`draft_fp8`; `models.gemma4.assistant`, `draft_head.DraftHead`).
 """
 
 from __future__ import annotations
@@ -328,6 +329,11 @@ class GemmaRunner(CudaRunnerBase):
     # The last layer on the kept rows (the module docstring) where it keeps every row's bits; False: the full forward
     # always (tests, set before `configure`)
     kept_rows = True
+    # Beside a block-FP8 target: the assistant's q, gate_up and post projections and its head's whole-vocabulary GEMM
+    # on the block-FP8 GEMM, quantized at load (`Gemma4Assistant.to_fp8`, `DraftHead`'s `fp8_copy`). A BF16 target
+    # keeps the BF16 assistant: it has chosen no FP8 GEMM. False: the checkpoint's BF16 assistant always (tests and
+    # harnesses, set before the runner is built)
+    draft_fp8 = True
 
     def __init__(self, model_dir: str | Path, *, device: str = "cuda", dtype: torch.dtype | None = None,
                  attention: str = "auto", max_num_seqs: int = 64, max_num_batched_tokens: int = 2048,
@@ -473,10 +479,19 @@ class GemmaRunner(CudaRunnerBase):
         n_fp8 = self.fp8.attach(self.model)
         self.assistant = None
         self.draft_head: DraftHead | None = None
-        if self.k:  # the MTP assistant: BF16, each layer on the target's last layer of its kind
+        fp8_note = ""  # the load line's account of the assistant's block-FP8 projections
+        if self.k:  # the MTP assistant, each layer on the target's last layer of its kind
             from ...models.gemma4.assistant import build_assistant
 
             self.assistant = build_assistant(assistant, cfg, self.device, self.dtype)
+            to_fp8 = self.draft_fp8 and cfg.quant is not None
+            if to_fp8 and self.cuda:  # the conversion's time (draft_fp8_s) without the load's
+                torch.cuda.synchronize()
+            t2 = time.perf_counter()
+            fp8_proj = self.assistant.to_fp8() if to_fp8 else []
+            if to_fp8 and self.cuda:
+                torch.cuda.synchronize()
+            fp8_s = time.perf_counter() - t2
             self.stats["assistant_layers_shared"] = self.assistant.share(self.model.layers, cfg)
             self.stats["assistant_weight_bytes"] = sum(p.numel() * p.element_size()
                                                        for p in self.assistant.parameters())
@@ -485,8 +500,19 @@ class GemmaRunner(CudaRunnerBase):
             forced = special_token_ids(self.model_dir)
             if grammar and 0 < draft_vocab < cfg.vocab_size:  # JSON's whitespace and punctuation (draft_head.py)
                 forced += structural_token_ids(self.model_dir)
-            self.draft_head = DraftHead(self.assistant.head_weight, size=draft_vocab, special=forced)
-            self.stats.update(draft_head=self.draft_head.describe(), draft_head_bytes=self.draft_head.bytes)
+            t2 = time.perf_counter()
+            self.draft_head = DraftHead(self.assistant.head_weight, size=draft_vocab, special=forced, fp8_copy=to_fp8)
+            if to_fp8 and self.cuda:  # the quantizer's temporaries; the time waits for its kernels
+                torch.cuda.empty_cache()
+                torch.cuda.synchronize()
+            self.stats.update(draft_head=self.draft_head.describe(), draft_head_bytes=self.draft_head.bytes,
+                              assistant_fp8_projections=len(fp8_proj))
+            if fp8_proj or self.draft_head.q8 is not None:  # a start-up part of its own (within load_s)
+                self.stats["draft_fp8_s"] = round(fp8_s + time.perf_counter() - t2, 2)
+                kinds = ", ".join(dict.fromkeys(n.rsplit(".", 1)[-1] for n in fp8_proj))
+                copy = " with its head's copy" if self.draft_head.q8 is not None else ""
+                fp8_note = (f"; {len(fp8_proj)} of its projections in block FP8 ({kinds or 'none'}), quantized"
+                            f"{copy} in {self.stats['draft_fp8_s']:.2f} s")
             if self.assistant.cfg.final_logit_softcapping:
                 raise NotImplementedError("an assistant head with final logit softcapping")
         self.gs = gs = GrammarSampling(grammar=grammar, sparse=sparse_head, universe=draft_universe,
@@ -507,8 +533,9 @@ class GemmaRunner(CudaRunnerBase):
                  f", {n_fp8} block-FP8 projections" if n_fp8 else "", self.attn_kind, self.window,
                  "on" if self.use_graphs else "off",
                  f", MTP k = {self.k} with the assistant ({self.stats['assistant_weight_bytes'] / 2**30:.2f} GiB, its "
-                 f"layers on the target's layers {sorted(set(self.stats['assistant_layers_shared']))}), draft head: "
-                 f"{self.stats['draft_head']}{', queries at p + 1' if self.draft_next else ''}" if self.k else "")
+                 f"layers on the target's layers {sorted(set(self.stats['assistant_layers_shared']))}"
+                 f"{fp8_note}), draft head: {self.stats['draft_head']}"
+                 f"{', queries at p + 1' if self.draft_next else ''}" if self.k else "")
         self.fp8.log_setup()
         if gs.heads is not None:
             log.info(gs.describe())

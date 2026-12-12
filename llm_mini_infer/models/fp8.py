@@ -161,6 +161,20 @@ class Fp8Linear(nn.Module):
         self.weight_scale = nn.Parameter(torch.empty(out_features // fp8.GROUP, in_features // fp8.GROUP,
                                                      dtype=torch.float32), requires_grad=False)
 
+    @classmethod
+    def quantized(cls, lin: nn.Linear) -> Fp8Linear:
+        """A BF16 projection (no bias) as a block-FP8 one on its weight's device, returning the weight's dtype:
+        `kernels.fp8.quantize_weight_rows` of the weight (128 × 128 blocks, absmax / 448, as FP8 checkpoints are made;
+        no calibration data)."""
+        if lin.bias is not None:
+            raise ValueError("a block-FP8 projection has no bias")
+        with torch.device("meta"):
+            out = cls(lin.in_features, lin.out_features, lin.weight.dtype)
+        q, scale = fp8.quantize_weight_rows(lin.weight)
+        out.weight = nn.Parameter(q, requires_grad=False)
+        out.weight_scale = nn.Parameter(scale, requires_grad=False)
+        return out
+
     def forward(self, x: torch.Tensor | QuantAct) -> torch.Tensor:
         w, ws = self.weight, self.weight_scale
         if isinstance(x, QuantAct):

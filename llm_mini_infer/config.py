@@ -509,7 +509,8 @@ _FP8_PATH = "every prompt is computed and reused on the FP8 path"
 RETIRED: dict[tuple[str, str | None], tuple[str, str]] = {
     ("dev.speculative.draft_head_dtype", None): ("0.8.0", "the drafter's head is in the model dtype, "
                                                           "dev.runner.cuda.dtype's: on Gemma 4 the assistant's own "
-                                                          "head, on Qwen3.8 the target's"),
+                                                          "head (beside a block-FP8 target its whole-vocabulary GEMM "
+                                                          "on a block-FP8 copy), on Qwen3.8 the target's"),
     ("dev.runner.cuda.fp8_gemm", "flashinfer"): ("0.8.0", "the FP8 GEMMs take auto, cutlass, sglang or torch"),
     ("dev.runner.cuda.always_split", None): ("0.8.0", "the split follows structured output: on, every step runs as a "
                                                       "forward graph and a sampling graph; off, every step is fused"),

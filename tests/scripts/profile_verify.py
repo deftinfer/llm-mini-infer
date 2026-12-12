@@ -286,12 +286,14 @@ GEMM = r"nvjet|gemm|gemv|cublas|cutlass|xmma|splitKreduce|dot_kernel|reduce_1Blo
 # assistant's full layer), FlashInfer and our window kernel (the sliding layers; the assistant's sliding layers are
 # FlashInfer's either way), our sampler, then the
 # BF16 GEMMs: the tied head, the assistant's layers and head (cuBLAS: nvjet, its CUTLASS kernels, gemv, split-K; our
-# small-M kernel at 1-2 rows), and torch.index_select's kernels (indexSelectSmallIndex up to 16 ids,
-# indexSelectLargeIndex above): the grammar-aware heads' gathers, the sparse head's rows of the tied head (its cap,
-# 1,024 rows of 5,376 BF16: 11 MB a step) and the universe head's rebuild (when the universe grows), next to the step's
-# small selects of hidden rows, positions and slot tables (0.07-0.08 ms a step on the 31B at k = 3), so a head's gather
-# is the heads-on run's excess over the heads-off run's. Everything else (torch's elementwise, other index and copy
-# kernels: the softcap, the fp32 logits, verification, the drafter's glue) is "other".
+# small-M kernel at 1-2 rows; beside a block-FP8 target the assistant's q, gate_up and post projections and its
+# whole-vocabulary head are FP8 GEMMs, their inputs quantized by our kernel), and torch.index_select's kernels
+# (indexSelectSmallIndex up to 16 ids, indexSelectLargeIndex above): the grammar-aware heads' gathers, the sparse
+# head's rows of the tied head (its cap, 1,024 rows of 5,376 BF16: 11 MB a step) and the universe head's rebuild (when
+# the universe grows), next to the step's small selects of hidden rows, positions and slot tables (0.07-0.08 ms a step
+# on the 31B at k = 3), so a head's gather is the heads-on run's excess over the heads-off run's. Everything else
+# (torch's elementwise, other index and copy kernels: the softcap, the fp32 logits, verification, the drafter's glue)
+# is "other".
 VERIFY_CATEGORIES: list[tuple[str, re.Pattern[str]]] = [
     ("memcpy", MEMCPY),
     ("norm_act_quant", re.compile(OURS)),
