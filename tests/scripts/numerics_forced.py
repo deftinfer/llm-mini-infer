@@ -1314,18 +1314,20 @@ def load_kv_scales(path: str | Path) -> dict[tuple[str, int], tuple[float, float
 
 class KvFakeQuant:
     """`--kv-dtype`: the KV an FP8 pool would hold, in today's BF16 pools. Each layer's KV write goes through one of two
-    context methods (`Gemma4Context.qkv_store`, Qwen's `ForwardContext.qk_rope_store`: the store ops' only callers);
-    wrapped here, each rounds the step's written slots in place (`e4m3_round`) right after the store, before that
-    layer's attention reads them, so a step's own new keys are rounded too. Graph capture runs the Python once: the
-    rounding is in every graph. `fp8`: Gemma 4's full layers (its one stored plane with `attention_k_eq_v`, else K and
-    V) and Qwen's every attention layer, the MTP layer included (the pool's last; K after its norm and RoPE, V);
-    `fp8-all`: Gemma 4's sliding layers too. The drafter reads the rounded KV like the target, and a hit's recomputed
-    KV writes through the same methods. Counters per layer and plane stay on the device (no host
-    sync inside a graph): the values real tokens wrote (padding rows write the null page, 0), those beyond 448 × the
-    scale (saturated by the clamp) and the largest magnitude. `scales`: (kind, pool index) -> (K's, V's), each a power
-    of two (default 1.0, the engines' default without checkpoint scales; neither checkpoint ships any). Its temporaries
-    count in the memory profile, so an arm's pools can hold a few pages fewer than its BF16 twin's (`--num-pages` pins
-    them)."""
+    context methods (`Gemma4Context.qkv_store`, Qwen's `ForwardContext.qk_rope_store`); wrapped here, each rounds the
+    step's written slots in place (`e4m3_round`) right after the store, before that layer's attention reads them, so a
+    step's own new keys are rounded too. The Gemma 4 runner's last layer on the kept rows (`GemmaRunner._forward_kept`)
+    stores its V with the store op itself, past the context method, so while the wrappers are installed that path is
+    off (`GemmaRunner.kept_rows`): the last layer runs the whole forward, whose rows have the same bits. Graph
+    capture runs the Python once: the rounding is in every graph. `fp8`: Gemma 4's full layers (its one stored plane
+    with `attention_k_eq_v`, else K and V) and Qwen's every attention layer, the MTP layer included (the pool's last;
+    K after its norm and RoPE, V); `fp8-all`: Gemma 4's sliding layers too. The drafter reads the rounded KV like the
+    target, and a hit's recomputed KV writes through the same methods. Counters per layer and plane stay on the device
+    (no host sync inside a graph): the values real tokens wrote (padding rows write the null page, 0), those beyond
+    448 × the scale (saturated by the clamp) and the largest magnitude. `scales`: (kind, pool index) -> (K's, V's),
+    each a power of two (default 1.0, the engines' default without checkpoint scales; neither checkpoint ships any). Its
+    temporaries count in the memory profile, so an arm's pools can hold a few pages fewer than its BF16 twin's
+    (`--set dev.cache.num_pages=N` pins them)."""
 
     SLOTS = 256  # (kind, layer) pairs counted
 
@@ -1354,7 +1356,10 @@ class KvFakeQuant:
                 "scales": {f"{k}:{i}": list(ss) for (k, i), ss in sorted(self.scales.items())} or 1.0}
 
     def install(self) -> None:
-        """The wrappers, before the engine is built (its memory profile and graph capture store KV)."""
+        """The wrappers, before the engine is built (its memory profile and graph capture store KV). Once: a second
+        install would record the wrappers as what `uninstall` restores."""
+        if self._undo:
+            raise RuntimeError("the KV fake-quant is installed already")
         from llm_mini_infer.models.gemma4.backend import SLIDING, Gemma4Context
         from llm_mini_infer.models.qwen3_5.backend import ForwardContext
 
@@ -1378,8 +1383,12 @@ class KvFakeQuant:
             self.round("full", layer.index, {0: kv[:, 0], 1: kv[:, 1]}, ctx.meta.kv_page, ctx.meta.kv_off)
             return q
 
-        self._undo = [(Gemma4Context, "qkv_store", gemma), (ForwardContext, "qk_rope_store", qwen)]
+        from llm_mini_infer.runner.cuda.gemma import GemmaRunner
+
+        self._undo = [(Gemma4Context, "qkv_store", gemma), (ForwardContext, "qk_rope_store", qwen),
+                      (GemmaRunner, "kept_rows", GemmaRunner.kept_rows)]
         Gemma4Context.qkv_store, ForwardContext.qk_rope_store = gemma_store, qwen_store
+        GemmaRunner.kept_rows = False  # the last layer's V through `qkv_store` too (the class docstring)
 
     def uninstall(self) -> None:
         for cls, name, f in self._undo:

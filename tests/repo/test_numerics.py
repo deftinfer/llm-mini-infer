@@ -725,20 +725,45 @@ def _kv8_run(tiny: Tiny, out: Path, kv_dtype: str) -> dict[str, Any]:
     return nfo.run_arm(tiny.refs, switch="on", sets=sets, out=out, kv_dtype=kv_dtype)
 
 
+def test_kv_fake_quant_installs_once() -> None:
+    """A second `install` is refused (it would record the wrappers as the originals); `uninstall` then restores the
+    store methods and the Gemma 4 runner's kept-rows path."""
+    from llm_mini_infer.models.gemma4.backend import Gemma4Context
+    from llm_mini_infer.models.qwen3_5.backend import ForwardContext
+    from llm_mini_infer.runner.cuda.gemma import GemmaRunner
+
+    stores = Gemma4Context.qkv_store, ForwardContext.qk_rope_store
+    k = nfo.KvFakeQuant("fp8", "cpu")
+    k.install()
+    try:
+        assert GemmaRunner.kept_rows is False and Gemma4Context.qkv_store is not stores[0]
+        with pytest.raises(RuntimeError, match="installed already"):
+            k.install()
+    finally:
+        k.uninstall()
+    assert (Gemma4Context.qkv_store, ForwardContext.qk_rope_store) == stores and GemmaRunner.kept_rows is True
+
+
 def test_kv_fake_quant_in_the_engine(tiny: Tiny, tmp_path, monkeypatch) -> None:
     """A forced run with `--kv-dtype fp8` on the tiny models (CPU, eager): every full-attention layer's slots written in
     a step hold E4M3 values when that step's attention reads them (Qwen's MTP layer included), Gemma 4's sliding
     layers' do not; run.json counts every full layer (Gemma 4's: V alone) and nothing saturated; the store methods are
-    the originals again afterwards; the arm's hidden states differ from the BF16 arm's. Then `pairs` on the two arms:
-    the default pair, positions and tokens per verify step from the captures."""
+    the originals again afterwards; the Gemma 4 runner's kept-rows path is off while the run's engine is built (its last
+    layer stores V past the wrapped method) and on again afterwards; the arm's hidden states differ from the BF16
+    arm's. Then `pairs` on the two arms: the default pair, positions and tokens per verify step from the captures."""
     from llm_mini_infer.models.gemma4.backend import Gemma4Context
     from llm_mini_infer.models.qwen3_5.backend import ForwardContext
+    from llm_mini_infer.runner.cuda.gemma import GemmaRunner
 
     seen: dict[tuple[str, int], list[bool]] = {}
     _spy_attention(monkeypatch, seen)
     stores = Gemma4Context.qkv_store, ForwardContext.qk_rope_store
+    kept: list[bool] = []  # the last layer's kept-rows path while the run's engine is built: off (its store is direct)
+    build = nfo.Engine._build
+    monkeypatch.setattr(nfo.Engine, "_build", lambda self, *a: (kept.append(GemmaRunner.kept_rows), build(self, *a))[1])
     res = _kv8_run(tiny, tmp_path, "fp8")
     assert (Gemma4Context.qkv_store, ForwardContext.qk_rope_store) == stores
+    assert kept == [False] and GemmaRunner.kept_rows is True
     assert res["arm"] == "on-kv8-eager" and not res["wrong"] and (tmp_path / "on-kv8-eager" / "run.json").exists()
     kinds, kv = tiny.ref.kinds, res["kv_fake_quant"]
     full = [("full", i) for i in range(kinds.count("full") + (tiny.ref.family == "qwen"))]  # Qwen's MTP layer last
