@@ -24,7 +24,7 @@ from llm_mini_infer.engine.messages import CHECKPOINT_SOURCES
 from ..scripts.numerics_forced import admission
 from ..support.forced import Bits, ForcedRun, QwenForcedRun
 from ..support.gemma_gpu import W
-from ..support.gemma_gpu import fp8_pair as fp8_pair  # the fixture: an FP8 target and its BF16 assistant
+from ..support.gemma_gpu import fp8_pair as fp8_pair  # the fixture: an FP8 target and its assistant
 from ..support.invariance import logits_compared
 from ..support.tiny_qwen import QWEN38_ATTN, make_tiny_fp8_model
 

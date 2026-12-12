@@ -43,7 +43,7 @@ import pytest
 from ..support import golden
 from ..support.forced import Bits, ForcedRun
 from ..support.gemma_gpu import W, to_bf16
-from ..support.gemma_gpu import fp8_pair as fp8_pair  # the fixture: an FP8 target and its BF16 assistant
+from ..support.gemma_gpu import fp8_pair as fp8_pair  # the fixture: an FP8 target and its assistant
 from ..support.gemma_images import png
 from ..support.invariance import LogitsDiffer, logits_compared
 from ..support.tiny_gemma import make_tiny_assistant, make_tiny_gemma_mm_fp8
