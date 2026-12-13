@@ -7,9 +7,9 @@
 the target's KV, writing none.
 
 The 31B's assistant: 4 decoder layers (3 sliding, 1 full), hidden 1,024, a GELU-tanh MLP of 8,192, 32 query heads of
-256 (sliding) and 512 (full), BF16 in the checkpoint, 0.87 GiB. HF's assistant forward, given positions and KV, is the
-reference (tests/models/test_gemma4_assistant.py); the serving engines' drafting semantics are followed
-(`runner.cuda.gemma`).
+256 (sliding) and 512 (full), BF16, 0.87 GiB (BF16 beside a block-FP8 target too: docs/architecture.md, "Speculative
+decoding"). HF's assistant forward, given positions and KV, is the reference
+(tests/models/test_gemma4_assistant.py); the serving engines' drafting semantics are followed (`runner.cuda.gemma`).
 
 **One draft step:** the input is the target's scaled embedding of the last token (the target's `embed_tokens` ×
 bf16(sqrt(5,376)) = 73.5, as HF) concatenated with a backbone-width hidden state, `pre_projection` (10,752 →
@@ -25,16 +25,7 @@ KV heads (16 sliding, 4 full) as the target's own do. Attention scale 1.0, the s
 **The head**: the assistant's own embedding table (or an untied `lm_head`) over the whole vocabulary, softcapped when
 `final_logit_softcapping` is set. A checkpoint with the centroid head (`use_ordered_embeddings`, the E2B/E4B
 assistants') is refused at load. The CUDA runner scores drafts with `runner.cuda.draft_head.DraftHead`; beside a
-block-FP8 target its whole-vocabulary GEMM runs on a block-FP8 copy of this table.
-
-**Block FP8 beside a block-FP8 target** (`to_fp8`, called by the CUDA runner; `build_assistant` always returns the
-checkpoint's BF16 model): the projections of the kinds in `FP8_KINDS` (q_proj, gate_up_proj, post_projection) become
-`Fp8Linear`s quantized at load from the BF16 weights (128 × 128 blocks, absmax / 448, no data), each quantizing its own
-BF16 input; pre_projection, o_proj and down_proj stay BF16. Drafts change acceptance, and with batch invariance never
-the token the target samples (verification keeps the target's samples; without it a change in acceptance can move the
-target's rounding). Every projection runs through `model.project`. With every
-activation in BF16 (`kernels.fp8.bf16_activations`) a converted projection multiplies its dequantized FP8 weight, not
-the checkpoint's BF16 one.
+block-FP8 target its whole-vocabulary GEMM runs on a block-FP8 copy of this table, quantized at load.
 
 **Numerics** as the target's (models/gemma4/model.py): every norm in fp32, rounded once; the
 sandwich (post norm, residual add, layer scalar) rounded once; q rounded once after its norm and RoPE; GELU-tanh × up
@@ -52,11 +43,9 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import nn
 
-from ...kernels import fp8
 from ...kernels import gemma_ops as gops
 from ..common import Coverage
-from ..fp8 import Fp8Linear
-from .model import DEFAULT_ROPE, FULL, SLIDING, Gemma4Config, RMSNorm, inv_freq, linear, project
+from .model import DEFAULT_ROPE, FULL, SLIDING, Gemma4Config, RMSNorm, inv_freq, linear
 
 if TYPE_CHECKING:
     from .backend import Gemma4Context
@@ -64,14 +53,6 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 MODEL_TYPES = ("gemma4_assistant", "gemma4_unified_assistant")
-
-# The projections `Gemma4Assistant.to_fp8` puts on the block-FP8 GEMM: those with a wide output (on the 31B's assistant
-# q_proj 8,192 or 16,384, gate_up_proj 16,384, post_projection 5,376), whose BF16 weight bytes bound a draft step's
-# time at decode rows, so half the bytes is less time. pre_projection, o_proj and down_proj have N = 1,024: the FP8 GEMM
-# tiles N in blocks of 128, so it runs them on 8 blocks at one row (16 at 64) against `linear`'s one block a weight row
-# at one or two rows, and is slower there than the BF16 projection.
-FP8_KINDS = ("q", "gate_up", "post")
-PROJECTION_KINDS = ("pre", "post", "q", "o", "gate_up", "down")
 
 
 @dataclass(frozen=True)
@@ -211,8 +192,8 @@ class SharedAttention(nn.Module):
         return self.target[0].k_norm
 
     def forward(self, x: torch.Tensor, ctx: Gemma4Context) -> torch.Tensor:
-        q = ctx.q_rope(self, project(self.q_proj, x))  # q_norm, RoPE at the drafter's positions; no KV write
-        return project(self.o_proj, ctx.attention(self, q))
+        q = ctx.q_rope(self, linear(x, self.q_proj.weight))  # q_norm, RoPE at the drafter's positions; no KV write
+        return linear(ctx.attention(self, q), self.o_proj.weight)
 
 
 class AssistantMLP(nn.Module):
@@ -223,7 +204,7 @@ class AssistantMLP(nn.Module):
         self.down_proj = nn.Linear(i, cfg.hidden_size, bias=False, dtype=dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return project(self.down_proj, gops.gelu_tanh_mul(project(self.gate_up_proj, x)))
+        return linear(gops.gelu_tanh_mul(linear(x, self.gate_up_proj.weight)), self.down_proj.weight)
 
 
 class AssistantLayer(nn.Module):
@@ -258,29 +239,6 @@ class Gemma4Assistant(nn.Module):
     def head_weight(self) -> torch.Tensor:
         return self.embed_tokens.weight if self.cfg.tie_word_embeddings else self.lm_head.weight
 
-    def projections(self, kinds: tuple[str, ...] = PROJECTION_KINDS) -> list[tuple[str, nn.Module, str]]:
-        """(kind, owner, attribute) of each projection of the `kinds`: pre and post, then each layer's q, o, gate_up and
-        down."""
-        out = [(kind, self, f"{kind}_projection") for kind in ("pre", "post") if kind in kinds]
-        for layer in self.layers:
-            out += [(kind, layer.self_attn if kind in ("q", "o") else layer.mlp, f"{kind}_proj")
-                    for kind in ("q", "o", "gate_up", "down") if kind in kinds]
-        return out
-
-    @torch.inference_mode()
-    def to_fp8(self) -> list[str]:
-        """The projections of `FP8_KINDS` as block-FP8 `Fp8Linear`s of their BF16 weights (the module docstring), in
-        place; one whose dims are not multiples of 128 stays BF16. Returns the attribute paths converted, by kind in
-        `FP8_KINDS`' order."""
-        names = {id(m): n for n, m in self.named_modules()}
-        done = []
-        for _, owner, attr in [p for kind in FP8_KINDS for p in self.projections((kind,))]:
-            lin = getattr(owner, attr)
-            if type(lin) is nn.Linear and not (lin.in_features % fp8.GROUP or lin.out_features % fp8.GROUP):
-                done.append(f"{names[id(owner)]}.{attr}".lstrip("."))
-                setattr(owner, attr, Fp8Linear.quantized(lin))
-        return done
-
     def share(self, target_layers: nn.ModuleList, target_cfg: Gemma4Config) -> list[int]:
         """Point each layer at the target's last layer of its kind (module docstring); returns their indices."""
         last = {kind: max(i for i, t in enumerate(target_cfg.layer_types) if t == kind) for kind in (SLIDING, FULL)}
@@ -296,7 +254,7 @@ class Gemma4Assistant(nn.Module):
         """emb: the target's scaled embeddings of the input tokens [n, backbone]; hidden: the target's (or the previous
         step's backbone) hidden states [n, backbone]. Returns (the draft hidden [n, hidden], the backbone hidden
         [n, backbone])."""
-        residual = project(self.pre_projection, torch.cat([emb, hidden], dim=-1))
+        residual = linear(torch.cat([emb, hidden], dim=-1), self.pre_projection.weight)
         layers = self.layers
         x = layers[0].input_layernorm(residual)
         last = len(layers) - 1
@@ -308,7 +266,7 @@ class Gemma4Assistant(nn.Module):
             nxt = self.norm.weight if i == last else layers[i + 1].input_layernorm.weight
             residual, x = gops.sandwich(m, residual, layer.post_feedforward_layernorm.weight, nxt, layer.eps,
                                         scalar=layer.layer_scalar)
-        return x, project(self.post_projection, x)
+        return x, linear(x, self.post_projection.weight)
 
     def logits(self, draft_hidden: torch.Tensor) -> torch.Tensor:
         """[n, V] fp32: the head's GEMM in the model dtype (module docstring, "The head"), widened. The reference
