@@ -6,7 +6,7 @@ tests: tests/models/test_gemma4_assistant_fp8.py). CUDA, the kernel library and 
   the bits it has among the others, a CUDA graph replays it with new inputs; the CUTLASS workspace holds every
   configuration's need at any row count a server can run.
 - **Forced runs** (`numerics_forced`, the tiny FP8 pair, MTP k = 3): with graphs the target's states are the
-  unconverted drafter's bit for bit, and graphs give the eager run's states and acceptance; under the KV fake-quant
+  BF16 head's run's bit for bit, and graphs give the eager run's states and acceptance; under the KV fake-quant
   (`--kv-dtype fp8`) a graph run is its eager twin bit for bit (while the fake-quant is installed the last layer runs
   the whole forward, so its V is rounded too).
 """
