@@ -1,12 +1,13 @@
-"""Gemma 4's draft head on a block-FP8 copy beside a block-FP8 target on the GPU (`GemmaRunner.draft_fp8`; the CPU's
-tests: tests/models/test_gemma4_assistant_fp8.py). CUDA, the kernel library and CUTLASS.
+"""Gemma 4's assistant in block FP8 beside a block-FP8 target on the GPU (`GemmaRunner.draft_fp8`; the CPU's tests:
+tests/models/test_gemma4_assistant_fp8.py). CUDA, the kernel library and CUTLASS.
 
-- **The head's GEMM at the 31B assistant's shape** (random weights; 1,024 → 262,144), at 1 to 512 rows: the
-  quantizer's bytes are the reference's, the GEMM is the dequantized product within a BF16 rounding, a row alone has
-  the bits it has among the others, a CUDA graph replays it with new inputs; the CUTLASS workspace holds every
-  configuration's need at any row count a server can run.
+- **The GEMMs at the 31B assistant's shapes** (random weights): q (1,024 → 8,192 and 16,384), gate_up (1,024 →
+  16,384), post (1,024 → 5,376) and the head (1,024 → 262,144), at 1 to 512 rows: the quantizer's bytes are the
+  reference's, the GEMM is the dequantized product within a BF16 rounding, a row alone has the bits it has among the
+  others, a CUDA graph replays it with new inputs; the CUTLASS workspace holds every configuration's need at any row
+  count a server can run.
 - **Forced runs** (`numerics_forced`, the tiny FP8 pair, MTP k = 3): with graphs the target's states are the
-  BF16 head's run's bit for bit, and graphs give the eager run's states and acceptance; under the KV fake-quant
+  unconverted drafter's bit for bit, and graphs give the eager run's states and acceptance; under the KV fake-quant
   (`--kv-dtype fp8`) a graph run is its eager twin bit for bit (while the fake-quant is installed the last layer runs
   the whole forward, so its V is rounded too).
 """
@@ -26,19 +27,19 @@ from llm_mini_infer.runner.cuda.gemma import GemmaRunner
 from llm_mini_infer.runner.cuda.graphs import no_gc
 
 from ..scripts import numerics_forced as nfo
-from ..support.gemma_gpu import fp8_pair as fp8_pair  # the fixture: an FP8 target, an assistant with a 128-aligned head
+from ..support.gemma_gpu import fp8_pair as fp8_pair  # the fixture: an FP8 target and an assistant that converts
 from ..support.kernel_cases import BF, DEV
 
 pytestmark = [pytest.mark.gpu, pytest.mark.cutlass(reason="needs a CUDA GPU, the kernel library and CUTLASS")]
 
-K = 1024  # the 31B assistant's hidden size: the head's K
-SHAPES = {"head": 262144}  # N
+K = 1024  # the 31B assistant's hidden size: every converted GEMM's K
+SHAPES = {"q-sliding": 8192, "q-full": 16384, "gate_up": 16384, "post": 5376, "head": 262144}  # N
 ROWS = (1, 2, 8, 64, 128, 256, 512)
 
 
 @pytest.fixture(scope="module")
 def weights():
-    """The shape's random weight, block-quantized as the runner does (`quantize_weight_rows`)."""
+    """Each shape's random weight, block-quantized as the runner does (`quantize_weight_rows`)."""
     g = torch.Generator(device=DEV).manual_seed(5)
     return {name: fp8.quantize_weight_rows((torch.randn(n, K, device=DEV, generator=g) * 0.05).to(BF))
             for name, n in SHAPES.items()}
@@ -51,7 +52,7 @@ def within_a_rounding(out: torch.Tensor, want: torch.Tensor) -> bool:
 @pytest.mark.parametrize("m", ROWS)
 @pytest.mark.parametrize("name", SHAPES)
 def test_the_draft_gemms_at_the_assistants_shapes(weights, name, m) -> None:
-    """At the head's shape and each row count: `ops.quant_fp8` writes `quant_ref`'s bytes and scales; `fp8.gemm` (the
+    """At each converted shape and row count: `ops.quant_fp8` writes `quant_ref`'s bytes and scales; `fp8.gemm` (the
     dispatch table's pick, as the runner calls it) is `gemm_ref` within a BF16 rounding; the first and last rows alone
     give their bits among the m rows."""
     w, ws = weights[name]
@@ -88,9 +89,9 @@ def test_the_head_scores_on_its_copy_in_a_graph() -> None:
 
 
 def test_the_workspace_holds_every_draft_gemm() -> None:
-    """The CUTLASS workspace (`fp8.CUTLASS_WORKSPACE_BYTES`, allocated once before any capture) holds what the head's
-    GEMM needs at every configuration, the one the dispatch table picks included, from 1 to 16,384 rows (a server's
-    draft rows are at most max_num_seqs: a GEMM that needs more would fail in a step)."""
+    """The CUTLASS workspace (`fp8.CUTLASS_WORKSPACE_BYTES`, allocated once before any capture) holds what each
+    converted shape needs at the configuration the dispatch table picks for it, and at every configuration, from 1 to
+    16,384 rows (a server's draft rows are at most max_num_seqs: a GEMM that needs more would fail in a step)."""
     lib = kbuild.load_cutlass()
     sm = torch.cuda.get_device_properties(0).multi_processor_count
     l2 = getattr(torch.cuda.get_device_properties(0), "L2_cache_size", 0)
@@ -147,11 +148,11 @@ def test_graphs_keep_the_targets_states_and_the_eager_drafts(forced) -> None:
     """With graphs, the FP8 drafter's run has the BF16 drafter's target states bit for bit (`same`, the hidden states
     only), and the eager run's tokens, states and acceptance at every verify step (`same --common`: a graph run keeps
     the answer's states, an eager run the prompt's too), so its drafts' graphs give their eager steps' drafts. The FP8
-    head ran: the stats count its copy, and the assistant's weights are the BF16 run's."""
+    path ran: the stats count the converted projections and the head's copy."""
     (fp8_dir, fp8_run), (bf16_dir, bf16_run), (eager_dir, _) = forced("fp8"), forced("bf16"), forced("eager")
     st, sb = fp8_run["settings"]["runner"], bf16_run["settings"]["runner"]
-    assert st["graphs"] and st["draft_head"].endswith("block FP8") and st["draft_head_bytes"] > 0
-    assert sb["draft_head_bytes"] == 0 and sb["assistant_weight_bytes"] == st["assistant_weight_bytes"]
+    assert st["graphs"] and st["assistant_fp8_projections"] == 9 and st["draft_head"].endswith("block FP8")
+    assert sb["assistant_fp8_projections"] == 0 and sb["draft_head_bytes"] == 0
     res = nfo.same(fp8_dir, bf16_dir, accept=False)
     assert res and all(r["ok"] for r in res), res
     res = nfo.same(fp8_dir, eager_dir, common=True)
