@@ -458,7 +458,7 @@ def test_a_drain_closes_kept_alive_connections_after_their_next_response(tmp_pat
 # -- a shared GPU --------------------------------------------------------------------------------------------------
 
 def test_a_gpu_without_our_share_free_refuses_to_start() -> None:
-    from llm_mini_infer.runner.cuda.runner import check_free_memory
+    from llm_mini_infer.runner.cuda.step import check_free_memory
 
     gib = 2**30
     check_free_memory(int(90 * gib), 96 * gib, 0.9, "cuda:0")  # 86.4 GiB wanted, 90 free

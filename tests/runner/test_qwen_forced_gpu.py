@@ -1,6 +1,6 @@
 """The forced prefix in the Qwen runner on CUDA (`dev.structured_output.forced_prefix`; architecture.md, "Grammar-aware
 heads"): BF16 with our kernels and CUDA graphs on `qwen_gpu`'s tiny Qwen with its MTP layer, through the scheduler and
-the engine loop, in structured output's configuration (the heads, always-split graphs, the EOS-free finish). A grammar's
+the engine loop, in structured output's configuration (the heads, split graphs, the EOS-free finish). A grammar's
 forced tokens, and the sample after them, run in the request's final prefill row (FlashInfer's chunked GDN prefill and
 its attention plan) instead of decode and verify rows (the GDN decode and verify kernels), so their bits move as any
 change of a position's row kind moves them: the tokens agree with the sampled path's up to a near tie of transformers'
@@ -26,7 +26,7 @@ def run(model, k: int, forced: bool):
     checkpoint, their final chunks taking their grammars' forced tokens with `forced`."""
     r = gpu_run(model, k, max_num_seqs=32, budget=256, num_pages=2048, caching=True, ckpt_slots=8,
                 grammars=Grammars(FakeGrammar(VOCAB, (EOS,))), forced_prefix=forced, eos_free_finish=True,
-                sparse_head=True, draft_universe=k > 0, always_split=True)
+                sparse_head=True, draft_universe=k > 0)
     r.add(0, MANY[0], max_tokens=40, grammar=forced_json(0), ignore_eos=False)
     r.run()
     for i, p in enumerate(MANY[1:24], 1):

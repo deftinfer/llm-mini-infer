@@ -39,7 +39,6 @@ from llm_mini_infer.sched.scheduler import Scheduler
 from ..support.fuzzing import event, fuzz_settings
 from ..support.mtp_workloads import mtp_workloads, run_mtp_workload
 from ..support.nan_cases import nan_workloads, run_nan_workload
-from ..support.precise_cases import precise_workloads, run_precise_workload
 from ..support.radix_model import run_scenario, scenarios
 from ..support.window_workloads import (
     arena_hits,
@@ -52,7 +51,7 @@ from ..support.workloads import cache_workloads, image_workloads, pressure_pairs
 
 # suite: (its workloads, its run function, the faults it can have besides `COMMON` and `METHOD`); the fuzz suites of
 # tests/scripts/fuzz_campaign.py that cover the checks' branches: GDN and attention-only caches, the arena's windows,
-# images (the encoder cache), MTP, the precise prefix, NaN rollback
+# images (the encoder cache), MTP, NaN rollback
 SUITES: dict[str, tuple[Callable[[], st.SearchStrategy], Callable[[dict], Any], tuple[str, ...]]] = {
     "cache_sched": (cache_workloads, run_cache_workload, ()),
     "cache_pressure": (pressure_pairs, run_cache_workload, ()),
@@ -61,7 +60,6 @@ SUITES: dict[str, tuple[Callable[[], st.SearchStrategy], Callable[[dict], Any], 
     "images": (image_workloads, run_image_workload, ("encoder",)),
     "gemma_images": (gemma_image_workloads, run_gemma_image_workload, ("window_table", "encoder")),
     "mtp": (mtp_workloads, run_mtp_workload, ()),
-    "precise": (precise_workloads, run_precise_workload, ()),
     "nan": (nan_workloads, run_nan_workload, ("window_table",)),  # some in window mode
 }
 COMMON = ("refcount", "free_list", "tree_refs", "state_slot", "ckpt_slot", "page_table", "table_type", "page_id",

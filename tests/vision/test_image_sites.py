@@ -7,7 +7,6 @@ keyword arguments to the pool's workers (the budget and images.max_source_pixels
 from __future__ import annotations
 
 import ast
-import os
 from pathlib import Path
 
 import pytest
@@ -80,7 +79,6 @@ def test_the_launcher_passes_the_pool_its_settings(tmp_path) -> None:
     from types import SimpleNamespace
 
     from llm_mini_infer import config, launcher
-    from llm_mini_infer.vision import arena as px_arena
     from llm_mini_infer.vision.pool import worker_main
 
     model = tmp_path / "gemma"
@@ -102,10 +100,10 @@ def test_the_launcher_passes_the_pool_its_settings(tmp_path) -> None:
         def start(self) -> None:
             pass
 
-    readies, locks = [], []
+    readies, pool = [], None
     try:
         pool = launcher._start_images(cfg, SimpleNamespace(Pipe=mp.Pipe, Process=Recorded, RawArray=mp.RawArray),
-                                      str(tmp_path), locks)
+                                      str(tmp_path))
         readies = pool.start()
         respawn = pool.spawn(1, epoch=3)  # a dead worker's respawn: the same settings, its new epoch
         readies.append(respawn)
@@ -121,9 +119,8 @@ def test_the_launcher_passes_the_pool_its_settings(tmp_path) -> None:
     finally:
         for r in readies:
             r.close()
-        px_arena.remove(cfg.pixel_arena)
-        for fd in locks:  # the arena's lock (llm_mini_infer.leftovers), after its removal as the launcher does
-            os.close(fd)
+        if pool is not None:
+            pool.arena.close()
 
 
 def test_the_guard_sees_every_import_form(tmp_path) -> None:

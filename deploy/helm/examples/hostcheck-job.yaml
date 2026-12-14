@@ -22,9 +22,9 @@
 # loads (default: 2 and 4 requests/s, at most 32 and 64 in flight).
 #
 # It needs the GPU's memory free: on a time-sliced GPU another pod may hold some, and the check then says so and stops.
-# Set the node selector to your GPU's product label (the placeholder below), the image's tag, a pull secret for a
-# private registry (`imagePullSecrets`), and the Hugging Face token's secret for gated models. The image runs as its
-# llm-mini-infer user (10001).
+# Set the node selector to your GPU's product label (in place of REPLACE-WITH-THE-GPU-PRODUCT-LABEL, which matches no
+# node), the image's tag, a pull secret for a private registry (`imagePullSecrets`), and the Hugging Face token's
+# secret for gated models. The image runs as its llm-mini-infer user (10001).
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -53,10 +53,10 @@ spec:
           operator: "Exists"
           effect: "NoSchedule"
       nodeSelector:
-        nvidia.com/gpu.product: "<the GPU's product label>"
+        nvidia.com/gpu.product: "REPLACE-WITH-THE-GPU-PRODUCT-LABEL"
       containers:
         - name: hostcheck
-          image: ghcr.io/deftinfer/llm-mini-infer:0.8.0  # the release (pyproject's version), as the chart's default
+          image: ghcr.io/deftinfer/llm-mini-infer:0.9.0  # the release (pyproject's version), as the chart's default
           # The model and its assistant (the image's deploy/config.yaml has the rest;
           # tests/deploy/test_deploy_contract.py checks what they serve together); no k: the assistant drafts
           # llm-mini-infer's own default
@@ -83,8 +83,6 @@ spec:
           volumeMounts:
             - name: cache
               mountPath: /cache
-            - name: shm
-              mountPath: /dev/shm
             - name: inputs
               mountPath: /inputs
               readOnly: true
@@ -96,7 +94,3 @@ spec:
         - name: cache
           emptyDir:
             sizeLimit: 100Gi
-        - name: shm
-          emptyDir:
-            medium: Memory
-            sizeLimit: 2Gi

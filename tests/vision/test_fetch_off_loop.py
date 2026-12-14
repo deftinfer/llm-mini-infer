@@ -159,7 +159,7 @@ def test_a_cancelled_fetch_and_the_fetchers_close_leave_no_decode_running() -> N
 @pytest.mark.skipif(fetch._b64.__name__ != "pybase64" or not hasattr(__import__("os"), "sched_setaffinity"),
                     reason="pybase64 is absent, or no thread affinity on this platform")
 def test_the_decode_thread_runs_on_the_spare_cores(monkeypatch) -> None:
-    """A frontend gives the fetcher the cores the engine and the frontends leave (`api.server`): its decode thread runs
+    """The frontend gives the fetcher the cores the engine and the frontend leave (`api.server`): its decode thread runs
     there, not on the event loop's core."""
     import os
 

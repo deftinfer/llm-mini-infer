@@ -73,10 +73,11 @@ def test_the_deployment_renders_the_values(tmp_path) -> None:
     assert env["VLLM_API_KEY"]["valueFrom"]["secretKeyRef"] == {"name": "llm-secrets", "key": "VLLM_API_KEY"}
     assert env["HF_TOKEN"]["valueFrom"]["secretKeyRef"] == {"name": "llm-secrets", "key": "HF_TOKEN"}
     assert not kind(docs, "Secret") and not kind(docs, "SealedSecret")
-    # one GPU, CPU limits for the derived defaults, the shm arena, the cache volume
+    # one GPU, CPU limits for the derived defaults, the cache volume, and no volume in memory (the pixel arena needs
+    # no /dev/shm of a set size: `llm_mini_infer.vision.arena`)
     assert c["resources"]["limits"]["nvidia.com/gpu"] == 1 and c["resources"]["limits"]["cpu"] == "16"
     vols = {v["name"]: v for v in spec["volumes"]}
-    assert vols["shm"]["emptyDir"]["medium"] == "Memory" and "emptyDir" in vols["cache"]
+    assert set(vols) == {"config", "cache"} and vols["cache"]["emptyDir"].get("medium") is None
     assert spec["runtimeClassName"] == "nvidia"
     # never beside the pods named in avoidPodsWithLabels, nor beside another llm-mini-infer
     terms = spec["affinity"]["podAntiAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]

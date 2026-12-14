@@ -57,12 +57,12 @@ _ALLOCATED = Phase.ALLOCATED  # `stage` and `encode`'s one compare
 @dataclass(frozen=True)
 class VisionOptions:
     """Images: the encoder pool's rows (rounded up to the encoder cache's blocks), the image tokens one step may
-    encode, the pixel arena file (`vision.arena`), and Gemma 4's image budget (images.max_soft_tokens: the tower's
-    graph buckets follow it; None: the checkpoint's)."""
+    encode, the pixel arena's handle (`vision.arena.Handle`; None: none to map), and Gemma 4's image budget
+    (images.max_soft_tokens: the tower's graph buckets follow it; None: the checkpoint's)."""
 
     encoder_rows: int
     encoder_budget: int
-    arena: str = ""
+    arena: Any = None
     max_soft_tokens: int | None = None
 
 
@@ -236,7 +236,7 @@ class ImageEncoder:
         self.rows = -(-opts.encoder_rows // 16) * 16  # whole blocks of the scheduler's encoder cache
         self.budget = opts.encoder_budget
         self.arena: Any = None
-        if opts.arena:
+        if opts.arena is not None:
             from ...vision.arena import map_readonly
 
             self.arena = map_readonly(opts.arena)

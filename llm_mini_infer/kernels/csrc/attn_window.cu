@@ -18,9 +18,11 @@
 // A group of one split (n = 1) takes all the keys, in KV tiles from lo rounded down to 16, and writes the tile's
 // output. A group of n > 1 splits takes split s = lo / split_keys + j: the keys [s × split_keys, (s + 1) × split_keys)
 // of [lo, hi), empty past hi. It writes fp32 partials (O unnormalised, m, l) that `attn_window_merge_kernel` sums in
-// split order. Lengths come from the device row table. A CUDA graph replays them with new lengths (MTP: rows
-// planned for an upper bound get their true lengths written on the device). An item whose row is −1 is padding: its
-// CTA exits.
+// split order, or, with `counters` (the last-arriver merge), the group's last CTA to finish: each split CTA counts its
+// arrival on its group's counter, and the one that brings it to n merges the group with the merge kernel's arithmetic
+// while its partials may still be in the L2, then resets the counter. Lengths come from the device row table. A CUDA
+// graph replays them with new lengths (MTP: rows planned for an upper bound get their true lengths written on the
+// device). An item whose row is −1 is padding: its CTA exits.
 //
 // **Decode CTA.** 4 warps. Warp w owns the dims [64 w, 64 w + 64) of the QK product and of the output. Per KV tile
 // of 16 keys (K and V double-buffered with cp.async, 16-byte chunks XOR-swizzled by key), each warp computes its
@@ -31,9 +33,9 @@
 // tile after the last scales by exactly 1 and adds exactly 0. So the extra tiles a CTA visits do not change the
 // query's bits.
 //
-// **Full attention's sizes** (`attn_window_kernel<true>`, Qwen3.8's full layers, no window): a decode query at absolute
-// position p splits its keys at multiples of its own size, `split_keys` · 2^m (common.cuh `lmk_split_size`), so a tile
-// whose rows straddle a size boundary walks the hull of their ranges and masks each row to its own.
+// **Full attention's sizes** (`attn_window_kernel<true, false>`, Qwen3.8's full layers, no window): a decode query at
+// absolute position p splits its keys at multiples of its own size, `split_keys` · 2^m (common.cuh `lmk_split_size`),
+// so a tile whose rows straddle a size boundary walks the hull of their ranges and masks each row to its own.
 //
 // **Prefill rows** (`attn_window_prefill_kernel`: the many queries of a prompt; whole, no split). A tile is 64 query
 // rows (32 positions on Gemma 4). It reads the window's keys once for 4 times the queries. The decode CTA re-reads
@@ -130,13 +132,113 @@ struct Smem {
   float s[WARPS][ROWS][KT];                         // partial scores
 };
 
-template <bool CLASSES>
+// The last-arriver merge's arrival: a GPU-scope add that releases this CTA's partials (ordered before it by the barrier
+// ahead of it); returns the count before it. The last to arrive then acquires the others' (`acquire_gpu`): a fence
+// after the add, so the CTAs that do not merge skip it.
+__device__ __forceinline__ int arrive(int* p) {
+  int old;
+  asm volatile("atom.release.gpu.global.add.s32 %0, [%1], 1;\n" : "=r"(old) : "l"(p) : "memory");
+  return old;
+}
+__device__ __forceinline__ void acquire_gpu() { asm volatile("fence.acq_rel.gpu;\n" ::: "memory"); }
+
+// The last arriver's merge of its group (rows [0, n_rows) of a tile of TR rows; NT threads): the merge kernel's
+// arithmetic per element (`attn_window_merge_kernel`). One thread a row turns its splits' (m, l) into weights and
+// their sum in split order, as the merge kernel's thread 0 does (the same max, exp2f, serial sum and 1 / L); then each
+// thread sums its 4 dims of RB rows over SB splits at a time, the loads issued before the sums, in split order with
+// zero weights skipped, and rounds once. `scratch`: the KV stages, free past the barrier (the splits' (m, l), the
+// weights, 1 / L: 6,208 B of 32,768). The
+// partials are read through the L2 (ld.global.cg), never through the non-coherent path, since other CTAs wrote them
+// during this launch. Out of line, so the main loop's code is the kernel's own. Then the counter is reset for the next
+// launch (stream order: its CTAs read it after their PDL wait).
+template <int TR, int NT, int RB, int SB>
+__device__ __noinline__ void merge_group(unsigned char* scratch, const float* o_part, const float* ml_part, bf16* out,
+                                         int* counters, int64_t first, int n_splits, int n_rows, int f0, int G, int H,
+                                         int kvh, int qstart) {
+  constexpr int S = MAX_MERGE_SPLITS;
+  float* mm = reinterpret_cast<float*>(scratch);  // [TR][S] each
+  float* ll = mm + TR * S;
+  float* ww = ll + TR * S;
+  float* inv_l = ww + TR * S;  // [TR]
+  const int tid = threadIdx.x;
+  for (int i = tid; i < n_rows * n_splits; i += NT) {
+    const int r = i / n_splits, s = i - r * n_splits;
+    const float2 ml = __ldcg(reinterpret_cast<const float2*>(ml_part + ((first + s) * TR + r) * 2));
+    mm[r * S + s] = ml.x;
+    ll[r * S + s] = ml.y;
+  }
+  __syncthreads();
+  if (tid < n_rows) {
+    const float* m = mm + tid * S;
+    const float* l = ll + tid * S;
+    float mx = -INFINITY;
+    for (int s = 0; s < n_splits; ++s) {
+      if (l[s] > 0.0f) mx = fmaxf(mx, m[s]);
+    }
+    float L = 0.0f;
+    for (int s = 0; s < n_splits; ++s) {
+      const float w = l[s] > 0.0f ? exp2f(m[s] - mx) : 0.0f;
+      ww[tid * S + s] = w;
+      L += w * l[s];
+    }
+    inv_l[tid] = L > 0.0f ? 1.0f / L : 0.0f;
+  }
+  __syncthreads();
+  constexpr int TPR = D / 4;    // threads a row: 4 dims each
+  constexpr int RS = NT / TPR;  // rows at once
+  const int d = (tid % TPR) * 4, h = tid / TPR;
+  for (int r0 = h; r0 < n_rows; r0 += RS * RB) {
+    float4 acc[RB];
+#pragma unroll
+    for (int j = 0; j < RB; ++j) acc[j] = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int s0 = 0; s0 < n_splits; s0 += SB) {
+      float4 v[RB][SB];
+#pragma unroll
+      for (int j = 0; j < RB; ++j)
+#pragma unroll
+        for (int u = 0; u < SB; ++u) {
+          const int r = r0 + RS * j, s = s0 + u;
+          v[j][u] = (r < n_rows && s < n_splits && ww[r * S + s] != 0.0f)
+                        ? __ldcg(reinterpret_cast<const float4*>(o_part + ((first + s) * TR + r) * D + d))
+                        : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+#pragma unroll
+      for (int j = 0; j < RB; ++j)
+#pragma unroll
+        for (int u = 0; u < SB; ++u) {
+          const int r = r0 + RS * j, s = s0 + u;
+          if (r >= n_rows || s >= n_splits) continue;
+          const float w = ww[r * S + s];
+          if (w == 0.0f) continue;
+          acc[j].x += w * v[j][u].x;
+          acc[j].y += w * v[j][u].y;
+          acc[j].z += w * v[j][u].z;
+          acc[j].w += w * v[j][u].w;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < RB; ++j) {
+      const int r = r0 + RS * j;
+      if (r >= n_rows) continue;
+      const int f = f0 + r, p = f / G;
+      const float inv = inv_l[r];
+      bf16* dst = out + ((int64_t)(qstart + p) * H + kvh * G + f % G) * D + d;
+      *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(acc[j].x * inv, acc[j].y * inv);
+      *reinterpret_cast<__nv_bfloat162*>(dst + 2) = __floats2bfloat162_rn(acc[j].z * inv, acc[j].w * inv);
+    }
+  }
+  if (tid == 0) counters[first] = 0;
+}
+
+// FOLD: the last-arriver merge compiled in (a launch with counters). Without it the kernel is the code of a kernel that
+// has none, so launches that keep the merge kernel run exactly that code.
+template <bool CLASSES, bool FOLD>
 __global__ void __launch_bounds__(THREADS, 2)
     attn_window_kernel(const bf16* __restrict__ q, int H, int G, int Hkv, const bf16* __restrict__ kv,
                        int64_t page_stride, int64_t plane_stride, int page_size, const int* __restrict__ wpt,
                        int64_t wpt_stride, int window_left, float scale, const Row* __restrict__ rows,
                        const Item* __restrict__ items, int split_keys, bf16* __restrict__ out,
-                       float* __restrict__ o_part, float* __restrict__ ml_part) {
+                       float* __restrict__ o_part, float* __restrict__ ml_part, int* __restrict__ counters) {
   lmk_pdl_wait();  // PDL: read nothing a predecessor writes before this (common.cuh)
   lmk_pdl_trigger();
   extern __shared__ unsigned char smem_raw[];
@@ -378,6 +480,23 @@ __global__ void __launch_bounds__(THREADS, 2)
         *reinterpret_cast<__nv_bfloat162*>(dst + d) = __floats2bfloat162_rn(o[n][2 * h] * inv, o[n][2 * h + 1] * inv);
       }
     }
+  }
+
+  // -- the last-arriver merge (`counters`): groups of more than one split --
+  if constexpr (FOLD) {
+    if (counters == nullptr || n_splits <= 1) return;
+    // Arrival, once per CTA, after all of its partial stores (empty splits and rows past the queries included): the
+    // barrier orders every thread's stores before thread 0's release
+    const int64_t first = item - j;  // the group's first item: its counter and its partials' base
+    __syncthreads();
+    int won = 0;
+    if (tid == 0 && arrive(counters + first) == n_splits - 1) {
+      acquire_gpu();
+      won = 1;
+    }
+    if (!__syncthreads_or(won)) return;
+    merge_group<ROWS, THREADS, 4, 8>(sm.kv[0][0], o_part, ml_part, out, counters, first, n_splits,
+                                     max(0, min(ROWS, rw.nq * G - f0)), f0, G, H, it.kvh, rw.qstart);
   }
 }
 
@@ -730,25 +849,32 @@ __global__ void attn_window_merge_kernel(int H, int G, const Row* __restrict__ r
 // q, out: [T, H, 256]. kv: the pages of a sliding layer, [pages, 2, page_size, Hkv, 256] (`page_stride` elements a
 // page, `plane_stride` from K to V). wpage_table: int32 [slots, pages of a row] by absolute page. o_part
 // [n_items, 16, 256] fp32 and ml_part [n_items, 16, 2] fp32 hold the partials of groups of more than one split
-// (n <= 32) for the merge. `split_keys`: keys per split, a multiple of 16.
+// (n <= 32) for the merge. `split_keys`: keys per split, a multiple of 16. `counters` (or null): int32 [n_items], all
+// 0, indexed by a group's first item: the split kernel's last CTA of each group merges it (the last-arriver merge, see
+// Decode rows above), with the merge kernel's arithmetic, so the bits are the same, and no merge kernel runs; each
+// counter is 0 again when the launch ends.
 LMK_API int lmk_attn_window(const void* q, int H, int Hkv, const void* kv, int64_t page_stride, int64_t plane_stride,
                             int page_size, const void* wpage_table, int64_t wpt_stride, int window_left, float scale,
                             const void* rows, const void* items, int n_items, const void* groups, int n_groups,
-                            int split_keys, void* out, void* o_part, void* ml_part, cudaStream_t stream) {
+                            int split_keys, void* out, void* o_part, void* ml_part, void* counters,
+                            cudaStream_t stream) {
   if (n_items <= 0) return 0;
   const int G = H / Hkv;
   if (H % Hkv || ROWS % G || window_left < 0 || n_groups <= 0 || split_keys <= 0 || split_keys % KT) return -1;
   const int smem = (int)sizeof(Smem);
   static bool init = false;
   if (!init) {
-    cudaFuncSetAttribute(attn_window_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    cudaFuncSetAttribute(attn_window_kernel<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    cudaFuncSetAttribute(attn_window_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     init = true;
   }
-  const int st = lmk_launch(attn_window_kernel<false>, dim3(n_items), dim3(THREADS), smem, stream, (const bf16*)q, H, G,
-                            Hkv, (const bf16*)kv, page_stride, plane_stride, page_size, (const int*)wpage_table,
-                            wpt_stride, window_left, scale, (const Row*)rows, (const Item*)items, split_keys,
-                            (bf16*)out, (float*)o_part, (float*)ml_part);
-  if (st) return st;
+  const bool fold = counters != nullptr;
+  const int st = lmk_launch(fold ? attn_window_kernel<false, true> : attn_window_kernel<false, false>, dim3(n_items),
+                            dim3(THREADS), smem, stream, (const bf16*)q, H, G, Hkv, (const bf16*)kv, page_stride,
+                            plane_stride, page_size, (const int*)wpage_table, wpt_stride, window_left, scale,
+                            (const Row*)rows, (const Item*)items, split_keys, (bf16*)out, (float*)o_part,
+                            (float*)ml_part, (int*)counters);
+  if (st || fold) return st;  // with counters the split kernel merged its groups (the last arriver)
   return lmk_launch(attn_window_merge_kernel<ROWS>, dim3(n_groups * ROWS), dim3(D / 4), 0, stream, H, G,
                     (const Row*)rows, (const Item*)items, (const int2*)groups, (const float*)o_part,
                     (const float*)ml_part, (bf16*)out, 0);
@@ -786,6 +912,7 @@ LMK_API int lmk_attn_window_prefill(const void* q, int H, int Hkv, const void* k
 // `lmk_attn_window` and `lmk_attn_window_prefill`, without the window. `lmk_attn_full_prefill_split`: the prefill
 // split's items (row, 64-row tile, KV head, j | n << 16) and their groups, for the queries past `whole` keys (sizes
 // from `split_keys`), into o_part [n_items, 64, 256] fp32 and ml_part [n_items, 64, 2], merged in split order.
+// `lmk_attn_full` keeps the merge kernel (no last-arriver merge).
 constexpr int kNoWindow = 0x7fffffff;  // window_left: p − kNoWindow is below 0 for every position p
 
 LMK_API int lmk_attn_full(const void* q, int H, int Hkv, const void* kv, int64_t page_stride, int64_t plane_stride,
@@ -797,13 +924,13 @@ LMK_API int lmk_attn_full(const void* q, int H, int Hkv, const void* kv, int64_t
   const int G = H / Hkv, smem = (int)sizeof(Smem);
   static bool init = false;
   if (!init) {
-    cudaFuncSetAttribute(attn_window_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    cudaFuncSetAttribute(attn_window_kernel<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     init = true;
   }
-  const int st = lmk_launch(attn_window_kernel<true>, dim3(n_items), dim3(THREADS), smem, stream, (const bf16*)q, H, G,
-                            Hkv, (const bf16*)kv, page_stride, plane_stride, page_size, (const int*)page_table,
-                            pt_stride, kNoWindow, scale, (const Row*)rows, (const Item*)items, split_keys,
-                            (bf16*)out, (float*)o_part, (float*)ml_part);
+  const int st = lmk_launch(attn_window_kernel<true, false>, dim3(n_items), dim3(THREADS), smem, stream,
+                            (const bf16*)q, H, G, Hkv, (const bf16*)kv, page_stride, plane_stride, page_size,
+                            (const int*)page_table, pt_stride, kNoWindow, scale, (const Row*)rows, (const Item*)items,
+                            split_keys, (bf16*)out, (float*)o_part, (float*)ml_part, (int*)nullptr);
   if (st) return st;
   return lmk_launch(attn_window_merge_kernel<ROWS>, dim3(n_groups * ROWS), dim3(D / 4), 0, stream, H, G,
                     (const Row*)rows, (const Item*)items, (const int2*)groups, (const float*)o_part,

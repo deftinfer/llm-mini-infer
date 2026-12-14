@@ -172,6 +172,25 @@ def test_stop_kills_group_members_left_behind_by_an_exited_leader(tmp_path) -> N
             os.killpg(pgid, signal.SIGKILL)
 
 
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="no process groups on this platform")
+def test_shared_process_helper_kills_group_members_left_by_an_exited_launcher(tmp_path) -> None:
+    code = ("import subprocess, sys; "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])")
+    proc = st.server_process.launch([sys.executable, "-c", code], stdout=subprocess.DEVNULL)
+    pgid = proc.pid
+    try:
+        proc.wait(timeout=30)
+        os.killpg(pgid, 0)
+        st.server_process.stop(proc, first_signal=signal.SIGTERM, waits=(0.1, 0.1))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and _group_alive(pgid):
+            time.sleep(0.05)
+        assert not _group_alive(pgid)
+    finally:
+        with contextlib.suppress(OSError):
+            os.killpg(pgid, signal.SIGKILL)
+
+
 def test_a_client_error_on_the_first_request_names_the_status_and_type(tmp_path) -> None:
     script = tmp_path / "bad.py"
     script.write_text(textwrap.dedent(

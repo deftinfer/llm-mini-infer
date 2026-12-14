@@ -70,6 +70,25 @@ def test_the_draft_counts_per_step(tmp_path) -> None:
     assert cfg.draft_counts == [1, 2]  # the fake runner takes any count
 
 
+def test_the_draft_count_cap(tmp_path) -> None:
+    """dev.speculative.adaptive_cap: none by default; set, rows of at least 1 and one of the counts below k, with the
+    policy on."""
+    import pytest
+
+    target, asst = _gemma(tmp_path / "g"), _assistant(tmp_path / "a")
+    base = {"model.path": str(target), "speculative.model": str(asst), "dev.speculative.adaptive": True}
+    k7 = {**base, "speculative.num_speculative_tokens": 7, "dev.speculative.adaptive_counts": [1, 2, 3, 5]}
+    for over in (k7, base, {}):
+        assert config.derive(config.load(None, {**base, **over})).dev.speculative.adaptive_cap == []
+    cfg = config.derive(config.load(None, {**k7, "dev.speculative.adaptive_cap": [24, 5]}))
+    assert cfg.dev.speculative.adaptive_cap == [24, 5] and cfg.draft_counts == [1, 2, 3, 5]
+    for over in ({"dev.speculative.adaptive_cap": [24, 4]}, {"dev.speculative.adaptive_cap": [0, 5]},
+                 {"dev.speculative.adaptive_cap": [24]}, {"dev.speculative.adaptive_cap": [24, 7]},
+                 {"dev.speculative.adaptive": False, "dev.speculative.adaptive_cap": [24, 5]}):
+        with pytest.raises(ValueError, match="adaptive_cap"):
+            config.derive(config.load(None, {**k7, **over}))
+
+
 def test_a_drafter_model_turns_mtp_on(tmp_path) -> None:
     """Gemma 4's MTP drafter is its assistant model (`speculative.model`): k = 5 by default with one (its drafts keep
     paying deep into the chain), 0 without, and a set k stays as set; any other pairing is refused at derive time."""
@@ -96,30 +115,19 @@ def test_a_drafter_model_turns_mtp_on(tmp_path) -> None:
 
 
 def test_the_drafters_largest_k(tmp_path) -> None:
-    """`mtp_k_max`, which the derived refine piece leaves room for, so that k never changes the precise copy: the
-    assistant's largest k whatever k is set (7, the verify window's), never below the set k; Qwen's MTP layer the set
-    k, from which its piece is derived; 0 without a drafter; one definition of each cap, the runners' own."""
+    """The assistant's k is at most 7 (the verify window's), and each cap has one definition, the runners' own."""
     import pytest
 
     from llm_mini_infer.runner import mtp
 
     target, asst = _gemma(tmp_path / "g"), _assistant(tmp_path / "a")
-    (tmp_path / "q").mkdir()
-    qwen = _model(tmp_path / "q", 248_320, 1)
 
     def derive(model: Path, **kw) -> config.Config:
         return config.derive(config.load(None, {"model.path": str(model), **kw}))
 
-    for k in (None, 0, 3, 5, 7):
-        cfg = derive(target, **{"speculative.model": str(asst)},
-                     **({} if k is None else {"speculative.num_speculative_tokens": k}))
-        assert cfg.mtp_k_max == mtp.MAX_GEMMA_MTP_K == mtp.MAX_MTP_K == 7
-        assert cfg.reasons["mtp_k_max"].startswith("7: the assistant model's largest k, whatever k is set")
-    for k, want in ((None, 3), (0, 0), (2, 2), (3, 3), (5, 5)):
-        cfg = derive(qwen, **({} if k is None else {"speculative.num_speculative_tokens": k}))
-        assert cfg.mtp_k_max == want and cfg.reasons["mtp_k_max"].startswith(f"{want}: the set k: the checkpoint's MTP")
-    cfg = derive(target)
-    assert cfg.mtp_k_max == 0 and cfg.reasons["mtp_k_max"].startswith("0: no drafter")
+    assert mtp.MAX_GEMMA_MTP_K == mtp.MAX_MTP_K == 7
+    assert derive(target, **{"speculative.model": str(asst), "speculative.num_speculative_tokens": 7}
+                  ).speculative.num_speculative_tokens == 7
     with pytest.raises(ValueError, match=r"must be 0-7 \(the verify window is 1 \+ k <= 8 tokens\)"):
         derive(target, **{"speculative.model": str(asst), "speculative.num_speculative_tokens": 8})
     from llm_mini_infer.runner.cuda import gemma, runner
@@ -224,6 +232,46 @@ def test_the_grammar_heads_switches(tmp_path) -> None:
             derive(model, **{"dev.speculative.draft_query_next": True})
     with pytest.raises(ValueError, match="1-65,536 tokens"):
         derive(target, **{"dev.runner.cuda.sparse_head_rows": 0})
+    # draft overrides at the grammar's forced positions: on by default with Gemma 4's assistant, structured output, a
+    # grammar-aware head and batch invariance, off with its first missing condition named; false turns it off
+    a = {"speculative.model": str(asst)}
+    cfg = derive(target, **so, **a)
+    assert cfg.dev.speculative.draft_overrides is True and cfg.dev.runner.cuda.batch_invariant
+    assert cfg.reasons["dev.speculative.draft_overrides"].startswith(
+        "on: Gemma 4's assistant, structured output, a grammar-aware head and batch invariance")
+    for model, kw, why in (
+            (target, {**a, "speculative.num_speculative_tokens": 0}, "no drafts"),
+            (target, a, "structured output is off"),
+            (target, {**so, **a, "dev.runner.cuda.sparse_head": False, "dev.speculative.draft_universe": False},
+             "no grammar-aware head"),
+            (qwen, so, "not Gemma 4's assistant"), (target, so, "no drafts"),
+            (target, {**so, **a, "dev.runner.cuda.batch_invariant": False}, "batch invariance is off"),
+            (target, {**so, **a, "runner.kind": "fake", "dev.runner.cuda.batch_invariant": False},
+             "batch invariance is off")):
+        cfg = derive(model, **kw)
+        assert cfg.dev.speculative.draft_overrides is False, (model, kw)
+        assert cfg.reasons["dev.speculative.draft_overrides"].startswith(f"off: {why}"), cfg.reasons
+    assert derive(target, **so, **a, **{"runner.kind": "fake"}).dev.speculative.draft_overrides is True  # as on CUDA
+    cfg = derive(target, **so, **a, **{"dev.speculative.draft_overrides": False})
+    assert cfg.dev.speculative.draft_overrides is False and "dev.speculative.draft_overrides" not in cfg.reasons
+    ov = {"dev.speculative.draft_overrides": True}  # set true: taken without batch invariance, refused without the rest
+    assert derive(target, **so, **ov, **a, **{"dev.runner.cuda.batch_invariant": False}).dev.speculative.draft_overrides
+    assert derive(target, **so, **ov, **{"speculative.model": str(asst)}).dev.speculative.draft_overrides
+    with pytest.raises(ValueError, match="draft_overrides: needs structured output"):
+        derive(target, **ov, **{"speculative.model": str(asst)})
+    with pytest.raises(ValueError, match="draft_overrides: Gemma 4's assistant only"):
+        derive(qwen, **so, **ov)  # its MTP layer drafts, but the Qwen runner has no overrides
+    for kw in ({}, {"speculative.model": str(asst), "speculative.num_speculative_tokens": 0}):
+        with pytest.raises(ValueError, match="draft_overrides: needs drafts"):
+            derive(target, **so, **ov, **kw)
+    # and a grammar-aware head: the device overrides only on the steps one serves; either alone will do
+    heads = {"dev.runner.cuda.sparse_head": False, "dev.speculative.draft_universe": False}
+    with pytest.raises(ValueError, match=r"draft_overrides: needs a grammar-aware head, dev\.runner\.cuda\.sparse_head "
+                                         r"or dev\.speculative\.draft_universe"):
+        derive(target, **so, **ov, **heads, **{"speculative.model": str(asst)})
+    for on in heads:
+        cfg = derive(target, **so, **ov, **{**heads, on: True}, **{"speculative.model": str(asst)})
+        assert cfg.dev.speculative.draft_overrides
 
 
 def test_structured_output_backend_settings(tmp_path) -> None:
@@ -410,6 +458,59 @@ def test_the_url_allow_lists_are_validated(tmp_path) -> None:
             config.derive(config.load(None, {"model.path": path, "images.allowed_domains": [bad]}))
 
 
+def refused_on_both_routes(caplog, monkeypatch, path, extra: list[str], text: str, start: str = "") -> None:
+    """`llm-mini-infer serve --config <path> <extra>` and the container's entrypoint (`LLM_MINI_INFER_CONFIG=<path>`,
+    `serve <extra>`) each exit 2 with one ERROR line that starts with `start` and holds `text`, before anything
+    starts."""
+    from llm_mini_infer import cli, entrypoint
+
+    monkeypatch.setenv("LLM_MINI_INFER_CONFIG", str(path))
+    routes = (lambda: cli.main(["serve", "--config", str(path), *extra]), lambda: entrypoint.main(["serve", *extra]))
+    for route in routes:
+        caplog.clear()
+        with pytest.raises(SystemExit) as exc:
+            route()
+        errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+        assert exc.value.code == 2 and len(errors) == 1 and text in errors[0], errors
+        assert errors[0].startswith(start), errors
+
+
+def test_a_refusal_names_the_file_only_for_its_own_values(tmp_path, monkeypatch, caplog) -> None:
+    """A refused start's line names where the refused value came from, on the cli and the container's entrypoint alike:
+    the file when the command line gave nothing; the command line and the key when the refusal is about a key that
+    `--set` or a flag gave, or its group (it wins over the file's), whatever the schema's message; the file and the
+    command line when it is about none of theirs, though its text suggests one of them; a malformed `--set` is the
+    command line's."""
+    good, bad = tmp_path / "good.yaml", tmp_path / "bad.yaml"
+    good.write_text("server:\n  port: 8001\n")
+    bad.write_text("dev:\n  runner:\n    cuda:\n      fp8_small_m: 0\n")
+    (tmp_path / "retired.yaml").write_text("dev:\n  server:\n    cpus: [3]\n")  # refused: dev.server.cpu pins it
+    refused_on_both_routes(caplog, monkeypatch, tmp_path / "retired.yaml", ["--set", "dev.server.cpu=3"],
+                           "dev.server.cpus: removed after 0.8.0", f"configuration {tmp_path / 'retired.yaml'} and the "
+                           "command line: ")
+    refused_on_both_routes(caplog, monkeypatch, good, ["--set", "schedular.policy=fcfs"], "unknown field `schedular`",
+                           "configuration from the command line (schedular.policy): ")
+    for key, text in (("cache.page_size", "dev settings"), ("pool_dir", "the server's own state")):  # moved, state
+        refused_on_both_routes(caplog, monkeypatch, good, ["--set", f"{key}=8"], text,
+                               f"configuration from the command line ({key}): ")
+    (tmp_path / "scalar.yaml").write_text("server: 8001\n")  # the override cannot go in: the file's and its
+    refused_on_both_routes(caplog, monkeypatch, tmp_path / "scalar.yaml", ["--port", "9000"], "server is not a group",
+                           f"configuration {tmp_path / 'scalar.yaml'} and the command line: ")
+    retired = "server.num_frontends 4: retired after 0.8.0"
+    for extra in (["--set", "server.num_frontends=4"], ["--frontends", "4"]):
+        refused_on_both_routes(caplog, monkeypatch, good, extra, retired,
+                               "configuration from the command line (server.num_frontends): ")
+    for extra, key, text in ((["--set", "server.port=x"], "server.port", "Expected `int`, got `str`"),
+                             (["--set", "dev.runner.cuda.nope=1"], "dev.runner.cuda.nope", "unknown field `nope`")):
+        refused_on_both_routes(caplog, monkeypatch, good, extra, text, f"configuration from the command line ({key}): ")
+    unknown = "unknown field `fp8_small_m` - at `$.dev.runner.cuda`"
+    refused_on_both_routes(caplog, monkeypatch, bad, [], unknown, f"configuration {bad}: ")
+    refused_on_both_routes(caplog, monkeypatch, bad, ["--set", "server.port=8002"], unknown,
+                           f"configuration {bad} and the command line: ")
+    refused_on_both_routes(caplog, monkeypatch, bad, ["--set", "server.port"], "expected key=value",
+                           "configuration from the command line: ")
+
+
 DELETED = [  # (group, key, a value it took): every deleted setting, refused whatever the value, its old default too
     ("engine", "first_tokens_first", False),  # under MTP its decode-only test never matches
     # the HTTP server's choice (Granian or uvicorn), KV events, and A/B switches of which one side is kept
@@ -418,16 +519,15 @@ DELETED = [  # (group, key, a value it took): every deleted setting, refused wha
     ("runner.cuda", "attn512_split", "waves"), ("runner.cuda", "vision_glue", "fused"),
     ("speculative", "method", "mtp"),  # one value, mtp, the only method there is
     ("dev.runner.cuda", "fp8_small_m", 0),  # the small-M FP8 GEMM's switch; 0 its last default
+    ("dev.runner.cuda", "prefill_split_from", 8192),  # added and removed between two releases: unknown, as any
 ]
 
 
 @pytest.mark.parametrize(("group", "key", "value"), DELETED, ids=[f"{g}.{k}" for g, k, _ in DELETED])
-def test_deleted_settings_are_refused(tmp_path, monkeypatch, capsys, caplog, group, key, value) -> None:
+def test_deleted_settings_are_refused(tmp_path, monkeypatch, caplog, group, key, value) -> None:
     """A deleted setting fails the load whatever its value, from a file or an override, and the cli and the
-    container's entrypoint (its preflight) exit 2 naming it."""
+    container's entrypoint exit 2 naming it."""
     import yaml
-
-    from llm_mini_infer import cli, entrypoint
 
     refused = f"unknown field `{key}`"
     nested: dict = {key: value}
@@ -438,37 +538,34 @@ def test_deleted_settings_are_refused(tmp_path, monkeypatch, capsys, caplog, gro
     for path_, overrides in ((str(path), {}), (None, {f"{group}.{key}": value})):
         with pytest.raises(ValueError, match=refused):
             config.load(path_, overrides)
-    with pytest.raises(SystemExit) as exc:
-        cli.main(["serve", "--model", str(tmp_path), "--set", f"{group}.{key}={yaml.safe_dump(value).split()[0]}"])
-    assert exc.value.code == 2 and refused in capsys.readouterr().err
-    assert refused in entrypoint.preflight(str(path), [])[0]
-    monkeypatch.setenv("LLM_MINI_INFER_CONFIG", str(path))
-    with pytest.raises(SystemExit) as exc:
-        entrypoint.main(["serve"])
-    logged = [r.getMessage() for r in caplog.records
-              if r.name == "llm_mini_infer.entrypoint" and r.levelname == "ERROR"]
-    assert exc.value.code == 2 and len(logged) == 1 and refused in logged[0]  # not merely a missing model
+    refused_on_both_routes(caplog, monkeypatch, path, [], refused)  # not merely a missing model
+    (tmp_path / "empty.yaml").write_text("{}\n")
+    refused_on_both_routes(caplog, monkeypatch, tmp_path / "empty.yaml",
+                           ["--set", f"{group}.{key}={yaml.safe_dump(value).split()[0]}"], refused)
 
 
-REMOVED = [  # (dotted name, a value it took, the value refused or None for any): removed after 0.8.0
-    ("dev.speculative.draft_head_dtype", "fp8", None),
-    ("dev.runner.cuda.prefill_split_from", 8192, None),
-    ("dev.runner.cuda.fp8_gemm", "flashinfer", "flashinfer"),  # the value alone
+REMOVED = [  # (dotted name, a value it took, the value refused or None for any, the release it was removed after)
+    ("dev.speculative.draft_head_dtype", "fp8", None, "0.8.0"),
+    ("dev.runner.cuda.fp8_gemm", "flashinfer", "flashinfer", "0.8.0"),  # the value alone
+    ("dev.runner.cuda.always_split", False, None, "0.8.0"),  # true too (tests/sched/test_boundary.py)
+    ("dev.server.cpus", [3], None, "0.8.0"),  # one frontend: dev.server.cpu
+    ("dev.cache.refine_after", 1, None, "0.9.0"),  # the precise prefix's: every prompt on the FP8 path
+    ("dev.cache.refine_min", 256, None, "0.9.0"),
+    ("dev.cache.refine_chunk_tokens", 2048, None, "0.9.0"),
+    ("dev.runner.fake.precise_rows", True, None, "0.9.0"),
 ]
 
 
-@pytest.mark.parametrize(("name", "value", "only"), REMOVED, ids=[n for n, _, _ in REMOVED])
-def test_settings_removed_after_0_8_0_are_refused_by_name(tmp_path, monkeypatch, capsys, caplog, name, value,
-                                                          only) -> None:
-    """A dev setting removed after 0.8.0, or a value removed from one, fails the load from a file or an override with a
-    message that names it, says when it left and what holds now, before the schema's own message, and so does a removed
-    setting given outside the dev group; the cli and the container's entrypoint (its preflight) exit 2 with it."""
+@pytest.mark.parametrize(("name", "value", "only", "release"), REMOVED, ids=[r[0] for r in REMOVED])
+def test_removed_dev_settings_are_refused_by_name(tmp_path, monkeypatch, caplog, name, value, only, release) -> None:
+    """A removed dev setting, or a value removed from one, fails the load from a file or an override with a message
+    that names it, says after which release it left and what holds now, before the schema's own message, and so does a
+    removed setting given outside the dev group; the cli and the container's entrypoint exit 2 with it."""
     import yaml
 
-    from llm_mini_infer import cli, entrypoint
-
     shown = name if only is None else f"{name} {only}"
-    refused = f"invalid configuration: {shown}: removed after 0.8.0 ({config.RETIRED[name, only]})"
+    assert config.RETIRED[name, only][0] == release
+    refused = f"invalid configuration: {shown}: removed after {release} ({config.RETIRED[name, only][1]})"
     nested: dict = {}
     *parents, leaf = name.split(".")
     node = nested
@@ -481,24 +578,163 @@ def test_settings_removed_after_0_8_0_are_refused_by_name(tmp_path, monkeypatch,
         with pytest.raises(ValueError) as err:
             config.load(path_, overrides)
         assert str(err.value) == refused
-    if only is None:  # outside the dev group (a removed value there gets the moved settings' message first)
+    if only is None:  # outside the dev group (a removed value there gets the moved settings' message first, and so
+        # does a key inside a group of the dev group's own, which that message names)
         outside = name.removeprefix("dev.")
+        parts = outside.split(".")
+        group = next((g for g in (".".join(parts[:i]) for i in range(1, len(parts))) if g in config.DEV_NAMES), None)
         with pytest.raises(ValueError) as err:
             config.load(None, {outside: value})
-        assert str(err.value) == refused.replace(name, outside, 1)
-    with pytest.raises(SystemExit) as exc:
-        cli.main(["serve", "--model", str(tmp_path), "--set", f"{name}={value}"])
-    assert exc.value.code == 2 and refused in capsys.readouterr().err
-    assert refused in entrypoint.preflight(str(path), [])[0]
-    monkeypatch.setenv("LLM_MINI_INFER_CONFIG", str(path))
-    with pytest.raises(SystemExit) as exc:
-        entrypoint.main(["serve"])
-    logged = [r.getMessage() for r in caplog.records
-              if r.name == "llm_mini_infer.entrypoint" and r.levelname == "ERROR"]
-    assert exc.value.code == 2 and len(logged) == 1 and refused in logged[0]
+        assert str(err.value) == (refused.replace(name, outside, 1) if group is None else
+                                  f"invalid configuration: {group}: dev settings (tests, benchmarks, A/B runs; a "
+                                  f"deployment takes their defaults): set dev.{group}")
+    refused_on_both_routes(caplog, monkeypatch, path, [], refused)
+    (tmp_path / "empty.yaml").write_text("{}\n")
+    refused_on_both_routes(caplog, monkeypatch, tmp_path / "empty.yaml", ["--set", f"{name}={value}"], refused)
     if name == "dev.runner.cuda.fp8_gemm":  # the value alone left: the setting's others still load
         for other in ("auto", "cutlass", "sglang", "torch"):
             assert config.load(None, {name: other}).dev.runner.cuda.fp8_gemm == other
+
+
+def test_a_retired_operator_setting_loads_at_its_old_default_with_a_warning(tmp_path, monkeypatch, caplog) -> None:
+    """For one minor release, a retired operator setting (`config.RETIRED_OPERATOR`) loads from a file or an override
+    at its old default, without it and with a warning; any other value, a type that merely compares equal included,
+    fails the load naming the release, before the state fields' and the moved settings' checks."""
+    import logging
+
+    import pytest
+    import yaml
+
+    monkeypatch.setitem(config.RETIRED_OPERATOR, "server.port", ("0.8.0", (None, 8000), "the port is chosen for you"))
+    monkeypatch.setitem(config.RETIRED_OPERATOR, "server.stop_with_parent", ("0.9.0", (False,), "it never stops"))
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"server": {"port": 8000, "host": "127.0.0.1"}}))
+    warned = "server.port: retired after 0.8.0 (the port is chosen for you): ignored at its old default; remove it"
+    for path_, overrides in ((str(path), {}), (None, {"server.port": 8000}), (None, {"server.port": None})):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="llm_mini_infer.config"):
+            cfg = config.load(path_, overrides)
+        assert [r.getMessage() for r in caplog.records] == [warned] and cfg.server.port == 8000
+    for value, shown in ((8001, "8001"), (8000.0, "8000.0")):  # 8000.0 compares equal, but is not the old default
+        with pytest.raises(ValueError) as err:
+            config.load(None, {"server.port": value})
+        assert str(err.value) == (f"invalid configuration: server.port {shown}: retired after 0.8.0 (the port is "
+                                  "chosen for you): only its old default, 8000, is still accepted; remove it")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="llm_mini_infer.config"), \
+            pytest.raises(ValueError, match=r"server.stop_with_parent true: retired after 0\.9\.0 .*; remove it$"):
+        config.load(None, {"server.stop_with_parent": True, "server.port": 8000, "pool_dir": "/x"})  # before the state
+    assert [r.getMessage() for r in caplog.records] == [warned]  # the other key's warning, beside the refusal
+    assert config.load(None, {"server.stop_with_parent": False}).server.stop_with_parent is False
+
+
+def test_a_retired_operator_setting_loads_at_a_noted_value_with_its_note(tmp_path, caplog) -> None:
+    """A retired operator setting's notes by value (`config.RETIRED_OPERATOR`'s fourth element): runner.cuda.
+    fp8_cold_prefill, retired after 0.9.0, loads at its old default, `reuse`, and at `fp8`, from a file or an override,
+    without it and each with its own warning; `bf16`, or a value that is not one of them (a type that merely compares
+    equal included), is refused naming the values still accepted."""
+    import logging
+
+    import pytest
+    import yaml
+
+    name = "runner.cuda.fp8_cold_prefill"
+    head = f"{name}: retired after 0.9.0 (every prompt is computed and reused on the FP8 path): ignored "
+    warned = {"reuse": head + "at its old default, reuse, which now runs the FP8 path; remove it",
+              "fp8": head + "at fp8, which is what holds; remove it"}
+    path = tmp_path / "config.yaml"
+    for value, want in warned.items():
+        path.write_text(yaml.safe_dump({"runner": {"cuda": {"fp8_cold_prefill": value}}}))
+        for path_, overrides in ((str(path), {}), (None, {name: value})):
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="llm_mini_infer.config"):
+                cfg = config.load(path_, overrides)
+            assert [r.getMessage() for r in caplog.records] == [want]
+            assert not hasattr(cfg.runner.cuda, "fp8_cold_prefill")
+    for value, shown in (("bf16", '"bf16"'), ("FP8", '"FP8"'), (True, "true"), (8, "8")):
+        with pytest.raises(ValueError) as err:
+            config.load(None, {name: value})
+        assert str(err.value) == (f"invalid configuration: {name} {shown}: retired after 0.9.0 (every prompt is "
+                                  'computed and reused on the FP8 path): only its old default, "reuse", and "fp8" '
+                                  "are still accepted; remove it")
+
+
+RETIRED_OPERATOR = [  # (dotted name, its release, its old default, another value, the values still accepted, the
+    # warning's note)
+    ("server.num_frontends", "0.8.0", 1, 2, "its old default, 1, is", "at its old default"),
+    ("server.request_id_header", "0.8.0", True, False, "its old default, true, is", "at its old default"),
+    ("runner.cuda.fp8_cold_prefill", "0.9.0", "reuse", "bf16", 'its old default, "reuse", and "fp8" are',
+     "at its old default, reuse, which now runs the FP8 path"),
+]
+START = """
+import sys
+from llm_mini_infer import cli, entrypoint
+cli.main(sys.argv[2:]) if sys.argv[1] == "cli" else entrypoint.main(sys.argv[2:])
+"""
+
+
+def start(route: str, path: Path, extra: list[str]) -> subprocess.CompletedProcess:
+    """`llm-mini-infer serve --config <path> <extra>`, or the container's entrypoint on the same, in a process of its
+    own: its exit code and its log."""
+    import os
+
+    env = {k: v for k, v in os.environ.items() if k not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
+    env["LLM_MINI_INFER_CONFIG"] = str(path)
+    argv = ["serve", "--config", str(path), *extra] if route == "cli" else ["serve", *extra]
+    return subprocess.run([sys.executable, "-c", START, route, *argv], env=env, capture_output=True, text=True,
+                          timeout=120)
+
+
+@pytest.mark.parametrize(("name", "release", "old", "other", "accepted", "note"), RETIRED_OPERATOR,
+                         ids=[r[0] for r in RETIRED_OPERATOR])
+def test_retired_operator_settings_start_at_their_old_default_with_a_warning(tmp_path, monkeypatch, caplog, name,
+                                                                             release, old, other, accepted,
+                                                                             note) -> None:
+    """For one minor release, from a file or `--set`, on the cli and the container's entrypoint: at its old default a
+    retired operator setting starts with a warning in the launcher's format that names the release (here the start then
+    stops at the missing model, exit 2); any other value is refused, exit 2, naming the release."""
+    import json
+
+    import yaml
+
+    assert config.RETIRED_OPERATOR[name][0] == release
+    now = config.RETIRED_OPERATOR[name][2]
+
+    def nested(value) -> dict:  # the setting at `value`, as a file's groups hold it
+        *parents, leaf = name.split(".")
+        out: dict = {leaf: value}
+        for part in reversed(parents):
+            out = {part: out}
+        return out
+
+    refused = f"{name} {json.dumps(other)}: retired after {release} ({now}): only {accepted} still accepted; remove it"
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(nested(other)))
+    refused_on_both_routes(caplog, monkeypatch, path, [], refused)
+    path.write_text(yaml.safe_dump({"model": {"path": str(tmp_path / "nothing")}}))
+    refused_on_both_routes(caplog, monkeypatch, path, ["--set", f"{name}={json.dumps(other)}"], refused)
+    warned = f"] {name}: retired after {release} ({now}): ignored {note}; remove it\n"
+    for route in ("cli", "entrypoint"):
+        for extra in ([], ["--set", f"{name}={json.dumps(old)}"]):
+            path.write_text(yaml.safe_dump({"model": {"path": str(tmp_path / "nothing")},
+                                            **({} if extra else nested(old))}))
+            p = start(route, path, extra)
+            assert p.returncode == 2 and p.stderr.count(warned) == 1, p.stderr[-3000:]
+            assert "WARNING" in p.stderr.split(warned)[0].splitlines()[-1] and "[launcher" in p.stderr, p.stderr
+            assert "has no config.json" in p.stderr.split(warned)[1], p.stderr  # past the load: the next check
+
+
+def test_the_frontends_flag_is_retired_with_its_setting(tmp_path, monkeypatch, caplog) -> None:
+    """`--frontends` maps to server.num_frontends for its grace release: 1 starts with the setting's warning, any other
+    count is refused naming the setting."""
+    import yaml
+
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"model": {"path": str(tmp_path / "nothing")}}))
+    refused_on_both_routes(caplog, monkeypatch, path, ["--frontends", "2"], "server.num_frontends 2: retired after")
+    for route in ("cli", "entrypoint"):
+        p = start(route, path, ["--frontends", "1"])
+        assert p.returncode == 2 and "server.num_frontends: retired after 0.8.0" in p.stderr, p.stderr[-3000:]
 
 
 def test_the_runner_is_cuda_unless_fake_is_set(tmp_path, monkeypatch) -> None:
@@ -530,51 +766,6 @@ def test_the_runner_kind_refuses_mlx(capsys) -> None:
     with pytest.raises(SystemExit) as exc:
         cli.main(["serve", "--runner", "mlx"])
     assert exc.value.code == 2 and "invalid choice: 'mlx'" in capsys.readouterr().err
-
-
-def test_refine_settings_are_validated() -> None:
-    """How a refine is stepped (the precise prefix): in fixed pieces, so that every start cuts the precise copy at the
-    same boundaries at any load, the piece derived unless set. Stepping has no modes: either mode key is refused at
-    load, whatever its value."""
-    import pytest
-
-    assert config.load(None, {}).dev.cache.refine_chunk_tokens is None
-    assert config.load(None, {"dev.cache.refine_chunk_tokens": 1024}).dev.cache.refine_chunk_tokens == 1024
-    for key in ("cache.refine_chunking", "cache.refine_steps"):
-        for value in ("fixed", "bound", "mixed", "exclusive"):
-            with pytest.raises(ValueError, match="invalid configuration"):
-                config.load(None, {key: value})
-
-
-def test_a_refine_piece_is_checked_before_the_engine_starts(tmp_path) -> None:
-    """`dev.cache.refine_chunk_tokens`, when set, is checked at derive time (the launcher's, before the engine loads any
-    weight): positive, at most max_num_batched_tokens, and at most what a step leaves next to a full batch of decode
-    rows (2,048 - 64 x (1 + k) by default). The engine checks its grid too."""
-    import pytest
-
-    def derive(model: Path, **kw) -> config.Config:
-        return config.derive(config.load(None, {"model.path": str(model), **kw}))
-
-    plain = _model(tmp_path, 248_320, 0)
-    (tmp_path / "mtp").mkdir()
-    mtp = _model(tmp_path / "mtp", 248_320, 1)
-    for n in (0, -16, 4096):
-        with pytest.raises(ValueError, match=r"cache\.refine_chunk_tokens .*: positive"):
-            derive(plain, **{"dev.cache.refine_chunk_tokens": n})
-    with pytest.raises(ValueError, match=r"at most 1984 \(.*: a piece must fit next to a full batch"):
-        derive(plain, **{"dev.cache.refine_chunk_tokens": 2048})
-    with pytest.raises(ValueError, match=r"at most 1792 \("):
-        derive(mtp, **{"dev.cache.refine_chunk_tokens": 1808})  # k = 3: 2,048 - 64 x 4
-    with pytest.raises(ValueError, match=r"at most 1792 \("):
-        derive(mtp, **{"dev.cache.refine_chunk_tokens": 2048})  # 2,048 at 2,048-token steps: no decode row's room
-    assert derive(plain, **{"dev.cache.refine_chunk_tokens": 1984}).dev.cache.refine_chunk_tokens == 1984
-    assert derive(mtp, **{"dev.cache.refine_chunk_tokens": 1792}).dev.cache.refine_chunk_tokens == 1792
-    assert derive(plain).dev.cache.refine_chunk_tokens is None  # derived by the engine
-    gemma = {"speculative.model": str(_assistant(tmp_path / "asst"))}  # an assistant drafts 5 by default
-    with pytest.raises(ValueError, match=r"at most 1664 \("):
-        derive(_gemma(tmp_path / "gemma"), **gemma, **{"dev.cache.refine_chunk_tokens": 1792})  # 2,048 - 64 x 6
-    cfg = derive(tmp_path / "gemma", **gemma, **{"dev.cache.refine_chunk_tokens": 1664})
-    assert cfg.dev.cache.refine_chunk_tokens == 1664
 
 
 def test_the_kernel_switches(tmp_path) -> None:
@@ -675,9 +866,8 @@ def test_qwen_batch_invariance(tmp_path) -> None:
         conf["text_config"]["max_position_embeddings"] = n
         (tmp_path / d / "config.json").write_text(json.dumps(conf))
 
-    def derive(**kw) -> config.Config:  # no refine piece to fit next to the decode rows (tight budgets below)
-        return config.derive(config.load(None, {"model.path": str(q), "structured_output.enabled": True,
-                                                "runner.cuda.fp8_cold_prefill": "fp8", **kw}))
+    def derive(**kw) -> config.Config:
+        return config.derive(config.load(None, {"model.path": str(q), "structured_output.enabled": True, **kw}))
 
     cfg = derive()
     assert cfg.dev.runner.cuda.batch_invariant is True
@@ -729,8 +919,7 @@ def test_a_pool_capped_length_names_the_invariance_default_it_missed(tmp_path) -
     key = "dev.runner.cuda.batch_invariant"
 
     def derive(path, **kw) -> config.Config:
-        return config.derive(config.load(None, {"model.path": str(path), "structured_output.enabled": True,
-                                                "runner.cuda.fp8_cold_prefill": "fp8", **kw}))
+        return config.derive(config.load(None, {"model.path": str(path), "structured_output.enabled": True, **kw}))
 
     cfg = derive(q)
     assert cfg.model.max_model_len > config.QWEN_INVARIANT_MAX_LEN and "model.max_model_len" in cfg.reasons
@@ -773,7 +962,7 @@ def test_the_budget_for_batch_invariance_is_the_schedulers(tmp_path) -> None:
     (q / "config.json").write_text(json.dumps(conf))
     cases = [({"model.path": str(_gemma(tmp_path / "g")), "speculative.model": str(_assistant(tmp_path / "a"))},
               dict(mtp_k=5, draft_kv=False, hybrid=False, checkpoint_grid=16, window=1024, window_page_size=16)),
-             ({"model.path": str(q), "runner.cuda.fp8_cold_prefill": "fp8"},  # no refine piece (budgets below)
+             ({"model.path": str(q)},
               dict(mtp_k=3, draft_kv=True, hybrid=True, checkpoint_grid=64))]
     def derive(model: dict, n: int | None = None) -> config.Config:
         budget = {} if n is None else {"scheduler.max_num_batched_tokens": n}
@@ -823,20 +1012,57 @@ def test_a_setting_derive_refuses_exits_2_from_the_cli() -> None:
     assert "configuration: model.max_model_len 300000: at most the model's position limit" in r.stderr, r.stderr
 
 
-def test_state_fields_are_refused_at_load(tmp_path, monkeypatch, capsys, caplog) -> None:
+ARENA_FULL = """
+import sys
+import llm_mini_infer.vision.arena as arena
+def create(size):
+    raise OSError(28, "No space left on device")
+arena.create = create
+from llm_mini_infer.cli import main
+main(sys.argv[1:])
+"""
+
+
+def test_a_model_file_the_checks_cannot_read_exits_2_on_both_routes(tmp_path) -> None:
+    """A checkpoint file the checks cannot read (here a generation_config.json that is a directory) is one line and exit
+    2 on both routes, not a traceback and exit 1."""
+    import yaml
+
+    (tmp_path / "model" / "generation_config.json").mkdir(parents=True)
+    (tmp_path / "model" / "config.json").write_text("{}")
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"model": {"path": str(tmp_path / "model")}, "runner": {"kind": "fake"}}))
+    for route in ("cli", "entrypoint"):
+        p = start(route, path, [])
+        assert p.returncode == 2 and "Traceback" not in p.stderr, p.stderr[-3000:]
+        assert "] configuration: [Errno 21] Is a directory: " in p.stderr, p.stderr[-3000:]
+
+
+def test_a_pixel_arena_the_host_cannot_allocate_exits_2_with_its_setting() -> None:
+    """Past the checks, the pixel arena's creation can still fail (a full filesystem under a temporary file's arena):
+    one line naming the setting and exit 2, as the checks' refusals, not a traceback and exit 1."""
+    from ..support.fixtures import QWEN, require_qwen
+
+    require_qwen()
+    r = subprocess.run([sys.executable, "-c", ARENA_FULL, "serve", "--model", str(QWEN), "--runner", "fake", "--set",
+                        "images.enabled=true", "--set", "dev.images.arena_mb=64"], capture_output=True, text=True,
+                       timeout=120)
+    assert r.returncode == 2 and "Traceback" not in r.stderr, r.stderr
+    assert "] configuration: dev.images.arena_mb 64: [Errno 28] No space left on device\n" in r.stderr, r.stderr
+
+
+def test_state_fields_are_refused_at_load(tmp_path, monkeypatch, caplog) -> None:
     """The server's state (Config's fields that are not groups, which the hub, derive(), the launcher and the engine
-    fill) is refused from a file and from an override, and the cli and the entrypoint's preflight exit 2 naming it.
-    Were it accepted, `--set pixel_arena=<path>` with images off would have the launcher unlink that path at exit, a set
-    model_source would name the served model, and a set grammar_eos_token_ids would show in /server_info."""
+    fill) is refused from a file and from an override, and the cli and the container's entrypoint exit 2 naming it.
+    Were it accepted, a set model_source would name the served model, and a set grammar_eos_token_ids would show in
+    /server_info."""
     import msgspec
     import pytest
     import yaml
 
-    from llm_mini_infer import cli, entrypoint
-
     assert config.STATE_FIELDS == ("model_source", "speculative_source", "eos_token_ids", "grammar_eos_token_ids",
-                                   "sampling_penalties", "mtp_k_max", "draft_counts", "vocab_size", "cpu_budget",
-                                   "image_tokens_max", "pixel_arena", "pool_dir", "runner_info", "reasons")
+                                   "sampling_penalties", "draft_counts", "vocab_size", "cpu_budget",
+                                   "image_tokens_max", "pool_dir", "runner_info", "reasons")
     groups = {f.name for f in msgspec.structs.fields(config.Config)} - set(config.STATE_FIELDS)
     assert groups == {"model", "sampling", "scheduler", "cache", "speculative", "images", "structured_output",
                       "tool_calls", "reasoning", "runner", "server", "engine", "observability", "dev"}
@@ -848,20 +1074,12 @@ def test_state_fields_are_refused_at_load(tmp_path, monkeypatch, capsys, caplog)
         for path_, overrides in ((str(path), {}), (None, {name: str(keep)}), (None, {f"{name}.x": 1})):
             with pytest.raises(ValueError, match=rf"invalid configuration: {name}: the server's own state"):
                 config.load(path_, overrides)
-    with pytest.raises(ValueError, match="model_source, pixel_arena: the server's own state"):
-        config.load(None, {"pixel_arena": str(keep), "model_source": "org/name@abc"})
-    with pytest.raises(SystemExit) as exc:
-        cli.main(["serve", "--model", str(tmp_path), "--runner", "fake", "--set", f"pixel_arena={keep}"])
-    assert exc.value.code == 2 and "pixel_arena: the server's own state" in capsys.readouterr().err
-    path = tmp_path / "pixel_arena.yaml"
-    assert "pixel_arena: the server's own state" in entrypoint.preflight(str(path), [])[0]
-    monkeypatch.setenv("LLM_MINI_INFER_CONFIG", str(tmp_path / "none.yaml"))
+    with pytest.raises(ValueError, match="model_source, pool_dir: the server's own state"):
+        config.load(None, {"pool_dir": str(keep), "model_source": "org/name@abc"})
+    refused_on_both_routes(caplog, monkeypatch, tmp_path / "pool_dir.yaml", [], "pool_dir: the server's own state")
     (tmp_path / "none.yaml").write_text("runner:\n  kind: fake\n")
-    with pytest.raises(SystemExit) as exc:
-        entrypoint.main(["serve", "--set", f"pixel_arena={keep}"])  # the container's --set route
-    logged = [r.getMessage() for r in caplog.records
-              if r.name == "llm_mini_infer.entrypoint" and r.levelname == "ERROR"]
-    assert exc.value.code == 2 and len(logged) == 1 and "pixel_arena: the server's own state" in logged[0]
+    refused_on_both_routes(caplog, monkeypatch, tmp_path / "none.yaml", ["--set", f"pool_dir={keep}"],
+                           "pool_dir: the server's own state")
 
 
 def test_superseded_checkpoints_are_demoted_by_default() -> None:
@@ -869,18 +1087,16 @@ def test_superseded_checkpoints_are_demoted_by_default() -> None:
     assert config.load(None, {}).dev.cache.demote_superseded is True
 
 
-def test_the_settings_split(tmp_path, monkeypatch, capsys, caplog) -> None:
+def test_the_settings_split(tmp_path, monkeypatch, caplog) -> None:
     """An operator's settings are fewer than 62, the tests' and benchmarks' live in the dev group under the same names,
     and the server's state apart. A dev setting given outside the dev group, from a file or an override, fails the load
-    naming it and where it goes, and so do the cli and the entrypoint's preflight (exit 2); a dev subgroup (the fake
+    naming it and where it goes, and so do the cli and the container's entrypoint (exit 2); a dev subgroup (the fake
     runner's) is refused whole."""
     import pytest
     import yaml
 
-    from llm_mini_infer import cli, entrypoint
-
     dev = [k.removeprefix("dev.") for k in config.leaves(config.Config) if k.startswith("dev.")]
-    assert len(config.SETTINGS) == 61 < 62 and len(dev) == 63 and not set(dev) & set(config.SETTINGS)
+    assert len(config.SETTINGS) == 58 < 62 and len(dev) == 60 and not set(dev) & set(config.SETTINGS)
     for name, value in (("runner.cuda.fused_ops", False), ("cache.num_pages", 10), ("runner.fake.step_ms", 1.0),
                         ("scheduler.mixed_step_row_tokens", 100)):
         got = config.load(None, {f"dev.{name}": value}).dev
@@ -901,45 +1117,13 @@ def test_the_settings_split(tmp_path, monkeypatch, capsys, caplog) -> None:
     cfg = config.load(None, {"runner.cuda.memory_utilization": 0.8, "dev.runner.fake.step_ms": 1,
                              "dev.cache.page_size": 32})
     assert (cfg.runner.cuda.memory_utilization, cfg.dev.runner.fake.step_ms, cfg.dev.cache.page_size) == (0.8, 1, 32)
-    with pytest.raises(SystemExit) as exc:
-        cli.main(["serve", "--model", str(tmp_path), "--set", "runner.cuda.graphs=false"])
-    assert exc.value.code == 2 and "runner.cuda.graphs: dev settings" in capsys.readouterr().err
-    assert msg in entrypoint.preflight(str(path), [])[0]
-    monkeypatch.setenv("LLM_MINI_INFER_CONFIG", str(path))
-    with pytest.raises(SystemExit) as exc:
-        entrypoint.main(["serve"])
-    logged = [r.getMessage() for r in caplog.records
-              if r.name == "llm_mini_infer.entrypoint" and r.levelname == "ERROR"]
-    assert exc.value.code == 2 and len(logged) == 1 and "dev settings (tests" in logged[0]
+    refused_on_both_routes(caplog, monkeypatch, path, [], msg)
+    (tmp_path / "empty.yaml").write_text("{}\n")
+    refused_on_both_routes(caplog, monkeypatch, tmp_path / "empty.yaml", ["--set", "runner.cuda.graphs=false"],
+                           "runner.cuda.graphs: dev settings")
     lines = config.effective_lines(config.Config())  # the startup log: the settings, then the dev group, then state
     assert [line.split(" = ")[0] for line in lines[:len(config.SETTINGS)]] == list(config.SETTINGS)
     assert lines[len(config.SETTINGS)].startswith("dev.") and lines[-1].startswith("runner_info = ")
-
-
-def test_the_launcher_removes_only_an_arena_it_made(tmp_path, monkeypatch) -> None:
-    """A Config built in code carrying a pixel arena, with images off: the launcher clears its own fields before it
-    starts anything, so its exit removes no file it did not create (load() refuses the field; this is the second
-    guard). The launcher stops here at its first step, as when the image pool fails to start."""
-    import signal
-
-    from llm_mini_infer import launcher
-
-    keep = tmp_path / "keep"
-    keep.write_text("not the server's")
-    cfg = config.Config()
-    cfg.images.enabled = False
-    cfg.pixel_arena = cfg.pool_dir = str(keep)
-    monkeypatch.setattr(launcher, "setup_logging", lambda *a: None)
-    monkeypatch.setattr(launcher.hub, "resolve", lambda c: None)
-    monkeypatch.setattr(launcher, "derive", lambda c: c)
-    monkeypatch.setattr(signal, "signal", lambda *a: None)  # the test process keeps its own handlers
-
-    def fail(*_a):
-        raise RuntimeError("the image pool did not start (test)")
-
-    monkeypatch.setattr(launcher, "_start_images", fail)
-    assert launcher.serve(cfg) == 1
-    assert keep.read_text() == "not the server's" and cfg.pixel_arena == cfg.pool_dir == ""
 
 
 def test_fp32_on_cuda_needs_the_torch_references(tmp_path) -> None:
@@ -971,30 +1155,6 @@ def test_a_set_context_past_the_models_position_limit_is_refused(tmp_path) -> No
         derive(**{"model.max_model_len": 4097})
     assert derive(**{"model.max_model_len": 4096}).model.max_model_len == 4096
     assert derive().model.max_model_len == 4096
-
-
-def test_no_room_for_a_derived_refine_piece_is_refused_at_load(tmp_path) -> None:
-    """A block-FP8 checkpoint under runner.cuda.fp8_cold_prefill reuse derives a refine piece of at least one checkpoint
-    grid: where a full batch of decode rows leaves less, it is refused at load, naming the settings that make room (the
-    scheduler refused the derived piece at startup as if it were set). A BF16 checkpoint, or another fp8_cold_prefill,
-    loads."""
-    for d in ("q", "b"):
-        (tmp_path / d).mkdir()
-    q = _model(tmp_path / "q", 248_320, 1)
-    conf = json.loads((q / "config.json").read_text())
-    conf["quantization_config"] = {"quant_method": "fp8", "weight_block_size": [128, 128]}
-    (q / "config.json").write_text(json.dumps(conf))
-
-    def derive(model: Path, **kw) -> config.Config:
-        return config.derive(config.load(None, {"model.path": str(model), "scheduler.max_num_seqs": 512,
-                                                "scheduler.max_num_batched_tokens": 1024, **kw}))
-
-    with pytest.raises(ValueError, match=r"^scheduler\.max_num_batched_tokens 1024 leaves -1024 tokens next to "
-                                         r"max_num_seqs 512 decode rows x 4, under one 64-token piece"):
-        derive(q)
-    derive(q, **{"scheduler.max_num_batched_tokens": 512 * 4 + 64})  # one piece fits
-    derive(q, **{"runner.cuda.fp8_cold_prefill": "bf16"})
-    derive(_model(tmp_path / "b", 248_320, 1))
 
 
 def test_a_checkpoint_without_an_eos_id_says_so(tmp_path, caplog) -> None:
@@ -1146,3 +1306,31 @@ def test_a_files_penalty_out_of_range_is_refused(tmp_path, key, value, match) ->
     with pytest.raises(ValueError, match=match):
         _penalties(model, True)
     assert _values(_penalties(model, False)) == (1.0, 0.0, 0.0)
+
+
+def test_served_model_name_accepts_yaml_lists_and_preserves_strings(tmp_path) -> None:
+    path = tmp_path / "aliases.yaml"
+    path.write_text("model:\n  served_model_name: [primary, alternate]\n")
+    assert config.load(str(path), {}).model.served_model_name == ["primary", "alternate"]
+    assert config.load(None, {"model.served_model_name": "only"}).model.served_model_name == "only"
+    assert config.load(None, {}).model.served_model_name is None
+
+
+@pytest.mark.parametrize("aliases", [[], [""], ["valid", "   "]])
+def test_served_model_name_rejects_empty_alias_lists(aliases) -> None:
+    with pytest.raises(ValueError, match="non-empty model names"):
+        config.load(None, {"model.served_model_name": aliases})
+
+
+def test_served_model_name_accepts_one_or_more_cli_names() -> None:
+    from argparse import ArgumentParser
+
+    from llm_mini_infer import cli
+
+    parser = cli.serve_args(ArgumentParser())
+    key = "model.served_model_name"
+    one = cli.overrides(parser.parse_args(["--served-model-name", "primary"]))
+    two = cli.overrides(parser.parse_args(["--served-model-name", "primary", "alternate"]))
+    assert one[key] == "primary"
+    assert two[key] == ["primary", "alternate"]
+    assert key not in cli.overrides(parser.parse_args([]))

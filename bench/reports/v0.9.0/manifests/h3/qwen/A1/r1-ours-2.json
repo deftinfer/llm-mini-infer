@@ -1,0 +1,339 @@
+{
+ "schema": 1,
+ "arm": "ours",
+ "family": "A1",
+ "engine": "ours",
+ "model": "Qwen/Qwen3.8-27B-FP8",
+ "drafter": null,
+ "revisions": {
+  "Qwen/Qwen3.8-27B-FP8": "c3a462cc3d38cf351f3b26cbd763469eeb74ef81"
+ },
+ "k": 3,
+ "k_source": "llm-mini-infer's default; SGLang's recipe and its EAGLE default (3 steps, top-k 1, 4 draft tokens)",
+ "batch_invariant": true,
+ "batch_invariant_source": "default",
+ "argv": [
+  "serve.sh",
+  "serve",
+  "--config",
+  "$LLM_MINI_INFER_CONFIG",
+  "--set",
+  "model.path=Qwen/Qwen3.8-27B-FP8",
+  "--set",
+  "model.max_model_len=8184",
+  "--set",
+  "scheduler.max_num_seqs=64",
+  "--set",
+  "server.host=127.0.0.1",
+  "--set",
+  "server.port=8000",
+  "--set",
+  "speculative.num_speculative_tokens=3",
+  "--set",
+  "server.stop_with_parent=true"
+ ],
+ "env_names": [
+  "CUDA_CACHE_PATH",
+  "CUDA_HOME",
+  "CUTE_DSL_CACHE_DIR",
+  "FLASHINFER_DISABLE_JIT",
+  "FLASHINFER_WORKSPACE_BASE",
+  "HF_HOME",
+  "HF_HUB_OFFLINE",
+  "HOME",
+  "LANG",
+  "LD_LIBRARY_PATH",
+  "LLM_MINI_INFER_BUILD",
+  "LLM_MINI_INFER_CONFIG",
+  "LLM_MINI_INFER_KERNEL_PREBUILT",
+  "NVIDIA_DRIVER_CAPABILITIES",
+  "NVIDIA_VISIBLE_DEVICES",
+  "PATH",
+  "PYTHONUNBUFFERED",
+  "TOKENIZERS_PARALLELISM",
+  "TORCHINDUCTOR_CACHE_DIR",
+  "TRITON_CACHE_DIR",
+  "VIRTUAL_ENV"
+ ],
+ "env_inherited": false,
+ "deviations": [
+  "only the loads scene-c1, chat-c1, scene-c64, chat-c64, scene-c1-repeat, chat-c1-repeat (--load)",
+  "load scene-c1: client arguments --requests 150 --first-index 150 --records (--client-arg)",
+  "load chat-c1: client arguments --requests 150 --first-index 150 --records (--client-arg)",
+  "load scene-c64: client arguments --stagger 5 --warmup 25 --duration 120 --tail 90 --records (--client-arg)",
+  "load chat-c64: client arguments --stagger 15 --warmup 40 --duration 150 --tail 35 --records (--client-arg)",
+  "load scene-c1-repeat: scene-c1 again after the unit's other loads (--repeat)",
+  "load scene-c1-repeat: client arguments --requests 50 --first-index 0 --records --warmup-requests 0 (--client-arg)",
+  "load chat-c1-repeat: chat-c1 again after the unit's other loads (--repeat)",
+  "load chat-c1-repeat: client arguments --requests 50 --first-index 0 --records --warmup-requests 0 (--client-arg)"
+ ],
+ "status": "ok",
+ "status_line": null,
+ "versions": {},
+ "source": "image venv",
+ "resolved": {
+  "kv_tokens": 501824,
+  "max_running_requests": 64,
+  "prefix_cache": true,
+  "attention_backend": "flashinfer",
+  "fp8_kernel": [
+   {
+    "max_m": 96,
+    "max_n": 1073741824,
+    "backend": "cutlass",
+    "config": 0
+   },
+   {
+    "max_m": 128,
+    "max_n": 8192,
+    "backend": "cutlass",
+    "config": 0
+   },
+   {
+    "max_m": 128,
+    "max_n": 20480,
+    "backend": "cutlass",
+    "config": 2
+   },
+   {
+    "max_m": 128,
+    "max_n": 36864,
+    "backend": "cutlass",
+    "config": 0
+   },
+   {
+    "max_m": 128,
+    "max_n": 1073741824,
+    "backend": "cutlass",
+    "config": 2
+   },
+   {
+    "max_m": 192,
+    "max_n": 1073741824,
+    "backend": "cutlass",
+    "config": 1
+   },
+   {
+    "max_m": 256,
+    "max_n": 16384,
+    "backend": "cutlass",
+    "config": 1
+   },
+   {
+    "max_m": 256,
+    "max_n": 20480,
+    "backend": "cutlass",
+    "config": 2
+   },
+   {
+    "max_m": 256,
+    "max_n": 36864,
+    "backend": "cutlass",
+    "config": 1
+   },
+   {
+    "max_m": 256,
+    "max_n": 1073741824,
+    "backend": "cutlass",
+    "config": 2
+   },
+   {
+    "max_m": 1073741824,
+    "max_n": 1073741824,
+    "backend": "cutlass",
+    "config": 2
+   }
+  ],
+  "chunk_tokens": 2048,
+  "memory_fraction": 0.9,
+  "batch_invariant_active": true,
+  "spec": "mtp k=3",
+  "context": 8184,
+  "cuda_graphs": true,
+  "model_runner": null,
+  "kv_dtype": null,
+  "notes": null
+ },
+ "smoke": {
+  "ok": true,
+  "failures": [],
+  "scene_prompt_tokens": 2964,
+  "scene_completion_tokens": 24,
+  "scene_cached_tokens_second": 2944,
+  "scene_valid": true,
+  "scene_compact": true,
+  "chat_prompt_tokens": 1036,
+  "chat_completion_tokens": 64,
+  "reasoning_free": true,
+  "verify_steps": 43.0,
+  "seconds": 2.29
+ },
+ "startup": {
+  "ready_s": 26.06,
+  "first_answer_s": 26.16,
+  "cold": null,
+  "wiped": null,
+  "evicted": null,
+  "stopped": {
+   "signal": "SIGINT",
+   "seconds": 1.72,
+   "port_free": true
+  }
+ },
+ "loads": [
+  {
+   "name": "scene-c1",
+   "file": "scene-c1.json",
+   "exit": 0,
+   "seconds": 52.9,
+   "sm_mhz_median": 2377.0,
+   "power_w_median": 429.79,
+   "throttle": [],
+   "ok": true,
+   "client": {
+    "seed": 0,
+    "warmup_s": 10.0,
+    "duration_s": 60.0,
+    "tail_s": 30.0,
+    "timeout_s": 120.0,
+    "warmup_requests": 20,
+    "requests": 150,
+    "first_index": 150,
+    "stagger_s": null,
+    "records": true
+   }
+  },
+  {
+   "name": "chat-c1",
+   "file": "chat-c1.json",
+   "exit": 0,
+   "seconds": 386.1,
+   "sm_mhz_median": 2422.0,
+   "power_w_median": 320.98,
+   "throttle": [],
+   "ok": true,
+   "client": {
+    "seed": 0,
+    "warmup_s": 10.0,
+    "duration_s": 60.0,
+    "tail_s": 30.0,
+    "timeout_s": 120.0,
+    "warmup_requests": 20,
+    "requests": 150,
+    "first_index": 150,
+    "stagger_s": null,
+    "records": true
+   }
+  },
+  {
+   "name": "scene-c64",
+   "file": "scene-c64.json",
+   "exit": 0,
+   "seconds": 172.2,
+   "sm_mhz_median": 2287.0,
+   "power_w_median": 600.835,
+   "throttle": [],
+   "ok": true,
+   "client": {
+    "seed": 0,
+    "warmup_s": 25.0,
+    "duration_s": 120.0,
+    "tail_s": 90.0,
+    "timeout_s": 120.0,
+    "warmup_requests": null,
+    "requests": null,
+    "first_index": 2000000,
+    "stagger_s": 5.0,
+    "records": true
+   }
+  },
+  {
+   "name": "chat-c64",
+   "file": "chat-c64.json",
+   "exit": 0,
+   "seconds": 213.5,
+   "sm_mhz_median": 2302.0,
+   "power_w_median": 597.4300000000001,
+   "throttle": [],
+   "ok": true,
+   "client": {
+    "seed": 0,
+    "warmup_s": 40.0,
+    "duration_s": 150.0,
+    "tail_s": 35.0,
+    "timeout_s": 120.0,
+    "warmup_requests": null,
+    "requests": null,
+    "first_index": 2000000,
+    "stagger_s": 15.0,
+    "records": true
+   }
+  },
+  {
+   "name": "scene-c1-repeat",
+   "file": "scene-c1-repeat.json",
+   "exit": 0,
+   "seconds": 16.7,
+   "sm_mhz_median": 2377.0,
+   "power_w_median": 431.83,
+   "throttle": [],
+   "ok": true,
+   "client": {
+    "seed": 0,
+    "warmup_s": 10.0,
+    "duration_s": 60.0,
+    "tail_s": 30.0,
+    "timeout_s": 120.0,
+    "warmup_requests": 0,
+    "requests": 50,
+    "first_index": 0,
+    "stagger_s": null,
+    "records": true
+   }
+  },
+  {
+   "name": "chat-c1-repeat",
+   "file": "chat-c1-repeat.json",
+   "exit": 0,
+   "seconds": 111.6,
+   "sm_mhz_median": 2422.0,
+   "power_w_median": 323.08,
+   "throttle": [],
+   "ok": true,
+   "client": {
+    "seed": 0,
+    "warmup_s": 10.0,
+    "duration_s": 60.0,
+    "tail_s": 30.0,
+    "timeout_s": 120.0,
+    "warmup_requests": 0,
+    "requests": 50,
+    "first_index": 0,
+    "stagger_s": null,
+    "records": true
+   }
+  }
+ ],
+ "host": {
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "power_limit_w": 600.0,
+  "power_max_w": 600.0,
+  "sm_clock_max_mhz": 2430.0,
+  "memory_mib": 97887.0,
+  "driver": "595.112.07",
+  "cuda": "13.2",
+  "cpu": "AMD EPYC 9335 32-Core Processor",
+  "cpus": 128,
+  "cpu_quota": 13.6,
+  "kernel": "6.8.0-149-generic"
+ },
+ "client": {
+  "python": "3.12.3"
+ },
+ "order": [
+  "ours"
+ ],
+ "when": "2026-12",
+ "image": "sha256:176210a5f4df8150837d2d6312697abee1987efc207d270d53ef598f80a6edd6",
+ "commit": "a60f84c6d24d9198bd5175e20048da81ff6a262e"
+}

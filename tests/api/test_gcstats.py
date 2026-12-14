@@ -1,5 +1,5 @@
 """The garbage-collector counters (`llm_mini_infer.gcstats`): a `gc.callbacks` timer per generation in the engine and
-in each frontend, on /metrics as llm_mini_infer:gc_seconds_total and llm_mini_infer:gc_collections_total
+in the frontend, on /metrics as llm_mini_infer:gc_seconds_total and llm_mini_infer:gc_collections_total
 {process,generation}, the engine's carried in `EngineStats`; and the rate-limited warning for long pauses, logged
 outside the collector."""
 
@@ -78,7 +78,7 @@ def test_the_engines_counts_and_the_frontends_own_reach_metrics() -> None:
     loop = EngineLoop(Config(), EngineCore(h.sched, h.runner), path)
     loop.gc.install()
     metrics = Metrics("m", 4096)
-    client = EngineClient(path, 0, metrics)
+    client = EngineClient(path, metrics)
     client.gc.install()
     e64, e32 = np.zeros(0, np.int64), np.zeros(0, np.int32)
 

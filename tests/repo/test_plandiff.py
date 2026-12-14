@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -157,13 +158,12 @@ def fixed_workloads(monkeypatch, tmp_path):
 @needs_git
 def test_a_planted_decision_is_flagged_with_its_fields(trees, fixed_workloads, tmp_path) -> None:
     clean, planted = trees
-    # Two suites that reach the bound on fixed workloads (not window_precise: its refines go in fixed pieces, which pass
-    # the bound whole), and radix, which draws its own. If the fixed ones stop reaching it (the scheduler or the example
-    # format moved), draw new ones: unpack HEAD twice (`git archive`), make the `trees` fixture's edit in one copy,
-    # and run `python -m tests.scripts.plandiff --base <clean> --new <planted> --suites <suite> --seed <s>` per suite
-    # with seeds until it reports a change. Then take from its --out the smallest changed line of
-    # examples-<suite>.jsonl (summary.json's changed_examples names them) and the smallest unchanged one, and add the
-    # suite's name to each as "suite"
+    # Two suites that reach the bound on fixed workloads, and radix, which draws its own. If the fixed ones stop
+    # reaching it (the scheduler or the example format moved), draw new ones: unpack HEAD twice (`git archive`), make
+    # the `trees` fixture's edit in one copy, and run `python -m tests.scripts.plandiff --base <clean> --new <planted>
+    # --suites <suite> --seed <s>` per suite with seeds until it reports a change. Then take from its --out the smallest
+    # changed line of examples-<suite>.jsonl (summary.json's changed_examples names them) and the smallest unchanged
+    # one, and add the suite's name to each as "suite"
     suites = ("arena_hits", "gemma_images_mtp", "radix")
     assert fixed_workloads == suites[:2], fixed_workloads
     status, summary, report = _run(tmp_path / "unexpected", "--base", str(clean), "--new", str(planted), "--suites",
@@ -220,7 +220,7 @@ class _Out:
 
 @dataclass
 class _Report:
-    outputs: dict
+    outputs: Any  # the frontend's _Out or None; a tree from before one frontend: {frontend: _Out}
     step_id: int
     runner_ns: int
 
@@ -233,11 +233,16 @@ def test_digests_follow_values_not_storage_or_timing() -> None:
     assert pd.event_digest(*pd.plan_event(a)) != pd.event_digest(*pd.plan_event(c))
     d = _Plan(3, np.array([1, 2], np.int32), np.zeros(0, np.int32), 7, np.array([0]))  # a field newly set
     assert pd.event_digest(*pd.plan_event(a)) != pd.event_digest(*pd.plan_event(d))
-    r1 = _Report({0: _Out(np.array([5]), np.array([111]))}, 4, 900)
-    r2 = _Report({0: _Out(np.array([5]), np.array([222]))}, 4, 100)  # timings only
-    r3 = _Report({0: _Out(np.array([5]), np.array([111]), [5])}, 4, 900)  # pixels released
+    r1 = _Report(_Out(np.array([5]), np.array([111])), 4, 900)
+    r2 = _Report(_Out(np.array([5]), np.array([222])), 4, 100)  # timings only
+    r3 = _Report(_Out(np.array([5]), np.array([111]), [5]), 4, 900)  # pixels released
     assert pd.event_digest(*pd.report_event(r1)) == pd.event_digest(*pd.report_event(r2))
     assert pd.event_digest(*pd.report_event(r1)) != pd.event_digest(*pd.report_event(r3))
+    # A tree from before one frontend reports {frontend: outputs}: its frontend 0's digest as the one frontend's
+    old = _Report({0: _Out(np.array([5]), np.array([111]))}, 4, 900)
+    assert pd.event_digest(*pd.report_event(old)) == pd.event_digest(*pd.report_event(r1))
+    assert pd.event_digest(*pd.report_event(_Report({}, 4, 900))) == pd.event_digest(
+        *pd.report_event(_Report(None, 4, 900)))
 
 
 @dataclass

@@ -1,9 +1,9 @@
 """Programmatic dependent launch (kernels/csrc/common.cuh) where it needs no GPU: the library's flag
-without a library, the CPU runners leaving it alone, FlashInfer serialized right after a length rewrite, in the full
-and the sliding attention and in the startup check of the rewrite (FlashInfer launches with PDL by default and reads
-each row's KV length before its wait), and the kernel sources: every kernel launched with the attribute waits first. The
-bit-for-bit tests are tests/kernels/test_kernels.py's, tests/models/test_gemma4_fp8_gpu.py's and
-tests/kernels/test_pdl_gpu.py's."""
+without a library, the CPU runners leaving it alone, the CUTLASS GEMM's argument following it, FlashInfer serialized
+right after a length rewrite, in the full and the sliding attention and in the startup check of the rewrite (FlashInfer
+launches with PDL by default and reads each row's KV length before its wait), and the kernel sources: every kernel
+launched with the attribute waits first. The bit-for-bit tests are tests/kernels/test_kernels.py's,
+tests/models/test_gemma4_fp8_gpu.py's and tests/kernels/test_pdl_gpu.py's."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from llm_mini_infer.kernels import flashinfer, ops
+from llm_mini_infer.kernels import build, flashinfer, fp8, launch, ops
 from llm_mini_infer.kernels.flashinfer import FlashInferAttention, FlashInferWindowAttention
 
 
@@ -36,7 +36,7 @@ def test_a_cpu_runner_leaves_the_library_alone(tmp_path, monkeypatch) -> None:
         raise AssertionError("a CPU runner loaded the kernel library")
 
     monkeypatch.setattr(ops.build, "load", load)
-    monkeypatch.setattr(ops, "_pdl", True)
+    monkeypatch.setattr(launch, "_pdl", True)
     r = gemma_cpu_runner(model, gemma_pools(), pdl=True)
     assert r.stats["pdl"] is False and ops.pdl() is True
     r.shutdown()
@@ -53,10 +53,47 @@ def test_a_qwen_cpu_runner_leaves_the_library_alone(tmp_path, monkeypatch) -> No
         raise AssertionError("a CPU runner loaded the kernel library")
 
     monkeypatch.setattr(ops.build, "load", load)
-    monkeypatch.setattr(ops, "_pdl", True)
+    monkeypatch.setattr(launch, "_pdl", True)
     r = cpu_runner(model, pools(), pdl=True)
     assert r.stats["pdl"] is False and ops.pdl() is True
     r.shutdown()
+
+
+def test_the_cutlass_gemm_follows_the_flag(monkeypatch) -> None:
+    """The CUTLASS GEMMs launch outside the kernel library, so `fp8.gemm_cutlass` passes the library's flag on each
+    call (`launch.pdl()`, read when called): it follows `set_pdl` both ways. A copy of the flag taken at import would
+    stay off, and the GEMMs would launch without PDL while the fused kernels use it, which no output shows."""
+
+    class Kernels:  # the kernel library's flag
+        flag = 0
+
+        def lmk_set_pdl(self, on: int) -> int:
+            self.flag = on
+            return 0
+
+        def lmk_get_pdl(self) -> int:
+            return self.flag
+
+    calls: list[tuple] = []
+
+    class Cutlass:
+        def lmk_fp8_gemm_sm120(self, *args) -> int:
+            calls.append(args)
+            return 0
+
+    kernels = Kernels()
+    monkeypatch.setattr(build, "load", lambda: kernels)
+    monkeypatch.setattr(build, "load_cutlass", Cutlass)
+    monkeypatch.setattr(fp8, "_device_info", lambda dev: (188, 0))
+    monkeypatch.setattr(fp8, "cutlass_workspace", lambda dev: torch.empty(64, dtype=torch.uint8))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev=None: SimpleNamespace(cuda_stream=7))
+    a = fp8.QuantAct(torch.zeros(4, 128, dtype=fp8.FP8), torch.ones(1, 4))
+    w, ws, out = torch.zeros(256, 128, dtype=fp8.FP8), torch.ones(2, 1), torch.empty(4, 256, dtype=torch.bfloat16)
+    for on in (True, False):
+        assert launch.set_pdl(on) is on and ops.pdl() is on
+        fp8.gemm_cutlass(a, w, ws, 0, out=out)
+        *_, pdl, stream = calls[-1]  # the prototype's last two: pdl and the stream
+        assert pdl == int(on) and stream.value == 7
 
 
 def test_the_sliding_attention_waits_out_a_length_rewrite() -> None:

@@ -110,8 +110,7 @@ def alive(pid: int) -> bool:
 
 
 def shm_files() -> list[tuple[str, int]]:
-    """/dev/shm's files, its folders' too (the tests' arenas are in one: tests/conftest.py), by their path there, with
-    the bytes each holds."""
+    """/dev/shm's files, its folders' too, by their path there, with the bytes each holds."""
     out = []
     for folder, _, names in os.walk(SHM):  # no folder (another OS), or one gone meanwhile: nothing from it
         for name in names:

@@ -62,10 +62,10 @@ def hint_offset(server: Server, system: str) -> int:
     return r.hint_offsets(conv, [0], text, r.encode(text), **KW)[0]
 
 
-def test_cache_control_gives_an_exact_hit(server) -> None:
-    """A hint on the system message: the next request with another user turn hits exactly where the system message
-    ends, off the 64-token grid (the system prompt is chosen so that no grid point lies on the shared part after
-    it), on a fresh namespace so nothing else is cached there."""
+def hinted_hit(server) -> tuple[int, int]:
+    """A hint on the system message, then the next request with another user turn, on a fresh namespace so nothing
+    else is cached there: (where the system message ends, off the 64-token grid, the system prompt chosen so that no
+    grid point lies on the shared part after it; the second request's hit)."""
     system = next(s for s in (SYSTEM + " Answer briefly." + " Be precise." * k for k in range(64))
                   if 8 <= hint_offset(server, s) % 64 <= 40)
     end = hint_offset(server, system)
@@ -75,18 +75,26 @@ def test_cache_control_gives_an_exact_hit(server) -> None:
     second = [{"role": "system", "content": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]},
               {"role": "user", "content": "Item B, which is longer"}]
     r2, _ = ask(server, second, seed=8, cache_salt="hints")
-    assert cached(r1) == 0 and cached(r2) == end, (cached(r2), end)
+    assert cached(r1) == 0
+    return end, cached(r2)
+
+
+def test_cache_control_gives_an_exact_hit(server) -> None:
+    """The next request hits exactly where the hinted system message ends."""
+    end, hit = hinted_hit(server)
+    assert hit == end, (hit, end)
 
 
 def test_cache_control_under_batch_invariance(tmp_path) -> None:
     """The fake reporting batch invariance (`dev.runner.fake.batch_invariant`: the scheduler cuts a GDN model's prompts
-    on the 64-token grid from where their computation starts): a hint off the grid stays an exact cut, and the next
-    request hits there."""
+    on the 64-token grid from where their computation starts): a hint off the grid checkpoints at the grid point below
+    it and cuts nothing, and the next request hits there."""
     model = require_qwen()
     srv = Server(model, tmp_path, extra={"dev": {"runner": {"fake": {"batch_invariant": True}}}}).start()
     try:
         srv.pred = Predictor(model)
-        test_cache_control_gives_an_exact_hit(srv)
+        end, hit = hinted_hit(srv)
+        assert hit == end - end % 64, (hit, end)
     finally:
         assert srv.stop() == 0, srv.log_path.read_text()[-2000:]
 
@@ -130,9 +138,12 @@ def test_cache_metrics(server) -> None:
     _, text = server.get("/metrics")
     assert b'llm_mini_infer:checkpoints_total{model_name="qwen-test",engine="0",source="hint"}' in text
     assert b'enable_prefix_caching="True"' in text
-    for cause in ("writing", "checkpoint", "page", "precise"):  # the cache's lost tokens, every cause exported
+    for cause in ("writing", "checkpoint", "page"):  # the cache's lost tokens, every cause exported
         series = f'llm_mini_infer:prefix_cache_lost_tokens_total{{model_name="qwen-test",engine="0",cause="{cause}"}}'
         assert series.encode() in text
+    # the precise prefix's series are gone: its cause, its checkpoint source and its counters
+    assert b'cause="precise"' not in text and b'source="refine"' not in text
+    assert b"llm_mini_infer:prefix_cache_refines_total" not in text and b"prefix_cache_precise_" not in text
 
 
 @pytest.mark.parametrize("body", [

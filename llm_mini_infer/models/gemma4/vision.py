@@ -37,7 +37,10 @@ from torch import nn
 
 from ...kernels import build
 from ...kernels import gemma_ops as gops
-from ...kernels.ops import _check, _p, _stream, use_kernels
+from ...kernels.launch import check as _check
+from ...kernels.launch import p as _p
+from ...kernels.launch import stream as _stream
+from ...kernels.launch import use_kernels
 from ..common import Coverage, rope_inv_freq, to_device_int32
 
 GRID_CACHE = 256  # patch grids whose per-patch metadata stays on the device

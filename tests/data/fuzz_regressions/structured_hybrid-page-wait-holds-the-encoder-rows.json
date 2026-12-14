@@ -358,8 +358,6 @@
   "row_tokens": 0,
   "prefix_caching": false,
   "report_unsampled": false,
-  "precise": "fp8",
-  "precise_cost": 1.0,
   "forced_prefix": false,
   "eos_free_finish": false,
   "encoder_rows": 32,

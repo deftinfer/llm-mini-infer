@@ -164,16 +164,15 @@ def run_engine(runner, reqs: list[dict], *, caching: bool, max_num_seqs: int = 3
         while pending and pending[0].get("arrive", 0) <= turn:
             r = pending.pop(0)
             out[r["rid"]] = []
-            core.handle(AddRequest(rid=r["rid"], frontend=0, prompt=np.asarray(r["prompt"], np.int32),
+            core.handle(AddRequest(rid=r["rid"], prompt=np.asarray(r["prompt"], np.int32),
                                    max_tokens=r["max_tokens"], temperature=0.8, top_p=0.95, top_k=40, min_p=0.0,
                                    seed=r["seed"], stop_token_ids=[], ignore_eos=True))
         report = core.step()
-        if report is not None:
-            for fo in report.outputs.values():
-                off = 0
-                for rid, n in zip(fo.rids.tolist(), fo.n_new.tolist()):
-                    out[rid].extend(fo.tokens[off:off + n].tolist())
-                    off += n
+        if report is not None and (fo := report.outputs) is not None:
+            off = 0
+            for rid, n in zip(fo.rids.tolist(), fo.n_new.tolist()):
+                out[rid].extend(fo.tokens[off:off + n].tolist())
+                off += n
         if not pending and not core.busy:
             return out, sched
     raise AssertionError("engine not idle")

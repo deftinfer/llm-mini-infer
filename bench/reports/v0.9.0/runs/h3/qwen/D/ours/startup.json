@@ -1,0 +1,33 @@
+{
+ "starts": [
+  {
+   "kind": "cold",
+   "ready_s": 32.57,
+   "first_answer_s": 32.67,
+   "stopped": {
+    "signal": "SIGINT",
+    "seconds": 1.32,
+    "port_free": true
+   }
+  },
+  {
+   "kind": "warm",
+   "ready_s": 26.05,
+   "first_answer_s": 26.15
+  }
+ ],
+ "wiped": [
+  {
+   "removed": 4
+  }
+ ],
+ "evicted": [
+  {
+   "files": 83,
+   "bytes": 30890063787,
+   "errors": 0,
+   "resident_before": null,
+   "resident_after": null
+  }
+ ]
+}

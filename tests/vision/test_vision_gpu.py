@@ -102,7 +102,7 @@ def test_cuda_runner_with_images_matches_cpu(tmp_path, k) -> None:
     ids, spans = prompt_of([[3, 5, 7, 9, 11], Img(4, 6, 2), [13, 15, 17, 19]])
     outs = {}
     for dev in ("cpu", "cuda"):
-        e = Engine(path, tmp_path, budget=8, k=k, device=dev)
+        e = Engine(path, budget=8, k=k, device=dev)
         e.add(0, ids, spans, max_tokens=6)
         e.run()
         outs[dev] = (e.prompt_logits(0, len(ids)).cpu(), e.out[0])

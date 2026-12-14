@@ -50,7 +50,7 @@ SYNTHETIC = {"tests/repo/test_repro_harness.py"}
 # Files whose bytes the image records: a wrong citation there is skipped by file:line, never edited.
 SKIP_CITATIONS: set[tuple[str, int]] = set()
 SUFFIXES = {".py", ".md", ".yaml", ".yml", ".toml", ".cu", ".cuh", ".txt"}
-KNOWN_DOCS = {"architecture", "operations", "development", "README", "vllm-compatibility", "benchmarks"}
+KNOWN_DOCS = {"architecture", "operations", "development", "README", "vllm-compatibility", "benchmarks", "api"}
 GENERATED = ("tests/.fixtures", "tools/bin", "results", "bench/results")
 
 DOC = r"(?<![\w./~-])((?:[\w.-]+/)*[\w-]+\.md)(?![\w])"

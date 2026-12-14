@@ -61,14 +61,12 @@ def warm_libraries(device: torch.device) -> None:
     torch.cuda.synchronize(device)
 
 
-def graph_names(kind: str, *, grammar: bool, always_split: bool, variants: Sequence[str]) -> tuple[str, ...]:
-    """A bucket's graphs in capture order: the fused graph; with grammar masks also the forward and a sampling graph per
-    heads variant (`variants`, in their order); always split, those alone (every step runs as a forward and a
-    sampling)."""
+def graph_names(kind: str, *, grammar: bool, variants: Sequence[str]) -> tuple[str, ...]:
+    """A bucket's graphs in capture order: the fused graph; with grammar masks instead the forward and a sampling graph
+    per heads variant (`variants`, in their order), as every step then runs as a forward and a sampling."""
     if not grammar:
         return (kind,)
-    split = (f"{kind}_f", *(f"{kind}_{v}" for v in variants))
-    return split if always_split else (kind, *split)
+    return (f"{kind}_f", *(f"{kind}_{v}" for v in variants))
 
 
 def graph_name(kind: str, part: str, heads: Heads = NO_HEADS) -> str:

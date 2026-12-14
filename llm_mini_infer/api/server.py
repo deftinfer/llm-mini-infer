@@ -1,6 +1,6 @@
 """Frontend process entry point: the ASGI app inside uvicorn, running on this process's own event loop.
 
-uvicorn runs in-process (no worker processes of its own), so each frontend process is one HTTP server with one engine
+uvicorn runs in-process (no worker processes of its own), so the frontend process is one HTTP server with one engine
 link: `uvicorn.Server` with httptools on our uvloop, serving a socket we bind with SO_REUSEPORT. The server's own signal
 handling is disabled; the launcher's signals are ours (`launcher`): SIGTERM drains with `server.drain_grace_s`
 (`App.begin_drain`), SIGINT drains without it, SIGUSR1 fails the in-flight requests and stops at once
@@ -65,13 +65,13 @@ def _level(name: str) -> int:
     return logging.getLevelName(name.upper()) if isinstance(name, str) else int(name)
 
 
-async def _main(cfg: Config, index: int, ipc_path: str, ready: Connection | None, pool_state: Any = None,
+async def _main(cfg: Config, ipc_path: str, ready: Connection | None, pool_state: Any = None,
                 spare: frozenset[int] = frozenset()) -> None:
-    app = App(cfg, index, ipc_path, pool_state, spare)
+    app = App(cfg, ipc_path, pool_state, spare)
     server = UvicornServer(app, cfg.server.host, cfg.server.port, cfg.observability.log_level, cfg.server.keep_alive_s)
 
     def on_ready() -> None:
-        log.info("frontend %d serving on %s:%d", index, cfg.server.host, cfg.server.port)
+        log.info("frontend serving on %s:%d", cfg.server.host, cfg.server.port)
         if ready is not None:
             ready.send("ready")
             ready.close()
@@ -95,39 +95,39 @@ async def _main(cfg: Config, index: int, ipc_path: str, ready: Connection | None
     await server.serve()
 
 
-def place_writer(writer: Any, index: int, own: int, rest: set[int]) -> None:
-    """A pinned frontend's log writer thread (started before the pin, on the process's whole mask): on the cores the
-    engine and the frontends leave, where it never takes turns with an event loop; with none left, or if that fails,
-    on the frontend's own core, never where the engine and the other frontends run."""
+def place_writer(writer: Any, own: int, rest: set[int]) -> None:
+    """The pinned frontend's log writer thread (started before the pin, on the process's whole mask): on the cores the
+    engine and the frontend leave, where it never takes turns with the event loop; with none left, or if that fails,
+    on the frontend's own core, never where the engine runs."""
     for cpus in ([rest] if rest else []) + [{own}]:
         try:
             writer.place(cpus)
             return
         except (AttributeError, OSError) as exc:
-            log.warning("could not place frontend %d's log writer on CPUs %s: %s", index, sorted(cpus), exc)
+            log.warning("could not place the frontend's log writer on CPUs %s: %s", sorted(cpus), exc)
 
 
-def frontend_main(cfg: Config, index: int, ipc_path: str, ready: Connection | None, pool_state: Any = None) -> None:
+def frontend_main(cfg: Config, ipc_path: str, ready: Connection | None, pool_state: Any = None) -> None:
     """Process entry point (spawned by the launcher; `pool_state`: the image pool's `vision.pool.PoolState`)."""
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # until `_main` sets its handler: the launcher handles a Ctrl-C
     faulthandler.enable()  # a native crash prints every thread's stack
     faulthandler.register(signal.SIGUSR2, all_threads=True)  # and so does the launcher, for a start that hangs
     # queued: a stderr that stops reading blocks the log's writer thread, not the event loop every stream waits on
-    writer = setup_logging(cfg.observability.log_level, f"frontend-{index}", without_messages=True, queued=True)
-    cpus = cfg.dev.server.cpus
-    rest: set[int] | None = None  # pinned: the cores the engine and the frontends leave, for its helper threads
-    if cpus and index < len(cpus):
+    writer = setup_logging(cfg.observability.log_level, "frontend-0", without_messages=True, queued=True)
+    cpu = cfg.dev.server.cpu
+    rest: set[int] | None = None  # pinned: the cores the engine and the frontend leave, for its helper threads
+    if cpu is not None:
         try:
             allowed = os.sched_getaffinity(0)
-            os.sched_setaffinity(0, {cpus[index]})  # this thread (Linux): the event loop's
-            log.info("frontend %d pinned to CPU %d", index, cpus[index])
-            rest = allowed - set(cpus) - {cfg.dev.engine.cpu}
+            os.sched_setaffinity(0, {cpu})  # this thread (Linux): the event loop's
+            log.info("frontend pinned to CPU %d", cpu)
+            rest = allowed - {cpu, cfg.dev.engine.cpu}
         except (AttributeError, OSError) as exc:
-            log.warning("could not pin frontend %d to CPU %d: %s", index, cpus[index], exc)
+            log.warning("could not pin the frontend to CPU %d: %s", cpu, exc)
         if writer is not None and rest is not None:
-            place_writer(writer, index, cpus[index], rest)
+            place_writer(writer, cpu, rest)
     import gc
 
     gc.collect()
     gc.freeze()
-    uvloop.run(_main(cfg, index, ipc_path, ready, pool_state, frozenset(rest or ())))
+    uvloop.run(_main(cfg, ipc_path, ready, pool_state, frozenset(rest or ())))

@@ -144,7 +144,7 @@ def test_engine_turns_arm_every_launch_and_never_the_internal_calls(tiny, modes,
                       checkpoint_grid=4, window=8, window_page_size=4)
     core = EngineCore(sched, r)
     for rid in range(3):
-        core.handle(AddRequest(rid=rid, frontend=0, prompt=np.arange(5 + 3 * rid, 40 + 3 * rid, dtype=np.int32),
+        core.handle(AddRequest(rid=rid, prompt=np.arange(5 + 3 * rid, 40 + 3 * rid, dtype=np.int32),
                                max_tokens=6, temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=rid,
                                stop_token_ids=[]))
     turns = 0

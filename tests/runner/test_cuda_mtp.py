@@ -17,12 +17,26 @@ import torch
 
 from llm_mini_infer.engine.messages import FinishReason
 from llm_mini_infer.grammar.engine import Grammars
-from llm_mini_infer.sched.plan import SAMPLE, reserve_positions
+from llm_mini_infer.runner.base import PlanError
+from llm_mini_infer.sched.plan import FOLD_ALL, SAMPLE, PlanBuilder, reserve_positions
 
+from ..support import tiny_qwen
 from ..support.fake_grammar import FakeGrammar
 from ..support.mtp_common import EOS, draft_positions_spy, seq
 from ..support.qwen_mtp import Run
 from ..support.qwen_mtp import model as model  # the fixture
+
+
+def test_a_slot_twice_in_fold_raises(model) -> None:
+    """Two FOLDs of one slot fail before either can mutate its pending records."""
+    pc = tiny_qwen.pools(max_num_seqs=2, budget=64, mtp_k=1)
+    r = tiny_qwen.cpu_runner(model, pc)
+    b = PlanBuilder(pc.max_num_seqs, pc.max_num_batched_tokens, pc.page_size, mtp_k=pc.mtp_k)
+    b.begin()
+    b.add_fold(1, FOLD_ALL)
+    b.add_fold(1, FOLD_ALL)
+    with pytest.raises(PlanError, match=r"^step \d+: a slot appears twice in FOLD: \[1, 1\]$"):
+        r.launch_forward(b.finish(1))
 
 
 @pytest.mark.parametrize("k", [1, 2, 3])
@@ -138,13 +152,12 @@ def _drafter_trace(model, prompts: list[list[int]], rid_of_interest: int, cachin
         r.add(i, p, max_tokens=12)
         while r.core.busy:
             rep = r.core.step()
-            if rep is not None:
-                for out in rep.outputs.values():
-                    r.cached.update(zip(out.first_rids.tolist(), out.first_cached.tolist()))
-                    off = 0
-                    for rid, nn in zip(out.rids.tolist(), out.n_new.tolist()):
-                        r.out[rid].extend(out.tokens[off:off + nn].tolist())
-                        off += nn
+            if rep is not None and (out := rep.outputs) is not None:
+                r.cached.update(zip(out.first_rids.tolist(), out.first_cached.tolist()))
+                off = 0
+                for rid, nn in zip(out.rids.tolist(), out.n_new.tolist()):
+                    r.out[rid].extend(out.tokens[off:off + nn].tolist())
+                    off += nn
             slot = next((s for s in range(1, len(r.sched.slot_req)) if r.sched.slot_req[s] is not None
                          and r.sched.slot_req[s].rid == rid_of_interest), None)
             if slot is None or not r.out.get(rid_of_interest):
@@ -294,7 +307,7 @@ class NullPage:
 
 @pytest.mark.parametrize("constrained", [False, True])
 def test_the_drafter_chain_never_reaches_the_null_page(model, constrained) -> None:
-    """The always-split GPU test's workload (`qwen_mtp.requests`: six requests, the first's prompt in
+    """The split graphs' GPU test's workload (`qwen_mtp.requests`: six requests, the first's prompt in
     three chunks, k = 3, pages of 4; free, or every other one under a grammar whose forced prefix joins its final
     chunk): final chunks ending at 35 or 48, among others, where the drafter's chain (the MTP layer's KV at the k − 1
     positions past the row, which its attention reads) crosses into a page past the row's. The chunk's pages cover it:

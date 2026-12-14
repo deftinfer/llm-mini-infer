@@ -72,7 +72,7 @@ def run(kind: str, model: Any, k: int, reqs: list[dict], logprobs: bool, counter
     out: dict[int, tuple[list[int], int, list]] = {q["rid"]: ([], 0, []) for q in reqs}
     asked = {q["rid"] for q in reqs if logprobs and q.get("logprobs", -1) >= 0}
     for q in reqs:
-        core.handle(AddRequest(rid=q["rid"], frontend=0, prompt=np.asarray(q["prompt"], np.int32),
+        core.handle(AddRequest(rid=q["rid"], prompt=np.asarray(q["prompt"], np.int32),
                                max_tokens=q.get("max_tokens", 14), temperature=q.get("temperature", 0.0),
                                top_p=q.get("top_p", 1.0), top_k=0, min_p=0.0, seed=q.get("seed", 100 + q["rid"]),
                                stop_token_ids=[], grammar=q.get("grammar", ""),
@@ -83,7 +83,7 @@ def run(kind: str, model: Any, k: int, reqs: list[dict], logprobs: bool, counter
         n += 1
         if rep is None:
             continue
-        for o in rep.outputs.values():
+        if (o := rep.outputs) is not None:
             off = 0
             for rid, nn, f in zip(o.rids.tolist(), o.n_new.tolist(), o.finish.tolist()):
                 toks, fin, vals = out[rid]

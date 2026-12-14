@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Literal
@@ -28,7 +29,7 @@ import msgspec
 import yaml
 
 from .kernels.build import cgroup_cpu_quota  # the standard library only (the kernel build's job cap reads it too)
-from .runner.mtp import MAX_GEMMA_MTP_K, MAX_MTP_K
+from .runner.mtp import MAX_MTP_K
 
 log = logging.getLogger(__name__)
 
@@ -42,7 +43,9 @@ class ModelConfig(_Group):
     # Face cache first (llm_mini_infer.hub; the token from HF_TOKEN)
     path: str = ""
     revision: str | None = None  # a repo id's branch, tag or commit; default: main
-    served_model_name: str | None = None  # default: the path as given, a repo id included (vLLM's rule)
+    # A name or a list of them, the first is the one responses carry; default: the path as given, a repo id included
+    # (vLLM's rule)
+    served_model_name: str | list[str] | None = None
     tokenizer: str | None = None  # directory with tokenizer.json; default: the model directory
     # Default: config.json's smallest position limit (8192 if none); a derived one is lowered to what the KV pool holds.
     # A set one past that limit is refused
@@ -50,6 +53,11 @@ class ModelConfig(_Group):
     # Defaults for the chat template's variables, under each request's chat_template_kwargs (the request wins): vLLM's
     # --default-chat-template-kwargs, e.g. {enable_thinking: false} for Qwen3.5/3.8, whose template thinks by default
     chat_template_kwargs: dict[str, Any] = {}
+
+    def __post_init__(self) -> None:
+        names = self.served_model_name
+        if isinstance(names, list) and (not names or any(not name.strip() for name in names)):
+            raise ValueError("model.served_model_name must contain one or more non-empty model names")
 
 
 class SamplingDefaults(_Group):
@@ -71,7 +79,7 @@ class SchedulerConfig(_Group):
     # running request a page shortage preempts first; a waiting request never preempts a running one
     policy: Literal["fcfs", "priority"] = "fcfs"
     seed: int | None = None  # seeds the per-request seeds drawn for requests without one
-    # vLLM's queue caps (None: off), checked by each frontend before a chat completion's response starts: past one, a
+    # vLLM's queue caps (None: off), checked by the frontend before a chat completion's response starts: past one, a
     # 503 the client can retry on another instance. The requests in flight, waiting or running: size it as
     # max_num_seqs plus the queue depth wanted
     max_num_queued_reqs: int | None = None
@@ -138,7 +146,7 @@ class ImageConfig(_Group):
     # Only these hostnames, exactly, on the URL and on every redirect (vLLM's --allowed-media-domains); empty: any
     allowed_domains: list[str] = []
     fetch_timeout_s: float = 10.0  # an http(s) image's whole download
-    workers: int | None = None  # image pool processes; default: the CPU quota after the engine and frontends, capped
+    workers: int | None = None  # image pool processes; default: the CPU quota after the engine and frontend, capped
 
 
 class StructuredOutputConfig(_Group):
@@ -184,12 +192,6 @@ class ReasoningConfig(_Group):
 class CudaRunnerConfig(_Group):
     # Share of device memory for weights, activations and pools; startup fails when that much is not free
     memory_utilization: float = 0.9
-    # A block-FP8 model's precise prefix (architecture.md, "The precise prefix"): "reuse" runs prompts on the FP8 path
-    # and recomputes a cached prefix with BF16 activations at its second reuse. "bf16" runs every prefill row of a
-    # prompt without a cache hit with BF16 activations, into a precise copy (unique prompts pay too); a prompt with a
-    # hit resumes from the deeper copy, the precise one on a tie, and runs the rest on the FP8 path. "fp8" quantizes
-    # every activation
-    fp8_cold_prefill: Literal["reuse", "bf16", "fp8"] = "reuse"
 
 
 class RunnerConfig(_Group):
@@ -202,7 +204,6 @@ class RunnerConfig(_Group):
 class ServerConfig(_Group):
     host: str = "0.0.0.0"
     port: int = 8000
-    num_frontends: int | None = None  # default 1 (one GPU); N processes share the port with SO_REUSEPORT
     drain_timeout_s: float = 30.0  # how long a drain waits for in-flight requests (then aborts them)
     # After SIGTERM: keep serving new requests this long while /health reports 503, so a load balancer that
     # health-checks stops routing here before the server refuses them (a balancer that does not retry a 503 would
@@ -212,7 +213,6 @@ class ServerConfig(_Group):
     # Stop as on SIGTERM when the process that started the server exits: for a supervisor that is not PID 1 and may die
     # without stopping it (a test runner, a script). Off, the server outlives its parent, as one started with nohup.
     stop_with_parent: bool = False
-    request_id_header: bool = True  # echo X-Request-Id on every response, as vLLM's --enable-request-id-headers
     # Chat completions' `logprobs` and `top_logprobs` (at most 20: the OpenAI API's bound). Off (a request that
     # asks is a 400), the head runs as without them; on, the CUDA runner keeps its head's logits in a buffer of
     # max_num_seqs x (1 + k) x the vocabulary in fp32, taken from the KV pool (403 MB at 64 sequences, k = 5 and a
@@ -279,18 +279,6 @@ class DevCacheConfig(_Group):
     # Checkpoints a conversation has moved past are evicted before every live one (architecture.md, "Eviction"); false:
     # every checkpoint least recently used first, for traffic that resends its prompts more than it extends them
     demote_superseded: bool = True
-    # The precise prefix (runner.cuda.fp8_cold_prefill reuse; architecture.md, "The precise prefix"): the resumes a
-    # cached FP8 checkpoint serves before the next requester recomputes its prefix with BF16 activations, and the
-    # fewest tokens such a refine recomputes
-    refine_after: int = 1
-    refine_min: int = 256
-    # How a refine's PRECISE rows are cut into steps (architecture.md, "The precise prefix"): at multiples of
-    # refine_chunk_tokens from position 0 and at the refine's end only, each piece whole in one step, for one longer
-    # decode gap per piece. A multiple of the checkpoint grid, at most max_num_batched_tokens - max_num_seqs x (1 + k)
-    # (a larger piece would wait for steps with fewer decode rows); checked when set (derive(); the grid when the engine
-    # starts). Default: derived (`sched.scheduler.derive_refine_chunk_tokens`: at most 2,048, with room for decode rows
-    # of 1 + `mtp_k_max` tokens)
-    refine_chunk_tokens: int | None = None
 
 
 class DevSpeculativeConfig(_Group):
@@ -313,8 +301,25 @@ class DevSpeculativeConfig(_Group):
     adaptive: bool = False
     # Its counts below k, each 1 to k - 1 (the runner captures a graph set for each). Default: 1, 2 and 3 below k
     adaptive_counts: list[int] | None = None
+    # [rows, count]: a step whose row bucket is past `rows` runs no count above `count`, one of `adaptive_counts`;
+    # [] none. A deeper count's plans with prefill rows can cross a token bucket where a shallower one's do not, which
+    # the policy's decode-only times miss (`sched.draft_counts`), so a cap is fitted to a card and a load: [24, 5] at
+    # k = 7 over 1, 2, 3 and 5 for Gemma 4 31B FP8 on one RTX PRO 6000 at 600 W under the bench's scene load
+    # (bench/reports/adaptive-drafts/, draft overrides off), where a step carrying one arrival's prefill (about 290
+    # tokens) passes token bucket 512 from 29 rows at 7 and stays in it to 37 rows at 5
+    adaptive_cap: list[int] = []
     # Tests: a schedule of counts (each 1 to k) cycled over the plans with decode rows, instead of the policy
     count_schedule: list[int] | None = None
+    # Drafts at the grammar's forced positions (architecture.md, "Speculative decoding"): the host learns, per grammar,
+    # the token a mask allowed alone after the last 4 reply tokens, and the device writes it over the assistant's draft
+    # wherever those 4 tokens recur under the same grammar (`sched.forced_table`, `runner.cuda.overrides`). It changes
+    # acceptance, never the token the target samples on a step the sparse head serves (batch invariance). Gemma 4's
+    # assistant with structured output and a grammar-aware head. The table is keyed by the grammar and the request's
+    # cache_salt: requests with the same grammar and salt (or none) share it; its counts are /debug/engine's, not
+    # /metrics', but the acceptance counters and response times still reflect it, so a server whose clients must not
+    # learn of each other's replies gives each its own cache_salt or sets this false. Default: on with Gemma 4's
+    # assistant, structured output, a grammar-aware head and batch invariance
+    draft_overrides: bool | None = None
 
 
 class DevImageConfig(_Group):
@@ -356,7 +361,6 @@ class FakeRunnerConfig(_Group):
     strict: bool = False  # check KV contents every step (O(context); for tests); always on for sliding-window models
     wait: Literal["spin", "sleep"] = "spin"  # how wait() passes device time; spin is CUDA's default behaviour
     accept_p: float = 0.8  # MTP: the chance that each draft is accepted (after the previous ones were)
-    precise_rows: bool = False  # takes PRECISE rows, as a block-FP8 model's runner does (the precise prefix; tests)
     load_s: float = 0.0  # its "model load" takes this long: a slow or hung start (tests)
     # Reports batch invariance (`dev.runner.cuda.batch_invariant`'s scheduler side: a GDN model's prefill cuts on the
     # grid, every final chunk's forced prefix whole); only the test harness, which knows the requests' exact cuts,
@@ -391,9 +395,6 @@ class DevCudaConfig(_Group):
     # Programmatic dependent launch (architecture.md, "CUDA graphs"): our kernels and the FP8 GEMMs may start while the
     # kernel before them ends; outputs stay bit for bit the serialized launches'. Default: on (needs fused_ops)
     pdl: bool | None = None
-    # Always-split graphs (architecture.md, "CUDA graphs"): with structured output every step runs as a forward graph
-    # and a sampling graph, masked or not, and the fused graphs are not captured. Default: on with structured output
-    always_split: bool | None = None
     # The CUDA sync check (`runner.cuda.sync_check`): launch_forward and launch_sample run under torch's sync debug mode
     # and its blind spots' checks, a sync warning (warn) or raising (error, which ends the engine loop: the GPU suite's)
     sync_check: Literal["off", "warn", "error"] = "off"
@@ -413,7 +414,7 @@ class DevRunnerConfig(_Group):
 
 
 class DevServerConfig(_Group):
-    cpus: list[int] | None = None  # cores for the frontend processes, one each (Linux); default: below the engine's
+    cpu: int | None = None  # core for the frontend process (Linux); default: the one below the engine's
     spin_ms: float | None = None  # poll instead of sleeping while requests are in flight and this long after
 
 
@@ -458,16 +459,12 @@ class Config(msgspec.Struct, forbid_unknown_fields=True, kw_only=True):
     grammar_eos_token_ids: list[int] = []  # the engine's: the EOS ids a finished grammar allows (grammar.engine)
     # The penalties a request leaves unset gets (`PENALTIES`' keys): generation_config.json's with server.penalties on
     sampling_penalties: dict[str, float] = {}
-    # The k the derived refine piece leaves room for (dev.cache.refine_chunk_tokens): with an assistant its largest,
-    # whatever k is set, so k never changes the precise copy; else the set k (0: no drafter)
-    mtp_k_max: int = 0
     # The draft counts below k a verify step may run (`_derive_draft_counts`): the runner captures them, the scheduler
     # chooses among them and k (dev.speculative.adaptive) or cycles them (count_schedule); empty: k on every step
     draft_counts: list[int] = []
     vocab_size: int = 0
     cpu_budget: float = 0.0
     image_tokens_max: int = 0  # the most placeholder tokens one image takes (0: no images)
-    pixel_arena: str = ""  # the launcher's shared pixel file (vision.arena)
     pool_dir: str = ""  # where the image pool's sockets are
     runner_info: dict[str, Any] = {}  # the engine's: the runner's capabilities and startup report (/server_info)
     reasons: dict[str, str] = {}
@@ -505,36 +502,113 @@ def _moved(data: dict[str, Any], prefix: str = "") -> list[str]:
     return out
 
 
-# Dev settings, and values of one, removed after 0.8.0 (CHANGELOG.md): (the dotted name, the value refused or None for
-# any) and what holds now. A file or an override that sets one, in the dev group or outside it (where `_moved` no
-# longer knows it), is refused naming it, before the schema's own message
-RETIRED: dict[tuple[str, str | None], str] = {
-    ("dev.speculative.draft_head_dtype", None): "the drafter's head is in the model dtype, dev.runner.cuda.dtype's: on "
-                                                "Gemma 4 the assistant's own head, on Qwen3.8 the target's",
-    ("dev.runner.cuda.prefill_split_from", None): "the full layers' prefill split starts at the kernels' threshold, "
-                                                  "kernels.attn512.PREFILL_FROM",
-    ("dev.runner.cuda.fp8_gemm", "flashinfer"): "the FP8 GEMMs take auto, cutlass, sglang or torch",
+# Dev settings, and values of one, removed (CHANGELOG.md): (the dotted name, the value refused or None for any) and
+# (the release they were removed after, what holds now). A file or an override that sets one, in the dev group or
+# outside it (where `_moved` no longer knows it), is refused naming it, before the schema's own message
+_FP8_PATH = "every prompt is computed and reused on the FP8 path"
+RETIRED: dict[tuple[str, str | None], tuple[str, str]] = {
+    ("dev.speculative.draft_head_dtype", None): ("0.8.0", "the drafter's head is in the model dtype, "
+                                                          "dev.runner.cuda.dtype's: on Gemma 4 the assistant's own "
+                                                          "head (beside a block-FP8 target its whole-vocabulary GEMM "
+                                                          "on a block-FP8 copy), on Qwen3.8 the target's"),
+    ("dev.runner.cuda.fp8_gemm", "flashinfer"): ("0.8.0", "the FP8 GEMMs take auto, cutlass, sglang or torch"),
+    ("dev.runner.cuda.always_split", None): ("0.8.0", "the split follows structured output: on, every step runs as a "
+                                                      "forward graph and a sampling graph; off, every step is fused"),
+    ("dev.server.cpus", None): ("0.8.0", "one frontend process: dev.server.cpu pins it"),
+    ("dev.cache.refine_after", None): ("0.9.0", _FP8_PATH),
+    ("dev.cache.refine_min", None): ("0.9.0", _FP8_PATH),
+    ("dev.cache.refine_chunk_tokens", None): ("0.9.0", _FP8_PATH),
+    ("dev.runner.fake.precise_rows", None): ("0.9.0", _FP8_PATH),
 }
 
 
-def _retired(data: dict[str, Any]) -> list[str]:
-    """The removed dev settings and values (`RETIRED`) a file or override sets, each with what holds now."""
+class Refused(ValueError):
+    """A configuration `load` refuses, and the settings the refusal is about (`keys`: dotted names as the file or the
+    overrides gave them; an unknown group's own name), so that the CLI can tell whether the command line gave them."""
+
+    def __init__(self, message: str, keys: tuple[str, ...] | list[str] = ()) -> None:
+        super().__init__(message)
+        self.keys = tuple(keys)
+
+
+def _schema_keys(error: str) -> tuple[str, ...]:
+    """The setting a schema error is about: its path (`- at `$.group.key``, list indices and mapping keys dropped),
+    with an unknown field's own name (`unknown field `key``) after it."""
+    at = re.search(r"- at `\$\.([^`]*)`", error)
+    path = re.sub(r"\[[^\]]*\]", "", at[1]) if at else ""
+    field = re.search(r"unknown field `([^`]+)`", error)
+    if field:
+        return (f"{path}.{field[1]}" if path else field[1],)
+    return (path,) if path else ()
+
+
+def _retired(data: dict[str, Any]) -> list[tuple[str, str]]:
+    """The removed dev settings and values (`RETIRED`) a file or override sets: each as given, and its refusal with
+    what holds now."""
     out = []
-    for (name, value), now in RETIRED.items():
+    for (name, value), (release, now) in RETIRED.items():
         for given in (name, name.removeprefix("dev.")):
             *parents, leaf = given.split(".")
             node: Any = data
             for p in parents:
                 node = node.get(p) if isinstance(node, dict) else None
             if isinstance(node, dict) and leaf in node and value in (None, node[leaf]):
-                out.append(f"{given}{'' if value is None else ' ' + value}: removed after 0.8.0 ({now})")
+                out.append((given, f"{given}{'' if value is None else ' ' + value}: removed after {release} ({now})"))
     return out
 
 
+# Operator settings retired (CHANGELOG.md): the release they were retired after, the values their old default took (the
+# last one shown), what holds now and, optionally, notes by value: a noted value loads too, and its warning says what it
+# gets in place of "at its old default". For one minor release a file or an override that sets one to its old default
+# or a noted value loads without it, with a warning; any other value is refused naming the release. Then each goes, and
+# the schema refuses it as unknown
+RETIRED_OPERATOR: dict[str, tuple[str, tuple[Any, ...], str] | tuple[str, tuple[Any, ...], str, dict[Any, str]]] = {
+    "server.num_frontends": ("0.8.0", (None, 1), "one frontend process serves"),
+    "server.request_id_header": ("0.8.0", (True,), "X-Request-Id is always echoed"),
+    "runner.cuda.fp8_cold_prefill": ("0.9.0", ("reuse",), _FP8_PATH,
+                                     {"reuse": "at its old default, reuse, which now runs the FP8 path",
+                                      "fp8": "at fp8, which is what holds"}),
+}
+
+
+def _retired_operator(data: dict[str, Any]) -> None:
+    """The retired operator settings (`RETIRED_OPERATOR`) a file or override sets: each at its old default or a noted
+    value is taken out of `data` with a warning; any other value is refused (`Refused`) naming the release."""
+    warned, refused, names = [], [], []
+    for name, (release, olds, now, *rest) in RETIRED_OPERATOR.items():
+        notes: dict[Any, str] = rest[0] if rest else {}
+        *parents, leaf = name.split(".")
+        node: Any = data
+        for p in parents:
+            node = node.get(p) if isinstance(node, dict) else None
+        if not isinstance(node, dict) or leaf not in node:
+            continue
+        value = node[leaf]
+        also = [v for v in notes if v not in olds]  # noted values beside the old default's
+        found = [old for old in (*olds, *also) if value is old or (type(value) is type(old) and value == old)]
+        if found:  # True is not 1
+            del node[leaf]
+            warned.append(f"{name}: retired after {release} ({now}): ignored "
+                          f"{notes.get(found[0], 'at its old default')}; remove it")
+        else:
+            names.append(name)
+            accepted = f"its old default, {json.dumps(olds[-1])}, " + (
+                f"and {' and '.join(json.dumps(v) for v in also)} are" if also else "is")
+            refused.append(f"{name} {json.dumps(value, default=str)}: retired after {release} ({now}): only "
+                           f"{accepted} still accepted; remove it")
+    for warning in warned:  # also beside a refusal: both are to fix
+        log.warning("%s", warning)
+    if refused:
+        raise Refused(f"invalid configuration: {'; '.join(refused)}", names)
+
+
 def load(path: str | None, overrides: dict[str, Any]) -> Config:
-    """YAML file, then dotted overrides (`scheduler.max_num_seqs: 128`), validated against the schema. The state
-    fields are refused (a value there would be used as given, or overwritten), and so are dev settings given outside
-    the dev group, naming where they go, and dev settings or values removed after 0.8.0, naming what holds now."""
+    """YAML file, then dotted overrides (`scheduler.max_num_seqs: 128`), validated against the schema. A retired
+    operator setting is dropped with a warning at its old default (or a value it notes) and refused at any other value,
+    first. The state fields are refused (a value there would be used as given, or overwritten), and so are dev settings
+    given outside the dev group, naming where they go, and removed dev settings or values, naming what holds now. A
+    refusal of the settings themselves is a `Refused` that names them; a file that is not a YAML mapping, a plain
+    ValueError."""
     data: dict[str, Any] = {}
     if path:
         try:
@@ -549,24 +623,25 @@ def load(path: str | None, overrides: dict[str, Any]) -> Config:
         for p in parents:
             node = node.setdefault(p, {})
             if not isinstance(node, dict):
-                raise ValueError(f"override {dotted}: {p} is not a group")
+                raise Refused(f"override {dotted}: {p} is not a group")  # the file's value and the override's
         node[leaf] = value
+    _retired_operator(data)
     state = sorted(k for k in data if k in STATE_FIELDS)
     if state:
-        raise ValueError(f"invalid configuration: {', '.join(state)}: the server's own state (derived from the model "
-                         "and the host, or filled by the launcher and the engine; /server_info shows it), not a "
-                         "setting")
+        raise Refused(f"invalid configuration: {', '.join(state)}: the server's own state (derived from the model "
+                      "and the host, or filled by the launcher and the engine; /server_info shows it), not a setting",
+                      state)
     moved = _moved(data)
     if moved:
-        raise ValueError(f"invalid configuration: {', '.join(moved)}: dev settings (tests, benchmarks, A/B runs; a "
-                         f"deployment takes their defaults): set {', '.join('dev.' + k for k in moved)}")
+        raise Refused(f"invalid configuration: {', '.join(moved)}: dev settings (tests, benchmarks, A/B runs; a "
+                      f"deployment takes their defaults): set {', '.join('dev.' + k for k in moved)}", moved)
     retired = _retired(data)
     if retired:
-        raise ValueError(f"invalid configuration: {'; '.join(retired)}")
+        raise Refused(f"invalid configuration: {'; '.join(r for _, r in retired)}", [k for k, _ in retired])
     try:
         return msgspec.convert(data, Config)
     except msgspec.ValidationError as exc:
-        raise ValueError(f"invalid configuration: {exc}") from exc
+        raise Refused(f"invalid configuration: {exc}", _schema_keys(str(exc))) from exc
 
 
 def parse_override(text: str) -> tuple[str, Any]:
@@ -675,15 +750,6 @@ def derive(cfg: Config) -> Config:
     if not 0 <= sp.num_speculative_tokens <= MAX_MTP_K:
         raise ValueError(f"speculative.num_speculative_tokens must be 0-{MAX_MTP_K} (the verify window is 1 + k <= "
                          f"{1 + MAX_MTP_K} tokens)")
-    cfg.mtp_k_max = max(MAX_GEMMA_MTP_K, sp.num_speculative_tokens) if assistant else sp.num_speculative_tokens
-    if assistant:
-        why = (f"the assistant model's largest k, whatever k is set (speculative.model; the verify window holds 1 + k "
-               f"<= {1 + MAX_MTP_K} tokens)")
-    elif not mtp_layers:
-        why = "no drafter (the checkpoint has no MTP layer and no speculative.model is set)"
-    else:
-        why = "the set k: the checkpoint's MTP layer (Qwen) derives its refine piece from the set k"
-    reasons["mtp_k_max"] = f"{cfg.mtp_k_max}: {why}"
     _derive_draft_counts(cfg, assistant, reasons)
     # Below either, the scheduler never plans a step: the server starts and hangs (our decode rows are 1 + k wide)
     if sc.max_num_seqs < 1:
@@ -710,44 +776,20 @@ def derive(cfg: Config) -> Config:
             "0: the whole vocabulary (the assistant's own narrow head; a ranked one costs acceptance on Gemma 4)"
             if assistant and sp.num_speculative_tokens else
             "0: the whole vocabulary (no MTP, or a vocabulary under 4 x 32,768)")
-    # A set refine piece, before the engine loads any weight (the scheduler checks its grid too)
-    piece = cfg.dev.cache.refine_chunk_tokens
-    if piece is not None and not 0 < piece <= sc.max_num_batched_tokens:
-        raise ValueError(f"dev.cache.refine_chunk_tokens {piece}: positive, at most scheduler.max_num_batched_tokens "
-                         f"({sc.max_num_batched_tokens}); unset, it is derived")
-    room = sc.max_num_batched_tokens - sc.max_num_seqs * (1 + sp.num_speculative_tokens)
-    if piece is not None and piece > room:
-        raise ValueError(f"dev.cache.refine_chunk_tokens {piece}: at most {room} (max_num_batched_tokens - "
-                         f"max_num_seqs x {1 + sp.num_speculative_tokens}: a piece must fit next to a full batch of "
-                         "decode rows)")
-    # A derived piece is at least one checkpoint grid (`sched.scheduler.derive_refine_chunk_tokens`), for a runner with
-    # PRECISE rows (a block-FP8 checkpoint's; the fake's when told) under fp8_cold_prefill reuse: where none fits, the
-    # scheduler refused it at startup, naming the piece as if it were set
     gemma = hf.get("model_type") in GEMMA4_TYPES or text.get("model_type") in GEMMA4_TYPES
-    precise = cfg.dev.runner.fake.precise_rows if cfg.runner.kind == "fake" else bool(hf.get("quantization_config"))
-    grid = 16 if gemma and cfg.runner.kind == "cuda" else 64  # the runners' checkpoint_grid
-    if piece is None and precise and cfg.runner.cuda.fp8_cold_prefill == "reuse" and room < grid:
-        raise ValueError(f"scheduler.max_num_batched_tokens {sc.max_num_batched_tokens} leaves {room} tokens next to "
-                         f"max_num_seqs {sc.max_num_seqs} decode rows x {1 + sp.num_speculative_tokens}, under one "
-                         f"{grid}-token piece of the precise prefix's refine: raise it, lower scheduler.max_num_seqs, "
-                         "or set runner.cuda.fp8_cold_prefill bf16 or fp8")
 
     cfg.cpu_budget, why = cgroup_cpu_quota()
     reasons["cpu_budget"] = why
-    if cfg.server.num_frontends is None:
-        cfg.server.num_frontends = 1
-        reasons["server.num_frontends"] = (f"1 for one GPU; CPU budget {cfg.cpu_budget:g} "
-                                           f"(each frontend takes a core of it)")
     linux = sys.platform == "linux" and hasattr(os, "sched_getaffinity")
     ds, de = cfg.dev.server, cfg.dev.engine
     if de.cpu is None and linux:
         de.cpu = max(os.sched_getaffinity(0))
         reasons["dev.engine.cpu"] = "the last CPU in the affinity mask"
-    if ds.cpus is None and linux and de.cpu is not None:
+    if ds.cpu is None and linux and de.cpu is not None:
         allowed = sorted(c for c in os.sched_getaffinity(0) if c < de.cpu)
-        if len(allowed) >= cfg.server.num_frontends:
-            ds.cpus = allowed[-cfg.server.num_frontends:][::-1]
-            reasons["dev.server.cpus"] = "the CPUs just below the engine's"
+        if allowed:
+            ds.cpu = allowed[-1]
+            reasons["dev.server.cpu"] = "the CPU just below the engine's"
     # A warm core on the TTFT path: on a Linux VM an idle core takes longer over a request's CPU work (clocking down,
     # waking the vCPU). Spinning costs the frontend's and the engine's core while there is traffic, and nothing when
     # there is none.
@@ -763,6 +805,7 @@ def derive(cfg: Config) -> Config:
     _derive_heads(cfg, hf, assistant, reasons)
     _derive_grammar_tokens(cfg, reasons)
     _derive_kernels(cfg, hf, reasons)
+    _derive_draft_overrides(cfg, hf, assistant, reasons)
     _derive_kv_cache_dtype(cfg, text, gemma, reasons)
     cfg.reasons = reasons
     return cfg
@@ -985,6 +1028,10 @@ def _derive_draft_counts(cfg: Config, assistant: bool, reasons: dict[str, str]) 
     if dsp.adaptive and not counts:
         raise ValueError(f"dev.speculative.adaptive: no count below k ({k}) to choose from "
                          "(dev.speculative.adaptive_counts)")
+    cap = [int(x) for x in dsp.adaptive_cap]
+    if cap and (not dsp.adaptive or len(cap) != 2 or cap[0] < 1 or cap[1] not in counts):
+        raise ValueError(f"dev.speculative.adaptive_cap: [rows, count] with rows of at least 1 and count one of "
+                         f"dev.speculative.adaptive_counts ({counts}), with dev.speculative.adaptive; got {cap}")
     cfg.draft_counts = sorted(set(counts) | {c for c in sched if c < k}) if dsp.adaptive or sched else []
 
 
@@ -1018,6 +1065,42 @@ def _derive_heads(cfg: Config, hf: dict[str, Any], assistant: bool, reasons: dic
                          "4's assistant, speculative.model, or the checkpoint's MTP layer)")
     if dsp.draft_query_next and not (gemma and assistant):
         raise ValueError("dev.speculative.draft_query_next: Gemma 4's assistant only (speculative.model)")
+
+
+def _derive_draft_overrides(cfg: Config, hf: dict[str, Any], assistant: bool, reasons: dict[str, str]) -> None:
+    """The default of `dev.speculative.draft_overrides` (its comment in `DevSpeculativeConfig`), after batch invariance
+    (`_derive_kernels`): on where every condition holds, the first one missing in its reason otherwise; alike for the
+    fake runner, which learns and stages the table but never overrides a draft. Set true, it is refused without
+    drafts, structured output, a grammar-aware head, or (on CUDA) Gemma 4's assistant, and taken without batch
+    invariance, where an override's change of acceptance moves the target's rounding."""
+    o, sp, so, dsp = cfg.dev.runner.cuda, cfg.speculative, cfg.structured_output, cfg.dev.speculative
+    gemma = hf.get("model_type") in GEMMA4_TYPES or (hf.get("text_config") or {}).get("model_type") in GEMMA4_TYPES
+    drafts = bool(sp.num_speculative_tokens)
+    heads = bool(o.sparse_head or dsp.draft_universe)  # the device overrides on the steps a grammar head serves only
+    if dsp.draft_overrides is None:
+        why = ("no drafts (speculative.num_speculative_tokens 0)" if not drafts else
+               "structured output is off" if not so.enabled else
+               "no grammar-aware head (dev.runner.cuda.sparse_head and dev.speculative.draft_universe off)"
+               if not heads else
+               "not Gemma 4's assistant (speculative.model)" if not (gemma and assistant) else
+               "batch invariance is off (dev.runner.cuda.batch_invariant): an override's change of acceptance would "
+               "move the target's rounding" if not o.batch_invariant else "")
+        dsp.draft_overrides = not why
+        reasons["dev.speculative.draft_overrides"] = (
+            "on: Gemma 4's assistant, structured output, a grammar-aware head and batch invariance; the grammar's "
+            "forced tokens are drafted from a table the server learns, per grammar and cache_salt" if not why else
+            f"off: {why}")
+        return
+    if dsp.draft_overrides:
+        if not drafts:
+            raise ValueError("dev.speculative.draft_overrides: needs drafts (speculative.num_speculative_tokens > 0)")
+        if cfg.runner.kind == "cuda" and not (gemma and assistant):
+            raise ValueError("dev.speculative.draft_overrides: Gemma 4's assistant only (speculative.model)")
+        if not so.enabled:
+            raise ValueError("dev.speculative.draft_overrides: needs structured output (structured_output.enabled)")
+        if not heads:
+            raise ValueError("dev.speculative.draft_overrides: needs a grammar-aware head, dev.runner.cuda.sparse_head "
+                             "or dev.speculative.draft_universe (both on by default with structured output)")
 
 
 def _derive_grammar_tokens(cfg: Config, reasons: dict[str, str]) -> None:
@@ -1063,9 +1146,9 @@ FP32_KERNELS = "dev.runner.cuda.dtype float32 on CUDA needs dev.runner.cuda.fuse
 
 def _derive_kernels(cfg: Config, hf: dict[str, Any], reasons: dict[str, str]) -> None:
     """The kernel and graph defaults (architecture.md, "CUDA graphs", "Batch invariance"): programmatic dependent
-    launch, for both runners; always-split graphs, with structured output; the batch-invariant kernels
-    (`_derive_batch_invariance`). On CUDA a set `engine.plan_at_boundary` is refused on the Qwen runner or without
-    structured output, and fp32 with our kernels (`FP32_KERNELS`)."""
+    launch, for both runners, and the batch-invariant kernels (`_derive_batch_invariance`). On CUDA a set
+    `engine.plan_at_boundary` is refused on the Qwen runner or without structured output, and fp32 with our kernels
+    (`FP32_KERNELS`)."""
     o = cfg.dev.runner.cuda
     if cfg.runner.kind == "cuda" and o.device.split(":")[0] == "cuda" and o.dtype == "float32" and o.fused_ops:
         raise ValueError(FP32_KERNELS)
@@ -1074,14 +1157,6 @@ def _derive_kernels(cfg: Config, hf: dict[str, Any], reasons: dict[str, str]) ->
         o.pdl = True
         reasons["dev.runner.cuda.pdl"] = "on: each kernel of ours and each FP8 GEMM may start as the one before it ends"
     so = cfg.structured_output
-    if o.always_split is None:
-        o.always_split = bool(so.enabled)
-        reasons["dev.runner.cuda.always_split"] = (
-            "on: structured output; every step runs as a forward graph and a sampling graph, and the fused graphs are "
-            "not captured" if o.always_split else "off: structured output is off")
-    elif o.always_split and not so.enabled:
-        raise ValueError("dev.runner.cuda.always_split: needs structured output (its graphs are the grammar masks' "
-                         "split)")
     _derive_batch_invariance(cfg, hf, gemma, reasons)
     if cfg.engine.plan_at_boundary and cfg.runner.kind == "cuda" and not gemma:
         raise ValueError("engine.plan_at_boundary: Gemma 4 only on CUDA (the Qwen runner's prefill and mixed steps "
@@ -1155,7 +1230,7 @@ def _derive_batch_invariance(cfg: Config, hf: dict[str, Any], gemma: bool, reaso
 
 def capped_invariance_note(cfg: Config, len_derived: bool) -> str:
     """A warning, or "", for a Qwen3.8 whose derived model.max_model_len was capped (the runner's positions, the KV
-    pool: `engine.process.engine_main`) to QWEN_INVARIANT_MAX_LEN or less: batch invariance's default was decided on the
+    pool: `engine.startup.size_from`) to QWEN_INVARIANT_MAX_LEN or less: batch invariance's default was decided on the
     length before the cap."""
     why = cfg.reasons.get("dev.runner.cuda.batch_invariant", "")
     if (not len_derived or cfg.dev.runner.cuda.batch_invariant or not why.startswith(LONG_REASON)
@@ -1276,11 +1351,10 @@ def _derive_images(cfg: Config, model_dir: Path, reasons: dict[str, str]) -> Non
     elif dim.encoder_cache_tokens < dim.encoder_budget:
         raise ValueError("dev.images.encoder_cache_tokens must be at least dev.images.encoder_budget")
     if im.workers is None:
-        free = int(cfg.cpu_budget) - 1 - (cfg.server.num_frontends or 1)
+        free = int(cfg.cpu_budget) - 2
         im.workers = max(1, min(POOL_WORKERS_MAX, free))
-        reasons["images.workers"] = (f"the CPU budget {cfg.cpu_budget:g} minus the engine's core and "
-                                     f"{cfg.server.num_frontends or 1} frontend core(s), at most {POOL_WORKERS_MAX}: "
-                                     "one process and one thread each")
+        reasons["images.workers"] = (f"the CPU budget {cfg.cpu_budget:g} minus the engine's core and the frontend's, "
+                                     f"at most {POOL_WORKERS_MAX}: one process and one thread each")
 
 
 def effective_lines(cfg: Config) -> list[str]:

@@ -1,5 +1,5 @@
 {
- "about": "The host check's references (llm_mini_infer/hostcheck.py), measured by the check itself. `host`: the host measures' values and ranges, from the hosts it names, for any host. `loads`: loads in a reference.json's format (`load_reference`), each labelled by its GPU, power class, model, drafter and workload: a run gets verdicts against an entry only when every label is the run's. An entry's workload labels say which synthetic workload it was measured on (its version) and with which flags. The entry below is a default run (the model flags only; batch invariance on) on its GPU, model and drafter. Its loads were measured on an Intel Xeon 6952P host, where 0.8.0's default run (invariance off) gave that release's entry within 2% and shorter replies (192 and 199 tokens), and its start-up times are 0.8.0's, on an AMD EPYC Zen 5 host (the `host` values come from the hosts `hosts` names).",
+ "about": "The host check's references (llm_mini_infer/hostcheck.py), measured by the check itself. `host`: the host measures' values and ranges, from the hosts it names, for any host. `loads`: loads in a reference.json's format (`load_reference`), each labelled by its GPU, power class, model, drafter and workload: a run gets verdicts against an entry only when every label is the run's. An entry's workload labels say which synthetic workload it was measured on (its version) and with which flags. The first entry below is a default run (the model flags only; batch invariance on) on its GPU, model and drafter from before `dev.speculative.draft_overrides` was on by default (its `draft_overrides` label false). Its loads were measured on an Intel Xeon 6952P host, where 0.8.0's default run (invariance off) gave that release's entry within 2% and shorter replies (192 and 199 tokens), and its start-up times are 0.8.0's, on an AMD EPYC Zen 5 host (the `host` values come from the hosts `hosts` names). The second is a default run with that setting on, the default since: loads, acceptance and start-up times measured on an AMD EPYC 9554 host.",
  "host": {
   "hosts": "x86-64 server hosts (AMD EPYC, Zen 3 and Zen 4) with RTX PRO 6000 Blackwell cards",
   "python_loop_s": [0.27, "cpubench 0.22-0.27 s on normal hosts (slow hosts: 0.4+)"],
@@ -14,12 +14,29 @@
    "model": "RedHatAI/gemma-4-31B-it-FP8-block",
    "drafter": "google/gemma-4-31B-it-assistant",
    "k": 5,
-   "workload": {"mode": "synthetic", "version": 2, "prompt_tokens": 2048, "tall_share": 0.25, "max_soft_tokens": 280},
+   "workload": {"mode": "synthetic", "version": 2, "prompt_tokens": 2048, "tall_share": 0.25, "max_soft_tokens": 280,
+                "draft_overrides": false},
    "startup_s": [20.7, 20.7],
    "accept_per_pos": [0.872, 0.73, 0.656, 0.568, 0.507],
    "loads": {
     "2": {"e2e": [1973.1, 2510.5], "ttft": [130.2, 220.5], "reply": 221.0, "tpv": 4.333, "power": 370.8, "sm": 2405},
     "4": {"e2e": [2425.5, 4143.3], "ttft": [146.3, 283.8], "reply": 229.0, "tpv": 4.367, "power": 479.2, "sm": 2391}
+   }
+  },
+  {
+   "card": "NVIDIA RTX PRO 6000 Blackwell Server Edition, 600 W",
+   "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+   "card_w": 600,
+   "model": "RedHatAI/gemma-4-31B-it-FP8-block",
+   "drafter": "google/gemma-4-31B-it-assistant",
+   "k": 5,
+   "workload": {"mode": "synthetic", "version": 2, "prompt_tokens": 2048, "tall_share": 0.25, "max_soft_tokens": 280,
+                "draft_overrides": true},
+   "startup_s": [27.0, 27.0],
+   "accept_per_pos": [0.916, 0.828, 0.76, 0.678, 0.626],
+   "loads": {
+    "2": {"e2e": [1778.7, 2346.6], "ttft": [127.6, 210.2], "reply": 224.0, "tpv": 4.808, "power": 377.6, "sm": 2411},
+    "4": {"e2e": [2159.4, 3517.0], "ttft": [139.3, 268.0], "reply": 229.0, "tpv": 4.829, "power": 486.0, "sm": 2393}
    }
   }
  ]

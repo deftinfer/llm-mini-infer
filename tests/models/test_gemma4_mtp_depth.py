@@ -278,7 +278,7 @@ def mm(tmp_path_factory):
 
 
 @pytest.mark.parametrize("k", DEPTHS)
-def test_images_with_mtp_match_transformers(mm, tmp_path, k) -> None:
+def test_images_with_mtp_match_transformers(mm, k) -> None:
     """Images with MTP: prompts with one and two images in one batch (chunks cut around the spans, drafts right after a
     span), then the first prompt again (a hit past its image). The greedy outputs equal transformers', with the
     assistant's drafts and with an oracle's (all right: windows and pages grow by accepted runs of up to 1 + k)."""
@@ -288,7 +288,7 @@ def test_images_with_mtp_match_transformers(mm, tmp_path, k) -> None:
     model, asst = mm
     want = full = None
     for oracle in (False, True):
-        eng = Engine(model, tmp_path, budget=96, mtp_k=k, assistant=asst)
+        eng = Engine(model, budget=96, mtp_k=k, assistant=asst)
         p0 = eng.prompt([text(30, 3), png(48, 36, 4), text(5, 5)])
         p1 = eng.prompt([text(30, 3), png(40, 40, 6), text(4, 7), png(32, 48, 8), text(3, 9)])
         if want is None:

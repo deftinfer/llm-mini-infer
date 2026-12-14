@@ -1,7 +1,8 @@
 """The slim image's build (docs/development.md, "Building the image"), on the CPU and offline:
 - **the lock:** uv.lock is the only lock, for macOS and linux x86_64; the five packages of the GPU-validated stack,
   and what they constrain, are the versions the image recorded (tests/data/image/freeze.txt); every distribution an
-  llm-mini-infer process imported there is locked; pyproject's lower bounds are the locked versions;
+  llm-mini-infer process imported there is locked; pyproject's lower bounds are the locked versions; Hatchling's
+  build dependencies are pinned;
 - **deploy/Dockerfile:** pinned bases, uv's Docker guide (uv mounted, the dependencies' layer, then the project),
   FlashInfer's cubin package and other GPUs' AOT providers left out and its AOT modules cut to the inventory's, the apt
   packages at the recorded versions (the image's apt list, the kernel build's toolchain), the kernels' build and check,
@@ -83,8 +84,8 @@ def test_the_five_and_what_they_constrain_are_the_recorded_stacks() -> None:
     assert parity >= FIVE and len(parity) > 30 and left_out <= parity
     assert {n: (locked[n], frozen.get(n)) for n in parity - left_out if locked[n] != frozen.get(n)} == {}
     assert not left_out & set(frozen) and {locked[n].split("+")[0] for n in left_out} == {locked["flashinfer-python"]}
-    for name, ver in (("torch", "2.14.1+cu130"), ("flashinfer-python", "0.7.2"),
-                      ("flashinfer-jit-cache", "0.7.2+cu130"), ("flashinfer-jit-cache-sm120f", "0.7.2+cu130"),
+    for name, ver in (("torch", "2.14.1+cu130"), ("flashinfer-python", "0.7.7"),
+                      ("flashinfer-jit-cache", "0.7.7+cu130"), ("flashinfer-jit-cache-sm120f", "0.7.7+cu130"),
                       ("llguidance", "1.9.1"), ("tokenizers", "0.23.3"), ("pillow", "13.0.0"), ("triton", "3.8.0"),
                       ("nvidia-nccl-cu13", "2.30.7")):
         assert locked[name] == ver == frozen[name]
@@ -126,8 +127,8 @@ def test_one_lock_for_the_mac_and_linux() -> None:
     # the jit-cache shim and its providers (the image installs SM120's alone) from FlashInfer's CUDA 13.0 index
     jit = {(n, v): s for (n, v), s in sources.items() if n.startswith("flashinfer-jit-cache")}
     assert {n for n, _ in jit} == {"flashinfer-jit-cache", "flashinfer-jit-cache-sm120f", *LEFT_OUT[1:]}
-    assert set(jit.values()) == {"https://flashinfer.ai/whl/cu130"} and {v for _, v in jit} == {"0.7.2+cu130"}
-    assert sources[("flashinfer-cubin", "0.7.2")] == "https://flashinfer.ai/whl"
+    assert set(jit.values()) == {"https://flashinfer.ai/whl/cu130"} and {v for _, v in jit} == {"0.7.7+cu130"}
+    assert sources[("flashinfer-cubin", "0.7.7")] == "https://flashinfer.ai/whl"
     mac = closure(env={"sys_platform": "darwin", "platform_machine": "arm64", "platform_system": "Darwin",
                        "os_name": "posix", "python_version": "3.12", "python_full_version": "3.12.12",
                        "implementation_name": "cpython", "implementation_version": "3.12.12",
@@ -157,8 +158,26 @@ def test_the_lower_bounds_are_the_locked_versions() -> None:
     for r in map(Requirement, reqs):
         (spec,) = r.specifier
         assert spec.operator == ">=" and locked[norm(r.name)] == {spec.version}, (str(r), locked[norm(r.name)])
+
+
+def test_hatchling_build_dependencies_are_pinned() -> None:
+    pp = pyproject()
     (backend,) = map(Requirement, pp["build-system"]["requires"])
-    assert backend.name == "hatchling" and str(backend.specifier).startswith("==")
+    assert backend == Requirement("hatchling==1.32.4"), "Check Requires-Dist in the new Hatchling wheel."
+    # Requires-Dist from the 1.32.4 wheel. Its tomli requirement applies only to Python below 3.11.
+    requirements = {r.name: r.specifier for r in map(Requirement, (
+        "packaging>=24.2",
+        "pathspec>=0.10.1",
+        "pluggy>=1.0.0",
+        "tomlkit>=0.11.1",
+        "trove-classifiers",
+    ))}
+    pins = list(map(Requirement, pp["tool"]["uv"]["build-constraint-dependencies"]))
+    assert len(pins) == len(requirements) and {norm(pin.name) for pin in pins} == requirements.keys()
+    for pin in pins:
+        (spec,) = pin.specifier
+        assert pin.marker is None and spec.operator == "==" and not spec.version.endswith(".*"), pin
+        assert spec.version in requirements[norm(pin.name)], pin
 
 
 # -- deploy/Dockerfile -----------------------------------------------------------------------------------------------
@@ -320,6 +339,7 @@ def test_the_runtime_layers_and_behaviour() -> None:
                "PATH=/opt/venv/bin:", "CUDA_HOME=/usr/local/cuda", "LLM_MINI_INFER_BUILD=${GIT_COMMIT}"):
         assert kv in env, kv
     assert "ENV FLASHINFER_DISABLE_JIT=1" in ins  # a missing FlashInfer module fails as missing, not in a build
+    assert "ENV FLASHINFER_CUTE_DSL_DISABLE_CACHE=1" in ins  # its CuTe DSL kernels compile in the process, as 0.7.2's
     assert any("deploy/config.yaml /etc/llm-mini-infer/config.yaml" in i for i in layers)
     # the notices at their fixed path (tests/deploy/test_image_checks.py checks what they say against the image)
     assert "COPY --link deploy/THIRD_PARTY_NOTICES /usr/share/doc/llm-mini-infer/THIRD_PARTY_NOTICES" in layers

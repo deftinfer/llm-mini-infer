@@ -1,5 +1,5 @@
-"""The tiny Qwen with its MTP layer, its engine driver, and the always-split runs' requests
-(tests/runner/test_cuda_mtp.py, tests/structured/test_qwen_always_split_gpu.py)."""
+"""The tiny Qwen with its MTP layer, its engine driver, and the split graphs' runs' requests
+(tests/runner/test_cuda_mtp.py, tests/structured/test_qwen_split_steps_gpu.py)."""
 
 from __future__ import annotations
 
@@ -56,13 +56,13 @@ class Run:
 
     def add(self, rid: int, prompt: list[int], max_tokens: int = 12, temperature: float = 0.0, seed: int = 0,
             stop: list[int] = (), ignore_eos: bool = True, top_p: float = 1.0, top_k: int = 0,
-            grammar: str = "", images: list = ()) -> None:
+            grammar: str = "", images: list = (), hints: list[int] = ()) -> None:
         self.prompts[rid] = list(prompt)
         self.out[rid] = []
-        self.core.handle(AddRequest(rid=rid, frontend=0, prompt=np.asarray(prompt, np.int32), max_tokens=max_tokens,
+        self.core.handle(AddRequest(rid=rid, prompt=np.asarray(prompt, np.int32), max_tokens=max_tokens,
                                     temperature=temperature, top_p=top_p, top_k=top_k, min_p=0.0,
                                     seed=seed or 100 + rid, stop_token_ids=list(stop), ignore_eos=ignore_eos,
-                                    grammar=grammar, images=list(images)))
+                                    grammar=grammar, images=list(images), cache_hints=list(hints)))
 
     def run(self, oracle: dict[int, list[int]] | None = None, rng: np.random.Generator | None = None) -> Run:
         """Until idle. `oracle`: rid -> the true continuation; after each step every running slot's drafts become the
@@ -75,7 +75,7 @@ class Run:
                 self._oracle(oracle, rng)
             if rep is None:
                 continue
-            for out in rep.outputs.values():
+            if (out := rep.outputs) is not None:
                 for rid, cached in zip(out.first_rids.tolist(), out.first_cached.tolist()):
                     self.cached[rid] = cached
                 off = 0

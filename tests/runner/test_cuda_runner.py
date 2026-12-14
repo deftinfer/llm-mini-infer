@@ -14,12 +14,10 @@ import torch
 from llm_mini_infer.engine.core import EngineCore
 from llm_mini_infer.engine.messages import AddRequest, FinishReason
 from llm_mini_infer.runner.base import PoolConfig
-from llm_mini_infer.runner.fake import PlanError
-from llm_mini_infer.sched.plan import SAMPLE, STATE_ZERO, PlanBuilder
 from llm_mini_infer.sched.scheduler import Scheduler
 
 from ..support.mtp_common import seq
-from ..support.tiny_qwen import GREEDY, Driver, Row, Step, cpu_runner, make_tiny_model, pools
+from ..support.tiny_qwen import Driver, Row, Step, cpu_runner, make_tiny_model, pools
 
 TOL = 2e-5
 EOS = 511  # the tiny model's eos_token_id (vocab - 1)
@@ -179,21 +177,20 @@ def run_engine(runner, reqs: list[dict], *, max_num_seqs: int, budget: int, num_
             while pending and pending[0].get("arrive", 0) <= turn:
                 r = pending.pop(0)
                 out[r["rid"]] = ([], 0)
-                core.handle(AddRequest(rid=r["rid"], frontend=0, prompt=np.asarray(r["prompt"], np.int32),
+                core.handle(AddRequest(rid=r["rid"], prompt=np.asarray(r["prompt"], np.int32),
                                        max_tokens=r["max_tokens"], temperature=r.get("temperature", SAMPLED[0]),
                                        top_p=r.get("top_p", SAMPLED[1]), top_k=r.get("top_k", SAMPLED[2]),
                                        min_p=r.get("min_p", SAMPLED[3]), seed=r["seed"],
                                        stop_token_ids=r.get("stop", []), priority=r.get("priority", 0)))
             report = core.step()
-            if report is not None:
-                for fo in report.outputs.values():
-                    off = 0
-                    for rid, n, fin in zip(fo.rids.tolist(), fo.n_new.tolist(), fo.finish.tolist()):
-                        toks, done = out[rid]
-                        if not done:
-                            toks.extend(fo.tokens[off:off + n].tolist())
-                            out[rid] = (toks, fin)
-                        off += n
+            if report is not None and (fo := report.outputs) is not None:
+                off = 0
+                for rid, n, fin in zip(fo.rids.tolist(), fo.n_new.tolist(), fo.finish.tolist()):
+                    toks, done = out[rid]
+                    if not done:
+                        toks.extend(fo.tokens[off:off + n].tolist())
+                        out[rid] = (toks, fin)
+                    off += n
             if not pending and not core.busy:
                 break
         else:
@@ -239,129 +236,3 @@ def test_engine_preemption_and_recompute_reproduce_the_same_tokens(runner) -> No
     out, _, sched = run_engine(runner, reqs, max_num_seqs=3, budget=64, num_pages=1 + 30, max_model_len=128)
     assert sched.num_preemptions > 0
     assert {rid: toks for rid, (toks, _) in out.items()} == ref
-
-
-# -- contract violations -----------------------------------------------------------------------------------------
-
-
-def test_drafts_without_mtp_raise(runner) -> None:
-    pc = configure(runner, budget=64)
-    b = PlanBuilder(pc.max_num_seqs, pc.max_num_batched_tokens, pc.page_size)
-    b.begin()
-    b.add_admit(1, 1, 0, *GREEDY)
-    b.add_pages(1, 0, [1, 2])
-    b.add_explicit_row(1, np.arange(5, dtype=np.int32), 0, STATE_ZERO | SAMPLE)
-    plan = b.finish(1)
-    plan.sched_n_draft = np.array([1], np.int32)
-    with pytest.raises(PlanError, match="MTP is off"):
-        runner.launch_forward(plan)
-
-
-def test_plan_violations_raise(runner) -> None:
-    pc = configure(runner, budget=64)
-    b = PlanBuilder(pc.max_num_seqs, pc.max_num_batched_tokens, pc.page_size)
-    b.begin()
-    b.add_admit(1, 1, 0, *GREEDY)
-    b.add_pages(1, 0, [1, 2])
-    b.add_device_rows(np.array([1], np.int32))
-    with pytest.raises(PlanError, match="device input before a SAMPLE"):
-        runner.launch_forward(b.finish(1))
-    configure(runner, budget=64)
-    b.begin()
-    b.add_admit(1, 1, 0, *GREEDY)
-    b.add_pages(1, 0, [1, 2])
-    b.add_explicit_row(1, np.arange(5, dtype=np.int32), 3, SAMPLE)
-    with pytest.raises(PlanError, match="pos0"):
-        runner.launch_forward(b.finish(2))
-
-
-def _admit(b: PlanBuilder, slot: int, state_slot: int, pages: list[int]) -> None:
-    b.add_admit(slot, state_slot, 0, *GREEDY)
-    b.add_pages(slot, 0, pages)
-
-
-def _row(b: PlanBuilder, slot: int) -> None:
-    b.add_explicit_row(slot, np.arange(5, dtype=np.int32), 0, STATE_ZERO | SAMPLE)
-
-
-def _launch(runner, pc: PoolConfig, *builds) -> None:
-    """One plan per function in `builds`, in the engine's call order (launch N+1, wait N, sample N+1)."""
-    b = PlanBuilder(pc.max_num_seqs, pc.max_num_batched_tokens, pc.page_size)
-    prev = None
-    for step, build in enumerate(builds, 1):
-        b.begin()
-        build(b)
-        h = runner.launch_forward(b.finish(step))
-        if prev is not None:
-            runner.wait(prev)
-        runner.launch_sample(h)
-        prev = h
-    if prev is not None:
-        runner.wait(prev)
-
-
-@pytest.mark.parametrize(("builds", "match"), [
-    # `seen[slots] += 1` counted a repeated index once, so the old check never saw a slot twice
-    pytest.param([lambda b: (_admit(b, 1, 1, [1, 2]), _row(b, 1), _row(b, 1))],
-                 "a slot appears twice in SCHED", id="sched-slot-twice"),
-    # slot -1 wrapped to the last slot (4), whose page table took the entry
-    pytest.param([lambda b: (_admit(b, 1, 1, [1, 2]), _admit(b, 4, 2, [3, 4]), b.add_pages(-1, 1, [5]))],
-                 "PAGES out of range or for a slot that is not admitted", id="pages-slot-minus-1"),
-    pytest.param([lambda b: (_admit(b, 1, 1, [1, 2]), b.add_pages(5, 0, [5]))],
-                 "PAGES out of range or for a slot that is not admitted", id="pages-slot-past-max"),
-    pytest.param([lambda b: _admit(b, 1, 1, [1, 2]), lambda b: (b.add_free(1), b.add_free(1))],
-                 r"a slot appears twice in FREE: \[1, 1\]", id="free-twice"),
-    pytest.param([lambda b: (b.add_admit(1, 1, 0, *GREEDY), b.add_admit(1, 2, 0, *GREEDY),
-                             b.add_pages(1, 0, [1, 2]))],
-                 r"a slot appears twice in ADMIT: \[1, 1\]", id="admit-twice"),
-    pytest.param([lambda b: (b.add_state_copy(1, 3), b.add_state_copy(2, 3))],
-                 r"two STATE_COPYs into one slot: \[3, 3\]", id="state-copy-destination-twice"),
-])
-def test_repeated_or_out_of_range_slots_raise(runner, builds, match) -> None:
-    """A slot twice in SCHED, FREE or ADMIT, a PAGES entry for a slot outside 1..max_num_seqs, and one STATE_COPY
-    destination twice each raise PlanError."""
-    pc = configure(runner, budget=64)
-    with pytest.raises(PlanError, match=match):
-        _launch(runner, pc, *builds)
-    configure(runner, budget=64)
-
-
-@pytest.mark.parametrize("builds", [
-    pytest.param([lambda b: (_admit(b, 1, 1, [1, 2]), _row(b, 1)),
-                  lambda b: (b.add_free(1), _admit(b, 1, 2, [3, 4]), _row(b, 1))], id="free-and-admit-one-slot"),
-    pytest.param([lambda b: (b.add_admit(1, 2, 0, *GREEDY), b.add_pages(1, 0, [1, 2]), b.add_state_copy(3, 2),
-                             _row(b, 1))], id="state-copy-into-the-admits-state-slot"),
-    pytest.param([lambda b: (_admit(b, 1, 1, [1, 2]), _row(b, 1)),
-                  lambda b: (b.add_free(1), b.add_admit(2, 1, 0, *GREEDY), b.add_pages(2, 0, [3, 4]),
-                             b.add_state_copy(3, 1), _row(b, 2))], id="state-copy-into-a-readmitted-state-slot"),
-])
-def test_slot_reuse_in_one_plan_is_valid(runner, builds) -> None:
-    """The checks are within one list: a FREE and an ADMIT of one slot in one plan, a STATE_COPY into the state slot
-    an ADMIT takes, and one into a state slot freed and admitted again in the same plan all pass."""
-    pc = configure(runner, budget=64)
-    _launch(runner, pc, *builds)
-    configure(runner, budget=64)
-
-
-def test_the_mirror_check_sees_device_tables_that_disagree(runner) -> None:
-    """`check_mirror` (dev.runner.cuda.check) after a step that samples slot 1 and admits slot 2 mid-prompt: a pending
-    token for the slot that has not sampled, none for the one that has, or a seq_len outside the host mirror's range
-    each raise."""
-    from llm_mini_infer.runner.cuda.runner import check_mirror
-
-    pc = configure(runner, budget=64)
-    Driver(runner, pc).run([Step(rows=[Row(1, seq(20), 0), Row(2, seq(30, 1)[:10], 0, sample=False)],
-                                 admit=[(1, 1, GREEDY), (2, 2, GREEDY)])])
-    tb, m = runner.tables, runner.mirror
-    assert m.sampled[1] and not m.sampled[2] and m.admitted[1:3].all()
-    check_mirror(tb, m, runner.cuda)
-    for table, slot, bad, what in ((tb.pending, 2, 5, "pending"), (tb.pending, 1, -1, "pending"),
-                                   (tb.seq_len, 1, 99, "seq_len")):
-        with torch.inference_mode():
-            good = int(table[slot])
-            table[slot] = bad
-        with pytest.raises(AssertionError, match=what):
-            check_mirror(tb, m, runner.cuda)
-        with torch.inference_mode():
-            table[slot] = good
-    check_mirror(tb, m, runner.cuda)

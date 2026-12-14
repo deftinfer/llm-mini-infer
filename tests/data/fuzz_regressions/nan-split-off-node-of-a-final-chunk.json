@@ -1,14 +1,12 @@
 {
  "suite": "nan",
  "seed": null,
- "note": "the small NaN suite, reduced: GDN, bf16 mode, one slot, priority admission (a waiting request never preempts a running one). R0's 34-token prompt runs in one PRECISE chunk that writes NaN at 12, and R0 fails on it; R1, R0's first 19 tokens at a higher priority, arrives while R0 runs and computes them again, and the tree splits nodes holding R0's KV while a write of theirs is in flight. The rule under test: a node split off is recorded under the writes in flight of the node it was split from, so their rollback takes it too; without the record the cache keeps R0's NaN KV at [16, 19) and [19, 32) (the error). Two writes in flight on one node, where every one of them must take the split-off node, are tests/sched/test_radix.py's test_a_node_split_off_goes_with_every_write_in_flight_of_its_node and tests/sched/test_nan_safety.py's test_a_node_split_off_a_writes_node_goes_with_its_rollback",
- "error": "AssertionError: the cache holds poisoned entries: ['Node(3, [16, 19), pages [], tail 3, ckpt 0, lock 0, ready 2): KV at 16']",
+ "note": "the small NaN suite, reduced: GDN, one slot, priority admission (a waiting request never preempts a running one). Found under the precise prefix's bf16 mode (since removed), where R0's chunk was PRECISE; it replays on the FP8 path. R0's 34-token prompt runs in one chunk that writes NaN at 12, and R0 fails on it; R1, R0's first 19 tokens at a higher priority, arrives while R0 runs and computes them again, and the tree splits nodes holding R0's KV while a write of theirs is in flight. The rule under test: a node split off is recorded under the writes in flight of the node it was split from, so their rollback takes it too; without the record the cache keeps R0's NaN KV (the error: the FP8 replay's, at [19, 32); under bf16 it was at [16, 19) and [19, 32)). Two writes in flight on one node, where every one of them must take the split-off node, are tests/sched/test_radix.py's test_a_node_split_off_goes_with_every_write_in_flight_of_its_node and tests/sched/test_nan_safety.py's test_a_node_split_off_a_writes_node_goes_with_its_rollback",
+ "error": "AssertionError: the cache holds poisoned entries: ['Node(2, [19, 32), pages [3, 4], tail 0, ckpt 0, lock 0, ready 2): KV at 19']",
  "example": {
   "mtp_k": 1,
   "draft_kv": false,
   "accept_p": 0.5,
-  "precise": "bf16",
-  "refine_after": 0,
   "max_num_seqs": 1,
   "max_tokens": 49,
   "max_model_len": 96,

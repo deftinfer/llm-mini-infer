@@ -448,14 +448,18 @@ def test_an_ignored_response_format_warns_once_a_request(server) -> None:
     thinking off and on: the server logs its warning once a request."""
     if server.mtp:
         pytest.skip("the frontend's log: one server a family")
-    for think in (False, True):
-        tag = f"warn-once-{think}"
-        tools = [{"type": "function", "function": {"name": f"w_{int(think)}", "parameters": {
+    lines = []
+    for n, think in enumerate((False, True, False)):  # the third: its line is logged after the two tested here
+        tag = f"warn-once-{n}"
+        tools = [{"type": "function", "function": {"name": f"w_{n}", "parameters": {
             "type": "object", "properties": {"a": {"enum": ["x"]}}, "required": ["a"], "additionalProperties": False}}}]
         post(server, {"messages": USER, "max_tokens": 4, "tools": tools, "tool_choice": "required", "user": tag,
                       "response_format": {"type": "json_object"}, "chat_template_kwargs": {"enable_thinking": think}})
-        line = f"request {tag}: tool_choice required ignores its response_format"
-        assert server.log_path.read_text().count(line) == 1, think
+        lines.append(f"request {tag}: tool_choice required ignores its response_format")
+    # A frontend's lines reach the log through its writer thread, in the order logged: once the third request's line is
+    # there, so is every line of the first two, a second one of either included
+    log = server.wait_log(lines[2])
+    assert [log.count(line) for line in lines[:2]] == [1, 1], lines
 
 
 # -- the grammars with thinking on ------------------------------------------------------------------------

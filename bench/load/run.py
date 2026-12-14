@@ -38,6 +38,8 @@ requests at the same arrivals against each engine, so they can be compared on on
   or one per rate): at most that many requests are in flight, and an arrival beyond
   that is dropped and counted, so overload shows as drops.
 - `--concurrency C1,C2,...`: a closed loop of C clients, each sending its next request when the last one ends.
+  `--stagger S` starts them apart: client j of C sends its first request S * j / C seconds into the load, so that
+  clients started together do not send in waves (not with `--requests`; S below `--warmup`).
 - `--concurrency C1,... --requests N`: each load is exactly N requests (workload indexes `offset .. offset + N - 1`),
   all measured, taken by the clients in turn. The window runs from the load's first send to its last finish, so
   `--warmup`, `--duration` and `--tail` do not apply to it (the report records them as given). Not with `--rates` or
@@ -80,6 +82,15 @@ SM clock, memory and driver when `nvidia-smi` answers, and is absent otherwise.
 
 The requests that arrive (rates) or start (concurrency) inside the window are the measured ones; the load goes on
 after the window until they have all finished (at most `--tail` seconds), so the last of them run under the same load.
+
+**Records** (`--records`): each load's entry also holds `records`, one column per field over every request the load
+sent (warm-up seconds, window and tail; not an open loop's drops), in order sent: the workload `index` and `turn`,
+`start_s` and `end_s` (seconds from the load's start, never a time of day), `ttft_ms`, `e2e_ms`, `tokens` (the
+reply's, from `usage`), `prompt_tokens` (from `usage`: two engines that tokenize a request alike report the same
+count), `finish`, `ok` (answered without an error), `measured`, and for a workload with a schema
+`json_ok` (the reply parses as a JSON object that has the schema's top-level required keys; its text is not kept);
+and `window_s`, the window's bounds on the same clock. Numbers, flags and finish reasons only: the per-request times
+for paired comparisons and for estimators over the window (bench/load/pair.py).
 
 **Output:** a table row per load, and one JSON report (`--out`) with an entry per load: the measured requests, how
 many succeeded, were dropped or failed (by error), their finish reasons; latency percentiles in ms of the end-to-end
@@ -178,6 +189,7 @@ class Workload:
     count: int | None
     summary: dict[str, Any] = field(default_factory=dict)
     tool_message: Callable[[int, int], str] | None = None  # (conversation index, turn) -> the next user message
+    schema_keys: tuple[str, ...] | None = None  # a schema's top-level required keys (`json_ok`); None: no schema
 
 
 def load_tokenizer(name: str) -> Any:
@@ -207,7 +219,24 @@ def schema_workload(inputs: Any, max_tokens: int) -> Workload:
     return Workload("scene" if inputs.mode == "synthetic" else "folder", body, count,
                     {"mode": inputs.mode, **inputs.summary, "schema_name": inputs.schema_name,
                      "schema_bytes": len(json.dumps(inputs.schema, separators=(",", ":"))),
-                     "prompt_chars": len(inputs.prompt), "max_tokens": max_tokens})
+                     "prompt_chars": len(inputs.prompt), "max_tokens": max_tokens},
+                    schema_keys=top_keys(inputs.schema))
+
+
+def top_keys(schema: dict[str, Any]) -> tuple[str, ...]:
+    """A schema's top-level required keys (its properties' names when it lists none)."""
+    return tuple(schema.get("required") or schema.get("properties") or ())
+
+
+def json_ok(reply: str | None, keys: tuple[str, ...]) -> bool | None:
+    """Whether a reply parses as a JSON object that has `keys`; None without a reply."""
+    if reply is None:
+        return None
+    try:
+        doc = json.loads(reply)
+    except ValueError:
+        return False
+    return isinstance(doc, dict) and all(k in doc for k in keys)
 
 
 def tool_text(tok: Any, tokens: int, seed: int, conversation: int, turn: int) -> str:
@@ -272,7 +301,8 @@ def catalog_workload(max_tokens: int) -> Workload:
 
     return Workload("catalog", body, None, {"mode": "catalog", "schema_name": catalog_schema.NAME,
                                           "schema_bytes": len(json.dumps(schema, separators=(",", ":"))),
-                                          "min_entries": CATALOG_MIN_ENTRIES, "max_tokens": max_tokens})
+                                          "min_entries": CATALOG_MIN_ENTRIES, "max_tokens": max_tokens},
+                    schema_keys=top_keys(schema))
 
 
 def make_workload(args: argparse.Namespace) -> Workload:
@@ -396,11 +426,19 @@ class Run:
     think: float | None = None  # a conversation's pause (median seconds) between a reply and its next turn
     think_sigma: float = 1.0  # the shape of the pause's log-normal distribution
     seed: int = 0  # the pauses' seed
+    records: bool = False  # each load's entry holds its per-request records (`records_block`)
+    stagger: float | None = None  # a closed loop's clients start this many seconds apart in all (module docstring)
 
     def body(self, i: int) -> dict[str, Any]:
         """The request of workload index `offset + i`."""
         j = self.offset + i
         return {**self.template, **self.workload.body(j), **({"seed": j} if self.seeds else {})}
+
+
+def note_reply(run: Run, rec: dict[str, Any], reply: str | None) -> None:
+    """With `--records` on a workload with a schema: whether the reply is a JSON object with its keys (`json_ok`)."""
+    if run.records and run.workload.schema_keys is not None:
+        rec["json_ok"] = json_ok(reply, run.workload.schema_keys) if rec.get("digest") is not None else None
 
 
 def think_time(run: Run, i: int, turn: int) -> float:
@@ -488,9 +526,10 @@ async def open_loop(run: Run, rate: float, slots: int, seed: int) -> dict[str, A
     tasks = []
 
     async def one(i: int, at: float, measured: bool) -> None:
+        t_send = time.monotonic()
         rec = await send(run.session, run.url, run.headers, bodies[i], run.timeout)
-        rec.update(index=first + i, at=at, measured=measured, turn=0, t_end=time.monotonic())
-        rec.pop("reply", None)
+        rec.update(index=first + i, at=at, measured=measured, turn=0, t_send=t_send, t_end=time.monotonic())
+        note_reply(run, rec, rec.pop("reply", None))
         state["in_flight"] -= 1
         state["measured_left"] -= measured
         events.append((time.monotonic(), -1))
@@ -524,7 +563,8 @@ async def open_loop(run: Run, rate: float, slots: int, seed: int) -> dict[str, A
     out = summarize(recs, events, start + run.warmup, start + end, run.duration)
     return {"load": f"rate {rate:g}/s, {slots} slots", "rate": rate, "slots": slots, **out,
             "engine": engine(marks, recs), "spec": spec_block(load_start[1], load_end[1], recs),
-            "answers": answers(recs)}
+            "answers": answers(recs),
+            **({"records": records_block(recs, start, start + run.warmup, start + end)} if run.records else {})}
 
 
 async def closed_loop(run: Run, conc: int, requests: int | None = None) -> dict[str, Any]:
@@ -546,8 +586,10 @@ async def closed_loop(run: Run, conc: int, requests: int | None = None) -> dict[
         await asyncio.sleep(max(0.0, w1 - time.monotonic()))
         marks["end"] = await scrape(run)
 
-    async def client() -> None:
+    async def client(j: int) -> None:
         i = turn = prev = reply = None  # the conversation's workload index, turn, last request and its reply
+        if run.stagger:  # client j's first request S * j / C seconds into the load
+            await asyncio.sleep(max(0.0, start + run.stagger * j / conc - time.monotonic()))
         while True:
             now = time.monotonic()
             if (now >= w1 and not state["measured_left"]) or now >= w1 + run.tail:
@@ -569,7 +611,9 @@ async def closed_loop(run: Run, conc: int, requests: int | None = None) -> dict[
             events.append((t, +1))
             rec = await send(run.session, run.url, run.headers, body, run.timeout)
             reply = rec.pop("reply", None)
-            rec.update(index=run.offset + i, at=t - start, measured=measured, turn=turn, t_end=time.monotonic())
+            rec.update(index=run.offset + i, at=t - start, measured=measured, turn=turn, t_send=t,
+                       t_end=time.monotonic())
+            note_reply(run, rec, reply)
             state["measured_left"] -= measured
             events.append((time.monotonic(), -1))
             recs.append(rec)
@@ -587,7 +631,7 @@ async def closed_loop(run: Run, conc: int, requests: int | None = None) -> dict[
         marker = asyncio.create_task(mark())
     else:
         marks["start"] = await scrape(run)
-    await asyncio.gather(*(client() for _ in range(conc)))
+    await asyncio.gather(*(client(j) for j in range(conc)))
     if requests is not None:
         marks["end"] = await scrape(run)
     elif time.monotonic() < w1:  # the workload ran out before the window closed: the counters as the load ends
@@ -612,7 +656,7 @@ async def closed_loop(run: Run, conc: int, requests: int | None = None) -> dict[
     name = f"concurrency {conc}" if requests is None else f"concurrency {conc}, {requests} requests"
     return {"load": name, "concurrency": conc, **({} if requests is None else {"requests": requests}), **out,
             "engine": engine(marks, recs), "spec": spec_block(load_start[1], load_end[1], recs),
-            "answers": answers(recs)}
+            "answers": answers(recs), **({"records": records_block(recs, start, w0, t1)} if run.records else {})}
 
 
 def summarize(recs: list[dict], events: list[tuple[float, int]], t0: float, t1: float, seconds: float) -> dict:
@@ -670,6 +714,27 @@ def answers(recs: list[dict]) -> dict[str, list]:
     return {f"{r['index']}.{r['turn']}" if r.get("turn") else str(r["index"]): [r["digest"], r.get("tokens"),
                                                                               r.get("finish")]
             for r in sorted(recs, key=lambda r: r.get("index", -1)) if r.get("digest") is not None}
+
+
+def records_block(recs: list[dict], start: float, t0: float, t1: float) -> dict[str, Any]:
+    """The load's per-request records (module docstring, "Records"): one list per field, in order sent, times from
+    `start`, the load's start; `window_s`: the window [t0, t1) on that clock."""
+    sent = sorted((r for r in recs if not r.get("dropped")), key=lambda r: r["t_send"])
+
+    def ms(x: float | None) -> float | None:
+        return None if x is None else round(x, 3)
+
+    block: dict[str, Any] = {
+        "window_s": [round(t0 - start, 4), round(t1 - start, 4)],
+        "index": [r["index"] for r in sent], "turn": [r.get("turn", 0) for r in sent],
+        "start_s": [round(r["t_send"] - start, 4) for r in sent], "end_s": [round(r["t_end"] - start, 4) for r in sent],
+        "ttft_ms": [ms(r.get("ttft_ms")) for r in sent], "e2e_ms": [ms(r.get("e2e_ms")) for r in sent],
+        "tokens": [r.get("tokens") for r in sent], "prompt_tokens": [r.get("prompt_tokens") for r in sent],
+        "finish": [r.get("finish") for r in sent],
+        "ok": [r["status"] == 200 and not r.get("error") for r in sent], "measured": [r["measured"] for r in sent]}
+    if any("json_ok" in r for r in sent):
+        block["json_ok"] = [r.get("json_ok") for r in sent]
+    return block
 
 
 # -- the rate search --------------------------------------------------------------------------------------------------
@@ -932,6 +997,8 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         "request_seeds": args.request_seeds, "metrics": not args.no_metrics, "warmup_s": args.warmup,
         "duration_s": args.duration, "seed": args.seed, "requests": args.requests,
         "warmup_requests": args.warmup_requests, "first_index": args.first_index, "meta": args.meta, "loads": []}
+    if args.stagger:
+        report["stagger_s"] = args.stagger
     gpus = gpu_info().get("gpus")
     if gpus:
         report["gpu"] = {k: gpus[0].get(k) for k in GPU_KEYS}
@@ -943,7 +1010,8 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         run = Run(session, url, headers, workload, template, args.timeout, args.warmup, args.duration, args.tail,
                   offset=args.first_index, seeds=args.request_seeds, turns=args.turns,
                   think=args.think, think_sigma=args.think_sigma, seed=args.seed,
-                  metrics_url=None if args.no_metrics else args.base_url.rstrip("/") + "/metrics")
+                  metrics_url=None if args.no_metrics else args.base_url.rstrip("/") + "/metrics",
+                  records=args.records, stagger=args.stagger)
         if args.warmup_requests:
             await warm_up(run, args, args.warmup_requests)
         if bound is not None:
@@ -986,6 +1054,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--requests", type=int,
                     help="with --concurrency: each load is exactly this many requests, all measured, from its first "
                          "send to its last finish (--warmup, --duration and --tail do not apply)")
+    ap.add_argument("--stagger", type=float, metavar="S",
+                    help="with --concurrency and a duration: client j of C sends its first request S * j / C seconds "
+                         "into the load (S below --warmup)")
+    ap.add_argument("--records", action="store_true",
+                    help="each load's entry also holds its per-request records: indexes, times, tokens, finish "
+                         "reasons and, with a schema, whether the reply parses (no text)")
     ap.add_argument("--first-index", type=int, default=0,
                     help="the workload index of the first measured request (default 0): runs against one server "
                          "must not repeat each other's indexes, which its prefix cache would serve again; not with "
@@ -1058,6 +1132,15 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--requests needs --concurrency and a single request per client (not --rates or --turns)")
     if args.first_index < 0:
         ap.error(f"--first-index {args.first_index}: at least 0")
+    if args.stagger is not None:
+        if not args.concurrency or args.requests is not None:
+            ap.error("--stagger needs --concurrency with a duration (not --requests, whose window opens at the first "
+                     "send)")
+        if not (math.isfinite(args.stagger) and args.stagger > 0):
+            ap.error(f"--stagger {args.stagger}: a number of seconds above 0")
+        if args.stagger >= args.warmup:
+            ap.error(f"--stagger {args.stagger:g}: below --warmup ({args.warmup:g}), or the window opens before every "
+                     "client has sent")
     if args.warmup_requests is None:
         args.warmup_requests = WARMUP_REQUESTS if args.requests or args.find_rate else 0
     if args.warmup_requests < 0:

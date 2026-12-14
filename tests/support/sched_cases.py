@@ -53,8 +53,6 @@ def check_plans(h: Harness) -> None:
             # A bidirectional image span that starts a chunk goes whole: it may pass the bound (by at most its own
             # length, the largest of the step's spans)
             extra = max((e - s for _, s, e in p.get("spans", ())), default=0)
-            if h.sched.precise == "reuse":  # so do a refine's fixed PRECISE pieces
-                extra += sum(q for q, pr in zip(p["n_query"], p["precise"]) if pr)
             if h.sched.forced_whole:  # and, under batch invariance, a final chunk's whole forced prefix
                 extra += (h.sched.reserve - h.sched.chain) * sum(
                     sm and not d for sm, d in zip(p["sample"], p["device"]))

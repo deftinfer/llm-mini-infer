@@ -49,7 +49,7 @@ def finish(h: Harness, jobs: ManualThreads, turns: int = 500) -> None:
 
 
 def status(h: Harness, rid: int) -> int:
-    return h.sched.reqs[(0, rid)].status
+    return h.sched.reqs[rid].status
 
 
 def test_a_ready_request_overtakes_one_whose_grammar_builds() -> None:
@@ -59,7 +59,7 @@ def test_a_ready_request_overtakes_one_whose_grammar_builds() -> None:
     add(h, Spec(rid=0, prompt_len=10, max_tokens=6, seed=1, grammar=G))
     add(h, Spec(rid=1, prompt_len=10, max_tokens=6, seed=2))
     s = h.sched
-    a, b = s.reqs[(0, 0)], s.reqs[(0, 1)]
+    a, b = s.reqs[0], s.reqs[1]
     assert (a.status, b.status, a.arrival, b.arrival) == (COMPILING, WAITING, 0, 1)
     assert (s.num_compiling, s.num_waiting, h.core.busy, h.core.compiling_only) == (1, 1, True, False)
     for _ in range(3):
@@ -113,13 +113,13 @@ def test_a_failed_build_fails_its_request_once_and_frees_its_images_once(how, ca
         else:
             h.sched.compile_timeout_ns = 0
         turn(h)
-    assert (0, 0) not in h.sched.reqs and h.results[0].finish == FinishReason.ERROR and h.results[0].tokens == []
+    assert 0 not in h.sched.reqs and h.results[0].finish == FinishReason.ERROR and h.results[0].tokens == []
     assert h.released == {0} and h.sched.num_compiling == 0
     assert h.sched.grammar_rejects == (0 if how == "exception" else 1)
     msgs = [r.getMessage() for r in caplog.records]
-    want = {"grammar": "rejecting request 0:0: its grammar does not compile with this tokenizer",
-            "exception": "rejecting request 0:0: admission failed (exception messages left out)",
-            "timeout": "rejecting request 0:0: its grammar did not compile within dev.structured_output."
+    want = {"grammar": "rejecting request 0: its grammar does not compile with this tokenizer",
+            "exception": "rejecting request 0: admission failed (exception messages left out)",
+            "timeout": "rejecting request 0: its grammar did not compile within dev.structured_output."
                        "compile_timeout_s (0 s)"}[how]
     assert len(msgs) == 1 and msgs[0].startswith(want) and "quoted" not in msgs[0], msgs
     if how == "timeout":
@@ -156,14 +156,14 @@ def test_abort_and_abort_all_while_compiling() -> None:
     for rid in range(3):
         add(h, Spec(rid=rid, prompt_len=8, max_tokens=3, seed=rid + 1, grammar=G))
     s = h.sched
-    fut = s.reqs[(0, 0)].future
-    assert s.num_compiling == 3 and len(jobs) == 1 and s.reqs[(0, 2)].future is fut
-    s.abort(0, [0])
-    assert (0, 0) not in s.reqs and s.num_compiling == 2 and s.num_aborts == 1 and not fut.cancelled()
+    fut = s.reqs[0].future
+    assert s.num_compiling == 3 and len(jobs) == 1 and s.reqs[2].future is fut
+    s.abort([0])
+    assert 0 not in s.reqs and s.num_compiling == 2 and s.num_aborts == 1 and not fut.cancelled()
     s.check_accounting(full=True)
     s.abort_all()
     assert not s.reqs and s.num_compiling == 0 and not fut.cancelled() and s.grammars.building == 1
-    assert sorted(rid for _, rid, _ in s._extra) == [1, 2]
+    assert sorted(rid for rid, _ in s._extra) == [1, 2]
     s.check_accounting(full=True)
     turn(h)
     assert h.results[1].finish == h.results[2].finish == FinishReason.ABORT
@@ -172,9 +172,9 @@ def test_abort_and_abort_all_while_compiling() -> None:
 def test_a_duplicate_id_while_compiling_is_rejected() -> None:
     h, jobs = harness()
     add(h, Spec(rid=0, prompt_len=8, max_tokens=3, seed=1, grammar=G))
-    h.sched.add(AddRequest(rid=0, frontend=0, prompt=prompt_of(h.specs[0], h.vocab), max_tokens=3, temperature=0.0,
+    h.sched.add(AddRequest(rid=0, prompt=prompt_of(h.specs[0], h.vocab), max_tokens=3, temperature=0.0,
                            top_p=1.0, top_k=0, min_p=0.0, seed=9, stop_token_ids=[], grammar=G))
-    assert h.sched._extra == [(0, 0, FinishReason.ERROR)] and status(h, 0) == COMPILING and len(jobs) == 1
+    assert h.sched._extra == [(0, FinishReason.ERROR)] and status(h, 0) == COMPILING and len(jobs) == 1
     h.sched._extra.clear()  # the duplicate's row, which the harness would read as the original's finish
     finish(h, jobs)
     h.check()
@@ -196,12 +196,12 @@ def test_a_paused_frontends_request_waits_once_built() -> None:
     the frontend resumes."""
     h, jobs = harness()
     add(h, Spec(rid=0, prompt_len=8, max_tokens=3, seed=1, grammar=G))
-    h.sched.paused_frontends.add(0)
+    h.sched.paused = True
     jobs.complete()
     for _ in range(3):
         turn(h)
         assert status(h, 0) == WAITING and h.sched.num_waiting == 1 and h.core.paused_only
-    h.sched.paused_frontends.clear()
+    h.sched.paused = False
     finish(h, jobs)
     h.check()
 
@@ -213,11 +213,11 @@ def test_requests_sharing_a_build_count_one_compile_and_take_its_prefix() -> Non
     add(h, Spec(rid=0, prompt_len=8, max_tokens=8, seed=1, grammar=F))
     add(h, Spec(rid=1, prompt_len=9, max_tokens=8, seed=2, grammar=F))
     add(h, Spec(rid=2, prompt_len=9, max_tokens=8, seed=3, grammar=F, stop_strings=True))
-    assert len(jobs) == 2 and h.sched.reqs[(0, 0)].future is h.sched.reqs[(0, 1)].future
+    assert len(jobs) == 2 and h.sched.reqs[0].future is h.sched.reqs[1].future
     jobs.complete_all()
     turn(h)
     g = h.sched.grammars
-    a, b, c = (h.sched.reqs[(0, r)] for r in range(3))
+    a, b, c = (h.sched.reqs[r] for r in range(3))
     assert g.compiles == 2 and len(a.forced) == len(b.forced) == 3 and c.forced == () and g.building == 0
     finish(h, jobs)
     h.check()
@@ -228,7 +228,7 @@ def test_a_build_without_waiters_settles_at_the_next_collect() -> None:
     the builds in flight."""
     h, jobs = harness()
     add(h, Spec(rid=0, prompt_len=8, max_tokens=3, seed=1, grammar=G))
-    h.sched.abort(0, [0])
+    h.sched.abort([0])
     turn(h)
     g = h.sched.grammars
     assert g.building == 1 and g.compiles == 0
@@ -258,7 +258,7 @@ def test_the_accounting_checks_catch_a_broken_compiling_set() -> None:
     h, _ = harness()
     add(h, Spec(rid=0, prompt_len=8, max_tokens=3, seed=1, grammar=G))
     s = h.sched
-    req = s.reqs[(0, 0)]
+    req = s.reqs[0]
     s.check_accounting(full=True)
     s._compiling.clear()
     with pytest.raises(AssertionError, match="compiling count out of sync"):

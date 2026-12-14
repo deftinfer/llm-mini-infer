@@ -461,10 +461,27 @@ def test_gdn_prefill_is_batch_invariant() -> None:
     assert _same(torch.cat([head[0], tail[0]]), whole[0]) and _same(tail[1], whole[1])
 
 
+@pytest.mark.parametrize("key", ["v", "k"])
+def test_a_nan_stays_in_its_packed_sequence(key) -> None:
+    """A NaN in a packed sequence's first row of v or k leaves the sequence before it, which ends in a partial 64-token
+    chunk, finite and with its bits alone (#24: up to FlashInfer 0.7.5 the partial chunk read the next sequence's first
+    rows as padding times zero, which keeps a NaN; flashinfer-ai/flashinfer#9373 fixed it in 0.7.6)."""
+    for n in (1, 70, 127):
+        first, second = _gdn_seq(n, 900 + n), _gdn_seq(100, 950 + n)
+        second[key] = second[key].clone()
+        second[key][0] = float("nan")
+        got, nan = _gdn_call([first, second])
+        alone = _gdn_call([first])[0]
+        assert not torch.isfinite(nan[0]).all(), (key, n, "the NaN reaches its own sequence")
+        assert torch.isfinite(got[0]).all() and torch.isfinite(got[1]).all(), (key, n)
+        assert _same(got[0], alone[0]) and _same(got[1], alone[1]), (key, n)
+
+
 def test_gdn_prefill_takes_the_per_sequence_route(monkeypatch) -> None:
     """The prefill runs the per-sequence route at every step, on the state pool, and takes a step's mid-chunk
-    checkpoints by cutting rows, never FlashInfer's checkpointing variant (which in FlashInfer 0.7.2 moves between
-    identical calls on SM120, fixed in 0.7.3 by flashinfer-ai/flashinfer#7785; every FlashInfer call is watched):
+    checkpoints by cutting rows, never FlashInfer's checkpointing variant (which up to FlashInfer 0.7.2 moves between
+    identical calls on SM120, fixed in 0.7.3 by flashinfer-ai/flashinfer#7785; every FlashInfer call is watched, each
+    with the `flashinfer` backend):
     repeated identical calls of packed rows of other lengths, several with checkpoints, give the same bits every time;
     each checkpoint is the state of a call stopped there; and one sequence alone, which FlashInfer's own choice would
     send to its context-parallel route, gives its bits from the packed, cut call."""
@@ -474,7 +491,7 @@ def test_gdn_prefill_takes_the_per_sequence_route(monkeypatch) -> None:
     import flashinfer.gdn_prefill as fg
 
     # an upgrade that drops the route's pin fails here by name, not with a TypeError at the first prefill
-    assert {"use_cp", "state_indices"} <= set(inspect.signature(fg.chunk_gated_delta_rule).parameters)
+    assert {"use_cp", "state_indices", "backend"} <= set(inspect.signature(fg.chunk_gated_delta_rule).parameters)
     calls: list[dict] = []
     orig = fg.chunk_gated_delta_rule
 
@@ -499,6 +516,7 @@ def test_gdn_prefill_takes_the_per_sequence_route(monkeypatch) -> None:
     alone = _gdn_call([rows[2]])[0]
     assert _same(alone[0], first[2][0]) and _same(alone[1], first[2][1]), "alone"
     assert calls and all(kw.get("use_cp") is False and "state_checkpoints" not in kw for kw in calls)
+    assert all(kw.get("backend") == "flashinfer" for kw in calls)
     assert all(kw["state_indices"] is not None and kw["initial_state"] is kw["output_state"] for kw in calls)
 
 

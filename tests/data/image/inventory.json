@@ -3,20 +3,20 @@
  "runs": {
   "gemma": {
    "ready_s": [
-    62.0,
-    30.0
+    154.0,
+    22.0
    ],
    "caches": {
     "start0": {
      "files": 61,
-     "bytes": 187643,
+     "bytes": 193196,
      "dirs": [
       ".cache"
      ]
     },
     "start1": {
      "files": 61,
-     "bytes": 187643,
+     "bytes": 193196,
      "dirs": [
       ".cache"
      ]
@@ -25,7 +25,7 @@
    "roles": {
     "launcher": {
      "processes": 2,
-     "modules": 693,
+     "modules": 694,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -84,7 +84,7 @@
     },
     "llm-mini-infer-engine": {
      "processes": 2,
-     "modules": 3251,
+     "modules": 3384,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -241,7 +241,7 @@
     },
     "llm-mini-infer-pool-0": {
      "processes": 2,
-     "modules": 1306,
+     "modules": 1305,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -300,7 +300,7 @@
     },
     "llm-mini-infer-pool-1": {
      "processes": 2,
-     "modules": 1306,
+     "modules": 1305,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -359,7 +359,7 @@
     },
     "llm-mini-infer-pool-2": {
      "processes": 2,
-     "modules": 1306,
+     "modules": 1305,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -418,7 +418,7 @@
     },
     "llm-mini-infer-pool-3": {
      "processes": 2,
-     "modules": 1306,
+     "modules": 1305,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -477,7 +477,7 @@
     },
     "llm-mini-infer-pool-4": {
      "processes": 2,
-     "modules": 1306,
+     "modules": 1305,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -536,7 +536,7 @@
     },
     "llm-mini-infer-pool-5": {
      "processes": 2,
-     "modules": 1306,
+     "modules": 1305,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -595,7 +595,7 @@
     },
     "llm-mini-infer-pool-6": {
      "processes": 2,
-     "modules": 1306,
+     "modules": 1305,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -654,7 +654,7 @@
     },
     "llm-mini-infer-pool-7": {
      "processes": 2,
-     "modules": 1306,
+     "modules": 1305,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -733,9 +733,9 @@
     }
    },
    "aot_sha256": {
-    "flashinfer_jit_cache/providers/sm120f/jit_cache/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_128_head_dim_vo_128_posenc_0_use_swa_False_use_logits_cap_False_f16qk_False_kv_stride_equal/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_128_head_dim_vo_128_posenc_0_use_swa_False_use_logits_cap_False_f16qk_False_kv_stride_equal.so": "6554fcc4f11b8244e4272ba2448eb4c31d1773f9d1e2cf5d440e1119ecd7ff41",
-    "flashinfer_jit_cache/providers/sm120f/jit_cache/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_256_head_dim_vo_256_posenc_0_use_swa_False_use_logits_cap_False_f16qk_False_kv_stride_equal/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_256_head_dim_vo_256_posenc_0_use_swa_False_use_logits_cap_False_f16qk_False_kv_stride_equal.so": "3c816e29cc4b3a1ee36a7cca6eb4a105d3393f1f6c3f72f485eb6527505015de",
-    "flashinfer_jit_cache/providers/sm120f/jit_cache/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_256_head_dim_vo_256_posenc_0_use_swa_True_use_logits_cap_False_f16qk_False_kv_stride_equal/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_256_head_dim_vo_256_posenc_0_use_swa_True_use_logits_cap_False_f16qk_False_kv_stride_equal.so": "0ded6b14e9825b727cfcd397a3f3c23858d4e1f9d239250814048c29853eb331"
+    "flashinfer_jit_cache/providers/sm120f/jit_cache/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_128_head_dim_vo_128_posenc_0_use_swa_False_use_logits_cap_False_f16qk_False_kv_stride_equal/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_128_head_dim_vo_128_posenc_0_use_swa_False_use_logits_cap_False_f16qk_False_kv_stride_equal.so": "f40a1d6aa0624286562548eb346212e31ee798dae4e470bddaa19aa33215145e",
+    "flashinfer_jit_cache/providers/sm120f/jit_cache/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_256_head_dim_vo_256_posenc_0_use_swa_False_use_logits_cap_False_f16qk_False_kv_stride_equal/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_256_head_dim_vo_256_posenc_0_use_swa_False_use_logits_cap_False_f16qk_False_kv_stride_equal.so": "ecca3325855d5da77d9723d18e8aa3c59692b7999ae4ff0bf48b092986c82c84",
+    "flashinfer_jit_cache/providers/sm120f/jit_cache/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_256_head_dim_vo_256_posenc_0_use_swa_True_use_logits_cap_False_f16qk_False_kv_stride_equal/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_256_head_dim_vo_256_posenc_0_use_swa_True_use_logits_cap_False_f16qk_False_kv_stride_equal.so": "7d64e441eb956ac43d89150d2baad964059016ba1af31d418de5af809d62d7b7"
    }
   },
   "host": {
@@ -757,7 +757,7 @@
    "caches": {
     "start0": {
      "files": 61,
-     "bytes": 187643,
+     "bytes": 193196,
      "dirs": [
       ".cache"
      ]
@@ -766,7 +766,7 @@
    "roles": {
     "cpubench": {
      "processes": 3,
-     "modules": 2280,
+     "modules": 2413,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -806,7 +806,7 @@
     },
     "hostcheck": {
      "processes": 1,
-     "modules": 1527,
+     "modules": 1529,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -849,7 +849,7 @@
     },
     "launcher": {
      "processes": 2,
-     "modules": 690,
+     "modules": 691,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -884,7 +884,7 @@
     },
     "llm-mini-infer-engine": {
      "processes": 2,
-     "modules": 3251,
+     "modules": 3384,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -966,7 +966,7 @@
     },
     "llm-mini-infer-pool-0": {
      "processes": 2,
-     "modules": 1330,
+     "modules": 1329,
      "dists": [
       "PyYAML",
       "cuda-bindings",
@@ -993,7 +993,7 @@
     },
     "llm-mini-infer-pool-1": {
      "processes": 2,
-     "modules": 1330,
+     "modules": 1329,
      "dists": [
       "PyYAML",
       "cuda-bindings",
@@ -1020,7 +1020,7 @@
     },
     "llm-mini-infer-pool-2": {
      "processes": 2,
-     "modules": 1330,
+     "modules": 1329,
      "dists": [
       "PyYAML",
       "cuda-bindings",
@@ -1047,7 +1047,7 @@
     },
     "llm-mini-infer-pool-3": {
      "processes": 2,
-     "modules": 1330,
+     "modules": 1329,
      "dists": [
       "PyYAML",
       "cuda-bindings",
@@ -1074,7 +1074,7 @@
     },
     "llm-mini-infer-pool-4": {
      "processes": 2,
-     "modules": 1330,
+     "modules": 1329,
      "dists": [
       "PyYAML",
       "cuda-bindings",
@@ -1101,7 +1101,7 @@
     },
     "llm-mini-infer-pool-5": {
      "processes": 2,
-     "modules": 1330,
+     "modules": 1329,
      "dists": [
       "PyYAML",
       "cuda-bindings",
@@ -1128,7 +1128,7 @@
     },
     "llm-mini-infer-pool-6": {
      "processes": 2,
-     "modules": 1330,
+     "modules": 1329,
      "dists": [
       "PyYAML",
       "cuda-bindings",
@@ -1155,7 +1155,7 @@
     },
     "llm-mini-infer-pool-7": {
      "processes": 2,
-     "modules": 1330,
+     "modules": 1329,
      "dists": [
       "PyYAML",
       "cuda-bindings",
@@ -1198,12 +1198,12 @@
   },
   "qwen": {
    "ready_s": [
-    76.0
+    160.1
    ],
    "caches": {
     "start0": {
      "files": 41,
-     "bytes": 125122,
+     "bytes": 128824,
      "dirs": [
       ".cache"
      ]
@@ -1212,7 +1212,7 @@
    "roles": {
     "launcher": {
      "processes": 1,
-     "modules": 693,
+     "modules": 694,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -1271,7 +1271,7 @@
     },
     "llm-mini-infer-engine": {
      "processes": 1,
-     "modules": 3254,
+     "modules": 3390,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -1427,7 +1427,7 @@
     },
     "llm-mini-infer-pool-0": {
      "processes": 1,
-     "modules": 1306,
+     "modules": 1305,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -1486,7 +1486,7 @@
     },
     "llm-mini-infer-pool-1": {
      "processes": 1,
-     "modules": 1306,
+     "modules": 1305,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -1545,7 +1545,7 @@
     },
     "llm-mini-infer-pool-2": {
      "processes": 1,
-     "modules": 1306,
+     "modules": 1305,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -1604,7 +1604,7 @@
     },
     "llm-mini-infer-pool-3": {
      "processes": 1,
-     "modules": 1306,
+     "modules": 1305,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -1663,7 +1663,7 @@
     },
     "llm-mini-infer-pool-4": {
      "processes": 1,
-     "modules": 1306,
+     "modules": 1305,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -1722,7 +1722,7 @@
     },
     "llm-mini-infer-pool-5": {
      "processes": 1,
-     "modules": 1306,
+     "modules": 1305,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -1781,7 +1781,7 @@
     },
     "llm-mini-infer-pool-6": {
      "processes": 1,
-     "modules": 1306,
+     "modules": 1305,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -1840,7 +1840,7 @@
     },
     "llm-mini-infer-pool-7": {
      "processes": 1,
-     "modules": 1306,
+     "modules": 1305,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -1919,8 +1919,8 @@
     }
    },
    "aot_sha256": {
-    "flashinfer_jit_cache/providers/sm120f/jit_cache/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_128_head_dim_vo_128_posenc_0_use_swa_False_use_logits_cap_False_f16qk_False_kv_stride_equal/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_128_head_dim_vo_128_posenc_0_use_swa_False_use_logits_cap_False_f16qk_False_kv_stride_equal.so": "6554fcc4f11b8244e4272ba2448eb4c31d1773f9d1e2cf5d440e1119ecd7ff41",
-    "flashinfer_jit_cache/providers/sm120f/jit_cache/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_256_head_dim_vo_256_posenc_0_use_swa_False_use_logits_cap_False_f16qk_False_kv_stride_equal/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_256_head_dim_vo_256_posenc_0_use_swa_False_use_logits_cap_False_f16qk_False_kv_stride_equal.so": "3c816e29cc4b3a1ee36a7cca6eb4a105d3393f1f6c3f72f485eb6527505015de"
+    "flashinfer_jit_cache/providers/sm120f/jit_cache/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_128_head_dim_vo_128_posenc_0_use_swa_False_use_logits_cap_False_f16qk_False_kv_stride_equal/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_128_head_dim_vo_128_posenc_0_use_swa_False_use_logits_cap_False_f16qk_False_kv_stride_equal.so": "f40a1d6aa0624286562548eb346212e31ee798dae4e470bddaa19aa33215145e",
+    "flashinfer_jit_cache/providers/sm120f/jit_cache/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_256_head_dim_vo_256_posenc_0_use_swa_False_use_logits_cap_False_f16qk_False_kv_stride_equal/batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_256_head_dim_vo_256_posenc_0_use_swa_False_use_logits_cap_False_f16qk_False_kv_stride_equal.so": "ecca3325855d5da77d9723d18e8aa3c59692b7999ae4ff0bf48b092986c82c84"
    }
   }
  }

@@ -129,14 +129,14 @@ def test_many_rows_on_a_shared_prefix_in_graphs_give_the_eager_tokens(pair, mask
     16, 8, 4, 2 and 1, padded; at k = 5 a step's 256 tokens still hold 32 verify rows of 6) and mixed steps (breakable
     graphs) give the eager tokens up to a near tie. Masked: every row under a grammar that allows every token, as a
     structured request's rows are under its schema's, so every step splits into its forward and sampling graphs
-    (decode_f/decode_s, break_f/break_s)."""
+    (decode_f/decode_s, break_f/break_s); plain, a runner without grammar masks, its fused graphs."""
     from llm_mini_infer.grammar.engine import Grammars
 
     from ..scripts.profile_verify import AllowAll
 
     def go(graphs: bool) -> Run:
         r = gpu_run(pair, k, graphs=graphs, max_num_seqs=32, budget=256, num_pages=2048,
-                    grammars=Grammars(AllowAll(512)) if masked else None)
+                    grammars=Grammars(AllowAll(512)) if masked else None, grammar=masked)
         r.sizes, inner = [], r.r._mode
 
         def sized(lay, split=False):

@@ -5,23 +5,29 @@ the engine comparison's arms (bench/engines/arms.py), one engine after another, 
     python3 bench/engines/drive.py --out DIR --model gemma|qwen --family FAMILY [--engines ours,vllm,sglang] \\
         [--rotate N] [--arm NAME ...] [--engine-bin ENGINE=PATH ...] [--inherit-env] [--client-pythonpath DIR] \\
         [--bound-file PATH] [--meta-extra JSON] [--m-concurrency 48] [--tokenizer ID] [--context N] \\
-        [--load NAME ...] [--skip-validity] [--dry-run]
+        [--load NAME ...] [--client-arg LOAD=ARG ...] [--repeat LOAD ...] [--skip-validity] [--dry-run]
     python3 bench/engines/drive.py --out DIR --family control --label start|middle|end [--python PATH]
 
 **Families** (`--family`): `smoke` (the start and the smoke checks), `A1` (closed-loop loads of the head arms), `A2`
 (the highest rate within a latency bound, needs `--bound-file`), `C` (two passes of every arm and the cost of batch
 invariance), `D` (cold and warm start, then the structured-output validity run, and the grammar cost for
 llm-mini-infer), `B` (vLLM's own draft counts), `I` (each engine in both modes, c=64 scene and chat on fresh servers:
-the cost of batch invariance), `K` (llm-mini-infer's own draft counts: A1's loads, then `mixed-c64`, 32 chat and 32
-scene clients at once against one server, each part its own report; the parts start together, but each measures its
-own window after its own warm-up, so the windows differ by the clients' start-up skew), `L` (long contexts, with
-`--context`: family I's arms under decode, prefill and cached-history loads; a load whose prompt and reply do not fit
-the context is skipped and named), `M` (qwen only: multi-turn sessions), `Q` (the head arm of each engine in its vendor
-image), `control` (the GPU control, bench/engines/gpu_control.py). `--load` keeps only the named loads of each unit
-(repeats of a load go to another `--out`); a unit with none of them is left out (not started, not marked done).
+the cost of batch invariance), `K` (llm-mini-infer's own draft counts: A1's loads, scene at 8 and 32 in flight, then
+`mixed-c64`, 32 chat and 32 scene clients at once against one server, each part its own report; the parts start
+together, but each measures its own window after its own warm-up, so the windows differ by the clients' start-up skew),
+`L` (long contexts, with `--context`: family I's arms under decode, prefill and cached-history loads; a load whose
+prompt and reply do not fit the context is skipped and named), `M` (qwen only: multi-turn sessions), `Q` (the head arm
+of each engine in its vendor image), `control` (the GPU control, bench/engines/gpu_control.py). `--load` keeps only the
+named loads of each unit (repeats of a load go to another `--out`); a unit with none of them is left out (not started,
+not marked done). `--client-arg LOAD=ARG` appends one argument to that load's client command, after the fixed ones, so
+it can change the load's request count, first index, warm-up, window or tail (run.py takes an option's last value);
+`--repeat LOAD` runs the load once more as `<LOAD>-repeat` after the unit's other loads, on the same server (give it
+its own indexes with `--client-arg`). Both are named deviations, and a load's manifest entry records the client
+arguments it ran with.
 
 **Layout** under `--out`: `<model>/<family>/<unit>/` holds `server.log` (private), `startup.json`, `smoke.json`, one
-`<load>.json` per load, the `/metrics` pages around it, `gpu.csv`, `manifest.json` and, last, `done`. A unit whose
+`<load>.json` per load, the `/metrics` pages around it (and `debug-engine-<load>.json`, the load's per-step samples,
+when the server serves llm-mini-infer's `/debug/engine`), `gpu.csv`, `manifest.json` and, last, `done`. A unit whose
 `done` exists is skipped. A unit that did not finish well writes its manifest with the status and no `done`, so a rerun
 tries it again. `<out>/private/` holds the logs of a crashed engine, `<out>/drive.log` the driver's own progress.
 
@@ -33,6 +39,7 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
+import dataclasses
 import importlib.util
 import json
 import os
@@ -75,6 +82,7 @@ CHAT = ["--workload", "chat", "--input-tokens", "1024", "--max-tokens", "256", "
 # earlier one put in the server's prefix cache; the same load starts at the same index on every engine and family (a
 # family C or B load at c=64 sends A1's c=64 requests)
 FIRST = {"c1": ["--first-index", "0"], "c16": ["--first-index", "1000000"], "c64": ["--first-index", "2000000"],
+         "c8": ["--first-index", "7000000"], "c32": ["--first-index", "7100000"], "c24": ["--first-index", "7200000"],
          "mixed": ["--first-index", "3000000"],
          "h1k": ["--first-index", "3000000"], "h8k": ["--first-index", "3100000"], "h32k": ["--first-index", "3200000"],
          "p32k": ["--first-index", "4000000"], "p128k": ["--first-index", "4100000"],
@@ -334,6 +342,20 @@ def save_metrics(ctx: Ctx, path: Path) -> str:
     return text
 
 
+def reset_debug(ctx: Ctx) -> bool:
+    """Clear the server's debug rings (llm-mini-infer's `/debug/reset`, with `observability.debug_endpoints`):
+    whether it serves them."""
+    return http(ctx.base_url + "/debug/reset", timeout=30)[0] == 200
+
+
+def save_debug(ctx: Ctx, path: Path) -> None:
+    """`/debug/engine` after a load: the engine's counters and each step's sample since the reset before it (the last
+    100,000)."""
+    status, body = http(ctx.base_url + "/debug/engine", timeout=60)
+    if status == 200:
+        path.write_bytes(body)
+
+
 def alive(h: startup.Handle, ctx: Ctx, wait_s: float = HEALTH_WAIT_S) -> bool:
     """The server process runs and `/health` answers 200, within `wait_s`."""
     deadline = time.monotonic() + wait_s
@@ -509,12 +531,12 @@ def build_units(args: argparse.Namespace) -> list[Unit]:
     return units
 
 
-def _pairs(items: list[str], flag: str) -> list[tuple[str, str]]:
+def _pairs(items: list[str], flag: str, form: str = "ARM=VALUE") -> list[tuple[str, str]]:
     out = []
     for item in items:
         name, sep, value = item.partition("=")
         if not sep or not name or not value:
-            raise SystemExit(f"{flag} {item}: ARM=VALUE")
+            raise SystemExit(f"{flag} {item}: {form}")
         out.append((name, value))
     return out
 
@@ -539,8 +561,6 @@ def override(arm: arms.Arm, args: argparse.Namespace) -> arms.Arm:
     notes += [v for n, v in _pairs(args.deviation, "--deviation") if n == arm.name]
     if not changes and not notes:
         return arm
-    import dataclasses
-
     return dataclasses.replace(arm, deviations=arm.deviations + tuple(notes), **changes)
 
 
@@ -630,13 +650,26 @@ def long_loads(context: int) -> tuple[list[LoadSpec], list[str]]:
 def loads_for(ctx: Ctx, unit: Unit) -> list[LoadSpec]:
     """The loads of a unit, in order, only those `--load` names that it has when it names any (a named deviation).
     Raises LookupError when A2 has no A1 rate to start from, or when the unit has none of the loads `--load` names."""
-    loads = family_loads(ctx, unit)
-    keep = getattr(ctx.args, "load", None) or []
+    loads = with_repeats(ctx, family_loads(ctx, unit))
+    keep = kept_names(ctx.args)
     kept = [spec for spec in loads if spec.name in keep]
     if keep and not kept:
         raise LookupError(f"--load {', '.join(keep)}: none among family {unit.family}'s loads here "
                           f"({', '.join(spec.name for spec in loads) or 'none'})")
     return kept if keep else loads
+
+
+def kept_names(args: argparse.Namespace) -> list[str]:
+    """The loads `--load` keeps (none: every load), each `--repeat` of a kept load with it."""
+    keep = list(getattr(args, "load", None) or [])
+    again = [f"{x}-repeat" for x in getattr(args, "repeat", None) or [] if x in keep]
+    return keep + [x for x in again if x not in keep]
+
+
+def with_repeats(ctx: Ctx, loads: list[LoadSpec]) -> list[LoadSpec]:
+    """`loads`, then each that `--repeat` names again as `<name>-repeat` (its arguments, its fixed ones)."""
+    again = getattr(ctx.args, "repeat", None) or []
+    return [*loads, *[dataclasses.replace(spec, name=f"{spec.name}-repeat") for spec in loads if spec.name in again]]
 
 
 def family_loads(ctx: Ctx, unit: Unit) -> list[LoadSpec]:
@@ -646,8 +679,11 @@ def family_loads(ctx: Ctx, unit: Unit) -> list[LoadSpec]:
         return []
     if fam == "A1":
         return a1_loads()
-    if fam == "K":
+    if fam == "K":  # A1's loads, scene between them (where a count's gain and loss turn), and a mixed load
         return [*a1_loads(),
+                LoadSpec("scene-c8", [*SCENE, "--concurrency", "8", *FIRST["c8"]]),
+                LoadSpec("scene-c24", [*SCENE, "--concurrency", "24", *FIRST["c24"]]),
+                LoadSpec("scene-c32", [*SCENE, "--concurrency", "32", *FIRST["c32"]]),
                 LoadSpec("mixed-c64", [], parts=(("chat", [*CHAT, "--concurrency", "32", *FIRST["mixed"]]),
                                                  ("scene", [*SCENE, "--concurrency", "32", *FIRST["mixed"]])))]
     if fam == "A2":
@@ -689,16 +725,73 @@ def engine_command(ctx: Ctx, arm: arms.Arm) -> tuple[list[str], dict[str, str], 
     return arms.argv(arm, binary), env, binary, arm_env
 
 
-def warmup_requests_of(args: list[str]) -> int | None:
-    """The unrecorded warm-up requests run.py takes for these arguments: an explicit --warmup-requests, else
-    WARMUP_REQUESTS with --requests or --find-rate (run.py's own rule), else None: a duration-bounded load warms up
-    for `warmup_s` seconds instead."""
+def last_value(args: list[str], flag: str) -> str | None:
+    """The value of the last `flag` in a client's arguments (`--flag V` or `--flag=V`), as run.py reads them; None
+    when it is absent."""
+    found = None
     for i, a in enumerate(args):
-        if a == "--warmup-requests" and i + 1 < len(args):
-            return int(args[i + 1])
-        if a.startswith("--warmup-requests="):
-            return int(a.split("=", 1)[1])
-    return WARMUP_REQUESTS if any(a in ("--requests", "--find-rate") for a in args) else None
+        if a == flag and i + 1 < len(args):
+            found = args[i + 1]
+        elif a.startswith(flag + "="):
+            found = a.split("=", 1)[1]
+    return found
+
+
+def warmup_requests_of(args: list[str]) -> int | None:
+    """The unrecorded warm-up requests run.py takes for these arguments: an explicit --warmup-requests (the last),
+    else WARMUP_REQUESTS with --requests or --find-rate (run.py's own rule), else None: a duration-bounded load warms
+    up for `warmup_s` seconds instead."""
+    if (n := last_value(args, "--warmup-requests")) is not None:
+        return int(n)
+    return WARMUP_REQUESTS if any(last_value(args, f) is not None for f in ("--requests", "--find-rate")) else None
+
+
+def client_args(ctx: Ctx, load: str) -> list[str]:
+    """The arguments `--client-arg` appends to the load named `load`, in order given."""
+    return client_args_of(ctx.args, load)
+
+
+# The client options the driver sets itself (a client argument may not change them), and the numeric ones whose values
+# a manifest records (checked before any server starts)
+DRIVER_OWNED = ("--base-url", "--model", "--tokenizer", "--out", "--meta")
+CLIENT_NUMBERS = {"--seed": int, "--warmup": float, "--duration": float, "--tail": float, "--timeout": float,
+                  "--requests": int, "--first-index": int, "--warmup-requests": int, "--stagger": float}
+
+
+def client_args_of(args: argparse.Namespace, load: str) -> list[str]:
+    return [v for n, v in _pairs(args.client_arg, "--client-arg", "LOAD=ARG") if n == load]
+
+
+def bad_client_arg(load: str, arg: str, extra: list[str]) -> str | None:
+    """Why a client argument is refused, else None: an option the driver sets, or a number that does not parse."""
+    flag = arg.split("=", 1)[0]
+    if flag in DRIVER_OWNED:
+        return "the driver sets this option itself"
+    for opt, kind in CLIENT_NUMBERS.items():
+        value = last_value(extra, opt)
+        if value is not None:
+            try:
+                kind(value)
+            except ValueError:
+                return f"{opt} {value!r} is not a number"
+    return None
+
+
+def client_block(args: list[str], extra: list[str]) -> dict[str, Any]:
+    """A load's client arguments as its manifest entry records them, from its full argument list (`args`, which
+    ends with `extra`, the `--client-arg` ones): the request count, first index, stagger and records only when it has
+    any of those."""
+    block: dict[str, Any] = {"seed": int(last_value(args, "--seed")), "warmup_s": float(last_value(args, "--warmup")),
+                             "duration_s": float(last_value(args, "--duration")),
+                             "tail_s": float(last_value(args, "--tail")),
+                             "timeout_s": float(last_value(args, "--timeout")),
+                             "warmup_requests": warmup_requests_of(args)}
+    if extra:
+        requests, first, stagger = (last_value(args, f) for f in ("--requests", "--first-index", "--stagger"))
+        block.update(requests=None if requests is None else int(requests),
+                     first_index=None if first is None else int(first),
+                     stagger_s=None if stagger is None else float(stagger), records="--records" in args)
+    return block
 
 
 def curand_note(cuda_home: str, binary: str) -> str:
@@ -909,14 +1002,16 @@ def run_load(ctx: Ctx, unit: Unit, spec: LoadSpec, udir: Path, bound: Path | Non
     name = spec.name
     parts = spec.parts or (("", spec.args),)
     files = [f"{name}-{part}.json" if part else f"{name}.json" for part, _ in parts]
-    for f in files:
+    for f in [*files, f"debug-engine-{name}.json"]:
         (udir / f).unlink(missing_ok=True)  # a stale report must not pass for this run's
     save_metrics(ctx, udir / f"metrics-{name}-before.txt")
+    debug = reset_debug(ctx)
     fixed = {**FIXED, **spec.fixed}
+    extra = client_args(ctx, name)
     cmds = [[sys.executable, str(ctx.client_dir / "bench/load/run.py"), "--base-url", ctx.base_url, "--model",
              ctx.model.id, "--tokenizer", ctx.tokenizer, "--out", str(udir / f),
              "--meta", json.dumps({**meta, "part": part} if part else meta),
-             *[str(bound) if a == "{bound}" else a for a in args], *[x for kv in fixed.items() for x in kv]]
+             *[str(bound) if a == "{bound}" else a for a in args], *[x for kv in fixed.items() for x in kv], *extra]
             for (part, args), f in zip(parts, files, strict=True)]
     ctx.log(f"{unit.name}: load {name}")
     t0 = time.monotonic()
@@ -926,6 +1021,8 @@ def run_load(ctx: Ctx, unit: Unit, spec: LoadSpec, udir: Path, bound: Path | Non
         results = [run_child(cmds[0], client_env(ctx), ctx.client_dir, ctx.out / "drive.log", LOAD_LIMIT_S)]
     t1 = time.monotonic()
     save_metrics(ctx, udir / f"metrics-{name}-after.txt")
+    if debug:
+        save_debug(ctx, udir / f"debug-engine-{name}.json")
     codes = [code for code, _ in results]
     timed_out = any(t for _, t in results)
     ctx.log(f"{unit.name}: load {name} exited {' '.join(map(str, codes))} after {t1 - t0:.0f} s"
@@ -934,10 +1031,7 @@ def run_load(ctx: Ctx, unit: Unit, spec: LoadSpec, udir: Path, bound: Path | Non
               for (part, _), (code, t), f in zip(parts, results, files, strict=True)]
     error = "; ".join(f"{part}: {e}" if part else e for part, e in errors if e) or None
     args = [a for _, part_args in parts for a in part_args]
-    client = {"seed": int(fixed["--seed"]), "warmup_s": float(fixed["--warmup"]),
-              "duration_s": float(fixed["--duration"]), "tail_s": float(fixed["--tail"]),
-              "timeout_s": float(fixed["--timeout"]),
-              "warmup_requests": warmup_requests_of([*args, *[x for kv in fixed.items() for x in kv]])}
+    client = client_block([*args, *[x for kv in fixed.items() for x in kv], *extra], extra)
     one = not spec.parts
     return {"name": name, "file": files[0] if one else files, "exit": codes[0] if one else codes,
             "seconds": round(t1 - t0, 1), **gpu_control.summarize(sampler.samples, t0, t1), "ok": error is None,
@@ -1129,6 +1223,13 @@ def write_unit(ctx: Ctx, unit: Unit, udir: Path, log_path: Path, binary: str, en
     deviations = list(arm.deviations)
     if getattr(ctx.args, "load", None):
         deviations.append(f"only the loads {', '.join(ctx.args.load)} (--load)")
+    for ld in oc.loads:
+        name = ld["name"]
+        if name.endswith("-repeat") and name.removesuffix("-repeat") in (getattr(ctx.args, "repeat", None) or []):
+            deviations.append(f"load {name}: {name.removesuffix('-repeat')} again after the unit's other loads "
+                              "(--repeat)")
+        if extra := client_args(ctx, name):
+            deviations.append(f"load {name}: client arguments {' '.join(extra)} (--client-arg)")
     if unit.family == "L":
         deviations += long_loads(arm.context)[1]
     if unit.family == "D" and ctx.args.skip_validity:
@@ -1175,8 +1276,10 @@ def dry_run(ctx: Ctx, units: list[Unit]) -> None:
         print(f"  env: {' '.join(sorted(arm_env))}")
         try:
             for spec in loads_for(ctx, u):
+                extra = client_args(ctx, spec.name)
                 for part, args in spec.parts or (("", spec.args),):
-                    print(f"  load {spec.name}{'-' + part if part else ''}: {' '.join(args)}")
+                    print(f"  load {spec.name}{'-' + part if part else ''}: {' '.join(args)}"
+                          + (f" | client: {' '.join(extra)}" if extra else ""))
         except LookupError as exc:
             print(f"  loads: {exc}")
 
@@ -1214,6 +1317,13 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--load", action="append", default=[], metavar="NAME",
                     help="run only the named loads of the family (repeatable; a unit keeps those it has, one with none "
                          "is left out; a named deviation)")
+    ap.add_argument("--client-arg", action="append", default=[], metavar="LOAD=ARG",
+                    help="append one argument to the named load's client command, after the fixed ones (repeatable; "
+                         "the full option names, as run.py's --help gives them; a named deviation)")
+    ap.add_argument("--repeat", action="append", default=[], metavar="LOAD",
+                    help="run the named load again as LOAD-repeat after the unit's other loads, with the load's own "
+                         "arguments (not its --client-arg ones); kept whenever --load keeps the load (repeatable; a "
+                         "named deviation)")
     ap.add_argument("--context", type=int, default=arms.CONTEXT, help="the context every arm serves (default: "
                     "%(default)s); family L's loads that do not fit it are skipped")
     ap.add_argument("--tokenizer", help="the clients' tokenizer: a folder or repo id (default: the model's repo id)")
@@ -1237,9 +1347,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = parser()
     args = ap.parse_args(argv)
     if args.family == "control":
-        if args.load:
-            ap.error("--load: the control family has no loads")
+        for flag, given in (("--load", args.load), ("--repeat", args.repeat), ("--client-arg", args.client_arg)):
+            if given:
+                ap.error(f"{flag}: the control family has no loads")
         return run_control(args)
+    for load, arg in _pairs(args.client_arg, "--client-arg", "LOAD=ARG"):
+        if (why := bad_client_arg(load, arg, client_args_of(args, load))) is not None:
+            ap.error(f"--client-arg {load}={arg}: {why}")
     if not args.model:
         ap.error("--model is required")
     if args.family == "A2" and not args.bound_file:
@@ -1264,14 +1378,20 @@ def main(argv: list[str] | None = None) -> int:
     ctx = Ctx(args, model, Path(args.out), f"http://{arms.HOST}:{arms.PORT}", client_dir, args.tokenizer or model.id,
               bins, meta_extra)
     units = build_units(args)
-    if args.load:
+    if args.load or args.repeat or args.client_arg:
         names = {u.name: {"find-rate"} if u.family == "A2" else {s.name for s in family_loads(ctx, u)} for u in units}
+        if missing := [n for n in args.repeat if n not in set().union(*names.values())]:
+            ap.error(f"--repeat {', '.join(missing)}: not a load of this family")
+        names = {u: {*n, *(f"{x}-repeat" for x in n if x in args.repeat)} for u, n in names.items()}
         known = set().union(*names.values())
+        if missing := [n for n, _ in _pairs(args.client_arg, "--client-arg", "LOAD=ARG") if n not in known]:
+            ap.error(f"--client-arg {', '.join(missing)}: not a load of this family (have "
+                     f"{', '.join(sorted(known)) or 'no loads'})")
         if missing := [n for n in args.load if n not in known]:
             ap.error(f"--load {', '.join(missing)}: not a load of this family (have "
                      f"{', '.join(sorted(known)) or 'no loads'})")
-        # a unit with none of them would run no load and be marked done: left out (family C's second pass)
-        units = [u for u in units if names[u.name] & set(args.load)]
+        if args.load:  # a unit with none of them would run no load and be marked done: left out (C's second pass)
+            units = [u for u in units if names[u.name] & set(kept_names(args))]
     if args.dry_run:
         dry_run(ctx, units)
         return 0

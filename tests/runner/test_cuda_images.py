@@ -45,12 +45,12 @@ def _enc_stub():
 
 
 @pytest.mark.parametrize("budget", [128, 8], ids=["one-step", "chunked"])
-def test_prompt_logits_match_transformers(vl, tmp_path, budget) -> None:
+def test_prompt_logits_match_transformers(vl, budget) -> None:
     """One image (a 4 x 6 patch grid: 6 tokens) between text, prefilled in one step or in 8-token chunks that split
     the span: every prompt position's logits match HF's forward."""
     path, model = vl
     ids, spans = prompt_of([text(9), Img(4, 6, 1), text(7, 1)])
-    e = Engine(path, tmp_path, budget=budget)
+    e = Engine(path, budget=budget)
     e.add(0, ids, spans, max_tokens=1)
     e.run()
     ref = hf_logits(model, ids, spans)
@@ -60,12 +60,12 @@ def test_prompt_logits_match_transformers(vl, tmp_path, budget) -> None:
     assert e.sched.encoder_images == 1
 
 
-def test_two_images_and_greedy_decoding_continue_transformers(vl, tmp_path) -> None:
+def test_two_images_and_greedy_decoding_continue_transformers(vl) -> None:
     """Two images (one twice as wide) and text between: the prompt matches HF, and 8 greedy tokens continue HF's
     sequence (their RoPE positions carry the offset after the last image)."""
     path, model = vl
     ids, spans = prompt_of([text(5, 2), Img(4, 4, 3), text(3, 3), Img(2, 8, 4), text(6, 4)])
-    e = Engine(path, tmp_path, budget=64)
+    e = Engine(path, budget=64)
     e.add(0, ids, spans, max_tokens=8)
     e.run()
     gen = e.out[0]
@@ -74,21 +74,21 @@ def test_two_images_and_greedy_decoding_continue_transformers(vl, tmp_path) -> N
     assert [int(x) for x in ref[len(ids) - 1:-1].argmax(-1)] == gen
 
 
-def test_mtp_outputs_equal_mtp_off(vl, tmp_path) -> None:
+def test_mtp_outputs_equal_mtp_off(vl) -> None:
     """With MTP (k = 2) the drafter reads the image's rows at image positions and the verification keeps exactly the
     target's tokens: greedy outputs equal MTP off's, also when 8-token chunks end inside or right before the span."""
     path, _ = vl
     ids, spans = prompt_of([text(6, 5), Img(4, 6, 5), text(5, 6)])
     outs = []
     for k, budget in ((0, 128), (2, 128), (2, 8)):
-        e = Engine(path, tmp_path, budget=budget, k=k)
+        e = Engine(path, budget=budget, k=k)
         e.add(0, ids, spans, max_tokens=12)
         e.run()
         outs.append(e.out[0])
     assert outs[0] == outs[1] == outs[2]
 
 
-def test_a_hit_inside_the_span_gives_the_cold_tokens(vl, tmp_path) -> None:
+def test_a_hit_inside_the_span_gives_the_cold_tokens(vl) -> None:
     """Three prompts with the same text and image and different text after it, 8-token chunks, the prefix cache on.
     The first leaves checkpoints at its chunk ends (8, 16, 24; the span is [5, 21)); the others resume at 16, inside
     the span, and read the image's cached embeddings for the rest of it. Every request's tokens equal the cache-off
@@ -98,7 +98,7 @@ def test_a_hit_inside_the_span_gives_the_cold_tokens(vl, tmp_path) -> None:
     prompts = [prompt_of([text(4, 7), img, text(3 + i, 8 + i)]) for i in range(3)]
     outs = []
     for caching in (False, True):
-        e = Engine(path, tmp_path, budget=8, caching=caching)
+        e = Engine(path, budget=8, caching=caching)
         for rid, (ids, spans) in enumerate(prompts):
             e.add(rid, ids, spans, max_tokens=6)
             e.run()

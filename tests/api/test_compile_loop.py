@@ -63,7 +63,7 @@ def slow_harness(delay: float, **kw) -> tuple[Harness, SlowGrammar]:
 
 def add(h: Harness, s: Spec) -> None:
     h.specs[s.rid] = s
-    h.core.handle(AddRequest(rid=s.rid, frontend=0, prompt=prompt_of(s, h.vocab), max_tokens=s.max_tokens,
+    h.core.handle(AddRequest(rid=s.rid, prompt=prompt_of(s, h.vocab), max_tokens=s.max_tokens,
                              temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=s.seed, stop_token_ids=[],
                              grammar=s.grammar))
 
@@ -78,7 +78,7 @@ def run_loop(h: Harness, done: Callable[[], bool], before: Callable[[int], None]
     path = ipc.ipc_dir()
     loop = EngineLoop(cfg, h.core, path)
     sent: list[tuple[int, StepOutputs]] = []
-    loop._send = lambda fe, msg: sent.append((time.perf_counter_ns(), msg))  # type: ignore[method-assign]
+    loop._send = lambda msg: sent.append((time.perf_counter_ns(), msg))  # type: ignore[method-assign]
     starts: list[int] = []
     step = h.core.step
     end = time.monotonic() + limit_s
@@ -111,7 +111,7 @@ def test_a_builds_end_wakes_the_blocked_loop_and_it_does_not_spin() -> None:
     wakes it at once (not at its 1 s poll): the request is admitted within a few milliseconds."""
     h, slow = slow_harness(0.2)
     add(h, Spec(rid=0, prompt_len=8, max_tokens=3, seed=1, grammar=G))
-    req = h.sched.reqs[(0, 0)]
+    req = h.sched.reqs[0]
     starts, _ = run_loop(h, lambda: req.t_admit_ns > 0)
     latency_ms = (req.t_admit_ns - slow.ended_ns) / 1e6
     assert len(starts) <= 4 and 0 < latency_ms < 50, (len(starts), latency_ms)

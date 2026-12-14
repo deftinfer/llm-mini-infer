@@ -437,14 +437,14 @@ def test_the_scheduler_appends_only_a_lone_grammar_eos_among_its_stop_ids() -> N
                          num_state_slots=3, eos_token_ids=stop_ids, grammars=Grammars(FakeGrammar(VOCAB, grammar_eos)),
                          forced_prefix=True, eos_free_finish=True, **kw)
 
-    assert sched((999,), (999, 991))._grammar_eos == 999
-    assert sched((999, 991), (999, 991))._grammar_eos == -1
-    assert sched((991,), (999,))._grammar_eos == -1
+    assert sched((999,), (999, 991)).grammar_eos == 999
+    assert sched((999, 991), (999, 991)).grammar_eos == -1
+    assert sched((991,), (999,)).grammar_eos == -1
     assert sched((999,), (999,), hybrid=False).forced_prefix and sched((999,), (999,), window=8).forced_prefix
     assert sched((999,), (999,)).forced_prefix  # GDN: its tokens follow the plan's CKPT records (`_commit_tails`)
     s = Scheduler(max_num_seqs=2, max_num_batched_tokens=64, max_model_len=128, page_size=4, num_pages=64,
                   num_state_slots=3, eos_token_ids=(999,), hybrid=False, forced_prefix=True, eos_free_finish=True)
-    assert not s.forced_prefix and not s.eos_free_finish and s._grammar_eos == -1  # no grammars
+    assert not s.forced_prefix and not s.eos_free_finish and s.grammar_eos == -1  # no grammars
 
 
 # -- through the scheduler: the switches change no output --------------------------------------------------------------
@@ -1117,7 +1117,7 @@ def test_the_counters_reach_metrics() -> None:
                           t_sent_ns=0, stats=loop._stats(None))
         stats = ipc.Decoder().decode(ipc.Encoder().encode(msg)).stats
         metrics = Metrics("m", 4096)
-        client = EngineClient(path, 0, metrics)
+        client = EngineClient(path, metrics)
         try:
             client._on_stats(stats)
             page = metrics.render().decode()
@@ -1201,36 +1201,6 @@ def test_a_high_priority_request_never_waits_for_its_forced_tokens() -> None:
                     hybrid=False, prefix_caching=False, policy="priority", max_model_len=256, forced_prefix=forced)
         turns[forced] = _first_token_turn(h, 9)
     assert turns[True] <= turns[False] + 2, turns
-
-
-def test_a_precise_final_chunk_keeps_its_forced_tokens_within_the_bound() -> None:
-    """With the precise prefix (`precise="bf16"`): a cold prompt's final chunk is PRECISE, and its forced tokens count
-    at the PRECISE cost against the mixed-step bound (precise_cost x PRECISE + FP8 <= K / rows), as the chunk's own
-    tokens do: here none fit beside the chunk, which the bound already fills, and the request samples them."""
-    from ..support.harness import check_precise
-
-    for forced in (False, True):
-        long = Spec(rid=0, prompt_len=0, prompt=stem(7, 20), max_tokens=60, seed=5, ignore_eos=True)
-        cold = Spec(rid=1, prompt_len=0, prompt=stem(9, 100), max_tokens=10, seed=6, arrive=6,
-                    grammar=spec(3, 8, 8, lead=4))
-        h = Harness(specs=[long, cold], vocab=VOCAB, max_num_seqs=2, max_tokens=512, page_size=4, num_pages=400,
-                    grid=16, max_model_len=256, row_tokens=200, precise="bf16", precise_cost=2.0, hybrid=False,
-                    forced_prefix=forced)
-        orig = h.core.step
-
-        def step(*a, orig=orig, h=h, **kw):
-            r = orig(*a, **kw)
-            check_precise(h)
-            return r
-
-        h.core.step = step
-        h.run(check_every_turn=True)
-        h.check()
-        for p in h.plans:
-            dec = sum(p["device"])
-            if dec:
-                pre = sum(q for q, pr in zip(p["n_query"], p["precise"]) if pr)
-                assert 2 * pre + p["n_tokens"] - pre - dec <= max(16, 200 // dec), (forced, p["step"])
 
 
 @pytest.mark.parametrize("k", [0, 5])
@@ -1340,7 +1310,7 @@ def test_a_failed_request_reports_no_first_token(kind) -> None:
     firsts, collect = [], h.collect
 
     def _collect(report: Any) -> None:
-        for out in report.outputs.values():
+        if (out := report.outputs) is not None:
             firsts.extend(out.first_rids.tolist())
         collect(report)
 

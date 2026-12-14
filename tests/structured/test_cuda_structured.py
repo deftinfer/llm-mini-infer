@@ -62,7 +62,7 @@ def run(model, k: int, reqs: list[dict], max_num_seqs: int = 4, budget: int = 96
     def until_idle(reqs: list[dict]) -> None:
         for q in reqs:
             out[q["rid"]] = []
-            core.handle(AddRequest(rid=q["rid"], frontend=0, prompt=np.asarray(q["prompt"], np.int32),
+            core.handle(AddRequest(rid=q["rid"], prompt=np.asarray(q["prompt"], np.int32),
                                    max_tokens=q.get("max_tokens", 14), temperature=q.get("temperature", 0.0),
                                    top_p=q.get("top_p", 1.0), top_k=q.get("top_k", 0), min_p=0.0,
                                    seed=q.get("seed", 100 + q["rid"]), stop_token_ids=[],
@@ -75,7 +75,7 @@ def run(model, k: int, reqs: list[dict], max_num_seqs: int = 4, budget: int = 96
                 watch(sched, r, out)
             if rep is None:
                 continue
-            for o in rep.outputs.values():
+            if (o := rep.outputs) is not None:
                 cached.update(zip(o.first_rids.tolist(), o.first_cached.tolist()))
                 off = 0
                 for rid, nn, f in zip(o.rids.tolist(), o.n_new.tolist(), o.finish.tolist()):

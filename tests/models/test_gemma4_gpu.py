@@ -103,12 +103,13 @@ def test_graphs_equal_eager(tiny) -> None:
 @pytest.mark.parametrize("graphs", [False, True])
 def test_rows_that_do_not_sample_report_nan(tiny, graphs, masked) -> None:
     """tests/models/test_gemma4_runner.py's test of the same name with our kernels in BF16, eagerly or in the breakable
-    graphs, which compute the flags (every step runs one: the mode spied), with `masked` their split graphs. The
-    sliding layers' RoPE is NaN at position 30. The first step samples nothing: slot 1's chunk [0, 50) computes
-    position 30 and reports it, slot 3's [0, 20) and slot 5's one token report nothing. The second: slot 1's next chunk
-    reads the NaN and slot 4's [0, 40) computes it, both report it; slot 2's prompt of 25 tokens samples as without the
-    NaN, and slot 3's next token (a row the step orders first) reports nothing. With the table restored, the next
-    step's rows report nothing, and a runner that never saw the NaN reports nothing at all."""
+    graphs, which compute the flags (every step runs one: the mode spied), with `masked` their split graphs (else a
+    runner without grammar masks, its fused graphs). The sliding layers' RoPE is NaN at position 30. The first step
+    samples nothing: slot 1's chunk [0, 50) computes position 30 and reports it, slot 3's [0, 20) and slot 5's one token
+    report nothing. The second: slot 1's next chunk reads the NaN and slot 4's [0, 40) computes it, both report it; slot
+    2's prompt of 25 tokens samples as without the NaN, and slot 3's next token (a row the step orders first) reports
+    nothing. With the table restored, the next step's rows report nothing, and a runner that never saw the NaN reports
+    nothing at all."""
     a, b, c, d, e = ids(80, 11), ids(25, 12), ids(40, 13), ids(40, 14), ids(45, 15)
     steps = [dict(rows=[(1, a[:50], 0, False), (3, c[:20], 0, False), (5, e[:1], 0, False)],
                   admit=[(1, GREEDY), (3, GREEDY), (5, GREEDY)]),
@@ -118,7 +119,7 @@ def test_rows_that_do_not_sample_report_nan(tiny, graphs, masked) -> None:
 
     def run(poison: bool) -> tuple[list, list[str]]:
         pc = gemma_pools(max_num_seqs=6, budget=128, page_size=16, num_pages=64)
-        drv = GDriver(cuda_runner(tiny, pc, graphs), pc, window=W)
+        drv = GDriver(cuda_runner(tiny, pc, graphs, grammar=masked), pc, window=W)
         drv.r.logits_hook = None
         modes = spy_modes(drv.r)
         with poisoned_rope(drv.r, POISON) if poison else nullcontext():

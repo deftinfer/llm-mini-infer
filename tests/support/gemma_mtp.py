@@ -48,7 +48,7 @@ class Run:
                                draft_kv=caps.draft_kv, grammars=grammars, forced_prefix=forced_prefix,
                                batch_invariant=caps.batch_invariant, count_schedule=count_schedule,
                                draft_counts=caps.draft_counts if adaptive else (),
-                               mixed_draft_counts=caps.mixed_draft_counts, **mm)
+                               mixed_draft_counts=caps.mixed_draft_counts, draft_overrides=caps.draft_overrides, **mm)
         self.core = EngineCore(self.sched, self.r)
         self.out: dict[int, list[int]] = {}
         self.finish: dict[int, int] = {}
@@ -58,13 +58,15 @@ class Run:
 
     def add(self, rid: int, prompt: list[int], max_tokens: int = 12, temperature: float = 0.0, seed: int = 0,
             stop: list[int] = (), ignore_eos: bool = True, top_p: float = 1.0, top_k: int = 0,
-            grammar: str = "", images: list[ImageRef] = ()) -> None:
+            grammar: str = "", images: list[ImageRef] = (), hints: list[int] = (),
+            cache_salt: str | None = None) -> None:
         self.prompts[rid] = list(prompt)
         self.out[rid] = []
-        self.core.handle(AddRequest(rid=rid, frontend=0, prompt=np.asarray(prompt, np.int32), max_tokens=max_tokens,
+        self.core.handle(AddRequest(rid=rid, prompt=np.asarray(prompt, np.int32), max_tokens=max_tokens,
                                     temperature=temperature, top_p=top_p, top_k=top_k, min_p=0.0,
                                     seed=seed or 100 + rid, stop_token_ids=list(stop), ignore_eos=ignore_eos,
-                                    grammar=grammar, images=list(images)))
+                                    grammar=grammar, images=list(images), cache_hints=list(hints),
+                                    cache_salt=cache_salt))
 
     def check_drafts(self) -> Run:
         """Check every step's drafts against its plan's count (`StepPlan.draft_n`): each SAMPLE row's d drafts (k on a
@@ -100,7 +102,7 @@ class Run:
                 self.after_step()
             if rep is None:
                 continue
-            for out in rep.outputs.values():
+            if (out := rep.outputs) is not None:
                 for rid, cached in zip(out.first_rids.tolist(), out.first_cached.tolist()):
                     self.cached[rid] = cached
                 off = 0

@@ -1,4 +1,4 @@
-"""Garbage-collector pauses (`gc.callbacks`), per generation, in the engine and in each frontend:
+"""Garbage-collector pauses (`gc.callbacks`), per generation, in the engine and in the frontend:
 llm_mini_infer:gc_seconds_total and llm_mini_infer:gc_collections_total{process,generation} on /metrics (the engine's
 travel in `EngineStats`).
 

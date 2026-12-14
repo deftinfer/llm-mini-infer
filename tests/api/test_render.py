@@ -385,7 +385,7 @@ def test_constructing_the_app_builds_the_segment_cache() -> None:
     path = require_qwen()
     cfg = config.derive(config.load(None, {"model.path": str(path)}))
     ipc_dir = ipc.ipc_dir()
-    app = App(cfg, 0, ipc_dir)
+    app = App(cfg, ipc_dir)
     try:
         assert "segment_cache" in app.renderer.__dict__
     finally:

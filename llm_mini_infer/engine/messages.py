@@ -1,9 +1,9 @@
-"""Messages to and from the engine: the frontends' requests, aborts and acks, the launcher's `Shutdown`, and the
+"""Messages to and from the engine: the frontend's requests, aborts and acks, the launcher's `Shutdown`, and the
 engine's `StepOutputs` (docs/architecture.md, "Frontend and engine messages"); and the engine's start, reported to the
 launcher over a pipe (`EngineReady`, `EngineFailed`).
 
-msgspec Structs (`array_like`, `gc=False`) behind a one-byte type frame; the wire format is `ipc`'s. Request IDs are
-frontend-local ints: the engine keys requests by (frontend, rid), and every output message goes to one frontend only.
+msgspec Structs (`array_like`, `gc=False`) behind a one-byte type frame; the wire format is `ipc`'s. Request IDs are the
+frontend's ints, and the engine keys requests by them.
 """
 
 from __future__ import annotations
@@ -50,7 +50,6 @@ class ImageRef(_Msg):
 
 class AddRequest(_Msg):
     rid: int
-    frontend: int
     prompt: np.ndarray  # int32 token IDs
     max_tokens: int
     temperature: float
@@ -63,7 +62,7 @@ class AddRequest(_Msg):
     priority: int = 0  # lower runs first
     cache_salt: str | None = None  # a separate prefix-cache namespace
     t_recv_ns: int = 0  # when the frontend received the HTTP request
-    cache_hints: list[int] = []  # prompt offsets where a message marked with cache_control ends (exact checkpoints)
+    cache_hints: list[int] = []  # prompt offsets where a message marked with cache_control ends (checkpoint targets)
     images: list[ImageRef] = []  # in prompt order; their pixels stay valid until the engine releases the request
     grammar: str = ""  # structured output: the grammar text the engine compiles (grammar.spec); "" = none
     request_id: str = ""  # the request's id (X-Request-Id, or the frontend's), for the engine's log lines
@@ -81,15 +80,13 @@ class AddRequest(_Msg):
 
 
 class Abort(_Msg):
-    frontend: int
     rids: list[int]
     reason: int = 0  # why the frontend aborts them: an ABORT_REASONS index
 
 
 class Ack(_Msg):
-    """From a frontend: it has processed its StepOutputs up to `seq` (backpressure, `engine.process`)."""
+    """From the frontend: it has processed its StepOutputs up to `seq` (backpressure, `engine.process`)."""
 
-    frontend: int
     seq: int
 
 
@@ -100,16 +97,16 @@ class Shutdown(_Msg):
 
 
 # A checkpoint's source (`RadixCache.attach`), in EngineStats.ckpts_taken, ckpt_resumes and ckpts_evicted order: a
-# prefill's end, a branch point, a client's hint, a decode interval, a request leaving (finished or aborted), a refine,
-# a preempted request's donation
-CHECKPOINT_SOURCES = ("prefill", "branch", "hint", "decode", "finish", "refine", "preempt")
+# prefill's end, a branch point, a client's hint, a decode interval, a request leaving (finished or aborted), a
+# preempted request's donation, the deepest fork on a prefill's path (where other cached paths leave it)
+CHECKPOINT_SOURCES = ("prefill", "branch", "hint", "decode", "finish", "preempt", "fork")
 # Abort.reason, EngineStats.aborts order: the client left, a stop string ended the request in the frontend, the
 # frontend failed it (the engine stopped, a drain timed out), or the engine shut down
 ABORT_REASONS = ("disconnect", "stop", "failed", "shutdown")
 ABORT_DISCONNECT, ABORT_STOP, ABORT_FAILED, ABORT_SHUTDOWN = range(4)
 # EngineStats.lost_tokens order: why an admission recomputed what the prefix cache held for it (`cache.radix`, Lost
-# tokens; `precise`: `sched.scheduler._count_lost`)
-LOST_CAUSES = ("writing", "checkpoint", "page", "precise")
+# tokens)
+LOST_CAUSES = ("writing", "checkpoint", "page")
 
 
 class EngineStats(_Msg):
@@ -144,13 +141,6 @@ class EngineStats(_Msg):
     cache_waits: int = 0  # admissions deferred one step for KV or a checkpoint being written
     lost_tokens: list[int] = []  # prompt tokens the cache held for an admission but it recomputed, per LOST_CAUSES
     aborts: list[int] = []  # num_aborts per ABORT_REASONS
-    # the precise prefix: admissions that recomputed a cached prefix with BF16 activations, tokens of PRECISE rows
-    # scheduled, admissions resumed from a precise checkpoint
-    refines: int = 0
-    precise_tokens: int = 0
-    precise_hits: int = 0
-    # ... and steps that carried PRECISE rows
-    precise_steps: int = 0
     evicted_pages: int = 0
     evicted_ckpts: int = 0
     # checkpoints by source (CHECKPOINT_SOURCES): the resumes each served, and those evicted (cumulative), two per
@@ -160,7 +150,7 @@ class EngineStats(_Msg):
     ckpts_evicted: list[int] = []
     evicted_window_pages: int = 0
     windows: int = 0
-    num_failed: int = 0  # requests failed: NONFINITE (their own or a rolled-back write), MASK_EMPTY, a rejected token
+    num_failed: int = 0  # requests failed: NONFINITE (their own or a rolled-back write), MASK_EMPTY, their grammar
     # MTP speculative decoding (cumulative; empty per-position list when MTP is off)
     spec_drafts: int = 0  # verify steps of requests (`vllm:spec_decode_num_drafts`)
     spec_draft_tokens: int = 0
@@ -171,8 +161,11 @@ class EngineStats(_Msg):
     # FlashInfer's attention-plan counters (`runner.base.AttentionCounters`)
     attention_replans: int = 0
     attention_plans_kept: int = 0
+    attention_plans_kept_exact: int = 0
+    attention_plans_waited: int = 0
     attention_plans_unsplit: int = 0
     vision_plan_waits: int = 0  # the vision tower's plans that waited for their buffer (`AttentionCounters`)
+    attention_plan_buffer_waits: int = 0  # attention plans FlashInfer made wait for their buffer (`AttentionCounters`)
     # the grammar-aware heads' counters (`runner.base.HeadCounters`; cumulative but draft_universe_tokens, a gauge),
     # with zero union counts from a runner without the heads
     grammar_head_sparse: int = 0
@@ -184,12 +177,32 @@ class EngineStats(_Msg):
     draft_universe_tokens: int = 0
     draft_universe_steps: int = 0
     draft_universe_rebuilds: int = 0
+    # draft overrides at the grammar's forced positions (`dev.speculative.draft_overrides`, `_on`): the drafts the
+    # table's token replaced and of them those it changed (the runner's `HeadCounters`), the table's live keys now (a
+    # gauge), and cumulative: the keys it killed, its refusals of a key for lack of a probe slot (events), the dead
+    # keys it forgot and the live keys it aged out (`sched.forced_table`); /debug/engine's only: a frontend exports
+    # none of them to /metrics (`EngineClient._on_stats`)
+    draft_overrides_on: bool = False
+    draft_overrides: int = 0
+    draft_overrides_changed: int = 0
+    draft_override_keys: int = 0
+    draft_override_kills: int = 0
+    draft_override_refusals: int = 0
+    draft_override_forgotten: int = 0
+    draft_override_aged: int = 0
     # images (cumulative)
     encoder_images: int = 0  # images encoded (encoder cache misses)
     encoder_tokens: int = 0  # embeddings computed
     encoder_hits: int = 0  # image spans prefilled from embeddings already cached
     encoder_ns: int = 0  # device time of the encoder
     step_encoder_ns: int = 0  # the encoder's device time in this step (0: no image encoded)
+    # this step's decode (device) rows, the drafts they verified and those its sample rows made (MTP), its explicit
+    # rows, and its sampling's device time (a split step's; part of step_runner_ns, 0: not split)
+    step_rows: int = 0
+    step_verify: int = 0
+    step_drafts: int = 0
+    step_explicit: int = 0
+    step_sample_ns: int = 0
     # every completed step's decode (verify) rows and encoded images (EngineCore.rows_hist, images_hist): counts per
     # bucket since start (metrics.STEP_ROWS and STEP_IMAGES, the last one +Inf) and sums
     step_rows_counts: list[int] = []
@@ -204,7 +217,7 @@ class EngineStats(_Msg):
     grammar_rejects: int = 0  # requests whose grammar the engine could not compile, or not in time
     grammar_masks: int = 0  # masks filled
     grammar_mask_ns: int = 0  # engine time filling them
-    grammar_errors: int = 0  # requests failed by a token their grammar rejected (never expected)
+    grammar_errors: int = 0  # requests failed by their grammar: a rejected token, or its lexer's limits
     grammar_end_waits: int = 0  # decode rows skipped behind a row in flight that could end its grammar
     dropped_samples: int = 0  # sample rows computed for requests that had left (a stop, an abort, a preemption)
     # the forced prefix and the EOS-free finish (cumulative): requests whose final prefill chunk took their grammar's
@@ -214,10 +227,10 @@ class EngineStats(_Msg):
     grammar_forced_tokens: int = 0
     grammar_eos_free: list[int] = []
     grammar_eos_free_gated: int = 0
-    # backpressure: admissions of a frontend paused while it lags behind its outputs (cumulative; gauge), and the loop
-    # turns that blocked on the poll because the only work waited for paused frontends (cumulative)
+    # backpressure: the frontend's admissions paused while it lags behind its outputs (cumulative; now), and the loop
+    # turns that blocked on the poll because the only work waited for its paused admissions (cumulative)
     backpressure_pauses: int = 0
-    paused_frontends: int = 0
+    backpressure_paused: bool = False
     backpressure_waits: int = 0
     # split steps (cumulative): the device time of their sampling parts (`StepResult.gpu_sample_ns`), and the engine's
     # polling for the step in flight's forward to end (planning at the boundary: phase_ns's "boundary")
@@ -239,7 +252,7 @@ class Logprobs(_Msg):
 
 
 class StepOutputs(_Msg):
-    """At most one per step per frontend: what the step produced for that frontend's requests (results by position)."""
+    """At most one per step: what the step produced for the frontend's requests (results by position)."""
 
     step: int
     rids: np.ndarray  # int64 [n]
@@ -257,7 +270,7 @@ class StepOutputs(_Msg):
     # Requests with images whose pixels the frontend may free: they left the engine and every step launched until
     # then completed (an abort in flight included). Sent once per request, finished or not.
     released: list[int] = []
-    seq: int = 0  # this frontend's message number (from 1), which it acknowledges (`Ack`)
+    seq: int = 0  # the message's number (from 1), which the frontend acknowledges (`Ack`)
     # MTP: requests finishing in this message, with their verify rows and the tokens those delivered (all admissions)
     spec_rids: list[int] = []
     spec_rows: list[int] = []

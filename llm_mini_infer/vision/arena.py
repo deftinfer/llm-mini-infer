@@ -1,12 +1,14 @@
-"""The pixel arena: one shared-memory file for every image's uint8 pixels, which never travel over ZMQ
+"""The pixel arena: one piece of shared memory for every image's uint8 pixels, which never travel over ZMQ
 (architecture.md, "Frontend and engine messages").
 
-- **Who maps it:** the launcher creates it (`create_locked`), the image pool's workers write the pixels of their jobs
-  into it, and the engine reads them when it encodes an image (`map_readonly`). The frontends never map it: each one
-  owns a fixed partition and allocates byte ranges there (`Allocator`), passing the offsets around.
-- **Where:** `/dev/shm` when it exists and is writable (tmpfs), else the server's private IPC directory. The file is
-  unlinked when the launcher stops, and a killed launcher's when the next server starts (`leftovers`): the launcher
-  holds a lock on it meanwhile.
+- **What it is:** anonymous memory with no name anywhere: on Linux an unlinked memfd (`os.memfd_create`), elsewhere,
+  or where a sandbox refuses that call, a temporary file unlinked at once. Every page is allocated at the start
+  (`create`), and the memory returns when its last holder exits, however the server ended: nothing is left to remove.
+  It counts against the container's memory limit, which the launcher checks first (`check_memory`).
+- **Who maps it:** the launcher creates it and hands its descriptor (`Handle`) to the image pool's workers, which
+  write the pixels of their jobs into it, and to the engine, which reads them when it encodes an image
+  (`map_readonly`). The frontend never gets it: it allocates byte ranges of it (`Allocator`), passing the offsets
+  around.
 - **Lifetime of a range:** the frontend allocates it before it submits the pool job and frees it once the engine says
   the request no longer needs its pixels (`StepOutputs.released`: after the request left the engine and every step
   launched until then completed; an encoder-cache eviction or a preemption may need the pixels again before that), or
@@ -18,92 +20,109 @@
 from __future__ import annotations
 
 import bisect
-import contextlib
+import logging
 import mmap
 import os
-from pathlib import Path
+import pickle
+import tempfile
+from multiprocessing import context, reduction
 
-from .. import leftovers
+log = logging.getLogger("llm_mini_infer.arena")
 
 ALIGN = 4096  # ranges start on page boundaries: a worker's write never shares a page with another range
+NAME = "llm-mini-infer-pixel-arena"  # the memfd's label (/proc/<pid>/fd shows it as memfd:<NAME>); it names no file
+# What `check_memory` leaves beside the arena: the pool's workers, the frontend and the engine start after it, and
+# the smallest server (the fake runner's, one worker) takes about this much
+HEADROOM = 1 << 30
 
 
-def default_dir(ipc_dir: str) -> str:
-    return leftovers.shm_root() or ipc_dir
+class Handle:
+    """The arena's open descriptor and its size. The launcher's stays open while the server runs: every worker it
+    spawns or respawns, and the engine, get their own from it. It travels only as an argument of a spawned process
+    (`multiprocessing.reduction.DupFd`, as the standard library passes its shared heap: the child inherits the
+    descriptor under the same number). Anywhere else (a pipe, a queue) pickling it is refused: there `DupFd` would hand
+    over a reference to a listener thread of the sender, not a descriptor."""
 
+    __slots__ = ("fd", "size")
 
-def create(path: str, size: int) -> None:
-    """Create the arena file with all its pages allocated (`posix_fallocate` where it exists), so the engine's
-    pre-populated mapping never takes a page fault on a pixel read."""
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        _allocate(fd, path, size)
-    finally:
-        os.close(fd)
+    def __init__(self, fd: int, size: int):
+        self.fd, self.size = fd, size
 
+    def __reduce__(self):
+        if context.get_spawning_popen() is None:
+            raise pickle.PicklingError("the pixel arena's handle travels only as an argument of a spawned process")
+        return _rebuild, (reduction.DupFd(self.fd), self.size)
 
-def create_locked(path: str, size: int) -> tuple[str, int | None]:
-    """The launcher's arena: created as `create` does, but locked from the moment it appears (`leftovers.locked_file`).
-    Its path and the lock's descriptor: close it once the file is removed. On a filesystem that refuses flock
-    (`leftovers.refuses_flock`) it is made unlocked at `path` + UNLOCKED_SUFFIX, a name no sweep matches, and the
-    descriptor is None, with a warning: no start removes it, while this server lives or after a kill. A failure
-    removes the file."""
-    try:
-        fd = leftovers.locked_file(path)
-    except OSError as exc:
-        if not leftovers.refuses_flock(exc):
-            raise
-        refused = exc
-    else:
-        try:
-            _allocate(fd, path, size)
-        except BaseException:
-            remove(path)
+    def close(self) -> None:
+        """Close the descriptor (the maps made from it stay); a second call does nothing."""
+        fd, self.fd = self.fd, -1
+        if fd >= 0:
             os.close(fd)
-            raise
-        return path, fd
-    unlocked = path + leftovers.UNLOCKED_SUFFIX
-    fd = os.open(unlocked, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)  # its pid and socket directory make it new
+
+    __del__ = close  # a handle dropped unclosed takes its descriptor along
+
+
+def _rebuild(dup, size: int) -> Handle:
+    return Handle(dup.detach(), size)
+
+
+def create(size: int) -> Handle:
+    """A new arena of `size` bytes with all its pages allocated (`posix_fallocate` where it exists: a sparse file
+    without it, macOS), so the engine's pre-populated map never takes a page fault on a pixel read. On a memfd the
+    allocation is charged to the container at once, and past its memory limit the kernel kills a process instead of
+    returning an error: `check_memory` first."""
+    fd = _anonymous()
     try:
-        _allocate(fd, unlocked, size)
+        os.ftruncate(fd, size)
+        if hasattr(os, "posix_fallocate"):
+            try:
+                os.posix_fallocate(fd, 0, size)
+            except OSError as exc:  # a temporary file's filesystem is full: fail now, not on the 100th image
+                raise OSError(f"cannot allocate the {size >> 20} MiB pixel arena: {exc}") from exc
     except BaseException:
-        remove(unlocked)
-        raise
-    finally:
         os.close(fd)
-    leftovers.warn_unlocked(path, refused, f"this server's pixel arena is made unlocked as {unlocked}, which no start "
-                            f"removes: if the server is killed, the file keeps its {size >> 20} MiB until it is "
-                            "removed by hand (in /dev/shm, a start's check counts them as used)")
-    return unlocked, None
+        raise
+    return Handle(fd, size)
 
 
-def _allocate(fd: int, path: str, size: int) -> None:
-    os.ftruncate(fd, size)
-    if hasattr(os, "posix_fallocate"):
+def _anonymous() -> int:
+    """A descriptor of new anonymous shared memory, closed on exec: a memfd, or an unlinked temporary file where the
+    system has no `memfd_create` (macOS) or refuses it (a seccomp profile, a sandbox)."""
+    if hasattr(os, "memfd_create"):
         try:
-            os.posix_fallocate(fd, 0, size)
-        except OSError as exc:  # e.g. /dev/shm smaller than the arena: fail now, not on the 100th image
-            raise OSError(f"cannot allocate the {size >> 20} MiB pixel arena at {path}: {exc}") from exc
+            return os.memfd_create(NAME)
+        except OSError as exc:
+            log.warning("memfd_create is refused here (%s): the pixel arena is an unlinked temporary file in %s "
+                        "instead, which needs its size free there", exc, tempfile.gettempdir())
+    fd, path = tempfile.mkstemp(prefix=NAME + "-")
+    os.unlink(path)
+    return fd
 
 
-def remove(path: str) -> None:
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(path)
+def check_memory(size: int) -> None:
+    """Refuse an arena of `size` bytes that the host's or the container's memory does not hold with HEADROOM beside
+    it (`kernels.build.available_memory`: the least of MemAvailable and the cgroup's limit less what it cannot
+    reclaim; its file pages, a loaded checkpoint's among them, count as available): a ValueError that names the
+    setting. Where neither is readable (macOS) nothing is checked."""
+    from ..kernels.build import available_memory
+
+    avail, why = available_memory(active_file=True)
+    if avail is not None and size + HEADROOM > avail:
+        raise ValueError(f"dev.images.arena_mb: the pixel arena takes {size >> 20} MiB of memory, and the rest of the "
+                         f"server needs {HEADROOM >> 20} MiB or more beside it, but {avail >> 20} MiB are available "
+                         f"({why}): raise the container's memory limit, or lower dev.images.arena_mb (derived from "
+                         "images.max_pixels)")
 
 
 class Arena:
-    """A mapping of the arena file: writable (the workers) or read-only and pre-populated (the engine)."""
+    """A map of the arena: writable (the workers), or read-only and pre-populated (the engine). The engine's
+    descriptor is the launcher's, open for writing: what makes its view read-only is the map's protection."""
 
-    def __init__(self, path: str, writable: bool):
-        self.path = path
-        fd = os.open(path, os.O_RDWR if writable else os.O_RDONLY)
-        try:
-            self.size = os.fstat(fd).st_size
-            flags = mmap.MAP_SHARED | (getattr(mmap, "MAP_POPULATE", 0) if not writable else 0)
-            prot = mmap.PROT_READ | (mmap.PROT_WRITE if writable else 0)
-            self.mm = mmap.mmap(fd, self.size, flags=flags, prot=prot)
-        finally:
-            os.close(fd)
+    def __init__(self, handle: Handle, writable: bool):
+        self.size = handle.size
+        flags = mmap.MAP_SHARED | (getattr(mmap, "MAP_POPULATE", 0) if not writable else 0)
+        prot = mmap.PROT_READ | (mmap.PROT_WRITE if writable else 0)
+        self.mm = mmap.mmap(handle.fd, self.size, flags=flags, prot=prot)
         self.buf = memoryview(self.mm)
 
     def close(self) -> None:
@@ -111,16 +130,16 @@ class Arena:
         self.mm.close()
 
 
-def map_readonly(path: str) -> Arena:
-    return Arena(path, writable=False)
+def map_readonly(handle: Handle) -> Arena:
+    return Arena(handle, writable=False)
 
 
-def map_writable(path: str) -> Arena:
-    return Arena(path, writable=True)
+def map_writable(handle: Handle) -> Arena:
+    return Arena(handle, writable=True)
 
 
 class Allocator:
-    """First-fit ranges in one frontend's partition [base, base + size), page-aligned, with coalescing frees."""
+    """First-fit ranges in [base, base + size) of the arena, page-aligned, with coalescing frees."""
 
     def __init__(self, base: int, size: int):
         self.base, self.size = base, size
@@ -161,7 +180,3 @@ class Allocator:
     @property
     def free_bytes(self) -> int:
         return self.size - self.used
-
-
-def arena_path(directory: str, tag: str) -> str:
-    return str(Path(directory) / f"{leftovers.PREFIX}{tag}{leftovers.ARENA_SUFFIX}")

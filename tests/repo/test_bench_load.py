@@ -761,3 +761,413 @@ def test_think_is_refused_without_turns(capsys) -> None:
     with pytest.raises(SystemExit) as exc:
         load.main(["--model", "m", "--concurrency", "2", "--workload", "chat", "--think", "2"])
     assert exc.value.code == 2 and "--think needs" in capsys.readouterr().err
+
+
+# -- records, stagger and the request bodies ---------------------------------------------------------------------------
+
+# The request bodies of main before `--records` and `--stagger` (a word tokenizer, indexes 40-42): the SHA-256 of each
+# body as sent (json.dumps, the order of its keys), a scene body's image left out (its bytes are the workload's
+# `synthetic.image_jpeg`, checked apart)
+MAIN_BODIES = {
+    "scene": {i: "9c532e0d2144f3f8d59185da0fd8ca7c1aa4bf7d0d9e320a16792b22d873775a" for i in (40, 41, 42)},
+    "chat": {40: "288350815e4e8ea497a87d742e716ea84badf23e239c31597e238c6b8ff64efa",
+             41: "57318a1087800a2d3d296f96c2c1e5eb1f764730291ff96e5a4b7222f47ad7b1",
+             42: "e9af832798a1a1750709b5bfbd7dc56b0a4d61c049af46b7c516801a6d85b5b4"},
+}
+
+
+def _bodies(monkeypatch, tmp_path, workload: str, *extra: str) -> dict[int, dict]:
+    sent: list[dict] = []
+    monkeypatch.setattr(load, "send", _fake_send(sent))
+    monkeypatch.setattr(load, "scrape", _no_scrape)
+    monkeypatch.setattr(load, "load_tokenizer", lambda name: WordTokenizer())
+    wl = ["--input-tokens", "64", "--max-tokens", "16", "--ignore-eos"] if workload == "chat" else []
+    # a count-bounded load, or with --stagger a duration (the stagger needs one): either way indexes from 40
+    count = (["--warmup", "0.05", "--duration", "0.1", "--tail", "0.1"] if "--stagger" in extra else
+             ["--requests", "3", "--warmup-requests", "0"])
+    assert load.main(["--model", "m", "--workload", workload, "--tokenizer", "t", "--concurrency", "2", *count,
+                      "--first-index", "40", "--out", str(tmp_path / "r.json"), *wl, *extra]) == 0
+    report = json.loads((tmp_path / "r.json").read_text())
+    if "--records" in extra:
+        assert {40, 41, 42} <= set(report["loads"][0]["records"]["index"])
+    return {_index_of(b): b for b in sent}
+
+
+def _index_of(body: dict) -> int:
+    """A body's workload index, from its content: a chat prompt's head, a scene request's image."""
+    import base64
+    import re
+
+    content = body["messages"][-1]["content"]
+    if isinstance(content, str):
+        return int(re.search(r"Request (\d+)\.", content).group(1))
+    url = next(part["image_url"]["url"] for part in content if part.get("type") == "image_url")
+    jpeg = base64.b64decode(url.split(",", 1)[1])
+    return next(i for i in range(40, 200) if load.synthetic.image_jpeg(i) == jpeg)
+
+
+def _digest(body: dict) -> tuple[str, list[str]]:
+    import copy
+    import hashlib
+
+    b = copy.deepcopy(body)
+    urls = []
+    for m in b["messages"]:
+        for part in m["content"] if isinstance(m["content"], list) else []:
+            if part.get("type") == "image_url":
+                urls.append(part["image_url"]["url"])
+                part["image_url"]["url"] = "<image>"
+    return hashlib.sha256(json.dumps(b).encode()).hexdigest(), urls
+
+
+@pytest.mark.parametrize("workload", ["scene", "chat"])
+@pytest.mark.parametrize("extra", [(), ("--records",), ("--records", "--stagger", "0.02")])
+def test_the_request_bodies_are_mains_with_or_without_records_and_stagger(monkeypatch, tmp_path, workload,
+                                                                         extra) -> None:
+    import base64
+
+    bodies = _bodies(monkeypatch, tmp_path, workload, *extra)
+    assert {40, 41, 42} <= set(bodies)
+    for i, body in ((i, bodies[i]) for i in (40, 41, 42)):
+        digest, urls = _digest(body)
+        assert digest == MAIN_BODIES[workload][i], i
+        if workload == "scene":
+            assert urls == ["data:image/jpeg;base64," + base64.b64encode(load.synthetic.image_jpeg(i)).decode()]
+
+
+def test_json_ok_is_an_object_with_the_schemas_keys() -> None:
+    keys = ("count", "objects")
+    assert load.json_ok('{"count": 0, "objects": [], "x": 1}', keys) is True
+    assert load.json_ok('{"count": 0}', keys) is False
+    assert load.json_ok('[{"count": 0, "objects": []}]', keys) is False
+    assert load.json_ok('{"count": 0, "objects": [', keys) is False
+    assert load.json_ok(None, keys) is None
+    assert load.top_keys({"properties": {"a": {}, "b": {}}, "required": ["b"]}) == ("b",)
+    assert load.top_keys({"properties": {"a": {}, "b": {}}}) == ("a", "b")
+
+
+def _reply_send(replies: dict[int, str | None], delay: float = 0.005, times: list | None = None):
+    """A fake send whose reply for workload index i is replies[i] (None: an HTTP 500)."""
+    async def send(session, url, headers, body, timeout):
+        i = int(body["messages"][0]["content"])
+        if times is not None:
+            times.append(time.monotonic())
+        await asyncio.sleep(delay)
+        if replies.get(i, "") is None:
+            return {"status": 500, "error": "500", "e2e_ms": delay * 1e3}
+        return {"status": 200, "e2e_ms": delay * 1e3, "ttft_ms": delay * 500, "finish": "stop", "digest": f"d{i}",
+                "reply": replies.get(i, "{}"), "tokens": 3, "prompt_tokens": 10, "cached_tokens": None}
+
+    return send
+
+
+def _schema_workload() -> object:
+    return load.Workload("scene", lambda i: {"messages": [{"role": "user", "content": str(i)}]}, None,
+                         {"mode": "fake"}, schema_keys=("count",))
+
+
+def test_records_hold_every_request_sent_in_order_with_times_from_the_loads_start(monkeypatch) -> None:
+    replies = {0: '{"count": 1}', 1: "not json", 2: None, 3: '{"other": 1}'}
+    monkeypatch.setattr(load, "send", _reply_send(replies))
+    monkeypatch.setattr(load, "scrape", _no_scrape)
+    run = load.Run(None, "", {}, _schema_workload(), {}, 5.0, 10.0, 60.0, 60.0, records=True)
+    t = time.monotonic()
+    r = asyncio.run(load.closed_loop(run, 1, requests=4))
+    elapsed = time.monotonic() - t
+    rec = r["records"]
+    assert rec["index"] == [0, 1, 2, 3] and rec["turn"] == [0, 0, 0, 0]
+    assert rec["ok"] == [True, True, False, True] and rec["measured"] == [True] * 4
+    assert rec["json_ok"] == [True, False, None, False]
+    assert rec["finish"] == ["stop", "stop", None, "stop"] and rec["tokens"] == [3, 3, None, 3]
+    assert rec["ttft_ms"][2] is None and rec["e2e_ms"][2] == 5.0
+    assert all(0 <= a < b <= elapsed for a, b in zip(rec["start_s"], rec["end_s"], strict=True))
+    assert rec["start_s"] == sorted(rec["start_s"]) and rec["window_s"][0] == rec["start_s"][0]
+    assert rec["window_s"][1] == rec["end_s"][-1]
+    assert rec["prompt_tokens"] == [10, 10, None, 10]
+    assert set(rec) == {"window_s", "index", "turn", "start_s", "end_s", "ttft_ms", "e2e_ms", "tokens",
+                        "prompt_tokens", "finish", "ok", "measured", "json_ok"}
+
+
+def test_records_are_in_the_order_sent_not_the_order_ended(monkeypatch) -> None:
+    async def send(session, url, headers, body, timeout):
+        i = int(body["messages"][0]["content"])
+        await asyncio.sleep(0.05 * (3 - i))  # index 0 the slowest: the ends come in the other order
+        return {"status": 200, "e2e_ms": 1.0, "ttft_ms": 0.5, "finish": "stop", "digest": f"d{i}", "reply": "{}",
+                "tokens": 3, "prompt_tokens": 10, "cached_tokens": None}
+
+    monkeypatch.setattr(load, "send", send)
+    monkeypatch.setattr(load, "scrape", _no_scrape)
+    run = load.Run(None, "", {}, _schema_workload(), {}, 5.0, 10.0, 60.0, 60.0, records=True)
+    rec = asyncio.run(load.closed_loop(run, 3, requests=3))["records"]
+    assert rec["start_s"] == sorted(rec["start_s"]) and rec["end_s"] != sorted(rec["end_s"])
+
+
+def test_a_workload_without_a_schema_has_no_json_ok_and_no_records_without_the_option(monkeypatch) -> None:
+    monkeypatch.setattr(load, "send", _fake_send([]))
+    monkeypatch.setattr(load, "scrape", _no_scrape)
+    run = load.Run(None, "", {}, _count_workload(), {}, 5.0, 10.0, 60.0, 60.0, records=True)
+    r = asyncio.run(load.closed_loop(run, 2, requests=3))
+    assert "json_ok" not in r["records"] and len(r["records"]["index"]) == 3
+    run = load.Run(None, "", {}, _schema_workload(), {}, 5.0, 10.0, 60.0, 60.0)
+    r = asyncio.run(load.closed_loop(run, 2, requests=3))
+    assert "records" not in r
+
+
+def test_the_report_is_unchanged_without_the_new_options(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(load, "make_workload", lambda args: _schema_workload())
+    monkeypatch.setattr(load, "send", _reply_send({}))
+    monkeypatch.setattr(load, "scrape", _no_scrape)
+    base = ["--model", "m", "--concurrency", "2", "--warmup", "0.05", "--duration", "0.1", "--tail", "0.1"]
+    assert load.main([*base, "--out", str(tmp_path / "a.json")]) == 0
+    assert load.main([*base, "--records", "--stagger", "0.01", "--out", str(tmp_path / "b.json")]) == 0
+    a, b = (json.loads((tmp_path / f"{x}.json").read_text()) for x in "ab")
+    assert "stagger_s" not in a and b["stagger_s"] == 0.01
+    assert "records" not in a["loads"][0] and "records" in b["loads"][0]
+    assert set(b) - {"stagger_s"} == set(a) and set(b["loads"][0]) - {"records"} == set(a["loads"][0])
+
+
+def test_a_duration_load_marks_the_window_and_measures_only_inside_it(monkeypatch) -> None:
+    monkeypatch.setattr(load, "send", _reply_send({}, delay=0.05))
+    monkeypatch.setattr(load, "scrape", _no_scrape)
+    run = load.Run(None, "", {}, _schema_workload(), {}, 5.0, 0.2, 0.3, 0.2, records=True)
+    r = asyncio.run(load.closed_loop(run, 2))
+    rec = r["records"]
+    w0, w1 = rec["window_s"]
+    assert abs(w0 - 0.2) < 0.02 and abs(w1 - 0.5) < 0.02
+    assert rec["measured"] == [w0 <= s < w1 for s in rec["start_s"]] and any(rec["measured"])
+    assert sum(rec["measured"]) == r["measured"]
+
+
+def test_stagger_starts_client_j_of_c_at_j_s_over_c(monkeypatch) -> None:
+    monkeypatch.setattr(load, "send", _reply_send({}, delay=0.6))
+    monkeypatch.setattr(load, "scrape", _no_scrape)
+    run = load.Run(None, "", {}, _schema_workload(), {}, 5.0, 0.5, 0.2, 0.0, records=True, stagger=0.4)
+    r = asyncio.run(load.closed_loop(run, 4))
+    starts = r["records"]["start_s"]
+    assert [round(s, 1) for s in starts[:4]] == [0.0, 0.1, 0.2, 0.3]  # client j's first request at j * 0.1 s
+    assert r["records"]["index"][:4] == [0, 1, 2, 3] and not any(r["records"]["measured"][:4])  # in the warm-up
+
+
+def test_an_open_loop_records_what_it_sent_not_its_drops(monkeypatch) -> None:
+    monkeypatch.setattr(load, "send", _reply_send({}, delay=0.2))
+    monkeypatch.setattr(load, "scrape", _no_scrape)
+    run = load.Run(None, "", {}, _schema_workload(), {}, 5.0, 0.0, 0.5, 0.1, records=True)
+    r = asyncio.run(load.open_loop(run, 40.0, 1, 0))
+    rec = r["records"]
+    assert r["dropped"] > 0 and len(rec["index"]) == r["ok"] + r["failed"] + sum(1 for m in rec["measured"] if not m)
+    assert all(b - a >= 0.19 for a, b in zip(rec["start_s"], rec["end_s"], strict=True))
+    assert all(b >= a + 0.19 for a, b in zip(rec["start_s"], rec["start_s"][1:]))  # one slot: one at a time
+
+
+@pytest.mark.parametrize(("argv", "why"), [
+    (["--rates", "2", "--stagger", "1"], "--stagger needs --concurrency with a duration"),
+    (["--concurrency", "4", "--requests", "8", "--stagger", "1"], "--stagger needs --concurrency with a duration"),
+    (["--concurrency", "4", "--stagger", "0"], "--stagger 0.0: a number of seconds above 0"),
+    (["--concurrency", "4", "--stagger", "inf"], "--stagger inf: a number of seconds above 0"),
+    (["--concurrency", "4", "--stagger", "nan"], "--stagger nan: a number of seconds above 0"),
+    (["--concurrency", "4", "--stagger", "10", "--warmup", "10"], "below --warmup (10)"),
+])
+def test_stagger_is_refused_outside_a_closed_loop_or_past_the_warmup(argv, why, capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
+        load.main(["--model", "m", *argv])
+    assert exc.value.code == 2 and why in capsys.readouterr().err
+
+
+# -- bench/load/pair.py ------------------------------------------------------------------------------------------------
+
+def _load_pair():
+    name = "bench_load_pair"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, ROOT / "bench/load/pair.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+pair = _load_pair()
+
+
+def _report(path, rows: list[dict], window: tuple[float, float] = (0.0, 100.0), requests: int | None = 1,
+            spec: dict | None = None) -> str:
+    """A report of one load whose records are `rows` (index, start_s, end_s, ttft_ms, e2e_ms, tokens; the rest
+    defaulted)."""
+    cols = ("index", "turn", "start_s", "end_s", "ttft_ms", "e2e_ms", "tokens", "prompt_tokens", "finish", "ok",
+            "measured", "json_ok")
+    full = [{"turn": 0, "finish": "stop", "ok": True, "measured": True, "json_ok": None, "prompt_tokens": None, **r}
+            for r in rows]
+    rec = {c: [r[c] for r in full] for c in cols}
+    rec["window_s"] = list(window)
+    load_entry = {"load": "x", "records": rec, "spec": spec, **({"requests": requests} if requests else {})}
+    path.write_text(json.dumps({"loads": [load_entry]}))
+    return str(path)
+
+
+def _row(i: int, tpot: float, tokens: int = 101, ttft: float = 50.0, start: float = 0.0, **kw) -> dict:
+    e2e = ttft + tpot * (tokens - 1)
+    return {"index": i, "start_s": start, "end_s": start + e2e / 1e3, "ttft_ms": ttft, "e2e_ms": e2e,
+            "tokens": tokens, **kw}
+
+
+def test_a_ratio_of_paired_runs_with_its_interval(tmp_path, capsys) -> None:
+    a = _report(tmp_path / "a.json", [_row(i, 5.0 + i % 7) for i in range(40)])
+    b = _report(tmp_path / "b.json", [_row(i, 2 * (5.0 + i % 7)) for i in range(40)])
+    for stat in ("tpot-mean", "tpot-tokens"):
+        out = pair.main(["ratio", "--a", a, "--b", b, "--stat", stat, "--resamples", "500", "--json",
+                         str(tmp_path / "o.json")])
+        got = json.loads((tmp_path / "o.json").read_text())
+        assert out == 0 and got["pairs"] == 40 and abs(got["ratio"] - 0.5) < 1e-12
+        assert abs(got["low"] - 0.5) < 1e-12 and abs(got["high"] - 0.5) < 1e-12 and got["verdict"] == "below 1"
+    assert "A/B 0.5000 [0.5000, 0.5000]" in capsys.readouterr().out
+
+
+def test_the_ratio_pairs_complete_cases_only_and_counts_the_rest(tmp_path) -> None:
+    rows_a = [_row(i, 5.0) for i in range(10)] + [_row(10, 5.0, ok=False), _row(11, 5.0, tokens=1)]
+    rows_b = [_row(i, 6.0) for i in range(12) if i != 3] + [_row(12, 6.0)]
+    a, b = _report(tmp_path / "a.json", rows_a), _report(tmp_path / "b.json", rows_b)
+    pair.main(["ratio", "--a", a, "--b", b, "--stat", "tpot-mean", "--resamples", "50", "--json",
+               str(tmp_path / "o.json")])
+    got = json.loads((tmp_path / "o.json").read_text())
+    assert got["pairs"] == 9  # 0-9 without 3
+    assert got["left_out"] == {"only_a": 1, "only_b": 1, "unusable_a": 2, "unusable_b": 0, "unusable_both": 0}
+
+
+def test_the_token_weighted_time_differs_from_the_mean_when_short_replies_are_slower(tmp_path) -> None:
+    # A and B take the same time a token on long replies; A answers half the indexes briefly, and short replies run
+    # slower a token: the mean of the per-request times then weighs them like the long ones, the token-weighted one
+    # by their tokens
+    rows_a = [_row(i, 8.0, tokens=21) if i % 2 else _row(i, 5.0, tokens=201) for i in range(20)]
+    rows_b = [_row(i, 5.0, tokens=201) for i in range(20)]
+    a, b = _report(tmp_path / "a.json", rows_a), _report(tmp_path / "b.json", rows_b)
+    vals = {}
+    for stat in ("tpot-mean", "tpot-tokens"):
+        pair.main(["ratio", "--a", a, "--b", b, "--stat", stat, "--resamples", "50", "--json",
+                   str(tmp_path / "o.json")])
+        vals[stat] = json.loads((tmp_path / "o.json").read_text())
+    assert abs(vals["tpot-mean"]["ratio"] - 6.5 / 5.0) < 1e-12
+    assert abs(vals["tpot-tokens"]["ratio"] - (10 * 200 * 5 + 10 * 20 * 8) / (10 * 200 + 10 * 20) / 5.0) < 1e-12
+    assert vals["tpot-mean"]["a"]["short_share"] == 0.5 and vals["tpot-mean"]["b"]["short_share"] == 0.0
+    pair.main(["ratio", "--a", a, "--b", b, "--stat", "tpot-tokens", "--min-tokens", "100", "--resamples", "50",
+               "--json", str(tmp_path / "o.json")])
+    got = json.loads((tmp_path / "o.json").read_text())  # only the indexes where both replies are long
+    assert got["pairs"] == 10 and got["left_out"]["unusable_a"] == 10 and abs(got["ratio"] - 1.0) < 1e-12
+
+
+def test_a_noisy_ratio_holds_its_true_value_and_says_within_when_it_holds_one(tmp_path) -> None:
+    import random
+
+    rng = random.Random(7)
+    base = [rng.uniform(5, 20) for _ in range(300)]
+    a = _report(tmp_path / "a.json", [_row(i, t * rng.uniform(0.9, 1.1)) for i, t in enumerate(base)])
+    b = _report(tmp_path / "b.json", [_row(i, t * rng.uniform(0.9, 1.1)) for i, t in enumerate(base)])
+    argv = ["ratio", "--a", a, "--b", b, "--stat", "tpot-mean", "--resamples", "2000", "--json",
+            str(tmp_path / "o.json")]
+    pair.main(argv)
+    first = json.loads((tmp_path / "o.json").read_text())
+    assert first["low"] < 1 < first["high"] and first["verdict"].startswith("within ±")
+    assert first["high"] - first["low"] < 0.03
+    pair.main(argv)
+    assert json.loads((tmp_path / "o.json").read_text()) == first  # a fixed seed: the same interval
+
+
+def test_an_index_twice_on_one_side_is_refused(tmp_path) -> None:
+    a1 = _report(tmp_path / "a1.json", [_row(0, 5.0), _row(1, 5.0)])
+    a2 = _report(tmp_path / "a2.json", [_row(1, 5.0)])
+    b = _report(tmp_path / "b.json", [_row(0, 5.0), _row(1, 5.0)])
+    with pytest.raises(SystemExit, match="index 1 appears twice on one side"):
+        pair.main(["ratio", "--a", a1, "--a", a2, "--b", b, "--stat", "ttft-p50"])
+
+
+def test_the_window_estimators_on_hand_made_records(tmp_path, capsys) -> None:
+    # window [10, 20): one request inside (11-13, 5 tokens), one across the open (7-12, unmeasured, its first token at 9
+    # outside, then 4 * 2/3 of its other tokens inside), one across the close (18-22, its first token at 18.5 inside,
+    # then 8 * 1.5/3.5), one failed inside (14-15), and one after (21-23, unmeasured)
+    rows = [
+        {**_row(0, 0.0, start=11.0), "end_s": 13.0, "ttft_ms": 500.0, "e2e_ms": 2000.0, "tokens": 5},
+        {**_row(1, 0.0, start=7.0), "end_s": 12.0, "ttft_ms": 2000.0, "e2e_ms": 5000.0, "tokens": 5,
+         "measured": False},
+        {**_row(2, 0.0, start=18.0), "end_s": 22.0, "ttft_ms": 500.0, "e2e_ms": 4000.0, "tokens": 9,
+         "finish": "length", "json_ok": False},
+        {**_row(3, 0.0, start=14.0), "end_s": 15.0, "ttft_ms": None, "e2e_ms": 1000.0, "tokens": None, "ok": False,
+         "finish": None},
+        {**_row(4, 0.0, start=21.0), "end_s": 23.0, "ttft_ms": 500.0, "e2e_ms": 2000.0, "tokens": 5,
+         "measured": False},
+    ]
+    rows[0]["json_ok"] = True
+    path = _report(tmp_path / "w.json", rows, window=(10.0, 20.0), requests=None)
+    pair.main(["window", path, "--json", str(tmp_path / "o.json")])
+    w = json.loads((tmp_path / "o.json").read_text())[path][0]
+    assert w["served"] == 2 and w["served_rps"] == 0.2 and w["end_rps"] == 0.2  # 0 and 1 end inside
+    assert w["overlap_rps"] == round((1 + 2 / 5 + 2 / 4) / 10, 4)
+    assert w["in_flight_mean"] == 0.6  # the successes only: 0 at 11-13, 1 at 10-12, 2 at 18-20 (not the failure)
+    assert w["e2e_mean_ms"] == 3000.0 and w["little_rps"] == 0.2  # W of the measured successes, not of all (3,250)
+    credit = 5 + 4 * 2 / 3 + (1 + 8 * 1.5 / 3.5)
+    assert w["tokens_overlap_per_s"] == round(credit / 10, 2) and w["tokens_served_per_s"] == round((5 + 9) / 10, 2)
+    assert w["reply_tokens_mean"] == 7.0 and w["length_share"] == 0.5 and w["json_ok_share"] == 0.5
+    untimed = [{**r, "ttft_ms": None} for r in rows]  # an unstreamed run: no first token's time
+    pair.main(["window", _report(tmp_path / "u.json", untimed, window=(10.0, 20.0), requests=None), "--json",
+               str(tmp_path / "o.json")])
+    assert json.loads((tmp_path / "o.json").read_text())[str(tmp_path / "u.json")][0]["tokens_overlap_per_s"] is None
+    count_bound = _report(tmp_path / "c.json", rows, window=(10.0, 20.0), requests=5)
+    pair.main(["window", count_bound, "--json", str(tmp_path / "o.json")])
+    assert json.loads((tmp_path / "o.json").read_text())[count_bound] == []  # no window to estimate over
+
+
+def test_the_percentile_interval_cuts_one_count_at_each_end() -> None:
+    values = [float(v) for v in range(1, 101)]
+    assert pair.percentile_interval(values, 0.95) == (3.0, 98.0)  # 2 values off each end
+    assert pair.percentile_interval(values, 0.90) == (6.0, 95.0)
+    big = [float(v) for v in range(10_000)]
+    lo, hi = pair.percentile_interval(big, 0.9)
+    assert (lo, hi) == (500.0, 9499.0) and lo - big[0] == big[-1] - hi  # symmetric where floats would not be
+    assert pair.percentile_interval([1.0, 2.0], 0.95) == (1.0, 2.0)
+
+
+def test_the_verdict_says_below_above_or_within_the_larger_distance() -> None:
+    assert pair.verdict(0.90, 0.99) == "below 1" and pair.verdict(1.01, 1.20) == "above 1"
+    assert pair.verdict(0.90, 1.00) == "within ±10.0%" and pair.verdict(1.00, 1.10) == "within ±10.0%"
+    assert pair.verdict(0.95, 1.02) == "within ±5.0%" and pair.verdict(0.99, 1.03) == "within ±3.0%"
+
+
+def test_a_side_keeps_measured_first_turns_and_the_median_ttft(tmp_path) -> None:
+    rows_a = [_row(0, 5.0, ttft=40.0), _row(1, 5.0, ttft=60.0), _row(2, 5.0, ttft=90.0, measured=False),
+              _row(3, 5.0, ttft=99.0, turn=1)]
+    rows_b = [_row(i, 5.0, ttft=50.0) for i in range(4)]
+    a, b = _report(tmp_path / "a.json", rows_a), _report(tmp_path / "b.json", rows_b)
+    pair.main(["ratio", "--a", a, "--b", b, "--stat", "ttft-p50", "--resamples", "20", "--json",
+               str(tmp_path / "o.json")])
+    got = json.loads((tmp_path / "o.json").read_text())
+    assert got["pairs"] == 2 and got["a"]["value"] == 50.0 and got["left_out"]["only_b"] == 2  # (40 + 60) / 2
+    assert pair.median([3.0, 1.0, 2.0]) == 2.0 and pair.median([4.0, 1.0, 3.0, 2.0]) == 2.5
+
+
+def test_a_ratio_describes_each_side_and_counts_prompt_tokens_that_differ(tmp_path) -> None:
+    rows_a = [_row(0, 5.0, tokens=30, finish="length", json_ok=True, prompt_tokens=100),
+              _row(1, 5.0, tokens=200, json_ok=False, prompt_tokens=100),
+              _row(2, 5.0, tokens=49, json_ok=True, prompt_tokens=100), _row(3, 5.0, tokens=50, prompt_tokens=None)]
+    rows_b = [_row(i, 5.0, tokens=100, prompt_tokens=101 if i == 1 else 100) for i in range(4)]
+    a, b = _report(tmp_path / "a.json", rows_a), _report(tmp_path / "b.json", rows_b)
+    pair.main(["ratio", "--a", a, "--b", b, "--stat", "tpot-mean", "--resamples", "20", "--json",
+               str(tmp_path / "o.json")])
+    got = json.loads((tmp_path / "o.json").read_text())
+    assert got["prompt_mismatch"] == 1  # index 1; index 3 has no count on A
+    assert got["a"]["short_share"] == 0.5 and got["a"]["length_share"] == 0.25  # 30 and 49 tokens are under 50
+    assert got["a"]["json_ok_share"] == round(2 / 3, 4) and got["b"]["json_ok_share"] is None
+
+
+def test_ms_and_tokens_a_verify_step_pooled_over_loads(tmp_path) -> None:
+    def spec(steps: int, tokens: int) -> dict:
+        return {"verify_steps": steps, "completion_tokens_minus_one": tokens, "tokens_per_verify": tokens / steps}
+
+    # A: two loads, decode 1,000 ms over 40 steps and 3,000 ms over 100 (100 tokens each load); B: 1,200 over 40
+    a1 = _report(tmp_path / "a1.json", [_row(0, 10.0)], spec=spec(40, 100))
+    a2 = _report(tmp_path / "a2.json", [_row(1, 30.0)], spec=spec(100, 100))
+    b = _report(tmp_path / "b.json", [_row(0, 12.0)], spec=spec(40, 100))
+    pair.main(["steps", "--a", a1, "--a", a2, "--b", b, "--resamples", "200", "--json", str(tmp_path / "o.json")])
+    got = json.loads((tmp_path / "o.json").read_text())
+    assert got["loads_a"] == 2 and got["loads_b"] == 1
+    assert abs(got["a"]["ms_per_step"] - 4000 / 140) < 1e-9 and abs(got["b"]["ms_per_step"] - 30.0) < 1e-9
+    assert abs(got["a"]["tokens_per_step"] - 200 / 140) < 1e-9 and abs(got["b"]["tokens_per_step"] - 2.5) < 1e-9
+    assert abs(got["ms_per_step"]["ratio"] - (4000 / 140) / 30.0) < 1e-12
+    assert got["ms_per_step"]["low"] <= 25 / 30 <= got["ms_per_step"]["high"]  # the loads disagree: a wide interval

@@ -2,7 +2,7 @@
 # runs. On Kubernetes: the Helm chart in deploy/helm/llm-mini-infer/ (docs/operations.md, "Kubernetes").
 #
 #   export LLM_MINI_INFER_MODEL_DIR=/models/gemma-4-31B-it-FP8-block   # the checkpoint on the host
-#   export LLM_MINI_INFER_IMAGE=ghcr.io/deftinfer/llm-mini-infer:0.8.0   # a release's image
+#   export LLM_MINI_INFER_IMAGE=ghcr.io/deftinfer/llm-mini-infer:0.9.0   # a release's image
 #   docker compose -f deploy/docker-compose.yaml up -d     # without LLM_MINI_INFER_IMAGE: builds deploy/Dockerfile once
 #
 # The image runs as its llm-mini-infer user (uid 10001), which owns /cache: a new llm-mini-infer-cache volume takes that
@@ -23,8 +23,10 @@ services:
         GIT_REVISION: ${GIT_REVISION:-unknown}   # the OCI revision label: git rev-parse HEAD
     init: true                   # tini as PID 1: it reaps children and passes SIGTERM to the launcher alone
     restart: unless-stopped      # a crash or a hung engine exits 1 and comes back; `docker compose stop` stays stopped
+    tmpfs:                       # /tmp holds the servers' sockets: a killed server's are gone at the next start
+      - /tmp
     # SIGTERM drains (llm_mini_infer/launcher.py): drain_grace_s (0: behind a health-checking router, set it above the
-    # router's detection time) + drain_timeout_s (30) + about 20 s to stop the frontends, the engine and the image pool.
+    # router's detection time) + drain_timeout_s (30) + about 20 s to stop the frontend, the engine and the image pool.
     # Past it docker sends SIGKILL.
     stop_signal: SIGTERM
     stop_grace_period: 60s
@@ -42,7 +44,6 @@ services:
       - LLM_MINI_INFER_API_KEY
       - VLLM_API_KEY
       - HF_TOKEN
-    shm_size: 2gb                # the image pool's pixel arena (dev.images.arena_mb; docker's default is 64 MB)
     volumes:
       - ${LLM_MINI_INFER_MODEL_DIR:?set LLM_MINI_INFER_MODEL_DIR to the checkpoint's directory}:/models/checkpoint:ro
       - ./config.yaml:/etc/llm-mini-infer/config.yaml:ro

@@ -3,13 +3,14 @@
 `model.path` and `speculative.model` (Gemma 4's assistant) each take a local directory (a mounted checkpoint) or a repo
 id (`org/name`). For a repo id, `resolve()` fetches the snapshot with huggingface_hub into the Hugging Face cache
 (`HF_HOME`: on Kubernetes a volume, in the image `/cache/huggingface`) and points that setting at its local snapshot;
-the launcher calls it once, before the image pool, the engine and the frontends start, so all of them read the same
+the launcher calls it once, before the image pool, the engine and the frontend start, so all of them read the same
 local directory. The served name stays the repo id (the model as given; `config.derive`).
 
 - **Revision:** `model.revision` and `speculative.revision` (a branch, a tag or a commit); default `main`.
 - **A cached snapshot is reused:** huggingface_hub downloads only the files the cache lacks. With `HF_HUB_OFFLINE=1`
   nothing goes to the network: the cached snapshot is used if it is complete, else startup fails with
-  huggingface_hub's message.
+  huggingface_hub's message. A read-only cache that holds the complete snapshot serves; a fetch that fails while the
+  cache is not writable names the cache (mount a volume there).
 - **Fast downloads:** `HF_XET_HIGH_PERFORMANCE=1` unless set otherwise (hf_xet's high-performance mode: every CPU
   and the most bandwidth). huggingface_hub's progress bars are off (`HF_HUB_DISABLE_PROGRESS_BARS`: they would flood
   a container's log); a line every 15 s says how far the download is.
@@ -35,7 +36,6 @@ log = logging.getLogger("llm_mini_infer.hub")
 
 PATTERNS = ["*.json", "*.safetensors", "*.jinja", "*.txt"]
 _REPO_ID = re.compile(r"[A-Za-z0-9][\w.-]{0,95}/[\w.-]{1,96}")
-_resolved: dict[tuple[str, str | None], str] = {}  # (repo, revision) -> snapshot, once per process
 
 
 class HubError(RuntimeError):
@@ -50,22 +50,15 @@ def is_repo_id(path: str) -> bool:
 def resolve(cfg: Any) -> None:
     """Each of `model.path` and `speculative.model` given as a repo id: fetch its snapshot (or find it in the cache),
     point the setting at it and record `org/name@commit` in `cfg.model_source` or `cfg.speculative_source`. A local
-    directory is left as it is. Once per process: a second call (the entrypoint checks the container first, then the
-    launcher starts) reuses the first's snapshot."""
+    directory is left as it is."""
     m = cfg.model
     if is_repo_id(m.path):
-        key = (m.path, m.revision)
-        path = _resolved.get(key)
-        if path is None:
-            path = _resolved[key] = download(m.path, m.revision)
+        path = download(m.path, m.revision)
         cfg.model_source = f"{m.path}@{Path(path).name}"
         m.path = path
     sp = getattr(cfg, "speculative", None)
     if sp is not None and sp.model and is_repo_id(sp.model):
-        key = (sp.model, sp.revision)
-        path = _resolved.get(key)
-        if path is None:
-            path = _resolved[key] = download(sp.model, sp.revision)
+        path = download(sp.model, sp.revision)
         cfg.speculative_source = f"{sp.model}@{Path(path).name}"
         sp.model = path
 
@@ -104,7 +97,10 @@ def download(repo: str, revision: str | None) -> str:
     try:
         path = snapshot_download(repo, revision=revision, allow_patterns=PATTERNS)
     except Exception as exc:  # huggingface_hub's own message: the repo, the revision, offline, a gated repo, ...
-        raise HubError(f"model {repo} (revision {rev}): {type(exc).__name__}: {exc}") from None
+        why = f"{type(exc).__name__}: {exc}"
+        if not _writable(cache):  # what huggingface_hub tried to write there is a detail beside that
+            why = f"the Hugging Face cache {cache} is not writable: mount a volume there (HF_HOME) ({why})"
+        raise HubError(f"model {repo} (revision {rev}): {why}") from None
     finally:
         done.set()
         watcher.join(1)
@@ -117,6 +113,14 @@ def download(repo: str, revision: str | None) -> str:
              f"downloaded {got / 1e9:.2f} GB in {elapsed:.1f} s ({got / 1e6 / max(elapsed, 1e-3):.0f} MB/s)" if got
              else f"all of it from the cache ({elapsed:.1f} s)")
     return path
+
+
+def _writable(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        return os.access(path, os.W_OK)
+    except OSError:
+        return False
 
 
 def _true(var: str) -> bool:

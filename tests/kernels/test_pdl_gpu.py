@@ -1,6 +1,6 @@
 """Programmatic dependent launch in a full serving configuration on CUDA, in both runners: Gemma 4's FP8 target with
 its assistant at k = 5 (through the scheduler in window mode), and the FP8 Qwen with its FP8 MTP layer at k = 3 under
-the switches structured output turns on (always-split graphs, the forced prefix, the EOS-free finish); the
+the switches structured output turns on (split graphs, the forced prefix, the EOS-free finish); the
 grammar-aware heads under JSON-like grammars, 24 requests on one cached prefix (decode graphs of up to 32 rows with the
 drafter's chain, mixed steps in breakable graphs, every step split into its forward and sampling graphs), greedy and
 seeded. PDL changes when kernels start, never what they compute: the tokens, the drafts accepted and the steps are the
@@ -74,7 +74,7 @@ def qwen_run(model, pdl: bool) -> Run:
     sample (seeded)."""
     r = qwen_gpu.gpu_run(model, 3, max_num_seqs=32, budget=256, num_pages=2048, caching=True, ckpt_slots=8,
                          grammars=Grammars(FakeGrammar(qwen_gpu.VOCAB, (qwen_gpu.EOS,))), forced_prefix=True,
-                         eos_free_finish=True, sparse_head=True, draft_universe=True, always_split=True, pdl=pdl)
+                         eos_free_finish=True, sparse_head=True, draft_universe=True, pdl=pdl)
     assert ops.pdl() == pdl and r.r.stats["pdl"] == pdl
     for i, p in enumerate(qwen_gpu.MANY):
         r.add(i, p, max_tokens=40, grammar=forced_json(i), ignore_eos=False, temperature=0.8 if i % 2 else 0.0)

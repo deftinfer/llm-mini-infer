@@ -10,6 +10,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from llm_mini_infer.vision.arena import Handle
 from llm_mini_infer.vision.family import ImageSize
 from llm_mini_infer.vision.gemma import GemmaVision
 from llm_mini_infer.vision.pool import Done
@@ -37,11 +38,12 @@ def encoded(img: Image.Image, fmt: str, **kw) -> bytes:
     return buf.getvalue()
 
 
-def spawn_pool_worker(model_dir: Path, min_pixels: int | None, max_pixels: int | None, ipc: str, arena: str,
+def spawn_pool_worker(model_dir: Path, min_pixels: int | None, max_pixels: int | None, ipc: str, arena: Handle,
                       lopsided: bool = False, **kw) -> tuple[mp.Process, bool]:
-    """A real pool worker 0, spawned as the launcher spawns it (`kw`: worker_main's parameters after `log_level`, by
-    keyword): (the process, whether it reported ready; one that did not has exited, its exit code set). `lopsided`: its
-    family is `lopsided`'s, a defective one whose sizing is not symmetric under a transpose."""
+    """A real pool worker 0, spawned as the launcher spawns it (`arena`: the pixel arena's handle, which the spawn
+    gives the worker a descriptor of; `kw`: worker_main's parameters after `log_level`, by keyword): (the process,
+    whether it reported ready; one that did not has exited, its exit code set). `lopsided`: its family is
+    `lopsided`'s, a defective one whose sizing is not symmetric under a transpose."""
     from llm_mini_infer.vision.pool import worker_main
 
     ctx = mp.get_context("spawn")

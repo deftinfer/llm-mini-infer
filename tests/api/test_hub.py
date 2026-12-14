@@ -88,6 +88,32 @@ def test_offline_uses_a_complete_cached_snapshot_and_fails_clearly_without_one(t
         assert "HF_HUB_OFFLINE" in cold["error"] and len(hub.requests) == n
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes through a read-only directory's mode")
+def test_a_read_only_cache_serves_its_complete_snapshot_and_a_fetch_into_it_names_it(tmp_path) -> None:
+    """A cache that is not writable (a volume mounted read-only) serves a snapshot it holds whole, offline or online;
+    a fetch it cannot hold fails naming the cache and the setting, on either start route (`launcher.prepare`)."""
+    import stat
+
+    def chmod(root: Path, mode: int) -> None:
+        for d in [root, *root.rglob("*")]:
+            if d.is_dir() and not d.is_symlink():
+                d.chmod(mode)
+
+    with FakeHub({REPO: Repo(FILES), "acme/other": Repo(FILES)}) as hub:
+        out, _ = resolve(hub, tmp_path / "hf", {"path": REPO})
+        chmod(tmp_path / "hf", stat.S_IRUSR | stat.S_IXUSR)
+        try:
+            offline, _ = resolve(hub, tmp_path / "hf", {"path": REPO}, HF_HUB_OFFLINE="1")
+            online, _ = resolve(hub, tmp_path / "hf", {"path": REPO})
+            assert offline == out == online
+            other, _ = resolve(hub, tmp_path / "hf", {"path": "acme/other"})
+        finally:
+            chmod(tmp_path / "hf", stat.S_IRWXU)
+        cache = tmp_path / "hf" / "hub"
+        assert other["error"].startswith(f"model acme/other (revision main): the Hugging Face cache {cache} is not "
+                                         "writable: mount a volume there (HF_HOME) (")
+
+
 QUIET = """
 import logging
 from huggingface_hub.utils import _http
@@ -161,8 +187,7 @@ def qwen_repo() -> Repo:
 
 @pytest.mark.parametrize("via", ["cli", "entrypoint"])
 def test_the_server_serves_a_repo_id_under_its_name(tmp_path, via) -> None:
-    """The launcher downloads before anything starts; the entrypoint checks the container first and the launcher reuses
-    its snapshot (one revision lookup in all)."""
+    """The launcher downloads before anything starts, on either route (one revision lookup in all)."""
     with FakeHub({"Qwen/Qwen3.8-27B-FP8": qwen_repo()}) as hub:
         env = {"HF_ENDPOINT": hub.url, "HF_HOME": str(tmp_path / "hf"), "HF_HUB_DISABLE_TELEMETRY": "1"}
         srv = Server(QWEN, tmp_path, env=env,
@@ -187,6 +212,7 @@ def test_the_server_serves_a_repo_id_under_its_name(tmp_path, via) -> None:
 
 
 def test_a_failed_download_stops_the_server_with_the_reason(tmp_path) -> None:
+    """A repo the hub does not have is a setting to fix: exit 2, as the container's."""
     with FakeHub({}) as hub:
         env = {"HF_ENDPOINT": hub.url, "HF_HOME": str(tmp_path / "hf"), "HF_HUB_DISABLE_TELEMETRY": "1"}
         srv = Server(QWEN, tmp_path, env=env, extra={"model": {"path": "acme/missing"}})
@@ -198,7 +224,7 @@ def test_a_failed_download_stops_the_server_with_the_reason(tmp_path) -> None:
         deadline = time.monotonic() + 10
         while srv.proc.poll() is None and time.monotonic() < deadline:
             time.sleep(0.1)
-        assert srv.proc.returncode == 1
+        assert srv.proc.returncode == 2
         assert "acme/missing" in srv.log_path.read_text() and "RepositoryNotFound" in srv.log_path.read_text()
 
 

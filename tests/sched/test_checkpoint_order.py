@@ -41,13 +41,13 @@ class Driver:
              max_tokens: int = REPLY, priority: int = 0) -> None:
         """Send a request; `seed` (default: `rid`) sets its sampled tokens, so two requests with the same seed and
         prompt reply alike."""
-        self.core.handle(AddRequest(rid=rid, frontend=0, prompt=np.asarray(prompt, np.int32), max_tokens=max_tokens,
+        self.core.handle(AddRequest(rid=rid, prompt=np.asarray(prompt, np.int32), max_tokens=max_tokens,
                                     temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=rid if seed is None else seed,
                                     stop_token_ids=[], ignore_eos=True, cache_hints=hints or [], priority=priority))
 
     def step(self) -> None:
         rep = self.core.step()
-        for fo in (rep.outputs.values() if rep is not None else ()):
+        if rep is not None and (fo := rep.outputs) is not None:
             self.cached.update(zip(fo.first_rids.tolist(), fo.first_cached.tolist()))
             at = 0
             for rid, n, fin in zip(fo.rids.tolist(), fo.n_new.tolist(), fo.finish.tolist()):
@@ -70,7 +70,7 @@ class Driver:
         sched.policy = "priority"
 
         def hook():
-            req = sched.reqs.get((0, rid))
+            req = sched.reqs.get(rid)
             if req is not None and req.status == RUNNING:
                 sched._schedule = plan
                 sched._preempt(req.slot)

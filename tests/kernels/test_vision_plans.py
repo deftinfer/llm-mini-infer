@@ -1,17 +1,18 @@
 """The vision tower's attention plans in flight (`kernels.flashinfer.FlashInferVisionAttention`), on CPU: a stand-in
-for FlashInfer's ragged wrapper over a model of the stream. A plan writes its bytes into the page-locked buffer the
-wrapper holds and queues that buffer's copy to the wrapper's device int workspace; a run queues a kernel that reads the
-int workspace with the plan the host passed it; an event completes when the stream reaches it. The stream lags behind
-the host, as when the runner queues a step's ENCODE while the step before still runs, and works only when a test or a
-host wait lets it. With one tower call per image (batch invariance), no plan may write a buffer whose copy is still
-queued, and every call must run with its own plan: three images in a step, two in each of two steps; when every
-buffer's copy is queued, the plan waits for the oldest. tests/kernels/test_vision_plans_gpu.py runs FlashInfer
-itself."""
+for FlashInfer's ragged wrapper over a model of the stream. A plan writes its bytes into the next of the wrapper's two
+page-locked buffers (0.7.7's double buffering) and queues that buffer's copy to the wrapper's device int workspace; a
+run queues a kernel that reads the int workspace with the plan the host passed it; an event completes when the stream
+reaches it. The stream lags behind the host, as when the runner queues a step's ENCODE while the step before still
+runs, and works only when a test or a host wait lets it. With one tower call per image (batch invariance), no plan may
+write a buffer whose copy is still queued, and every call must run with its own plan: three images in a step, two in
+each of two steps; when every wrapper's copy is queued, the plan waits for the oldest, and FlashInfer's own host wait
+never fires. tests/kernels/test_vision_plans_gpu.py runs FlashInfer itself."""
 
 from __future__ import annotations
 
 import sys
 import types
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
 
@@ -30,6 +31,7 @@ class Stream:
         self.buffers: list[int] = []  # the page-locked buffer of each plan, in order (its address)
         self.overwrites: list[int] = []  # the plans (their index) that wrote a buffer whose copy was still queued
         self.wrong: list[list[int]] = []  # the calls (their plan) whose kernel read another call's plan
+        self.hidden_waits = 0  # host waits of FlashInfer's own plan() (must stay 0)
 
     def plan(self, buf: torch.Tensor, plan: list[int], int_ws: torch.Tensor) -> None:
         if any(op[0] == "copy" and op[1] is buf for op in self.queue):
@@ -81,9 +83,13 @@ def fake_flashinfer(stream: Stream) -> types.ModuleType:
         def __init__(self, float_workspace_buffer: torch.Tensor, kv_layout: str = "NHD", backend: str = "auto"):
             assert backend == "fa2"  # the kernel the tower's batch invariance was proved on
             self._float_workspace_buffer = float_workspace_buffer
-            # FlashInfer allocates both int buffers (the attention may give it others)
+            # FlashInfer 0.7.7 allocates the int buffer and two page-locked ones with an event each (the attention may
+            # give it another int buffer)
             self._int_workspace_buffer = torch.zeros(64, dtype=torch.uint8)
-            self._pin_memory_int_workspace_buffer = torch.zeros(64, dtype=torch.uint8)
+            self._pin_memory_int_workspace_buffers = [torch.zeros(64, dtype=torch.uint8) for _ in range(2)]
+            self._pin_memory_copy_events = [Event(stream) for _ in range(2)]
+            self._pin_buffer_idx = 0
+            self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[0]
             self._plan_info: list[int] | None = None
 
         def plan(self, qo_indptr: torch.Tensor, kv_indptr: torch.Tensor, num_qo_heads: int, num_kv_heads: int,
@@ -91,7 +97,15 @@ def fake_flashinfer(stream: Stream) -> types.ModuleType:
                  kv_data_type: Any = None, non_blocking: bool = True) -> None:
             assert torch.equal(qo_indptr, kv_indptr) and not causal
             self._plan_info = qo_indptr.tolist()
+            i = self._pin_buffer_idx % 2
+            event = self._pin_memory_copy_events[i]
+            if not event.query():  # FlashInfer's own host wait for the buffer's last copy
+                stream.hidden_waits += 1
+                event.synchronize()
+            self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[i]  # whatever was set
             stream.plan(self._pin_memory_int_workspace_buffer, self._plan_info, self._int_workspace_buffer)
+            event.record()
+            self._pin_buffer_idx += 1
 
         def run(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
             stream.queue.append(("kernel", self._plan_info, self._int_workspace_buffer))
@@ -103,14 +117,15 @@ def fake_flashinfer(stream: Stream) -> types.ModuleType:
 
 
 @pytest.fixture
-def vision(monkeypatch) -> tuple[FlashInferVisionAttention, Stream]:
+def vision(monkeypatch) -> Iterator[tuple[FlashInferVisionAttention, Stream]]:
     stream = Stream()
     monkeypatch.setitem(sys.modules, "flashinfer", fake_flashinfer(stream))
     # pinning opens a CUDA context on a GPU host: the plans' index tensors stay unpinned
     monkeypatch.setattr("llm_mini_infer.kernels.flashinfer._pinned32", lambda a: torch.as_tensor(a, dtype=torch.int32))
     attn = FlashInferVisionAttention(16, 72, torch.bfloat16, torch.device("cpu"),
                                      workspace=torch.zeros(16, dtype=torch.uint8), event=lambda: Event(stream))
-    return attn, stream
+    yield attn, stream
+    assert stream.hidden_waits == 0  # the attention's own waits come first: FlashInfer's never fires
 
 
 def call(attn: FlashInferVisionAttention, n: int) -> SimpleNamespace:
@@ -123,13 +138,13 @@ def call(attn: FlashInferVisionAttention, n: int) -> SimpleNamespace:
     return meta
 
 
-def test_the_wrappers_share_the_workspaces_and_have_buffers_of_their_own(vision) -> None:
+def test_the_wrappers_share_the_workspaces_and_have_two_buffers_of_their_own(vision) -> None:
     attn, _ = vision
     assert len(attn.wrappers) == attn.PLANS >= 4
     assert all(w._int_workspace_buffer is attn.int_workspace for w in attn.wrappers)
     assert all(w._float_workspace_buffer is attn.workspace for w in attn.wrappers)
-    pinned = [w._pin_memory_int_workspace_buffer for w in attn.wrappers]
-    assert len({b.data_ptr() for b in pinned}) == attn.PLANS
+    pinned = [b for w in attn.wrappers for b in w._pin_memory_int_workspace_buffers]
+    assert len({b.data_ptr() for b in pinned}) == 2 * attn.PLANS
     assert all(b.numel() >= attn.int_workspace.numel() for b in pinned)  # FlashInfer allocates within the workspace
 
 
@@ -145,7 +160,7 @@ def test_three_images_in_a_step_plan_into_three_buffers(vision) -> None:
 
 def test_two_steps_of_two_images_never_write_a_queued_buffer(vision) -> None:
     """Step N + 1's images planned while step N's copies are still queued (at most two steps are in flight); step
-    N + 2's after step N ran (the runner's `wait(N)`), into step N's buffers, without a wait."""
+    N + 2's after step N ran (the runner's `wait(N)`), into the other buffers of step N's wrappers, without a wait."""
     attn, stream = vision
     steps = [(2520, 594), (594, 2520), (1188, 2520)]
     ran = Event(stream)
@@ -158,20 +173,23 @@ def test_two_steps_of_two_images_never_write_a_queued_buffer(vision) -> None:
     stream.drain(until=ran)
     for n in steps[2]:
         call(attn, n)
-    assert stream.overwrites == [] and stream.buffers[4:] == stream.buffers[:2] and attn.waits == 0
+    assert stream.overwrites == [] and attn.waits == 0
+    partners = [w._pin_memory_int_workspace_buffers[1].data_ptr() for w in attn.wrappers[:2]]
+    assert stream.buffers[4:] == partners and not set(stream.buffers[4:]) & set(stream.buffers[:4])
     stream.drain()
     assert stream.wrong == []
 
 
 def test_a_plan_waits_while_its_buffers_copy_is_queued(vision) -> None:
-    """A fifth call with every buffer's copy queued: its plan waits for the first plan's copy (and only for that)
-    before it writes the first buffer again."""
+    """A fifth call with every wrapper's copy queued: its plan waits for the first plan's copy (and only for that),
+    then writes the first wrapper's other buffer, not the one the first plan wrote."""
     attn, stream = vision
     for n in (2520, 594, 1188, 594):
         call(attn, n)
     assert attn.waits == 0
     call(attn, 2520)
-    assert attn.waits == 1 and stream.overwrites == [] and stream.buffers[4] == stream.buffers[0]
+    partner = attn.wrappers[0]._pin_memory_int_workspace_buffers[1].data_ptr()
+    assert attn.waits == 1 and stream.overwrites == [] and stream.buffers[4] == partner != stream.buffers[0]
     assert sum(op[0] == "copy" for op in stream.queue) == 4  # the wait ran the first copy, not the later ones
     stream.drain()
     assert stream.wrong == []

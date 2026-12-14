@@ -1,0 +1,241 @@
+{
+ "when": "2026-12",
+ "client": {
+  "host": "Linux-6.8.0-149-generic-x86_64-with-glibc2.39",
+  "python": "3.12.3"
+ },
+ "model": "RedHatAI/gemma-4-31B-it-FP8-block",
+ "workload": {
+  "name": "chat",
+  "mode": "chat",
+  "input_tokens": 1024,
+  "max_tokens": 256
+ },
+ "stream": true,
+ "temperature": 0.0,
+ "ignore_eos": true,
+ "extra_body": {
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  }
+ },
+ "request_seeds": false,
+ "metrics": true,
+ "warmup_s": 10.0,
+ "duration_s": 60.0,
+ "seed": 0,
+ "requests": 50,
+ "warmup_requests": 20,
+ "first_index": 450,
+ "meta": {
+  "engine": "ours",
+  "arm": "ours",
+  "family": "A1",
+  "model": "RedHatAI/gemma-4-31B-it-FP8-block",
+  "k": 5,
+  "batch_invariant": true,
+  "unit": "ours"
+ },
+ "loads": [
+  {
+   "load": "concurrency 1, 50 requests",
+   "concurrency": 1,
+   "requests": 50,
+   "measured": 50,
+   "ok": 50,
+   "dropped": 0,
+   "failed": 0,
+   "errors": {},
+   "finish": {
+    "length": 50
+   },
+   "seconds": 202.02,
+   "offered_rps": 0.248,
+   "served_rps": 0.248,
+   "output_tokens_per_s": 63.4,
+   "e2e_ms": {
+    "n": 50,
+    "p50": 4572.0,
+    "p90": 5513.5,
+    "p99": 5790.3,
+    "mean": 4037.0,
+    "max": 5790.3
+   },
+   "ttft_ms": {
+    "n": 50,
+    "p50": 133.5,
+    "p90": 134.7,
+    "p99": 136.2,
+    "mean": 133.6,
+    "max": 136.2
+   },
+   "tpot_ms": {
+    "n": 50,
+    "p50": 17.41,
+    "p90": 21.1,
+    "p99": 22.18,
+    "mean": 15.31,
+    "max": 22.18
+   },
+   "reply_tokens": {
+    "n": 50,
+    "p50": 256.0,
+    "p90": 256.0,
+    "p99": 256.0,
+    "mean": 256.0,
+    "max": 256.0
+   },
+   "prompt_tokens": {
+    "n": 50,
+    "p50": 1037.0,
+    "p90": 1037.0,
+    "p99": 1037.0,
+    "mean": 1037.0,
+    "max": 1037.0
+   },
+   "in_flight": {
+    "mean": 1.0,
+    "p99": 1,
+    "max": 1
+   },
+   "cache_reported": 50,
+   "cache_hit_rate": 0.0,
+   "uncached_tokens": {
+    "n": 50,
+    "p50": 1037.0,
+    "p90": 1037.0,
+    "p99": 1037.0,
+    "mean": 1037.0,
+    "max": 1037.0
+   },
+   "cache_by_turn": null,
+   "engine": {
+    "verify_steps": 6627,
+    "accept": {
+     "drafts": 6627,
+     "per_pos": [
+      0.482,
+      0.135,
+      0.11,
+      0.101,
+      0.095
+     ],
+     "tokens_per_verify": 1.923,
+     "verify_steps_per_request": 132.54
+    },
+    "gpu_idle_pct": 0.0076,
+    "head_steps": {
+     "sparse": 0,
+     "dense": 0
+    },
+    "head_dense_reasons": {},
+    "sparse_share": null,
+    "union_tokens": null,
+    "draft_universe_tokens": 225.0,
+    "draft_universe_steps": 0,
+    "draft_universe_rebuilds": 0,
+    "forced_requests": 0,
+    "forced_tokens": 0,
+    "eos_free_gated": 0,
+    "requests_failed": 0,
+    "grammar_errors": 0,
+    "draft_overrides": null,
+    "draft_overrides_changed": null,
+    "draft_override_keys": null,
+    "draft_override_kills": null,
+    "generation_tokens": 12800,
+    "forced_tokens_per_request": 0.0,
+    "eos_free_finishes": {
+     "no": 0,
+     "yes": 0
+    },
+    "plans_kept": 0,
+    "plans_kept_since_start": 0,
+    "plans_waited": 0,
+    "plans_kept_exact": 0
+   },
+   "spec": {
+    "series": "vllm:spec_decode_num_drafts_total",
+    "verify_steps": 6627,
+    "requests": 50,
+    "completion_tokens_minus_one": 12750,
+    "tokens_per_verify": 1.924,
+    "no_usage": 0
+   },
+   "answers": {
+    "450": ["d5be0f2869ad3027", 256, "length"],
+    "451": ["8e64f89739182f97", 256, "length"],
+    "452": ["b25448fa3610f014", 256, "length"],
+    "453": ["26941fe06e6e3a23", 256, "length"],
+    "454": ["5bf1fb626e2855f4", 256, "length"],
+    "455": ["e6092678826eb379", 256, "length"],
+    "456": ["1acd0933e6132349", 256, "length"],
+    "457": ["5a9a2176f7aa7db8", 256, "length"],
+    "458": ["94f087786afd1d73", 256, "length"],
+    "459": ["2f71a712e67e0702", 256, "length"],
+    "460": ["22c085cf1d1f4101", 256, "length"],
+    "461": ["791a38ae290f3462", 256, "length"],
+    "462": ["61670911e586082c", 256, "length"],
+    "463": ["4386aa4c72e703cc", 256, "length"],
+    "464": ["5f73d9ec6872d4c8", 256, "length"],
+    "465": ["2ef4aa04b102f3e6", 256, "length"],
+    "466": ["5b55ab2d2a572e13", 256, "length"],
+    "467": ["86ac46b3ce2a3dd9", 256, "length"],
+    "468": ["1b5bc70fe7d9cae1", 256, "length"],
+    "469": ["aed0aee67c9d1010", 256, "length"],
+    "470": ["a32ecd11393dacfc", 256, "length"],
+    "471": ["f2bf78b9576dccab", 256, "length"],
+    "472": ["19e44b4a942e3ad2", 256, "length"],
+    "473": ["f948847ee51a2481", 256, "length"],
+    "474": ["4cd691c5400bf1d4", 256, "length"],
+    "475": ["3766bfbd7a47de71", 256, "length"],
+    "476": ["ed1734e54750c6cc", 256, "length"],
+    "477": ["12ff4a49a8b30c51", 256, "length"],
+    "478": ["dd966f7834c099c5", 256, "length"],
+    "479": ["c8d83f75d4604606", 256, "length"],
+    "480": ["3c97317ad4fed8d1", 256, "length"],
+    "481": ["13abde3064351e1f", 256, "length"],
+    "482": ["8a949f43effddecf", 256, "length"],
+    "483": ["14397959d15f7231", 256, "length"],
+    "484": ["3784c07eb794a131", 256, "length"],
+    "485": ["ec17015142558223", 256, "length"],
+    "486": ["883c6d3d651e0e1a", 256, "length"],
+    "487": ["af5d34dd3ce3e2c2", 256, "length"],
+    "488": ["1cb8046eae39b659", 256, "length"],
+    "489": ["05041804092dfc25", 256, "length"],
+    "490": ["616581e307d9a240", 256, "length"],
+    "491": ["079112c9ca7aeed6", 256, "length"],
+    "492": ["4614e8ed73892dba", 256, "length"],
+    "493": ["b83164690e505188", 256, "length"],
+    "494": ["ea4f84ef4f0b78f0", 256, "length"],
+    "495": ["3086c380aa886365", 256, "length"],
+    "496": ["d9882d0975c16201", 256, "length"],
+    "497": ["68c3cba3a17dcb45", 256, "length"],
+    "498": ["2e863364efcedc36", 256, "length"],
+    "499": ["22cf82a589eb8fc1", 256, "length"]
+   },
+   "records": {
+    "window_s": [0.0049, 202.0248],
+    "index": [450, 451, 452, 453, 454, 455, 456, 457, 458, 459, 460, 461, 462, 463, 464, 465, 466, 467, 468, 469, 470, 471, 472, 473, 474, 475, 476, 477, 478, 479, 480, 481, 482, 483, 484, 485, 486, 487, 488, 489, 490, 491, 492, 493, 494, 495, 496, 497, 498, 499],
+    "turn": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "start_s": [0.0049, 5.3508, 8.3225, 13.1835, 15.0009, 16.7578, 22.5515, 27.7899, 31.6401, 34.5832, 39.7268, 44.8719, 49.214, 50.9675, 56.4846, 61.5619, 66.1369, 69.0665, 72.6126, 75.0421, 80.3577, 83.5849, 85.6053, 90.3952, 92.1224, 97.8919, 103.1839, 106.3256, 111.8542, 113.2577, 118.6581, 121.2338, 125.1059, 130.221, 132.2132, 137.6237, 141.2647, 144.2863, 149.8129, 154.6017, 160.1441, 165.0839, 170.5247, 175.1957, 177.4809, 179.7077, 185.2283, 188.1623, 192.7455, 196.6159],
+    "end_s": [5.3475, 8.3194, 13.1806, 14.9976, 16.7549, 22.5482, 27.7867, 31.6367, 34.5799, 39.7235, 44.8684, 49.2097, 50.9641, 56.4808, 61.5587, 66.1339, 69.063, 72.6092, 75.0383, 80.3542, 83.5814, 85.602, 90.3914, 92.1188, 97.8883, 103.1804, 106.3224, 111.851, 113.2539, 118.6553, 121.2315, 125.1026, 130.2178, 132.2099, 137.6213, 141.2617, 144.2835, 149.8097, 154.5981, 160.1407, 165.0797, 170.5214, 175.1923, 177.478, 179.7048, 185.2214, 188.1587, 192.7422, 196.6122, 202.0248],
+    "ttft_ms": [136.219, 135.217, 134.28, 135.602, 134.294, 134.308, 133.646, 133.48, 134.746, 133.615, 133.489, 133.874, 133.367, 132.727, 134.248, 133.577, 133.545, 133.19, 132.88, 133.317, 134.003, 132.758, 132.526, 133.316, 134.851, 133.381, 134.888, 133.729, 133.347, 133.956, 133.239, 132.514, 132.851, 133.926, 132.694, 133.534, 132.519, 132.537, 132.54, 133.953, 134.116, 133.74, 132.597, 132.576, 133.418, 132.339, 134.637, 133.379, 132.47, 132.507],
+    "e2e_ms": [5342.54, 2968.499, 4858.139, 1814.053, 1753.94, 5790.338, 5235.188, 3846.795, 2939.76, 5140.272, 5141.602, 4337.782, 1750.043, 5513.245, 5074.07, 4571.988, 2926.018, 3542.692, 2425.671, 5312.045, 3223.684, 2017.106, 4786.056, 1723.526, 5765.837, 5288.49, 3138.473, 5525.293, 1399.611, 5397.579, 2573.315, 3868.733, 5111.865, 1988.873, 5407.986, 3637.919, 3018.694, 5523.341, 4785.13, 5539.008, 4935.49, 5437.371, 4667.539, 2282.258, 2223.869, 5513.547, 2930.271, 4579.856, 3866.658, 5408.854],
+    "tokens": [256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256, 256],
+    "prompt_tokens": [1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037, 1037],
+    "finish": ["length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length", "length"],
+    "ok": [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true],
+    "measured": [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]
+   }
+  }
+ ],
+ "gpu": {
+  "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "power_limit_w": 600.0,
+  "power_max_w": 600.0,
+  "sm_clock_mhz": 2430.0,
+  "memory_mib": 97887.0,
+  "driver": "595.112.07"
+ }
+}
