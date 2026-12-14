@@ -53,13 +53,6 @@ CLOSED = "the image pool stopped before decoding this image: the server is stopp
 UNSERVED = "two image pool workers stopped before decoding this image; retry it"
 MAX_SENDS = 2  # a job is re-sent once: a worker death that never started it, then another, fails it (UNSERVED)
 REFUSED = "the image reached the worker that replaced the one it was sent to"  # a stateless client's result only
-_OBJECT_REPR = re.compile(r"<[^<>]*\bobject at 0x[0-9a-fA-F]+>")
-
-
-def client_error(exc: Exception) -> str:
-    """The 400 text for a decode failure: the exception's type and message, with any object repr (a worker-local
-    address) removed, so the same bytes read the same on every worker."""
-    return f"{type(exc).__name__}: {_OBJECT_REPR.sub('the image data', str(exc))}"[:500]
 # A job's deadline: the worst job images.max_source_pixels allows, with a wide margin. At 178.9 million pixels, one
 # worker's job took 0.2-1 s on one fast desktop core, and 3.4 s for a JPEG that its EXIF orientation rotates (19 ns a
 # pixel; noisier images, past images.max_bytes at that size, took up to 22). 25 ns a pixel bounds it, and 10 times that
@@ -79,6 +72,16 @@ _TAG = (1 << (63 - _JID_BITS)) - 1
 def job_deadline_s(max_source_pixels: int) -> float:
     """Seconds a worker may hold one job before the launcher kills it."""
     return max(JOB_DEADLINE_MIN_S, JOB_DEADLINE_MARGIN * JOB_NS_PER_PIXEL * max_source_pixels / 1e9)
+
+
+_ADDRESS = re.compile(r"<([^<>]*?) at 0x[0-9a-fA-F]+>")  # a repr's address: `<_io.BytesIO object at 0x7f...>`
+
+
+def client_error(exc: Exception) -> str:
+    """The 400 text for a decode failure: the exception's type and message, with the address taken out of any repr in
+    it (`<_io.BytesIO object>`), so the same bytes read the same on every worker."""
+    text = _ADDRESS.sub(r"<\1>", str(exc))
+    return f"{type(exc).__name__}: {text}"[:500]
 
 
 class Job(msgspec.Struct, array_like=True, gc=False):

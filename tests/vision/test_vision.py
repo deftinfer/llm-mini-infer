@@ -126,6 +126,18 @@ def test_an_unidentifiable_image_gets_the_same_error_text_from_every_decode() ->
     assert "0x" not in texts[0]
 
 
+def test_client_error_takes_the_address_out_of_every_repr() -> None:
+    """Any `<... at 0x...>` repr loses its address and keeps its name; other text, a bare hex number included, stays."""
+    from llm_mini_infer.vision.pool import client_error
+
+    assert client_error(ValueError("bad <_io.BytesIO object at 0x7f12ab> here")) == \
+        "ValueError: bad <_io.BytesIO object> here"
+    assert client_error(OSError("<function f at 0xDEAD> and <bound method A.m of <A object at 0x1>>")) == \
+        "OSError: <function f> and <bound method A.m of <A object>>"
+    assert client_error(ValueError("offset 0x1f is past the end")) == "ValueError: offset 0x1f is past the end"
+    assert len(client_error(ValueError("x" * 1000))) == 500
+
+
 def test_a_png_reads_ihdr_only_whatever_follows() -> None:
     """The chunks after IHDR are never read: junk, a text chunk with a compressed body that is not zlib, and a huge
     compressed one (about 64 KiB for 64 MiB) all pass with IHDR's size."""
@@ -1078,6 +1090,35 @@ def test_a_pool_worker_refuses_an_oversized_header_without_decoding(tmp_path) ->
         assert "exceed the maximum of 100000 pixels" in guarded.error, guarded.error
         assert "exceed the maximum of 100000 pixels" in poison.error and "SOS" not in poison.error, poison.error
         assert not again.error and proc.is_alive()
+    finally:
+        if proc is not None:
+            proc.kill()
+            proc.join(10)
+        arena.close()
+        shutil.rmtree(ipc, ignore_errors=True)
+
+
+def test_a_pool_worker_gives_an_unidentifiable_image_one_error_text(tmp_path) -> None:
+    """Through a real worker: bytes Pillow cannot identify get the same 400 text on every send, with no address."""
+    import shutil
+
+    from llm_mini_infer.engine import ipc as engine_ipc
+
+    gemma = tmp_path / "gemma"  # a Gemma 4 checkpoint's config.json alone: images of at most 70 soft tokens
+    gemma.mkdir()
+    (gemma / "config.json").write_text(json.dumps({"model_type": "gemma4", "vision_config": {
+        "patch_size": 16, "pooling_kernel_size": 3, "default_output_length": 70}}))
+    ipc = engine_ipc.ipc_dir()
+    arena = px_arena.create(1 << 22)
+    proc = None
+    try:
+        proc, ready = spawn_pool_worker(gemma, None, None, ipc, arena)
+        assert ready, f"the worker exited before it was ready (exit code {proc.exitcode})"
+        header = Header("png", 64, 48)
+        job = (b"not a png", header, GEMMA70.size(header), 8192)
+        first, second = run_jobs(ipc, [job, job])
+        assert first.error == second.error == "UnidentifiedImageError: cannot identify image file", first.error
+        assert proc.is_alive()
     finally:
         if proc is not None:
             proc.kill()
