@@ -4,10 +4,10 @@ shape and the kernel's own choice, at the real models' K (Gemma 4 31B's 5,376, Q
 heads' rows and at the tiny models' K (256, 128) over theirs: every element the same at every M from 1 to 64, then
 96, 128, 384, 512 and 513, from the first rows and from the last (its place among the M rows); over gathered subsets of
 the head's rows in any order (1 to 65,536 of them, odd counts too); and replayed in a CUDA graph, with programmatic
-dependent launch off and on. Against the fp64 product rounded once, by the repo's standard (tests/models/
-test_gemma4_heads_gpu.py's): at least 99.9% exact, not below today's head (`models.gemma4.model.linear` for Gemma 4's
-K, `F.linear` for Qwen3.8's) by more than 0.01 points, and its largest distance in ulps at most the larger of 16 and
-today's head's. CUDA only."""
+dependent launch off and on. Against the fp64 product rounded once, by the repo's standard: at least 99.9% exact, not
+below today's head (`models.gemma4.model.linear` for Gemma 4's K, `F.linear` for Qwen3.8's) by more than 0.01 points,
+at most 0.01% of outputs further off than it by more than 16 ulps, and every output within the bound of an fp32 sum
+(`kernel_cases.gemm_exactness`). CUDA only."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from llm_mini_infer.kernels.launch import p as _p
 from llm_mini_infer.kernels.launch import stream as _stream
 from llm_mini_infer.models.gemma4.model import linear
 
-from ..support.kernel_cases import BF, DEV
+from ..support.kernel_cases import BF, DEV, gemm_exactness
 
 pytestmark = pytest.mark.gpu(reason="needs a CUDA GPU and the kernel library")
 
@@ -90,25 +90,18 @@ def test_a_graph_replays_the_eager_bits(head, pdl) -> None:
         assert torch.equal(out, full[ROWS - m:]), (m, v)
 
 
-def _key(x: torch.Tensor) -> torch.Tensor:
-    """A monotone integer key of BF16 values: neighbours differ by one (an ulp), across zero too."""
-    b = x.contiguous().view(torch.int16).int()
-    return torch.where(b < 0, -32768 - b, b)
-
-
 @pytest.mark.parametrize("m", [1, 6, 64, 384])
 def test_at_least_as_exact_as_todays_head(head, m) -> None:
-    """Against the fp64 product rounded once to BF16 (over the head's first 16,384 rows): at least 99.9% exact, not
-    below today's head on the same inputs by more than 0.01 points, and its largest distance in ulps at most the larger
-    of 16 and today's head's (where a dot product nearly cancels, any summation order moves the result by ulps)."""
+    """Against the fp64 product (over the head's first 16,384 rows), by the repo's standard: at least 99.9% of the
+    outputs equal it rounded once to BF16, not fewer than today's head on the same inputs by more than 0.01 points; at
+    most 0.01% more than 16 ulps off and further off than today's head; every output within the bound any fp32
+    summation order keeps (`kernel_cases.gemm_exactness`; the largest distances, printed, are a near-cancelling sum's
+    and are not compared)."""
     x, w, full, today = head
     cols = min(16_384, len(w))
-    exact = (x[:m].double() @ w[:cols].double().t()).to(BF)
-    old = today(x[:m], w)[:, :cols]
-    dn, do = (_key(full[:m, :cols]) - _key(exact)).abs(), (_key(old) - _key(exact)).abs()
-    n_same, o_same = float((dn == 0).float().mean()), float((do == 0).float().mean())
-    assert n_same >= max(0.999, o_same - 1e-4), (n_same, o_same)
-    assert int(dn.max()) <= max(16, int(do.max())), (int(dn.max()), int(do.max()))
+    r = gemm_exactness(full[:m, :cols], today(x[:m], w)[:, :cols], x[:m], w[:cols])
+    print(f"m {m} K {x.shape[1]}: {r}")
+    assert r["got_exact"] >= max(0.999, r["old_exact"] - 1e-4) and r["worse"] <= 1e-4 and r["outside"] == 0, r
 
 
 def test_the_wrappers_edges() -> None:

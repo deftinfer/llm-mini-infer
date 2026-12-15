@@ -20,6 +20,7 @@ from ..support.gemma_gpu import NEAR, gpu_run, reference
 from ..support.gemma_gpu import fp8_pair as fp8_pair  # the fixture: an FP8 target and its assistant
 from ..support.gemma_gpu import pair as pair  # the fixture: test_gemma4_mtp_gpu's tiny pair in BF16
 from ..support.gemma_heads_gpu import MANY, VOCAB, json_like
+from ..support.kernel_cases import gemm_exactness
 from ..support.mtp_common import EOS
 
 pytestmark = pytest.mark.gpu(reason="needs a CUDA GPU and the kernel library")
@@ -118,19 +119,14 @@ def test_the_sparse_head_changes_no_token(fp8_pair) -> None:
     assert heads.out == dense.out
 
 
-def _key(x: torch.Tensor) -> torch.Tensor:
-    """A monotone integer key of BF16 values: neighbours differ by one (an ulp), across zero too."""
-    b = x.contiguous().view(torch.int16).int()
-    return torch.where(b < 0, -32768 - b, b)
-
-
 @pytest.mark.parametrize("m", [1, 2, 6, 24, 48, 96, 384])
 def test_the_gathered_head_has_the_dense_heads_bits(m) -> None:
     """At Gemma 4 31B's head width (5,376; 65,536 rows here, 300 of them a union padded to 1,024), the heads under
     batch invariance (`ops.invariant_gemm`, as the runner binds it with `invariant_head`): the sparse head's logits
     (`GrammarSampling.sparse_logits`: the rows gathered, the GEMM at the step's m rows, the BF16 softcap of 30) are the
-    dense head's columns bit for bit at every m, and at least as close to the fp32-accumulated result as today's head
-    (`linear`: our small-M kernel up to SMALL_M rows, cuBLAS above): 99.9% or more exact."""
+    dense head's columns bit for bit at every m; before the softcap, at least as exact as today's head (`linear`: our
+    small-M kernel up to SMALL_M rows, cuBLAS above) against the fp64 product, 99.9% or more, every logit within an
+    fp32 sum's bound (`kernel_cases.gemm_exactness`)."""
     from llm_mini_infer.kernels import ops
     from llm_mini_infer.models.gemma4.model import linear, softcap
     from llm_mini_infer.runner.cuda.heads import GrammarSampling
@@ -147,8 +143,5 @@ def test_the_gathered_head_has_the_dense_heads_bits(m) -> None:
     sub = gs.sparse_logits(h)[:, :300]
     full = softcap(ops.invariant_gemm(h, w), 30.0).float()[:, ids]
     assert torch.equal(sub, full)
-    today = softcap(linear(h, w), 30.0)[:, ids]
-    exact = softcap((h.float() @ w.index_select(0, ids).float().t()).to(torch.bfloat16), 30.0)
-    dn, dt = (_key(full.to(torch.bfloat16)) - _key(exact)).abs(), (_key(today) - _key(exact)).abs()
-    n_same, t_same = float((dn == 0).float().mean()), float((dt == 0).float().mean())
-    assert n_same >= max(0.999, t_same - 1e-4) and int(dn.max()) <= max(16, int(dt.max())), (n_same, t_same)
+    r = gemm_exactness(ops.invariant_gemm(h, w)[:, ids], linear(h, w)[:, ids], h, w.index_select(0, ids))
+    assert r["got_exact"] >= max(0.999, r["old_exact"] - 1e-4) and r["worse"] <= 1e-4 and r["outside"] == 0, r

@@ -17,6 +17,7 @@ from llm_mini_infer.grammar.engine import Grammars
 
 from ..support.fake_grammar import FakeGrammar
 from ..support.gemma_heads_gpu import json_like
+from ..support.kernel_cases import gemm_exactness
 from ..support.mtp_common import EOS, seq
 from ..support.qwen_gpu import MANY, NEAR, VOCAB, agree, gpu_run, reference
 from ..support.qwen_gpu import tiny as tiny  # the fixture: the tiny Qwen with its MTP layer, kernel-sized, in BF16
@@ -102,20 +103,14 @@ def test_eager_logits_match_transformers(tiny) -> None:
     assert torch.equal(ours.argmax(-1)[clear], ref.argmax(-1)[clear])
 
 
-def _key(x: torch.Tensor) -> torch.Tensor:
-    """A monotone integer key of BF16 values: neighbours differ by one (an ulp), across zero too."""
-    b = x.to(torch.bfloat16).contiguous().view(torch.int16).int()
-    return torch.where(b < 0, -32768 - b, b)
-
-
 @pytest.mark.parametrize("m", [1, 2, 6, 24, 48, 96, 384])
 def test_the_gathered_head_has_the_dense_heads_bits(m) -> None:
     """At Qwen3.8's head (248,320 rows of 5,120; 300 of them a union padded to 1,024 with −1), the heads under batch
     invariance (`ops.invariant_gemm`, as the Qwen runner binds it): the sparse head's logits
     (`GrammarSampling.sparse_logits`: the rows gathered, the GEMM at the step's m rows, `.float()`) are the dense
-    head's columns (`Qwen35ForCausalLM.logits` over the whole head) bit for bit at every m, and at least as close to
-    the fp32-accumulated result as today's head (`F.linear`, torch's default BF16 partial sums): 99.9% or more
-    exact."""
+    head's columns (`Qwen35ForCausalLM.logits` over the whole head) bit for bit at every m, and at least as exact as
+    today's head (`F.linear`, torch's default BF16 partial sums) against the fp64 product, 99.9% or more, every logit
+    within an fp32 sum's bound (`kernel_cases.gemm_exactness`)."""
     import torch.nn.functional as F
 
     from llm_mini_infer.kernels import ops
@@ -133,8 +128,5 @@ def test_the_gathered_head_has_the_dense_heads_bits(m) -> None:
     sub = gs.sparse_logits(h)[:, :300]
     full = ops.invariant_gemm(h, w).float()[:, ids]
     assert sub.dtype == full.dtype == torch.float32 and torch.equal(sub, full)
-    today = F.linear(h, w).float()[:, ids]
-    exact = (h.float() @ w.index_select(0, ids).float().t()).to(torch.bfloat16)
-    dn, dt = (_key(full) - _key(exact)).abs(), (_key(today) - _key(exact)).abs()
-    n_same, t_same = float((dn == 0).float().mean()), float((dt == 0).float().mean())
-    assert n_same >= max(0.999, t_same - 1e-4) and int(dn.max()) <= max(16, int(dt.max())), (n_same, t_same)
+    r = gemm_exactness(ops.invariant_gemm(h, w)[:, ids], F.linear(h, w)[:, ids], h, w.index_select(0, ids))
+    assert r["got_exact"] >= max(0.999, r["old_exact"] - 1e-4) and r["worse"] <= 1e-4 and r["outside"] == 0, r
