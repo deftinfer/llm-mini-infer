@@ -250,9 +250,9 @@ template <int BM, int BN, int WM, int WN, int ST>
 __global__ void __launch_bounds__(GemmTile<BM, BN, WM, WN, ST>::kThreads)
     invariant_gemm_kernel(const bf16* __restrict__ x, int64_t xs, const bf16* __restrict__ w, int64_t ws,
                           bf16* __restrict__ out, int64_t os, int M, int N, int K, int m_tiles, int paired) {
-  using T = GemmTile<BM, BN, WM, WN, ST>;
   lmk_pdl_wait();  // PDL: wait for the predecessor (common.cuh); the sparse head's weight rows are a gather's output
   lmk_pdl_trigger();
+  using T = GemmTile<BM, BN, WM, WN, ST>;
   extern __shared__ __align__(128) unsigned char smem[];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int m0 = (int)(blockIdx.x % m_tiles) * BM, n0 = (int)(blockIdx.x / m_tiles) * BN;
