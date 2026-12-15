@@ -15,6 +15,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from llm_mini_infer.kernels import ops
 from llm_mini_infer.models.gemma4.model import linear, softcap
 from llm_mini_infer.runner.cuda.gemma import GemmaRunner
 from llm_mini_infer.runner.cuda.graphs import (
@@ -184,16 +185,24 @@ def grammar_sampling(head: torch.Tensor, rows: int = 64, **kw) -> GrammarSamplin
 
 
 @pytest.mark.parametrize("gemma", [False, True])
-@pytest.mark.parametrize("fixed_m", [False, True])
-def test_the_sparse_head_scores_the_dense_heads_columns(gemma, fixed_m) -> None:
+@pytest.mark.parametrize("invariant", [False, True])
+def test_the_sparse_head_scores_the_dense_heads_columns(gemma, invariant) -> None:
     """A constrained split step: the union of its masks' ids is staged (ascending, then −1 to the rows) and the sparse
     head's logits are the dense logits' columns of those ids, through the model's GEMM and finishing (Gemma 4's
-    `linear` and BF16-order softcap, or a plain head); padding columns gather row 0, finite. At one M too."""
+    `linear` and BF16-order softcap, or a plain head); padding columns gather row 0, finite. Under batch invariance
+    too (`ops.invariant_gemm`, the fp32 product on CPU), its GEMM at the step's 5 rows."""
     g = torch.Generator().manual_seed(0)
     head = torch.randn((V, H), generator=g)
     hidden = torch.randn((5, H), generator=g) * 4
     gemm, finish = (linear, lambda y: softcap(y, 3.0).float()) if gemma else (F.linear, lambda y: y.float())
-    gs = grammar_sampling(head, gemm=gemm, finish=finish, fixed_m=fixed_m)
+    gemm = ops.invariant_gemm if invariant else gemm
+    rows_seen = []
+
+    def spy(x, w):
+        rows_seen.append(tuple(x.shape))
+        return gemm(x, w)
+
+    gs = grammar_sampling(head, gemm=spy, finish=finish)
     rows = [[3, 290, 41], [41, 7], [299, 0, 128, 3], [64], [100, 101, 102]]
     gs.mask_np[1][:5] = masks_of(rows)
     heads = gs.choose(1, 5, True)
@@ -202,6 +211,7 @@ def test_the_sparse_head_scores_the_dense_heads_columns(gemma, fixed_m) -> None:
     ids = sorted({t for r in rows for t in r})
     assert gs.sp_src.tolist() == ids + [-1] * (64 - len(ids)) and gs.mask_src is gs.mask_host[1]
     got = gs.sparse_logits(hidden)
+    assert rows_seen == [(5, H)]
     want = finish(gemm(hidden, head))
     assert got.shape == (5, 64) and got.dtype == torch.float32
     torch.testing.assert_close(got[:, :len(ids)], want[:, ids], rtol=1e-5, atol=1e-5)

@@ -25,6 +25,7 @@ import torch
 from llm_mini_infer import config
 from llm_mini_infer.engine.messages import FinishReason
 from llm_mini_infer.grammar.engine import Grammars
+from llm_mini_infer.kernels import ops
 from llm_mini_infer.runner.base import MASK_EMPTY
 from llm_mini_infer.runner.cuda.heads import NO_HEADS, VARIANT
 from llm_mini_infer.runner.cuda.runner import CudaRunner
@@ -437,10 +438,11 @@ def test_the_factory_passes_the_switches(model, monkeypatch) -> None:
     assert (r.stats["sparse_head"], r.stats["draft_universe"], r.stats["sparse_head_rows"]) == (True, True, ROWS)
     assert r.grammar is True and r.stats["pdl"] is False
     assert seen.get("batch_invariant") is False  # a BF16 checkpoint: off (config.py)
+    assert r.gs.gemm is r.model.head_gemm is torch.nn.functional.linear  # both heads on cuBLAS, as before
     cfg = config.derive(config.load(None, {"model.path": str(model), "runner.kind": "cuda",
                                            "dev.runner.cuda.device": "cpu", "structured_output.enabled": True,
                                            "dev.runner.cuda.batch_invariant": True}))
     r = make_cuda_runner(cfg)
     assert seen["batch_invariant"] is True and r.inv and r.stats["batch_invariant"] is True
-    assert r.capabilities().batch_invariant is True and r.gs.fixed_m
+    assert r.capabilities().batch_invariant is True and r.gs.gemm is r.model.head_gemm is ops.invariant_gemm
     assert "attn_prefill" not in seen and r.attn_prefill == (PREFILL_FROM, FULL_PREFILL_KEYS)

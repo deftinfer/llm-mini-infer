@@ -30,7 +30,7 @@ pytestmark = [pytest.mark.gpu,
               pytest.mark.cutlass(reason="needs a CUDA GPU, the kernel library and the CUTLASS library")]
 
 GEMMA = dict(sparse_head=True, draft_universe=True, pdl=True, attn512_split_keys=32, window_split_keys=16,
-             head_fixed_m=True, encode_per_image=True, batch_invariant=True, window=W, wps=16)
+             invariant_head=True, encode_per_image=True, batch_invariant=True, window=W, wps=16)
 QWEN = dict(sparse_head=True, draft_universe=True, pdl=True, batch_invariant=True, attn_split_keys=64, page_size=16,
             ckpt_slots=8)
 N, ALONE = 9, 5  # requests; the first ALONE one after another, then the rest together

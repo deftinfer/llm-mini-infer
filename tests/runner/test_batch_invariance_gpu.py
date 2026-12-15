@@ -1,11 +1,11 @@
 """Answer reproducibility on CUDA (architecture.md, "Batch invariance"): with the batch-invariant parts on (the full
-layers' fixed split, the sliding layers on our kernel, the sparse head at one M, the tower one image a call) and the
-FP8 projections on CUTLASS at every M, a request's final hidden state and logits at every position, and its images'
-encoder rows, have the same bits alone and beside other requests that arrive while it runs. Its answer is forced by its
-grammar (`Forced` of tests/support/forced.py), so both runs' inputs agree; an FP8 target's assistant drafts freely at
-k = 3 (its verify windows sit elsewhere in each run); CUDA graphs; every step split into its forward and sampling
-graphs. The logits are the sampling graph's own (`forced.Logits`), compared per token id: the two runs' steps have
-different mask unions, so a token's column in the sparse head moves between them.
+layers' fixed split, the sliding layers on our kernel, both heads on the invariant GEMM, the tower one image a call)
+and the FP8 projections on CUTLASS at every M, a request's final hidden state and logits at every position, and its
+images' encoder rows, have the same bits alone and beside other requests that arrive while it runs. Its answer is
+forced by its grammar (`Forced` of tests/support/forced.py), so both runs' inputs agree; an FP8 target's assistant
+drafts freely at k = 3 (its verify windows sit elsewhere in each run); CUDA graphs; every step split into its forward
+and sampling graphs. The logits are the sampling graph's own (`forced.Logits`), compared per token id: the two runs'
+steps have different mask unions, so a token's column in the sparse head moves between them.
 
 - **Text:** a tiny FP8 target and its assistant.
 - **An image:** a tiny multimodal FP8 model (its tower BF16, as a real FP8 checkpoint's) whose compared request
@@ -25,8 +25,8 @@ different mask unions, so a token's column in the sparse head moves between them
 - **Draft overrides** (`dev.speculative.draft_overrides`): the table taught by a first pass of request 0's own
   grammar, so that every draft of its measured run it taught is its answer's; the target's bits are the run's without
   them, alone and beside, and its alone run's hidden states have the text case's golden digest.
-- **The dense head** (the sparse head off): its GEMM runs at each step's M, which batch invariance leaves as it is; an
-  expected failure that records whether its logits' bits move.
+- **The heads** (`ops.invariant_gemm`): the sparse head off, every step on the dense head, alone and beside; and a
+  token's column through either head, the sparse head's rows narrower than the vocabulary (16 and 300 of 512).
 - **The golden:** each alone run's digest, recorded per GPU (its architecture and SM count) and tiny weights in
   tests/data/golden/batch_invariance.json (`tests/support/golden.py`): a new torch, CUDA, cuBLAS, FlashInfer or kernel
   build shows whether it moved the bits. `--refresh-golden` records this GPU's entries.
@@ -45,7 +45,7 @@ from ..support.forced import Bits, ForcedRun
 from ..support.gemma_gpu import W, to_bf16
 from ..support.gemma_gpu import fp8_pair as fp8_pair  # the fixture: an FP8 target and its assistant
 from ..support.gemma_images import png
-from ..support.invariance import LogitsDiffer, logits_compared
+from ..support.invariance import logits_compared
 from ..support.tiny_gemma import make_tiny_assistant, make_tiny_gemma_mm_fp8
 
 pytestmark = [pytest.mark.gpu,
@@ -53,7 +53,7 @@ pytestmark = [pytest.mark.gpu,
 
 VOCAB = 512  # the tiny models' (tests/support/tiny_gemma.py)
 INVARIANT = dict(sparse_head=True, draft_universe=True, pdl=True, attn512_split_keys=32, window_split_keys=16,
-                 head_fixed_m=True, encode_per_image=True, batch_invariant=True)
+                 invariant_head=True, encode_per_image=True, batch_invariant=True)
 LONG = dict(max_model_len=1280, attn512_split_keys=16, attn512_prefill=(64, 16))  # sizes 16, 32, 64; prefill splits
 GOLDEN = golden.GOLDEN_DIR / "batch_invariance.json"
 
@@ -311,20 +311,30 @@ def test_draft_overrides_leave_a_requests_bits(runs, fp8_pair) -> None:
     assert golden.bits_digest(alone.hidden, alone.logits, alone.images)["hidden"] == rec["hidden"]
 
 
-@pytest.mark.xfail(raises=LogitsDiffer, strict=False,
-                   reason="the dense head's GEMM runs at each step's M (cuBLAS picks its kernel by M): batch "
-                          "invariance fixes the sparse head's M only, so the dense head's logits may move beside "
-                          "other requests")
 def test_the_dense_heads_logits_beside_other_requests(runs) -> None:
-    """The sparse head off, every step on the dense head: the states keep their bits (asserted), the logits may not;
-    an XPASS records that they kept them on this GPU."""
+    """The sparse head off, every step on the dense head, whose GEMM runs at each step's sample rows: the states and
+    every token's logits keep their bits beside other requests (the invariant GEMM's columns do not depend on M)."""
     alone, beside = runs("text", False, sparse_head=False), runs("text", True, sparse_head=False)
     assert alone.heads.sparse == beside.heads.sparse == 0
     common = same_states(alone, beside, "text")
     n, _, differ = logits_compared(alone, beside, common)
     assert n == VOCAB * len(common)  # every token's
-    if differ:
-        raise LogitsDiffer(f"{len(differ)} of {n} logits differ, the first at (position, token) {differ[0]}")
+    assert not differ, f"{len(differ)} of {n} logits differ, the first at (position, token) {differ[0]}"
+
+
+@pytest.mark.parametrize("rows", [16, 300])
+def test_the_sparse_and_the_dense_head_give_a_column_the_same_bits(runs, rows) -> None:
+    """The head a step takes changes no bit: request 0 alone and beside requests 1-3 with the sparse head on, its
+    rows `rows` (its N, narrower than the vocabulary; a union past them takes the dense head), against its alone run on
+    the dense head alone (N the vocabulary): the same states, and every token the sparse run scored has the dense
+    run's bits, at every step's M."""
+    dense = runs("text", False, sparse_head=False)
+    for beside in (False, True):
+        sparse = runs("text", beside, sparse_head_rows=rows)
+        assert sparse.heads.sparse > 0, sparse.heads
+        common = same_states(dense, sparse, "text")
+        n, _, differ = logits_compared(dense, sparse, common)
+        assert n >= len(common) and not differ, f"beside {beside}: {len(differ)} of {n} logits differ, {differ[:1]}"
 
 
 @pytest.mark.parametrize("case", ["text", "image", "long", "text-kvfp8"])

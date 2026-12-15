@@ -27,7 +27,7 @@ DEV = torch.device("cuda")
 V = 262_144
 NEAR = 0.3  # twice a BF16 run's largest logit error against transformers in fp32 (qwen_gpu, gemma_gpu)
 # Batch invariance's runner switches (`runner.cuda.make_cuda_runner`'s; test_batch_invariance_gpu's, without images)
-INVARIANT = {"gemma": dict(batch_invariant=True, head_fixed_m=True, window_split_keys=16, attn512_split_keys=0),
+INVARIANT = {"gemma": dict(batch_invariant=True, invariant_head=True, window_split_keys=16, attn512_split_keys=0),
              "qwen": dict(batch_invariant=True, attn_split_keys=64)}  # splits of 64 keys: the contexts span several
 
 

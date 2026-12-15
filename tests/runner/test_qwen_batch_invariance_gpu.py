@@ -1,14 +1,14 @@
 """Answer reproducibility on the Qwen runner (architecture.md, "Batch invariance"), as
 tests/runner/test_batch_invariance_gpu.py checks it on Gemma 4's: with `batch_invariant` (the GDN prefill on
 FlashInfer's per-sequence kernel, its checkpoints taken by cutting rows; full attention on our kernel, decode rows split
-at absolute multiples, prefill rows whole; in_proj_ba at any M; the sparse head at one M; the tower one image a call; a
-prompt's cuts on the 64-token grid) and the FP8 projections on CUTLASS at every M, a request's final hidden state and
-logits at every position it samples at, and its image's encoder rows, have the same bits alone and beside other
-requests that arrive while it runs, and whatever its chunking. Its answer is forced by its grammar (`QwenForcedRun`
-of tests/support/forced.py), so the runs' inputs agree; the MTP layer drafts freely at k = 3 (its verify windows sit
-elsewhere in each run); CUDA graphs; every step split into its forward and sampling graphs. The tiny models have
-Qwen3.8 27B's attention shape (head dim 256, a GQA group of 6: `tiny_qwen.QWEN38_ATTN`), so our attention kernel
-serves them, and their in_proj_ba is BF16 as the real checkpoints'.
+at absolute multiples, prefill rows whole; in_proj_ba at any M; both heads on the invariant GEMM; the tower one image a
+call; a prompt's cuts on the 64-token grid) and the FP8 projections on CUTLASS at every M, a request's final hidden
+state and logits at every position it samples at, and its image's encoder rows, have the same bits alone and beside
+other requests that arrive while it runs, and whatever its chunking. Its answer is forced by its grammar
+(`QwenForcedRun` of tests/support/forced.py), so the runs' inputs agree; the MTP layer drafts freely at k = 3 (its
+verify windows sit elsewhere in each run); CUDA graphs; every step split into its forward and sampling graphs. The
+tiny models have Qwen3.8 27B's attention shape (head dim 256, a GQA group of 6: `tiny_qwen.QWEN38_ATTN`), so our
+attention kernel serves them, and their in_proj_ba is BF16 as the real checkpoints'.
 
 - **Text and an image,** alone against beside (decode rows of others take the prompt's budget, so its cuts move).
 - **Long contexts:** the full layers' split sizes double with the position (16 keys to 512, then 32, then 64) and a
@@ -24,8 +24,8 @@ serves them, and their in_proj_ba is BF16 as the real checkpoints'.
 - **A prompt's end off the grid:** a request that ends at its first token leaves no checkpoint there, so a request
   that extends its prompt resumes on the grid below it and gets its cold bits.
 - **The forced prefix** (an answer's first tokens forced): taken whole by the final chunk, alone and beside.
-- **The dense head** (the sparse head off): its GEMM runs at each step's M; an expected failure that records whether
-  its logits' bits move.
+- **The heads** (`ops.invariant_gemm`): the sparse head off, every step on the dense head, alone and beside; and a
+  token's column through either head, the sparse head's rows narrower than the vocabulary (16 and 300 of 512).
 - **The golden:** each alone run's digest, per GPU and tiny weights, in tests/data/golden/batch_invariance.json
   (`tests/support/golden.py`; `--refresh-golden` records this GPU's entries).
 
@@ -39,7 +39,7 @@ import pytest
 from ..support import golden
 from ..support.forced import Bits, QwenForcedRun
 from ..support.gemma_images import png
-from ..support.invariance import LogitsDiffer, logits_compared
+from ..support.invariance import logits_compared
 from ..support.tiny_qwen import QWEN38_ATTN, make_tiny_fp8_model, make_tiny_vl_fp8_model
 
 pytestmark = [pytest.mark.gpu,
@@ -269,21 +269,29 @@ def test_the_forced_prefix_is_taken_whole(runs) -> None:
     same_bits(alone, beside, len(CASES["text"][1][0]) - 4)
 
 
-@pytest.mark.xfail(raises=LogitsDiffer, strict=False,
-                   reason="the dense head's GEMM runs at each step's M (cuBLAS picks its kernel by M): batch "
-                          "invariance fixes the sparse head's M only, so the dense head's logits may move beside "
-                          "other requests")
 def test_the_dense_heads_logits_beside_other_requests(runs) -> None:
-    """The sparse head off, every step on the dense head: the states keep their bits (asserted), the logits may not;
-    an XPASS records that they kept them on this GPU."""
+    """The sparse head off, every step on the dense head, whose GEMM runs at each step's sample rows: the states and
+    every token's logits keep their bits beside other requests (the invariant GEMM's columns do not depend on M)."""
     alone, beside = runs("text", "alone", sparse_head=False), runs("text", "beside", sparse_head=False)
     assert alone.heads.sparse == beside.heads.sparse == 0
     common = sorted(set(alone.hidden) & set(beside.hidden))
     assert all(np.array_equal(alone.hidden[p], beside.hidden[p]) for p in common)
     n, _, differ = logits_compared(alone, beside, common)
     assert n == VOCAB * len(common)
-    if differ:
-        raise LogitsDiffer(f"{len(differ)} of {n} logits differ, the first at (position, token) {differ[0]}")
+    assert not differ, f"{len(differ)} of {n} logits differ, the first at (position, token) {differ[0]}"
+
+
+@pytest.mark.parametrize("rows", [16, 300])
+def test_the_sparse_and_the_dense_head_give_a_column_the_same_bits(runs, rows) -> None:
+    """The head a step takes changes no bit: request 0 alone and beside requests 1-3 with the sparse head on, its
+    rows `rows` (its N, narrower than the vocabulary; a union past them takes the dense head), against its alone run on
+    the dense head alone (N the vocabulary): the same states, and every token the sparse run scored has the dense
+    run's bits, at every step's M."""
+    dense = runs("text", "alone", sparse_head=False)
+    for arm in ("alone", "beside"):
+        sparse = runs("text", arm, sparse_head_rows=rows)
+        assert sparse.heads.sparse > 0, sparse.heads
+        same_bits(dense, sparse, len(CASES["text"][1][0]))
 
 
 @pytest.mark.parametrize("case", ["text", "image", "long"])
