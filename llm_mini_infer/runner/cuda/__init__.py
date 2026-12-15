@@ -45,7 +45,7 @@ def make_cuda_runner(cfg: Config, arena: Any = None) -> Runner:
                            sparse_head_rows=o.sparse_head_rows or 1024, draft_universe=bool(dsp.draft_universe),
                            draft_query_next=dsp.draft_query_next, pdl=bool(o.pdl),
                            attn512_split_keys=FULL_SPLIT_KEYS if inv else 0,
-                           window_split_keys=SPLIT_KEYS if inv else 0, head_fixed_m=inv, encode_per_image=inv,
+                           window_split_keys=SPLIT_KEYS if inv else 0, invariant_head=inv, encode_per_image=inv,
                            batch_invariant=inv, sync_check=o.sync_check, memory_history=o.memory_history,
                            logprobs=cfg.server.logprobs, penalties=cfg.server.penalties,
                            draft_counts=tuple(cfg.draft_counts), kv_cache_dtype=cfg.cache.kv_cache_dtype,

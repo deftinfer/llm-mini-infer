@@ -62,6 +62,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -442,6 +443,8 @@ class Qwen35ForCausalLM(nn.Module):
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype)
         if not cfg.tie_word_embeddings:
             self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False, dtype=dtype)
+        # The head's GEMM (`logits`): cuBLAS; under batch invariance the runner sets `ops.invariant_gemm`
+        self.head_gemm: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = F.linear
         self.mtp = MTP(cfg, n_attn, dtype) if mtp else None  # its attention: the KV pool's last layer
 
     @property
@@ -462,9 +465,9 @@ class Qwen35ForCausalLM(nn.Module):
         return self.norm.forward_add(h, residual)[0]
 
     def logits(self, hidden: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
-        """[n, vocab] fp32, from a GEMM in the model dtype; into `out`'s first n rows when given (the logprobs'
-        buffer: `runner.cuda.logprobs`), returned."""
-        y = F.linear(hidden, self.lm_head_weight)
+        """[n, vocab] fp32, from the head's GEMM (`head_gemm`) in the model dtype; into `out`'s first n rows when given
+        (the logprobs' buffer: `runner.cuda.logprobs`), returned."""
+        y = self.head_gemm(hidden, self.lm_head_weight)
         return y.float() if out is None else out[:len(y)].copy_(y)
 
 

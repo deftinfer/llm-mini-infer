@@ -51,6 +51,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -376,6 +377,8 @@ class Gemma4ForCausalLM(nn.Module):
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype)
         if not cfg.tie_word_embeddings:
             self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False, dtype=dtype)
+        # The head's GEMM (`logits`): `linear`; under batch invariance the runner sets `ops.invariant_gemm`
+        self.head_gemm: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = linear
         # sqrt(hidden) in the model dtype (HF's `embed_scale.to(dtype)`): 73.5 in BF16
         self.register_buffer("normalizer", torch.tensor(cfg.hidden_size ** 0.5, dtype=dtype), persistent=False)
 
@@ -413,9 +416,10 @@ class Gemma4ForCausalLM(nn.Module):
         return x, residual
 
     def logits(self, hidden: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
-        """[n, vocab] fp32: the head's GEMM in the model dtype, softcapped (BF16 ops on BF16 logits), then widened for
-        the sampler; into `out`'s first n rows when given (the logprobs' buffer: `runner.cuda.logprobs`), returned."""
-        y = softcap(linear(hidden, self.lm_head_weight), self.cfg.final_logit_softcapping)
+        """[n, vocab] fp32: the head's GEMM (`head_gemm`) in the model dtype, softcapped (BF16 ops on BF16 logits), then
+        widened for the sampler; into `out`'s first n rows when given (the logprobs' buffer: `runner.cuda.logprobs`),
+        returned."""
+        y = softcap(self.head_gemm(hidden, self.lm_head_weight), self.cfg.final_logit_softcapping)
         return y.float() if out is None else out[:len(y)].copy_(y)
 
 
