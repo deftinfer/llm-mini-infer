@@ -229,10 +229,11 @@ LMK_API int lmk_linear_rows(const void* x, int64_t xs, const void* w, int64_t ws
 // `linear_rows_kernel`'s fragment slots (the same swizzled 64-element stages and ldmatrix addresses); each pair of
 // instructions j = 2p, 2p + 1 sums into a register started at zero, and an IEEE fp32 add (round to nearest) adds that
 // partial into the output's running sum, started at zero; the sum is rounded to BF16 once. No K split, no sum across
-// warps or CTAs: an output's bits depend on its row of x, its row of w and K alone. The pairs' adds round to nearest,
-// where an MMA's own accumulation does not, so the sum is closer to the exact one than a chain of MMAs over K (as
-// cuBLAS runs it) gives. The tile shapes (`kVariants`: rows and outputs a CTA, a warp,
-// pipeline stages) change with M and N; they change which CTA and warp compute an output, never its arithmetic.
+// warps or CTAs: an output's bits depend on its row of x, its row of w and K alone. The pairs' adds round to nearest;
+// on the GPUs measured an MMA's own accumulation does not, so more outputs are the exact sum rounded once than with one
+// chain of MMAs over K (tests/kernels/test_invariant_gemm_gpu.py). The tile shapes (`kVariants`: rows and outputs a
+// CTA, a warp, pipeline stages) change with M and N; they change which CTA and warp compute an output, never its
+// arithmetic.
 // x and w stream through shared memory with cp.async, ST stages deep; rows and outputs past the matrix are zero-filled
 // and never stored. The grid is 1-D, M tiles fastest, so the CTAs that read one weight tile run together.
 namespace {
@@ -390,10 +391,9 @@ int sm_count() {
   return n;
 }
 
-// The tile shape for M and N, from the timings on an RTX PRO 6000 (188 SMs). A head of a whole vocabulary (N at least
-// 256 outputs an SM) streams its weight at few rows, on many narrow CTAs, and is bound by the tensor cores at many.
-// A gathered head of a few hundred or thousand rows has few CTAs: the narrowest tiles longest. Any choice gives the
-// same bits.
+// The tile shape for M and N, as timed on an RTX PRO 6000 (188 SMs). A head of a whole vocabulary (N at least 256
+// outputs an SM) streams its weight at few rows, on many narrow CTAs, and is bound by the tensor cores at many. A
+// narrower one, such as a gathered head, has few CTAs: the narrowest tiles longest. Any choice gives the same bits.
 int choose_variant(int M, int N) {
   if ((int64_t)N >= 256 * (int64_t)sm_count()) return M <= 32 ? 0 : M <= 64 ? 2 : 5;
   return M <= 128 ? 0 : M <= 256 ? 1 : 2;

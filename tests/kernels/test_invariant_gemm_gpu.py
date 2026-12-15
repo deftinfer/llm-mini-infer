@@ -92,10 +92,10 @@ def test_a_graph_replays_the_eager_bits(head, pdl) -> None:
 
 @pytest.mark.parametrize("m", [1, 6, 64, 384])
 def test_at_least_as_exact_as_todays_head(head, m) -> None:
-    """Against the fp64 product (over every head row up to 6 rows of x, where 0.01 points is tens of outputs, else over
-    the head's first 16,384 rows), by the repo's standard: at least 99.9% of the outputs equal it rounded once to BF16,
-    not fewer than today's head on the same inputs by more than 0.01 points; at most 0.01% more than 16 ulps off and
-    further off than today's head; every output within the bound any fp32 summation order keeps
+    """Against the fp64 product (over every head row up to 6 rows of x, where 0.01 points is 25 outputs or more, else
+    over the head's first 16,384 rows), by the repo's standard: at least 99.9% of the outputs equal it rounded once to
+    BF16, not fewer than today's head on the same inputs by more than 0.01 points; at most 0.01% more than 16 ulps off
+    and further off than today's head; every output within the bound any fp32 summation order keeps
     (`kernel_cases.gemm_exactness`; the largest distances, printed, are a near-cancelling sum's and are not
     compared)."""
     x, w, full, today = head

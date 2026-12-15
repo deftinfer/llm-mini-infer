@@ -48,7 +48,7 @@ def gemm_exactness(got: torch.Tensor, old: torch.Tensor, x: torch.Tensor, w: tor
     comparable, but such outputs are a few in a million); and how many outputs of `got` lie outside the bound any fp32
     summation order rounded once to BF16 keeps, a BF16 ulp of the exact value plus 2 K 2^-24 sum_k |x_k w_k|."""
     exact = x.double() @ w.double().t()
-    s = x.double().abs() @ w.double().abs().t()
+    s = x.abs().double() @ w.abs().double().t()  # BF16's abs is exact
     e = exact.to(torch.bfloat16)
     dg, do = (bf16_key(got) - bf16_key(e)).abs(), (bf16_key(old) - bf16_key(e)).abs()
     _, ex = torch.frexp(exact)
