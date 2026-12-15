@@ -2,13 +2,15 @@
 each split step's sampling graph in the variant its heads name (dense and whole `_s`, sparse and whole `_q`,
 sparse and universe `_p`), through the scheduler in window mode on `gemma_gpu`'s tiny pair (the real head
 dims). Under batch invariance, on the FP8 pair, the sparse head changes no token. Plus the numerics the sparse head
-rests on, at Gemma 4 31B's head width: under batch invariance (`ops.invariant_gemm`) the gathered head's logits are the
-dense head's columns bit for bit at every row count.
+rests on, at Gemma 4 31B's head width: under batch invariance (`ops.invariant_logits`) the gathered head's logits are
+the dense head's columns bit for bit at every row count.
 
 Two BF16 runs agree token for token up to a near tie of transformers' fp32 logits (`gemma_gpu.agree`).
 CUDA only."""
 
 from __future__ import annotations
+
+from functools import partial
 
 import pytest
 import torch
@@ -111,7 +113,7 @@ FULL_INVARIANCE = dict(batch_invariant=True, invariant_head=True, pdl=True, attn
 def test_the_sparse_head_changes_no_token(fp8_pair) -> None:
     """Through the engine under batch invariance: 24 constrained requests on the sparse head and the draft universe
     give the dense run's tokens, every one, not up to a near tie: each column has the dense head's bits
-    (`ops.invariant_gemm`), and the sampler draws the same token from the same logits."""
+    (`ops.invariant_logits`), and the sampler draws the same token from the same logits."""
     dense = run_many(fp8_pair, 3, True, sparse=False, universe=False, **FULL_INVARIANCE)
     heads = run_many(fp8_pair, 3, True, sparse=True, universe=True, **FULL_INVARIANCE)
     c = heads.r.head_counters()
@@ -122,9 +124,10 @@ def test_the_sparse_head_changes_no_token(fp8_pair) -> None:
 @pytest.mark.parametrize("m", [1, 2, 6, 24, 48, 96, 384])
 def test_the_gathered_head_has_the_dense_heads_bits(m) -> None:
     """At Gemma 4 31B's head width (5,376; 65,536 rows here, 300 of them a union padded to 1,024), the heads under
-    batch invariance (`ops.invariant_gemm`, as the runner binds it with `invariant_head`): the sparse head's logits
-    (`GrammarSampling.sparse_logits`: the rows gathered, the GEMM at the step's m rows, the BF16 softcap of 30) are the
-    dense head's columns bit for bit at every m; before the softcap, at least as exact as today's head (`linear`: our
+    batch invariance (`ops.invariant_logits` with the softcap of 30, as the runner binds it with `invariant_head`): the
+    sparse head's logits (`GrammarSampling.sparse_logits`: the rows gathered, scored at the step's m rows) are the dense
+    head's columns bit for bit at every m, and torch's softcap on the GEMM's output; before the softcap, at least as
+    exact as today's head (`linear`: our
     small-M kernel up to SMALL_M rows, cuBLAS above) against the fp64 product, 99.9% or more, every logit within an
     fp32 sum's bound (`kernel_cases.gemm_exactness`)."""
     from llm_mini_infer.kernels import ops
@@ -136,12 +139,12 @@ def test_the_gathered_head_has_the_dense_heads_bits(m) -> None:
     h = torch.randn((m, 5_376), generator=g, device="cuda").to(torch.bfloat16)
     ids = torch.randperm(65_536, generator=g, device="cuda")[:300].sort().values
     gs = GrammarSampling(grammar=True, sparse=True, universe=False, rows=1_024, vocab=65_536, head=w,
-                         gemm=ops.invariant_gemm, finish=lambda y: softcap(y, 30.0))
+                         logits=partial(ops.invariant_logits, softcap=30.0))
     gs.allocate(m)
     gs.sp_src.fill_(-1)
     gs.sp_src[:300] = ids.to(torch.int32)  # padding gathers row 0
     sub = gs.sparse_logits(h)[:, :300]
-    full = softcap(ops.invariant_gemm(h, w), 30.0).float()[:, ids]
-    assert torch.equal(sub, full)
+    full = ops.invariant_logits(h, w, softcap=30.0)[:, ids]
+    assert torch.equal(sub, full) and torch.equal(full, softcap(ops.invariant_gemm(h, w), 30.0).float()[:, ids])
     r = gemm_exactness(ops.invariant_gemm(h, w)[:, ids], linear(h, w)[:, ids], h, w.index_select(0, ids))
     assert r["got_exact"] >= max(0.999, r["old_exact"] - 1e-4) and r["worse"] <= 1e-4 and r["outside"] == 0, r

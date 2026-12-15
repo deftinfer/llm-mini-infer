@@ -2,7 +2,7 @@
 CUDA graphs, each split step's sampling graph in the variant its heads name (dense and whole `_s`, sparse and whole
 `_q`, sparse and universe `_p`), through the scheduler and the engine loop on `qwen_gpu`'s tiny Qwen with its MTP layer
 (the dims our kernels take). Plus the numerics the sparse head rests on, at Qwen3.8's head (248,320 rows of 5,120):
-under batch invariance (`ops.invariant_gemm`) the gathered head's logits are the dense head's columns bit for bit at
+under batch invariance (`ops.invariant_logits`) the gathered head's logits are the dense head's columns bit for bit at
 every row count; and the bound on our BF16 logits' error that the near ties rest on (`qwen_gpu.NEAR`).
 
 Two BF16 runs agree token for token up to a near tie of transformers' fp32 logits (`qwen_gpu.agree`). Gemma 4's twin is
@@ -106,8 +106,8 @@ def test_eager_logits_match_transformers(tiny) -> None:
 @pytest.mark.parametrize("m", [1, 2, 6, 24, 48, 96, 384])
 def test_the_gathered_head_has_the_dense_heads_bits(m) -> None:
     """At Qwen3.8's head (248,320 rows of 5,120; 300 of them a union padded to 1,024 with −1), the heads under batch
-    invariance (`ops.invariant_gemm`, as the Qwen runner binds it): the sparse head's logits
-    (`GrammarSampling.sparse_logits`: the rows gathered, the GEMM at the step's m rows, `.float()`) are the dense
+    invariance (`ops.invariant_logits`, as the Qwen runner binds it): the sparse head's logits
+    (`GrammarSampling.sparse_logits`: the rows gathered, scored at the step's m rows) are the dense
     head's columns (`Qwen35ForCausalLM.logits` over the whole head) bit for bit at every m, and at least as exact as
     today's head (`F.linear`, torch's default BF16 partial sums) against the fp64 product, 99.9% or more, every logit
     within an fp32 sum's bound (`kernel_cases.gemm_exactness`)."""
@@ -121,12 +121,13 @@ def test_the_gathered_head_has_the_dense_heads_bits(m) -> None:
     h = torch.randn((m, 5_120), generator=g, device="cuda").to(torch.bfloat16)
     ids = torch.randperm(248_320, generator=g, device="cuda")[:300].sort().values
     gs = GrammarSampling(grammar=True, sparse=True, universe=False, rows=1_024, vocab=248_320, head=w,
-                         gemm=ops.invariant_gemm)
+                         logits=ops.invariant_logits)
     gs.allocate(m)
     gs.sp_src.fill_(-1)
     gs.sp_src[:300] = ids.to(torch.int32)  # padding gathers row 0
     sub = gs.sparse_logits(h)[:, :300]
-    full = ops.invariant_gemm(h, w).float()[:, ids]
+    full = ops.invariant_logits(h, w)[:, ids]
     assert sub.dtype == full.dtype == torch.float32 and torch.equal(sub, full)
+    assert torch.equal(full, ops.invariant_gemm(h, w).float()[:, ids])
     r = gemm_exactness(ops.invariant_gemm(h, w)[:, ids], F.linear(h, w)[:, ids], h, w.index_select(0, ids))
     assert r["got_exact"] >= max(0.999, r["old_exact"] - 1e-4) and r["worse"] <= 1e-4 and r["outside"] == 0, r

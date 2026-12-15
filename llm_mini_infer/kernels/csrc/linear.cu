@@ -236,7 +236,14 @@ LMK_API int lmk_linear_rows(const void* x, int64_t xs, const void* w, int64_t ws
 // arithmetic.
 // x and w stream through shared memory with cp.async, ST stages deep; rows and outputs past the matrix are zero-filled
 // and never stored. The grid is 1-D, M tiles fastest, so the CTAs that read one weight tile run together.
+// The epilogue (EPI) stores the BF16 output (kBf16), or the head's fp32 logits from it in place of torch's ops after
+// the GEMM: the BF16 value widened (kWiden), or Gemma 4's BF16 softcap `tanh(y / cap) * cap` first (kSoftcap), op by
+// op as torch rounds it: the division by a host scalar as a product with its fp32 reciprocal, then IEEE tanhf and the
+// product, each rounded to BF16 (no fast math: build.py). tests/kernels/test_invariant_gemm_gpu.py checks every BF16
+// value against torch's ops.
 namespace {
+
+enum { kBf16 = 0, kWiden = 1, kSoftcap = 2 };
 
 template <int BM, int BN, int WM, int WN, int ST>
 struct GemmTile {
@@ -247,10 +254,23 @@ struct GemmTile {
   static_assert(kSmem <= 99 * 1024, "shared memory a block (SM 12.0's opt-in limit)");
 };
 
-template <int BM, int BN, int WM, int WN, int ST>
+// The epilogue's value of one output: its BF16 rounding, and with kSoftcap torch's ops on it, widened.
+template <int EPI>
+__device__ __forceinline__ float head_value(bf16 r, float cap, float inv_cap) {
+  float v = bf2f(r);
+  if (EPI == kSoftcap) {
+    v = bf2f(f2bf(fmul(v, inv_cap)));  // torch: y / cap, with cap a host scalar, is y * (1 / cap) in fp32
+    v = bf2f(f2bf(tanhf(v)));
+    v = bf2f(f2bf(fmul(v, cap)));
+  }
+  return v;
+}
+
+template <int BM, int BN, int WM, int WN, int ST, int EPI>
 __global__ void __launch_bounds__(GemmTile<BM, BN, WM, WN, ST>::kThreads)
     invariant_gemm_kernel(const bf16* __restrict__ x, int64_t xs, const bf16* __restrict__ w, int64_t ws,
-                          bf16* __restrict__ out, int64_t os, int M, int N, int K, int m_tiles, int paired) {
+                          void* __restrict__ out, int64_t os, int M, int N, int K, int m_tiles, int paired, float cap,
+                          float inv_cap) {
   lmk_pdl_wait();  // PDL: wait for the predecessor (common.cuh); the sparse head's weight rows are a gather's output
   lmk_pdl_trigger();
   using T = GemmTile<BM, BN, WM, WN, ST>;
@@ -339,45 +359,62 @@ __global__ void __launch_bounds__(GemmTile<BM, BN, WM, WN, ST>::kThreads)
         const int m = m0 + wm + 16 * i + g + 8 * h, n = n0 + wn + 8 * j + 2 * t4;
         if (m >= M) continue;
         const bf16 v0 = f2bf(acc[i][j][2 * h]), v1 = f2bf(acc[i][j][2 * h + 1]);
-        bf16* o = out + (int64_t)m * os + n;
-        if (paired && n + 1 < N) {
-          *reinterpret_cast<__nv_bfloat162*>(o) = __halves2bfloat162(v0, v1);
+        if (EPI == kBf16) {
+          bf16* o = (bf16*)out + (int64_t)m * os + n;
+          if (paired && n + 1 < N) {
+            *reinterpret_cast<__nv_bfloat162*>(o) = __halves2bfloat162(v0, v1);
+          } else {
+            if (n < N) o[0] = v0;
+            if (n + 1 < N) o[1] = v1;
+          }
         } else {
-          if (n < N) o[0] = v0;
-          if (n + 1 < N) o[1] = v1;
+          const float f0 = head_value<EPI>(v0, cap, inv_cap), f1 = head_value<EPI>(v1, cap, inv_cap);
+          float* o = (float*)out + (int64_t)m * os + n;
+          if (paired && n + 1 < N) {
+            *reinterpret_cast<float2*>(o) = make_float2(f0, f1);
+          } else {
+            if (n < N) o[0] = f0;
+            if (n + 1 < N) o[1] = f1;
+          }
         }
       }
 }
 
-template <int BM, int BN, int WM, int WN, int ST>
-int invariant_gemm_launch(const bf16* x, int64_t xs, const bf16* w, int64_t ws, bf16* out, int64_t os, int M, int N,
-                          int K, cudaStream_t stream) {
+template <int BM, int BN, int WM, int WN, int ST, int EPI>
+int invariant_gemm_launch(const bf16* x, int64_t xs, const bf16* w, int64_t ws, void* out, int64_t os, int M, int N,
+                          int K, float cap, float inv_cap, cudaStream_t stream) {
   using T = GemmTile<BM, BN, WM, WN, ST>;
   static bool init = false;
   if (!init) {
-    cudaFuncSetAttribute(invariant_gemm_kernel<BM, BN, WM, WN, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    cudaFuncSetAttribute(invariant_gemm_kernel<BM, BN, WM, WN, ST, EPI>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                          T::kSmem);
     init = true;
   }
   const int m_tiles = (M + BM - 1) / BM;
   const int64_t tiles = (int64_t)m_tiles * ((N + BN - 1) / BN);
   if (tiles > 0x7fffffff) return -1;
-  const int paired = os % 2 == 0 && ((uintptr_t)out & 3) == 0;  // two outputs a store
-  return lmk_launch(invariant_gemm_kernel<BM, BN, WM, WN, ST>, dim3((unsigned)tiles), dim3(T::kThreads), T::kSmem,
-                    stream, x, xs, w, ws, out, os, M, N, K, m_tiles, paired);
+  const int bytes = EPI == kBf16 ? 2 : 4;  // two outputs a store: an even row stride, an aligned output
+  const int paired = os % 2 == 0 && ((uintptr_t)out % (2 * bytes)) == 0;
+  return lmk_launch(invariant_gemm_kernel<BM, BN, WM, WN, ST, EPI>, dim3((unsigned)tiles), dim3(T::kThreads),
+                    T::kSmem, stream, x, xs, w, ws, out, os, M, N, K, m_tiles, paired, cap, inv_cap);
 }
 
-using InvariantGemm = int (*)(const bf16*, int64_t, const bf16*, int64_t, bf16*, int64_t, int, int, int,
+using InvariantGemm = int (*)(const bf16*, int64_t, const bf16*, int64_t, void*, int64_t, int, int, int, float, float,
                               cudaStream_t);
-// The tile shapes (`ops.INVARIANT_GEMM_VARIANTS`): <rows, outputs> a CTA, <rows, outputs> a warp, stages.
-constexpr InvariantGemm kVariants[] = {
-    invariant_gemm_launch<16, 64, 16, 16, 4>,    // 0: few rows, narrow N (4 warps, 40 KB)
-    invariant_gemm_launch<16, 128, 16, 32, 4>,   // 1: few rows (4 warps, 72 KB)
-    invariant_gemm_launch<64, 64, 32, 32, 4>,    // 2: (4 warps, 64 KB)
-    invariant_gemm_launch<64, 128, 32, 64, 3>,   // 3: (4 warps, 72 KB)
-    invariant_gemm_launch<128, 128, 64, 32, 3>,  // 4: many rows (8 warps, 96 KB)
-    invariant_gemm_launch<128, 256, 64, 64, 2>,  // 5: many rows, wide N (8 warps, 96 KB)
+#define LMK_TILE(BM, BN, WM, WN, ST)                                                                \
+  {invariant_gemm_launch<BM, BN, WM, WN, ST, kBf16>, invariant_gemm_launch<BM, BN, WM, WN, ST, kWiden>, \
+   invariant_gemm_launch<BM, BN, WM, WN, ST, kSoftcap>}
+// The tile shapes (`ops.INVARIANT_GEMM_VARIANTS`): <rows, outputs> a CTA, <rows, outputs> a warp, stages; each with
+// the three epilogues.
+constexpr InvariantGemm kVariants[][3] = {
+    LMK_TILE(16, 64, 16, 16, 4),    // 0: few rows, narrow N (4 warps, 40 KB)
+    LMK_TILE(16, 128, 16, 32, 4),   // 1: few rows (4 warps, 72 KB)
+    LMK_TILE(64, 64, 32, 32, 4),    // 2: (4 warps, 64 KB)
+    LMK_TILE(64, 128, 32, 64, 3),   // 3: (4 warps, 72 KB)
+    LMK_TILE(128, 128, 64, 32, 3),  // 4: many rows (8 warps, 96 KB)
+    LMK_TILE(128, 256, 64, 64, 2),  // 5: many rows, wide N (8 warps, 96 KB)
 };
+#undef LMK_TILE
 constexpr int kNumVariants = (int)(sizeof(kVariants) / sizeof(kVariants[0]));
 
 int sm_count() {
@@ -401,15 +438,16 @@ int choose_variant(int M, int N) {
 
 }  // namespace
 
-// x [M, K] at row stride xs, w [N, K] at row stride ws (elements), out [M, N] at row stride os. Requires K a multiple
-// of 64, xs and ws multiples of 8, and 16-byte-aligned x and w. `variant`: a tile shape (0 to `kNumVariants` - 1) or
-// -1 for the choice by M and N. Returns -1 otherwise.
+// x [M, K] at row stride xs, w [N, K] at row stride ws (elements), out [M, N] at row stride os (elements: BF16 with
+// `epilogue` 0, fp32 with 1, the widened output, and 2, Gemma 4's softcap of `cap` first, `inv_cap` its fp32
+// reciprocal). Requires K a multiple of 64, xs and ws multiples of 8, and 16-byte-aligned x and w. `variant`: a tile
+// shape (0 to `kNumVariants` - 1) or -1 for the choice by M and N. Returns -1 otherwise.
 LMK_API int lmk_invariant_gemm(const void* x, int64_t xs, const void* w, int64_t ws, void* out, int64_t os, int M,
-                               int N, int K, int variant, cudaStream_t stream) {
+                               int N, int K, int variant, int epilogue, float cap, float inv_cap, cudaStream_t stream) {
   if (M <= 0 || N <= 0) return 0;
   if (K <= 0 || K % kStage || xs % 8 || ws % 8 || ((uintptr_t)x & 15) || ((uintptr_t)w & 15) || variant < -1 ||
-      variant >= kNumVariants)
+      variant >= kNumVariants || epilogue < kBf16 || epilogue > kSoftcap)
     return -1;
-  return kVariants[variant < 0 ? choose_variant(M, N) : variant]((const bf16*)x, xs, (const bf16*)w, ws, (bf16*)out,
-                                                                  os, M, N, K, stream);
+  return kVariants[variant < 0 ? choose_variant(M, N) : variant][epilogue](
+      (const bf16*)x, xs, (const bf16*)w, ws, out, os, M, N, K, cap, inv_cap, stream);
 }

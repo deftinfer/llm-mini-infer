@@ -58,6 +58,7 @@ import gc
 import logging
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -76,7 +77,7 @@ from ...models.gemma4.backend import (
     TorchFullAttention,
     TorchSlidingAttention,
 )
-from ...models.gemma4.model import FULL, SLIDING, Gemma4Config, Rotary, build_model, softcap
+from ...models.gemma4.model import FULL, SLIDING, Gemma4Config, Rotary, build_model
 from ...sched.plan import (
     ADMIT_LOGPROBS,
     MASKED,
@@ -358,8 +359,8 @@ class GemmaRunner(CudaRunnerBase):
         a sampling, masked or not, and only those graphs are captured. `attn512_split_keys`: the full layers' fixed
         split's base for decode rows (`kernels.attn512`; 0: the wave split), `attn512_prefill` its prefill rows' (whole
         up to that many keys, base; None: `attn512.PREFILL_FROM`, `PREFILL_KEYS`). `invariant_head`: both heads' GEMM
-        (the target's `logits` and the sparse head) on `kernels.ops.invariant_gemm`, whose output bits depend on neither
-        M nor N. `encode_per_image`: one tower call per image
+        (the target's `logits` and the sparse head) on `kernels.ops.invariant_logits`, whose output bits depend on
+        neither M nor N. `encode_per_image`: one tower call per image
         (`runner.cuda.images`).
         `window_split_keys`: the sliding layers on our kernel, decode rows split by that many keys, image spans in its
         prefill rows' pass (`kernels.attn_window`; 0: FlashInfer's). `batch_invariant`: reported to the scheduler, whose
@@ -476,7 +477,7 @@ class GemmaRunner(CudaRunnerBase):
         t1 = time.perf_counter()
         self.model = build_model(self.model_dir, self.device, self.dtype)
         if invariant_head:
-            self.model.head_gemm = ops.invariant_gemm
+            self.model.head_logits = partial(ops.invariant_logits, softcap=cfg.final_logit_softcapping)
         if self.cuda:
             torch.cuda.synchronize()
         n_fp8 = self.fp8.attach(self.model)
@@ -523,8 +524,7 @@ class GemmaRunner(CudaRunnerBase):
         self.gs = gs = GrammarSampling(grammar=grammar, sparse=sparse_head, universe=draft_universe,
                                        rows=sparse_head_rows, vocab=cfg.vocab_size, head=self.model.lm_head_weight,
                                        draft_weight=self.assistant.head_weight if self.k else None,
-                                       gemm=self.model.head_gemm,
-                                       finish=lambda y: softcap(y, cfg.final_logit_softcapping))
+                                       logits=self.model.head_logits)
         self.stats.update(sparse_head=gs.sparse, draft_universe=gs.universe, sparse_head_rows=gs.rows)
         self.stats.update({
             "load_s": round(time.perf_counter() - t1, 2), "init_s": round(t1 - t0, 2),
@@ -1396,9 +1396,9 @@ class GemmaRunner(CudaRunnerBase):
              pending=pending, plan=splan, mask=mask, vocab_ids=self._vocab_ids, terms=terms, window=window)
 
     def _sparse_logits(self, hidden: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
-        """[n, rows] fp32: `GrammarSampling.sparse_logits` with Gemma's head GEMM (the model's `head_gemm`) and BF16
-        softcap, as `Gemma4ForCausalLM.logits` scores every token; graph-safe. With `invariant_head` each column has the
-        dense head's bits, so the masked choice is exactly the dense head's. `out`: the logprobs' buffer
+        """[n, rows] fp32: `GrammarSampling.sparse_logits` with the model's `head_logits` (its head GEMM and BF16
+        softcap), as `Gemma4ForCausalLM.logits` scores every token; graph-safe. With `invariant_head` each column has
+        the dense head's bits, so the masked choice is exactly the dense head's. `out`: the logprobs' buffer
         (`GrammarSampling.sparse_logits`)."""
         return self.gs.sparse_logits(hidden, out)
 

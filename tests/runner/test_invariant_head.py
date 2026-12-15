@@ -1,8 +1,8 @@
 """Batch invariance's head (docs/architecture.md, "Batch invariance"): on Gemma 4's runner and on Qwen3.8's, both of the
-target's heads and the logits hook run `kernels.ops.invariant_gemm`, the sparse head at the step's sample rows over its
-gathered rows; with the switch off, the GEMMs before it (Gemma 4's `linear`, cuBLAS). On CPU (the torch references,
-fp32) the calls are spied; the bits are the GPU tests' (tests/kernels/test_invariant_gemm_gpu.py,
-tests/runner/test_batch_invariance_gpu.py)."""
+target's heads and the logits hook run `kernels.ops.invariant_logits` (with Gemma 4's softcap), the sparse head at the
+step's sample rows over its gathered rows; with the switch off, the head logits before it (Gemma 4's `linear` and BF16
+softcap, cuBLAS). On CPU (the torch references, fp32) the calls are spied; the bits are the GPU tests'
+(tests/kernels/test_invariant_gemm_gpu.py, tests/runner/test_batch_invariance_gpu.py)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ import torch
 
 from llm_mini_infer.kernels import ops
 from llm_mini_infer.models.gemma4 import model as gemma_model
+from llm_mini_infer.models.gemma4.model import Gemma4Config
+from llm_mini_infer.models.qwen3_5 import model as qwen_model
 
 from ..support.forced import ForcedRun, QwenForcedRun
 from ..support.mtp_common import seq
@@ -43,14 +45,14 @@ def qwen(tmp_path_factory):
 
 @pytest.fixture
 def calls(monkeypatch) -> list[tuple[int, int]]:
-    """Each `ops.invariant_gemm` call's (rows, outputs), from a runner built after the patch (it binds the function)."""
-    seen, real = [], ops.invariant_gemm
+    """Each `ops.invariant_logits` call's (rows, outputs), from a runner built after the patch (it binds it)."""
+    seen, real = [], ops.invariant_logits
 
     def spy(x, w, **kw):
         seen.append((x.shape[0], w.shape[0]))
         return real(x, w, **kw)
 
-    monkeypatch.setattr(ops, "invariant_gemm", spy)
+    monkeypatch.setattr(ops, "invariant_logits", spy)
     return seen
 
 
@@ -59,19 +61,23 @@ def calls(monkeypatch) -> list[tuple[int, int]]:
 @pytest.mark.parametrize("model", ["gemma", "qwen"])
 def test_both_heads_take_the_invariant_gemm(gemma_pair, qwen, calls, model, inv, sparse) -> None:
     """Two forced requests at k = 3 (every step split, every sample token masked), the sparse head on (a union of at
-    most `ROWS` tokens) or off: under batch invariance each step's head calls the invariant GEMM, the sparse head at the
-    step's sample rows (fewer than `max_num_seqs` × (1 + k)) over its `ROWS` gathered rows, the dense head over the
-    vocabulary; with the switch off, never: the model's head GEMM is the one before it."""
+    most `ROWS` tokens) or off: under batch invariance each step's head calls the invariant head logits (Gemma 4's
+    with its softcap), the sparse head at the step's sample rows (fewer than `max_num_seqs` × (1 + k)) over its `ROWS`
+    gathered rows, the dense head over the vocabulary; with the switch off, never: the model's head logits are the
+    ones before them."""
     kw = dict(device="cpu", k=K, max_num_seqs=SEQS, budget=128, num_pages=512, sparse_head=sparse,
               sparse_head_rows=ROWS, batch_invariant=inv)
     if model == "gemma":
         f = ForcedRun(gemma_pair, PROMPTS, ANSWERS, invariant_head=inv, **kw)
-        before = gemma_model.linear
+        bound = f.run.r.model.head_logits
+        cap = Gemma4Config.from_dir(gemma_pair[0]).final_logit_softcapping
+        assert (bound.func, bound.keywords) == ((ops.invariant_logits, {"softcap": cap}) if inv else
+                                                (gemma_model.head_logits, {"cap": cap}))
     else:
         f = QwenForcedRun(qwen, PROMPTS, ANSWERS, **kw)
-        before = torch.nn.functional.linear
+        assert f.run.r.model.head_logits is (ops.invariant_logits if inv else qwen_model.head_logits)
     r = f.run.r
-    assert r.gs.gemm is r.model.head_gemm is (ops.invariant_gemm if inv else before)
+    assert r.gs.logits is r.model.head_logits
     calls.clear()  # the warm-up's internal steps
     f.add(0)
     f.add(1)
@@ -87,9 +93,9 @@ def test_both_heads_take_the_invariant_gemm(gemma_pair, qwen, calls, model, inv,
 @pytest.mark.parametrize("inv", [False, True], ids=["off", "invariant"])
 @pytest.mark.parametrize("model", ["gemma", "qwen"])
 def test_the_logits_hook_takes_the_invariant_gemm(gemma_pair, qwen, calls, model, inv) -> None:
-    """The logits hook (every computed position's logits, eager) scores through the model's head GEMM: the invariant
-    one under batch invariance, at every token of the step (and the dense head at its 2 sample rows); with the switch
-    off, the one before it."""
+    """The logits hook (every computed position's logits, eager) scores through the model's head logits: the invariant
+    ones under batch invariance, at every token of the step (and the dense head at its 2 sample rows); with the switch
+    off, the ones before them."""
     a, b = seq(30, 2), seq(12, 4)
     if model == "gemma":
         pc = gemma_pools(max_num_seqs=SEQS, budget=64, page_size=4, num_pages=64)
@@ -123,3 +129,19 @@ def test_the_reference_is_the_fp32_product_rounded_once() -> None:
     assert ops.invariant_gemm(x.float(), w.float()).dtype == torch.float32
     with pytest.raises(ValueError, match="invariant_gemm"):
         ops.invariant_gemm(x, w[:, :32])
+
+
+def test_the_head_logits_reference() -> None:
+    """On CPU `ops.invariant_logits` is `invariant_gemm`'s reference, then Gemma 4's softcap as its model computes it
+    (three ops in the inputs' dtype) and the widening to fp32; into `out`'s first rows when given."""
+    g = torch.Generator().manual_seed(1)
+    x = torch.randn((5, 64), generator=g).to(torch.bfloat16)
+    w = (torch.randn((300, 64), generator=g) * 0.2).to(torch.bfloat16)
+    y = ops.invariant_gemm(x, w)
+    capped = gemma_model.softcap(y, 3.0)
+    assert torch.equal(ops.invariant_logits(x, w), y.float())
+    assert torch.equal(ops.invariant_logits(x, w, softcap=3.0), capped.float())
+    assert not torch.equal(capped, y)  # the cap changes the logits at this scale
+    out = torch.full((8, 300), float("nan"))
+    got = ops.invariant_logits(x, w, softcap=3.0, out=out)
+    assert got.data_ptr() == out.data_ptr() and torch.equal(got, capped.float()) and out[5:].isnan().all()

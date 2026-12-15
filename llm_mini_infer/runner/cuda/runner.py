@@ -398,8 +398,8 @@ class CudaRunner(CudaRunnerBase):
             for layer in self.model.layers:
                 if not layer.is_attn:
                     layer.linear_attn.ba_rows = True
-        if batch_invariant:  # both heads' columns as at any M and N (`ops.invariant_gemm`)
-            self.model.head_gemm = ops.invariant_gemm
+        if batch_invariant:  # both heads' columns as at any M and N (`ops.invariant_logits`)
+            self.model.head_logits = ops.invariant_logits
         self.stats.update({
             "load_s": round(time.perf_counter() - t1, 2),
             "weight_bytes": sum(p.numel() * p.element_size() for p in self.model.parameters()),
@@ -420,14 +420,14 @@ class CudaRunner(CudaRunnerBase):
             # every GDN layer's gating parameters, for the fold kernel (all layers in one launch)
             self._a_log = torch.stack([g.A_log for g in gdn_layers]).contiguous()
             self._dt_bias = torch.stack([g.dt_bias for g in gdn_layers]).contiguous()
-        # The grammar masks and the grammar-aware heads (`runner.cuda.heads`), with `Qwen35ForCausalLM.logits`'s GEMM
-        # (`head_gemm`) and its `.float()` (the default finish). The universe draft head (MTP) takes its rows from the
-        # target's head (the MTP layer's head too) and is allocated here: the memory profile counts it as loaded
+        # The grammar masks and the grammar-aware heads (`runner.cuda.heads`), with `Qwen35ForCausalLM.logits`'s
+        # `head_logits`. The universe draft head (MTP) takes its rows from the target's head (the MTP layer's head too)
+        # and is allocated here: the memory profile counts it as loaded
         head = self.model.lm_head_weight
         assert head.dtype == self.dtype, f"a {head.dtype} lm_head (Qwen's FP8 checkpoints keep it BF16)"
         self.gs = gs = GrammarSampling(grammar=grammar, sparse=sparse_head, universe=draft_universe,
                                        rows=sparse_head_rows, vocab=cfg.vocab_size, head=head,
-                                       draft_weight=head if self.k else None, gemm=self.model.head_gemm)
+                                       draft_weight=head if self.k else None, logits=self.model.head_logits)
         self.stats.update(sparse_head=gs.sparse, draft_universe=gs.universe, sparse_head_rows=gs.rows)
         log.info("model loaded in %.1f s: %.2f GiB of weights (%s%s), attention %s, GDN prefill %s, CUDA graphs %s%s",
                  self.stats["load_s"], self.stats["weight_bytes"] / 2**30, self.stats["dtype"],
@@ -1174,7 +1174,7 @@ class CudaRunner(CudaRunnerBase):
 
     def _sparse_logits(self, hidden: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         """[n, rows] fp32: `GrammarSampling.sparse_logits`, with the GEMM and the widening of
-        `Qwen35ForCausalLM.logits`; graph-safe. Under batch invariance (`kernels.ops.invariant_gemm`) each column has
+        `Qwen35ForCausalLM.logits`; graph-safe. Under batch invariance (`kernels.ops.invariant_logits`) each column has
         the dense head's bits, so the masked choice is exactly the dense head's; otherwise up to the GEMM's rounding
         (cuBLAS picks its kernel by N). `out`: the logprobs' buffer."""
         return self.gs.sparse_logits(hidden, out)

@@ -7,7 +7,9 @@ the head's rows in any order (1 to 65,536 of them, odd counts too); and replayed
 dependent launch off and on. Against the fp64 product rounded once, by the repo's standard: at least 99.9% exact, not
 below today's head (`models.gemma4.model.linear` for Gemma 4's K, `F.linear` for Qwen3.8's) by more than 0.01 points,
 at most 0.01% of outputs further off than it by more than 16 ulps, and every output within the bound of an fp32 sum
-(`kernel_cases.gemm_exactness`). CUDA only."""
+(`kernel_cases.gemm_exactness`). `ops.invariant_logits`, the same kernel with the head's epilogue: every BF16 value
+through it equals torch's softcap and widening on it, and its logits equal the GEMM's output after torch's ops at every
+M, place, tile shape and gathered subset, into a caller's buffer and in a graph. CUDA only."""
 
 from __future__ import annotations
 
@@ -18,7 +20,7 @@ import torch.nn.functional as F
 from llm_mini_infer.kernels import build, ops
 from llm_mini_infer.kernels.launch import p as _p
 from llm_mini_infer.kernels.launch import stream as _stream
-from llm_mini_infer.models.gemma4.model import linear
+from llm_mini_infer.models.gemma4.model import linear, softcap
 
 from ..support.kernel_cases import BF, DEV, gemm_exactness
 
@@ -136,3 +138,86 @@ def test_the_wrappers_edges() -> None:
     lib = build.load()
     for v, rc in ((ops.INVARIANT_GEMM_VARIANTS - 1, 0), (ops.INVARIANT_GEMM_VARIANTS, -1)):
         assert lib.lmk_invariant_gemm(_p(x), 128, _p(w), 128, _p(out), 300, 5, 300, 128, v, _stream(x)) == rc, v
+
+
+def _capped(y: torch.Tensor, cap: float | None) -> torch.Tensor:
+    """torch's ops after the head's GEMM: Gemma 4's BF16 softcap (`models.gemma4.model.softcap`), the widening."""
+    return softcap(y, cap).float() if cap else y.float()
+
+
+@pytest.mark.parametrize("cap", [None, 30.0, 3.0, 50.0])
+def test_the_logits_epilogue_is_torchs_ops_on_every_bf16_value(cap) -> None:
+    """Every BF16 bit pattern as the GEMM's output (x one-hot rows, each row of w one value at k = 0): the epilogue's
+    logits equal torch's ops on `invariant_gemm`'s output (a NaN where it is), in every tile shape: the division by a
+    host scalar, tanh and the product, each rounded to BF16, then widened."""
+    w = torch.zeros((65_536, 64), dtype=BF, device=DEV)
+    w[:, 0] = torch.arange(65_536, dtype=torch.int32, device=DEV).to(torch.int16).view(BF)
+    x = torch.zeros((3, 64), dtype=BF, device=DEV)
+    x[:, 0] = 1.0
+    want = _capped(ops.invariant_gemm(x, w), cap)
+    nan = want.isnan()
+    assert nan.any() and not nan.all()
+    for v in VARIANTS:
+        got = ops.invariant_logits(x, w, softcap=cap, variant=v)
+        assert got.dtype == torch.float32 and torch.equal(got.isnan(), nan), v
+        assert torch.equal(got[~nan], want[~nan]), (v, int((got[~nan] != want[~nan]).sum()))
+
+
+@pytest.mark.parametrize("cap", [None, 30.0])
+def test_the_logits_are_the_gemms_after_torchs_ops(head, cap) -> None:
+    """At several M from the first rows and the last, in every tile shape, and over gathered subsets (odd ones store
+    one output at a time): `invariant_logits` equals torch's ops on the GEMM's output, row for row and column for
+    column."""
+    x, w, full, _ = head
+    want = _capped(full, cap)
+    for m in (1, 6, 64, 384, 513):
+        for lo in sorted({0, ROWS - m}):
+            for v in VARIANTS:
+                assert torch.equal(ops.invariant_logits(x[lo:lo + m], w, softcap=cap, variant=v), want[lo:lo + m]), \
+                    (m, lo, v)
+    g = torch.Generator(device=DEV).manual_seed(7)
+    for n in (77, 1_024):
+        idx = torch.randperm(len(w), generator=g, device=DEV)[:min(n, len(w))]
+        for v in VARIANTS:
+            got = ops.invariant_logits(x[:6], w.index_select(0, idx), softcap=cap, variant=v)
+            assert torch.equal(got, want[:6].index_select(1, idx)), (n, v)
+
+
+def test_the_logits_go_into_a_buffer_and_replay_in_a_graph(pdl) -> None:
+    """Into a caller's fp32 buffer (the logprobs' rows: more rows than M, and a row stride wider than N): its first M
+    rows, returned, the rest untouched; captured in a CUDA graph with the buffer and replayed on other rows."""
+    g = torch.Generator(device=DEV).manual_seed(5)
+    w = (torch.randn((1_000, 256), generator=g, device=DEV) * 0.05).to(BF)
+    x = torch.randn((40, 256), generator=g, device=DEV).to(BF)
+    store = torch.full((32, 1_064), float("nan"), device=DEV)
+    buf = store[:, :1_000]
+    assert buf.stride(0) == 1_064
+    got = ops.invariant_logits(x[:24], w, softcap=30.0, out=buf)
+    assert got.data_ptr() == buf.data_ptr() and torch.equal(got, _capped(ops.invariant_gemm(x[:24], w), 30.0))
+    assert store[24:].isnan().all() and store[:, 1_000:].isnan().all()
+    xs = x[:24].clone()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ops.invariant_logits(xs, w, softcap=30.0, out=buf)
+    xs.copy_(x[16:])
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(store[:24, :1_000], _capped(ops.invariant_gemm(x[16:], w), 30.0))
+
+
+def test_the_logits_wrappers_edges() -> None:
+    """Where the kernel does not take the inputs (the kernels off, another dtype, a buffer with another layout), torch's
+    ops on the GEMM's fallback; the buffer's first rows still hold the result."""
+    g = torch.Generator(device=DEV).manual_seed(9)
+    w = (torch.randn((300, 128), generator=g, device=DEV) * 0.05).to(BF)
+    x = torch.randn((5, 128), generator=g, device=DEV).to(BF)
+    ops.enabled(False)
+    try:
+        assert torch.equal(ops.invariant_logits(x, w, softcap=30.0), _capped(F.linear(x, w), 30.0))
+    finally:
+        ops.enabled(True)
+    assert torch.equal(ops.invariant_logits(x.float(), w.float()), F.linear(x.float(), w.float()))
+    cols = torch.full((300, 8), float("nan"), device=DEV).t()  # unit row stride: not the kernel's layout
+    got = ops.invariant_logits(x, w, softcap=30.0, out=cols)
+    assert torch.equal(got, _capped(ops.invariant_gemm(x, w), 30.0)) and cols[5:].isnan().all()
