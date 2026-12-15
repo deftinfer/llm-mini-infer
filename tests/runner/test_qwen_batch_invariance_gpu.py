@@ -24,7 +24,7 @@ attention kernel serves them, and their in_proj_ba is BF16 as the real checkpoin
 - **A prompt's end off the grid:** a request that ends at its first token leaves no checkpoint there, so a request
   that extends its prompt resumes on the grid below it and gets its cold bits.
 - **The forced prefix** (an answer's first tokens forced): taken whole by the final chunk, alone and beside.
-- **The heads** (`ops.invariant_gemm`): the sparse head off, every step on the dense head, alone and beside; and a
+- **The heads** (`ops.invariant_logits`): the sparse head off, every step on the dense head, alone and beside; and a
   token's column through either head, the sparse head's rows narrower than the vocabulary (16 and 300 of 512).
 - **The golden:** each alone run's digest, per GPU and tiny weights, in tests/data/golden/batch_invariance.json
   (`tests/support/golden.py`; `--refresh-golden` records this GPU's entries).

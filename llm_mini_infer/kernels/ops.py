@@ -197,7 +197,7 @@ def invariant_logits(x: torch.Tensor, w: torch.Tensor, *, softcap: float | None 
     if variant is not None and not 0 <= variant < INVARIANT_GEMM_VARIANTS:
         raise ValueError(f"invariant_logits: variant {variant}, not 0 to {INVARIANT_GEMM_VARIANTS - 1}")
     y = torch.empty((m, n), dtype=torch.float32, device=x.device) if out is None else out[:m]
-    inv = float(np.float32(1.0) / np.float32(softcap or 1.0))  # torch's fp32 reciprocal of a host scalar divisor
+    inv = float(np.float32(1.0 / float(softcap or 1.0)))  # torch's reciprocal of a host scalar divisor: fp64, then fp32
     _check(build.load().lmk_invariant_gemm(_p(x), x.stride(0), _p(w), w.stride(0), _p(y), y.stride(0), m, n, k,
                                            -1 if variant is None else variant, 2 if softcap else 1,
                                            float(softcap or 0.0), inv, _stream(x)), "invariant_logits")

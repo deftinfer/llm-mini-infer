@@ -238,8 +238,8 @@ LMK_API int lmk_linear_rows(const void* x, int64_t xs, const void* w, int64_t ws
 // and never stored. The grid is 1-D, M tiles fastest, so the CTAs that read one weight tile run together.
 // The epilogue (EPI) stores the BF16 output (kBf16), or the head's fp32 logits from it in place of torch's ops after
 // the GEMM: the BF16 value widened (kWiden), or Gemma 4's BF16 softcap `tanh(y / cap) * cap` first (kSoftcap), op by
-// op as torch rounds it: the division by a host scalar as a product with its fp32 reciprocal, then IEEE tanhf and the
-// product, each rounded to BF16 (no fast math: build.py). tests/kernels/test_invariant_gemm_gpu.py checks every BF16
+// op as torch rounds it: the division by a host scalar as a product with its reciprocal (taken in fp64, rounded to
+// fp32), then IEEE tanhf and the product, each rounded to BF16 (no fast math: build.py). tests/kernels/test_invariant_gemm_gpu.py checks every BF16
 // value against torch's ops.
 namespace {
 
@@ -259,7 +259,7 @@ template <int EPI>
 __device__ __forceinline__ float head_value(bf16 r, float cap, float inv_cap) {
   float v = bf2f(r);
   if (EPI == kSoftcap) {
-    v = bf2f(f2bf(fmul(v, inv_cap)));  // torch: y / cap, with cap a host scalar, is y * (1 / cap) in fp32
+    v = bf2f(f2bf(fmul(v, inv_cap)));  // torch: y / cap, with cap a host scalar, is y * fp32(1 / cap) in fp32
     v = bf2f(f2bf(tanhf(v)));
     v = bf2f(f2bf(fmul(v, cap)));
   }
@@ -439,8 +439,8 @@ int choose_variant(int M, int N) {
 }  // namespace
 
 // x [M, K] at row stride xs, w [N, K] at row stride ws (elements), out [M, N] at row stride os (elements: BF16 with
-// `epilogue` 0, fp32 with 1, the widened output, and 2, Gemma 4's softcap of `cap` first, `inv_cap` its fp32
-// reciprocal). Requires K a multiple of 64, xs and ws multiples of 8, and 16-byte-aligned x and w. `variant`: a tile
+// `epilogue` 0, fp32 with 1, the widened output, and 2, Gemma 4's softcap of `cap` first, `inv_cap` its reciprocal
+// taken in fp64 and rounded to fp32). Requires K a multiple of 64, xs and ws multiples of 8, and 16-byte-aligned x and w. `variant`: a tile
 // shape (0 to `kNumVariants` - 1) or -1 for the choice by M and N. Returns -1 otherwise.
 LMK_API int lmk_invariant_gemm(const void* x, int64_t xs, const void* w, int64_t ws, void* out, int64_t os, int M,
                                int N, int K, int variant, int epilogue, float cap, float inv_cap, cudaStream_t stream) {

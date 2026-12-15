@@ -293,8 +293,8 @@ GEMM = r"nvjet|gemm|gemv|cublas|cutlass|xmma|splitKreduce|dot_kernel|reduce_1Blo
 # head's rows of the tied head (its cap, 1,024 rows of 5,376 BF16: 11 MB a step) and the universe head's rebuild (when
 # the universe grows), next to the step's small selects of hidden rows, positions and slot tables (0.07-0.08 ms a step
 # on the 31B at k = 3), so a head's gather is the heads-on run's excess over the heads-off run's. Everything else
-# (torch's elementwise, other index and copy kernels: the softcap, the fp32 logits, verification, the drafter's glue)
-# is "other".
+# (torch's elementwise, other index and copy kernels: the softcap and the fp32 logits but under batch invariance, where
+# `invariant_gemm` writes them, verification, the drafter's glue) is "other".
 VERIFY_CATEGORIES: list[tuple[str, re.Pattern[str]]] = [
     ("memcpy", MEMCPY),
     ("norm_act_quant", re.compile(OURS)),

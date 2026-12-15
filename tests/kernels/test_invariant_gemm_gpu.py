@@ -137,7 +137,8 @@ def test_the_wrappers_edges() -> None:
     out = torch.empty((5, 300), dtype=BF, device=DEV)
     lib = build.load()
     for v, rc in ((ops.INVARIANT_GEMM_VARIANTS - 1, 0), (ops.INVARIANT_GEMM_VARIANTS, -1)):
-        assert lib.lmk_invariant_gemm(_p(x), 128, _p(w), 128, _p(out), 300, 5, 300, 128, v, _stream(x)) == rc, v
+        assert lib.lmk_invariant_gemm(_p(x), 128, _p(w), 128, _p(out), 300, 5, 300, 128, v, 0, 0.0, 0.0,
+                                      _stream(x)) == rc, v
 
 
 def _capped(y: torch.Tensor, cap: float | None) -> torch.Tensor:
@@ -145,11 +146,12 @@ def _capped(y: torch.Tensor, cap: float | None) -> torch.Tensor:
     return softcap(y, cap).float() if cap else y.float()
 
 
-@pytest.mark.parametrize("cap", [None, 30.0, 3.0, 50.0])
+@pytest.mark.parametrize("cap", [None, 30.0, 3.0, 50.0, 30.72])
 def test_the_logits_epilogue_is_torchs_ops_on_every_bf16_value(cap) -> None:
     """Every BF16 bit pattern as the GEMM's output (x one-hot rows, each row of w one value at k = 0): the epilogue's
     logits equal torch's ops on `invariant_gemm`'s output (a NaN where it is), in every tile shape: the division by a
-    host scalar, tanh and the product, each rounded to BF16, then widened."""
+    host scalar, tanh and the product, each rounded to BF16, then widened (30.72: a cap whose reciprocal fp32 cannot
+    hold, as torch takes it)."""
     w = torch.zeros((65_536, 64), dtype=BF, device=DEV)
     w[:, 0] = torch.arange(65_536, dtype=torch.int32, device=DEV).to(torch.int16).view(BF)
     x = torch.zeros((3, 64), dtype=BF, device=DEV)

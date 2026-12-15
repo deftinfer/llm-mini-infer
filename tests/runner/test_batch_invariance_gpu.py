@@ -25,7 +25,7 @@ steps have different mask unions, so a token's column in the sparse head moves b
 - **Draft overrides** (`dev.speculative.draft_overrides`): the table taught by a first pass of request 0's own
   grammar, so that every draft of its measured run it taught is its answer's; the target's bits are the run's without
   them, alone and beside, and its alone run's hidden states have the text case's golden digest.
-- **The heads** (`ops.invariant_gemm`): the sparse head off, every step on the dense head, alone and beside; and a
+- **The heads** (`ops.invariant_logits`): the sparse head off, every step on the dense head, alone and beside; and a
   token's column through either head, the sparse head's rows narrower than the vocabulary (16 and 300 of 512).
 - **The golden:** each alone run's digest, recorded per GPU (its architecture and SM count) and tiny weights in
   tests/data/golden/batch_invariance.json (`tests/support/golden.py`): a new torch, CUDA, cuBLAS, FlashInfer or kernel
