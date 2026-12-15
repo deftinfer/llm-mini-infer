@@ -1210,7 +1210,7 @@ def _derive_batch_invariance(cfg: Config, hf: dict[str, Any], gemma: bool, reaso
         if o.batch_invariant is None:
             o.batch_invariant = not cant
             reasons["dev.runner.cuda.batch_invariant"] = (
-                "on: Gemma 4; a row's attention, sparse head and image bits do not depend on the rows beside it (nor "
+                "on: Gemma 4; a row's attention, LM head and image bits do not depend on the rows beside it (nor "
                 "its FP8 projections': CUTLASS at every M)" if o.batch_invariant else f"off: {cant}")
         elif o.batch_invariant and cant:
             raise ValueError(f"dev.runner.cuda.batch_invariant: {cant}")
@@ -1219,7 +1219,7 @@ def _derive_batch_invariance(cfg: Config, hf: dict[str, Any], gemma: bool, reaso
     if o.batch_invariant is None:
         o.batch_invariant = short and fp8 and not cant
         reasons["dev.runner.cuda.batch_invariant"] = (
-            "on: Qwen3.8 with a block-FP8 checkpoint; a row's attention, GDN prefill, in_proj_ba, sparse head and "
+            "on: Qwen3.8 with a block-FP8 checkpoint; a row's attention, GDN prefill, in_proj_ba, LM head and "
             "image bits do not depend on the rows beside it, and a prompt's chunks are cut on the GDN prefill's "
             "64-token grid (nor its FP8 projections': CUTLASS at every M)" if o.batch_invariant else
             "off: a BF16 checkpoint, whose projections run at the step's M (cuBLAS picks its kernel by M); set it for "
