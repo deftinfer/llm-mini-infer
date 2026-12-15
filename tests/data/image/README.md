@@ -21,5 +21,5 @@ The cache key and sha256 of each kernel library, as `KERNELS_SHA256` in `deploy/
 
 | library | cache key | sha256 (ARCHS=120) |
 |---|---|---|
-| `libllm_mini_infer_kernels.so` | `120-b181cfd7f1508c72` | `1ddf6f473f9cc6210536650fee34d2cdf9958c95d932ab7d90eaf02b298bfdd3` |
+| `libllm_mini_infer_kernels.so` | `120-a7c107719ef1f15b` | `e2720e2981d6b969696bc575645f6ab90a5579dde615b36b50a30f021b7e7843` |
 | `libllm_mini_infer_cutlass.so` | `cutlass-120a-da5aebbd96ce381f` | `f3e7d12493d607e2d8887fd995c753278e450a5d47a450757d958cc7280d8d98` |
