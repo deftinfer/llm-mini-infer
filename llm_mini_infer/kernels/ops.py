@@ -143,6 +143,35 @@ def linear_rows(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return out
 
 
+INVARIANT_GEMM_VARIANTS = 6  # csrc/linear.cu's tile shapes for `invariant_gemm` (`kVariants`)
+
+
+def invariant_gemm(x: torch.Tensor, w: torch.Tensor, *, variant: int | None = None) -> torch.Tensor:
+    """x [M, K] @ w [N, K]ᵀ in BF16, each output one fp32 sum over K in a fixed order, rounded once: its bits depend on
+    its row of x and its row of w alone, at every M and N (`csrc/linear.cu`'s `invariant_gemm`; the LM head's GEMM
+    under batch invariance, docs/architecture.md). The reference, on CPU: the fp32 product, rounded once. On CUDA
+    without the kernels, or for another dtype, layout or a K not a multiple of 64: `F.linear`. `variant` (tests only):
+    one of the kernel's tile shapes, 0 to INVARIANT_GEMM_VARIANTS - 1, instead of its choice by M and N."""
+    m, k = x.shape
+    n = w.shape[0]
+    if w.shape[1] != k:
+        raise ValueError(f"invariant_gemm: x {tuple(x.shape)} and w {tuple(w.shape)}")
+    if not x.is_cuda:
+        return F.linear(x.float(), w.float()).to(x.dtype)
+    if not use_kernels(x) or x.dtype != torch.bfloat16 or w.dtype != torch.bfloat16 or x.stride(-1) != 1 or \
+            w.stride(-1) != 1 or k % 64 or x.stride(0) % 8 or w.stride(0) % 8 or x.data_ptr() % 16 or \
+            w.data_ptr() % 16:
+        if variant is not None:
+            raise ValueError(f"invariant_gemm: variant {variant} for an input the kernel does not take")
+        return F.linear(x, w)
+    if variant is not None and not 0 <= variant < INVARIANT_GEMM_VARIANTS:
+        raise ValueError(f"invariant_gemm: variant {variant}, not 0 to {INVARIANT_GEMM_VARIANTS - 1}")
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    _check(build.load().lmk_invariant_gemm(_p(x), x.stride(0), _p(w), w.stride(0), _p(out), n, m, n, k,
+                                           -1 if variant is None else variant, _stream(x)), "invariant_gemm")
+    return out
+
+
 # -- attention input: QK norm, RoPE, KV write ---------------------------------------------------------------------
 
 

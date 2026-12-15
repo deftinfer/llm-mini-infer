@@ -87,6 +87,7 @@ SIGNATURES: dict[str, list] = {
     "lmk_dequant_fp8": [_P, _P, _P, _I64, _I, _P],
     "lmk_linear_small": [_P, _I64, _P, _I64, _P, _I64, _I, _I, _I, _P],
     "lmk_linear_rows": [_P, _I64, _P, _I64, _P, _I64, _P, _I, _I, _I, _I, _P],
+    "lmk_invariant_gemm": [_P, _I64, _P, _I64, _P, _I64, _I, _I, _I, _I, _P],
     # Gemma 4: csrc/gemma.cu, csrc/attn512.cu
     "lmk_g4_rmsnorm": [_P, _I64, _P, _P, _I64, _I, _F, _P],
     "lmk_g4_sandwich": [_P, _I64, _P, _P, _P, _P, _P, _P, _I64, _I, _F, _P],
