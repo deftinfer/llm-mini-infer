@@ -224,12 +224,15 @@ LMK_API int lmk_linear_rows(const void* x, int64_t xs, const void* w, int64_t ws
 }
 
 // BF16 GEMM whose every output has the same bits at any M and N (the LM head under batch invariance: both grammar-aware
-// heads, `ops.invariant_gemm`; docs/architecture.md, "Batch invariance"): out[m, n] = bf16(acc), acc one fp32 register
-// of one warp, zero at the start, then the mma.sync m16n8k16 instructions j = 0, 1, ..., K / 16 - 1 in that order,
-// instruction j taking k = 16j to 16j + 15 in `linear_rows_kernel`'s fragment slots (the same swizzled 64-element
-// stages and ldmatrix addresses), rounded once. No K split, no sum across warps or CTAs: an output's bits depend on its
-// row of x, its row of w and K alone. The tile shapes (`kVariants`: rows and outputs a CTA, a warp, pipeline stages)
-// change with M and N; they change which CTA and warp compute an output, never its instructions.
+// heads, `ops.invariant_gemm`; docs/architecture.md, "Batch invariance"). Each output is summed by one warp, in one
+// order: the mma.sync m16n8k16 instructions j = 0, 1, ..., K / 16 - 1 take k = 16j to 16j + 15 in
+// `linear_rows_kernel`'s fragment slots (the same swizzled 64-element stages and ldmatrix addresses); each pair of
+// instructions j = 2p, 2p + 1 sums into a register started at zero, and an IEEE fp32 add (round to nearest) adds that
+// partial into the output's running sum, started at zero; the sum is rounded to BF16 once. No K split, no sum across
+// warps or CTAs: an output's bits depend on its row of x, its row of w and K alone. The pairs' adds round to nearest,
+// where an MMA's own accumulation does not, so the sum is closer to the exact one than a chain of MMAs over K (as
+// cuBLAS runs it) gives. The tile shapes (`kVariants`: rows and outputs a CTA, a warp,
+// pipeline stages) change with M and N; they change which CTA and warp compute an output, never its arithmetic.
 // x and w stream through shared memory with cp.async, ST stages deep; rows and outputs past the matrix are zero-filled
 // and never stored. The grid is 1-D, M tiles fastest, so the CTAs that read one weight tile run together.
 namespace {
@@ -296,20 +299,32 @@ __global__ void __launch_bounds__(GemmTile<BM, BN, WM, WN, ST>::kThreads)
     const unsigned char* sx = smem + (st % ST) * (T::kXBytes + T::kWBytes);
     const unsigned char* sw = sx + T::kXBytes;
 #pragma unroll
-    for (int kk = 0; kk < kStage / 16; ++kk) {  // k-steps in order: instruction j = 4 st + kk
-      uint32_t a[T::kMI][4], b[T::kNI][4];
+    for (int kp = 0; kp < kStage / 32; ++kp) {  // instructions j = 4 st + 2 kp and j + 1
+      uint32_t a[2][T::kMI][4], b[2][T::kNI][4];
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int kk = 2 * kp + h;
+#pragma unroll
+        for (int i = 0; i < T::kMI; ++i)
+          ldsm4(smem_addr(sx + swz8(wm + 16 * i + (lane & 7) + 8 * ((lane >> 3) & 1), 2 * kk + (lane >> 4))), a[h][i]);
+#pragma unroll
+        for (int j = 0; j < T::kNI; ++j)
+          ldsm4(smem_addr(sw + swz8(wn + 16 * j + (lane & 7) + 8 * (lane >> 4), 2 * kk + ((lane >> 3) & 1))), b[h][j]);
+      }
 #pragma unroll
       for (int i = 0; i < T::kMI; ++i)
-        ldsm4(smem_addr(sx + swz8(wm + 16 * i + (lane & 7) + 8 * ((lane >> 3) & 1), 2 * kk + (lane >> 4))), a[i]);
 #pragma unroll
-      for (int j = 0; j < T::kNI; ++j)
-        ldsm4(smem_addr(sw + swz8(wn + 16 * j + (lane & 7) + 8 * (lane >> 4), 2 * kk + ((lane >> 3) & 1))), b[j]);
+        for (int j = 0; j < T::kNI; ++j) {  // the pair into a partial from zero, then one IEEE add into the sum
+          float t0[4] = {0.f, 0.f, 0.f, 0.f}, t1[4] = {0.f, 0.f, 0.f, 0.f};
+          mma16816(t0, a[0][i], b[0][j][0], b[0][j][1]);
+          mma16816(t1, a[0][i], b[0][j][2], b[0][j][3]);
+          mma16816(t0, a[1][i], b[1][j][0], b[1][j][1]);
+          mma16816(t1, a[1][i], b[1][j][2], b[1][j][3]);
 #pragma unroll
-      for (int i = 0; i < T::kMI; ++i)
-#pragma unroll
-        for (int j = 0; j < T::kNI; ++j) {
-          mma16816(acc[i][2 * j], a[i], b[j][0], b[j][1]);
-          mma16816(acc[i][2 * j + 1], a[i], b[j][2], b[j][3]);
+          for (int e = 0; e < 4; ++e) {
+            acc[i][2 * j][e] = __fadd_rn(acc[i][2 * j][e], t0[e]);
+            acc[i][2 * j + 1][e] = __fadd_rn(acc[i][2 * j + 1][e], t1[e]);
+          }
         }
     }
   }
@@ -363,8 +378,6 @@ constexpr InvariantGemm kVariants[] = {
     invariant_gemm_launch<128, 256, 64, 64, 2>,  // 5: many rows, wide N (8 warps, 96 KB)
 };
 constexpr int kNumVariants = (int)(sizeof(kVariants) / sizeof(kVariants[0]));
-constexpr int kVariantRows[kNumVariants] = {16, 16, 64, 64, 128, 128};
-constexpr int kVariantOutputs[kNumVariants] = {64, 128, 64, 128, 128, 256};
 
 int sm_count() {
   static int n = 0;
@@ -377,13 +390,13 @@ int sm_count() {
   return n;
 }
 
-// The tile shape for M and N: the fewest rows a CTA that cover M up to 128 (the weight streamed once), then the widest
-// outputs that still give every SM two CTAs. Any choice gives the same bits.
+// The tile shape for M and N, from the timings on an RTX PRO 6000 (188 SMs). A head of a whole vocabulary (N at least
+// 256 outputs an SM) streams its weight at few rows, on many narrow CTAs, and is bound by the tensor cores at many.
+// A gathered head of a few hundred or thousand rows has few CTAs: the narrowest tiles longest. Any choice gives the
+// same bits.
 int choose_variant(int M, int N) {
-  const int lo = M <= 16 ? 0 : M <= 64 ? 2 : 4;
-  const int64_t want = 2 * (int64_t)sm_count();
-  const int64_t m_tiles = (M + kVariantRows[lo] - 1) / kVariantRows[lo];
-  return m_tiles * ((N + kVariantOutputs[lo + 1] - 1) / kVariantOutputs[lo + 1]) >= want ? lo + 1 : lo;
+  if ((int64_t)N >= 256 * (int64_t)sm_count()) return M <= 32 ? 0 : M <= 64 ? 2 : 5;
+  return M <= 128 ? 0 : M <= 256 ? 1 : 2;
 }
 
 }  // namespace
