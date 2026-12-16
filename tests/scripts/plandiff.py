@@ -208,7 +208,7 @@ def _plain_value(v: Any) -> Any:
 
 # The schedulers' counters an example's record sums, beside its digest (they are not digested): a tree without one
 # counts 0
-COUNTERS = ("num_preemptions", "page_waits", "admissions_deferred", "step_id", "recomputed")
+COUNTERS = ("num_preemptions", "page_waits", "admissions_deferred", "step_id", "prompt_tokens")
 
 
 class Recorder:
@@ -225,14 +225,12 @@ class Recorder:
         self.cores = []
 
     def counters(self) -> dict[str, int]:
-        """`COUNTERS` summed over the example's schedulers; recomputed: the prompt tokens computed more than once (all
-        computed, less those of first admissions the cache did not serve)."""
+        """`COUNTERS` summed over the example's schedulers (prompt_tokens: the prompt tokens computed, a
+        readmission's again)."""
         out = dict.fromkeys(COUNTERS, 0)
         for core in self.cores:
-            sched = core.sched
-            for name in COUNTERS[:-1]:
-                out[name] += int(getattr(sched, name, 0))
-            out["recomputed"] += int(sched.prompt_tokens - sched.prefix_queries + sched.prefix_hits)
+            for name in COUNTERS:
+                out[name] += int(getattr(core.sched, name, 0))
         return out
 
     def add(self, event: tuple[str, list[tuple[str, Any]]]) -> None:
@@ -803,7 +801,7 @@ def _report(results: list[dict], args: argparse.Namespace, names: dict, out: Pat
         for f in r.get("detail_failed", ()):
             lines += ["", f"## {r['suite']}: a detail run failed: {f[:600]}"]
     lines += ["", "## The schedulers' counters, summed (base / new)", "",
-              "| suite | preemptions | page waits | admissions deferred | steps | recomputed prompt tokens | "
+              "| suite | preemptions | page waits | admissions deferred | steps | prompt tokens computed | "
               "changed with a deferred admission |", "|---|---|---|---|---|---|---|"]
     for r in results:
         c = r.get("compare")
