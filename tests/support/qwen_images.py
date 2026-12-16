@@ -18,6 +18,7 @@ from llm_mini_infer.vision import arena as px_arena
 from llm_mini_infer.vision.family import KEY_BASE
 from llm_mini_infer.vision.qwen import QwenVision
 
+from .harness import need_kw
 from .tiny_qwen import VL_TOKENS, make_tiny_vl_model
 
 START, END, PAD = VL_TOKENS["vision_start_token_id"], VL_TOKENS["vision_end_token_id"], VL_TOKENS["image_token_id"]
@@ -83,7 +84,7 @@ class Engine:
         self.sched = Scheduler(max_num_seqs=max_num_seqs, max_num_batched_tokens=budget, max_model_len=512,
                                page_size=4, num_pages=300, num_state_slots=nss, eos_token_ids=(), mtp_k=k,
                                prefix_caching=caching, decode_checkpoint_interval=64, encoder_rows=caps.encoder_rows,
-                               encoder_budget=caps.encoder_budget, positions=fam.positions)
+                               encoder_budget=caps.encoder_budget, positions=fam.positions, **need_kw())
         self.core = EngineCore(self.sched, self.runner)
         self.logits: dict[tuple[int, int], torch.Tensor] = {}
         self._slot_rid: dict[int, dict[int, int]] = {}

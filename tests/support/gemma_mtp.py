@@ -11,6 +11,7 @@ from llm_mini_infer.engine.messages import AddRequest, ImageRef
 from llm_mini_infer.sched.scheduler import Scheduler
 from llm_mini_infer.vision import family as vf
 
+from .harness import need_kw
 from .mtp_common import EOS, seq
 from .tiny_gemma import TINY_FULL_RATIO, gemma_cpu_runner, gemma_pools
 
@@ -28,7 +29,7 @@ class Run:
                  num_pages: int = 512, interval: int = 8, grammars=None, make=gemma_cpu_runner, window: int = W,
                  wps: int = 4, forced_prefix: bool = False, max_model_len: int = 256,
                  draft_counts: tuple[int, ...] = (), count_schedule: tuple[int, ...] = (), adaptive: bool = False,
-                 admission_need: str = "traffic", **runner_kw):
+                 admission_need: str | None = None, **runner_kw):
         target, assistant = pair
         if draft_counts:
             runner_kw["draft_counts"] = draft_counts
@@ -49,7 +50,7 @@ class Run:
                                batch_invariant=caps.batch_invariant, count_schedule=count_schedule,
                                draft_counts=caps.draft_counts if adaptive else (),
                                mixed_draft_counts=caps.mixed_draft_counts, draft_overrides=caps.draft_overrides,
-                               admission_need=admission_need, **mm)
+                               **need_kw(admission_need), **mm)
         self.core = EngineCore(self.sched, self.r)
         self.out: dict[int, list[int]] = {}
         self.finish: dict[int, int] = {}

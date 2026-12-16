@@ -15,6 +15,7 @@ from llm_mini_infer.runner.fake import PlanError
 from llm_mini_infer.sched.plan import CKPT_END_OF_STEP, SAMPLE, PlanBuilder
 from llm_mini_infer.sched.scheduler import Scheduler
 
+from ..support.harness import need_kw
 from ..support.tiny_qwen import GREEDY, Driver, Row, Step, cpu_runner, make_tiny_model, pools
 
 TOL = 2e-5
@@ -156,7 +157,7 @@ def run_engine(runner, reqs: list[dict], *, caching: bool, max_num_seqs: int = 3
     runner.configure(pc)
     sched = Scheduler(max_num_seqs=max_num_seqs, max_num_batched_tokens=budget, max_model_len=512, page_size=4,
                       num_pages=num_pages, num_state_slots=nss, eos_token_ids=(EOS,), prefix_caching=caching,
-                      decode_checkpoint_interval=64)
+                      decode_checkpoint_interval=64, **need_kw())
     core = EngineCore(sched, runner)
     out: dict[int, list[int]] = {}
     pending = sorted(reqs, key=lambda r: r.get("arrive", 0))

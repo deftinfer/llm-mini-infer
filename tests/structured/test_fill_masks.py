@@ -47,7 +47,7 @@ from ..support.catalog_schema import DOC
 from ..support.catalog_schema import PATH as CATALOG_SCHEMA
 from ..support.fake_grammar import FakeGrammar, spec
 from ..support.fuzzing import campaign_settings, event, fuzz_settings, saved_on_failure
-from ..support.harness import EOS, Spec
+from ..support.harness import EOS, Spec, need_kw
 from ..support.override_cases import run_override_workload
 from ..support.paths import MODELS_DIR
 from ..support.structured_cases import run as run_structured
@@ -164,7 +164,7 @@ class Rig:
     def __init__(self, grammars: Grammars, k: int = K, slots: int = 48, fresh: Any = None):
         self.sched = Scheduler(max_num_seqs=slots, max_num_batched_tokens=1024, max_model_len=1024, page_size=16,
                                num_pages=64, num_state_slots=slots + 1, eos_token_ids=tuple(sorted(grammars.eos)),
-                               mtp_k=k, grammars=grammars)
+                               mtp_k=k, grammars=grammars, **need_kw())
         self.k, self.fresh = k, fresh  # `fresh`: the oracle's matchers (`expected`)
         self.rows: list[tuple[int, int, bool, bool]] = []  # (slot, aid, device, masked)
         self.cases: list[str] = []  # each row's masks, by hand: m(ask), u(nread), p(ast_eos), d(ead), t(erminated)

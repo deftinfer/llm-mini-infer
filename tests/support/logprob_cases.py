@@ -14,6 +14,7 @@ from llm_mini_infer.grammar.engine import Grammars
 from llm_mini_infer.sched.scheduler import Scheduler
 
 from .fake_grammar import FakeGrammar, spec
+from .harness import need_kw
 from .tiny_gemma import gemma_cpu_runner, gemma_pools
 from .tiny_qwen import cpu_runner, pools
 
@@ -51,7 +52,8 @@ def run(kind: str, model: Any, k: int, reqs: list[dict], logprobs: bool, counter
     sched = Scheduler(max_num_seqs=max_num_seqs, max_num_batched_tokens=budget, max_model_len=pc.max_model_len,
                       page_size=pc.page_size, num_pages=pc.num_pages, num_state_slots=pc.num_state_slots,
                       eos_token_ids=(EOS,), mtp_k=k, grammars=Grammars(grammar), forced_prefix=True,
-                      eos_free_finish=True, logprobs=True, batch_invariant=r.capabilities().batch_invariant, **extra)
+                      eos_free_finish=True, logprobs=True, batch_invariant=r.capabilities().batch_invariant,
+                      **need_kw(), **extra)
     core = EngineCore(sched, r)
     logits: dict[tuple[int, int], torch.Tensor] = {}
     rids: list[int] = []

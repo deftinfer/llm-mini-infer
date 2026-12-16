@@ -222,6 +222,7 @@ class EngineStats(_Msg):
     page_waits_by: list[int] = []
     preemptions: list[int] = []
     admissions_deferred: int = 0
+    recomputed_tokens: int = 0  # cumulative: tokens readmissions computed again (their prompt and outputs)
     # structured output (cumulative)
     structured_requests: int = 0  # requests with a grammar the engine accepted
     grammar_compiles: int = 0  # grammars compiled (cache misses, failed ones included)

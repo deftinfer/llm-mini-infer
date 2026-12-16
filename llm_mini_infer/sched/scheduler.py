@@ -73,6 +73,7 @@ import logging
 import random
 import re
 import time
+from collections import deque
 from collections.abc import Callable, Hashable, Iterator
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -86,6 +87,7 @@ from ..cache.radix import KEY_DTYPE, Match, Node, RadixCache, Spans, lost_tokens
 from ..engine.messages import (
     ABORT_REASONS,
     ABORT_SHUTDOWN,
+    ABORT_STOP,
     CHECKPOINT_SOURCES,
     LOST_CAUSES,
     PREEMPT_CHUNK,
@@ -127,12 +129,15 @@ GRAMMAR_FAILED = "its grammar does not compile with this tokenizer"  # a rejecti
 _LEXER_ERROR = re.compile(r"lexer error: [a-z ]+(?:: \d+ >= \d+)?")
 # What admission counts of a request beyond its first chunk (`dev.scheduler.admission_need`; architecture.md, "The
 # scheduler"): nothing ("off"); the pages its known tokens will hold ("sequence"); and those of its whole remaining
-# reply ("reply"), or of the share of it that recent requests generated ("traffic"); a reply at most REPLY_CLIP tokens
-# (SGLang's CLIP_MAX_NEW_TOKENS)
+# reply ("reply"), or of the reply recent requests generated ("traffic"); a reply at most REPLY_CLIP tokens (SGLang's
+# CLIP_MAX_NEW_TOKENS). "traffic" counts a request's reply up to the longest of the last RECENT_REPLIES replies
+# that ended on their own (an EOS, a stop, max_tokens, a frontend's stop string; not an ignore_eos one), once it has
+# heard FIRST_REPLIES of them (before: the whole reply)
 ADMISSION_NEEDS = ("off", "sequence", "reply", "traffic")
 NEED_OFF, NEED_SEQUENCE, NEED_REPLY, NEED_TRAFFIC = range(4)
 REPLY_CLIP = 4096
-TRAFFIC_DECAY = 1 / 32  # "traffic": what the share falls by at each finish, to the largest share a finish generated
+RECENT_REPLIES = 32
+FIRST_REPLIES = 4
 
 
 class Unverified(IntEnum):
@@ -854,12 +859,16 @@ class Scheduler:
         self.preempted_by = [0, 0]  # num_preemptions by the path that preempted (PREEMPT_PATHS)
         self.admissions_deferred = 0  # admissions the rule deferred (`_admission_room`), page waits too
         # The admission rule: the pages it leaves for the admission pass under way (`_admit`; None: not counted yet),
-        # the windows' pages it counts as held (`_free_pages`), and under "traffic" the share of its remaining reply it
-        # counts for a request that may stop early (`_finish`)
+        # the windows' pages it counts as held (`_free_pages`), and under "traffic" the last replies' lengths
+        # (`_heard`) and what it counts, the longest of them (REPLY_CLIP until FIRST_REPLIES are heard)
         self._room: np.ndarray | None = None
         self._grid = _E64
         self._kept_wpages = _E64
-        self.reply_share = 1.0
+        self._kept_all = _E64
+        self._replies: deque[int] = deque(maxlen=RECENT_REPLIES)
+        self.reply_tokens = REPLY_CLIP
+        self.recomputed_tokens = 0  # prompt (and output) tokens readmissions computed: computed again
+        self.readmit = np.zeros(max_num_seqs + 1, bool)  # the slot's admission is a readmission
         self.encoder_tokens = 0  # embeddings computed
         self.encoder_hits = 0  # image spans prefilled from embeddings already in the cache
         self._building = False  # inside schedule(): encoder references dropped now are released after the plan
@@ -1070,6 +1079,8 @@ class Scheduler:
                 continue  # already finished: its outputs crossed the Abort
             self.num_aborts += 1
             self.aborts[reason] += 1
+            if reason == ABORT_STOP and self.need_mode == NEED_TRAFFIC and not req.ignore_eos:  # its reply ended
+                self._heard(int(self.n_out[req.slot]) if req.status == RUNNING else req.n_out)
             if req.status == RUNNING:
                 self._release(req, keep=req.unv < 0)  # unverified KV is not kept: nothing will verify it
             self._settle_unverified(req, Unverified.DROP)
@@ -1490,6 +1501,8 @@ class Scheduler:
             self._add_spans(row, req, start, end)
         self.num_sched[slot] = end
         self.mirror[slot] += end - start
+        if self.readmit[slot]:
+            self.recomputed_tokens += end - start
         self._budget.charge(end - start + nf)
         if nf:
             self._tails.append((row, slot, req, nf))
@@ -1763,6 +1776,7 @@ class Scheduler:
         if not req.t_admit_ns:
             req.t_admit_ns = time.perf_counter_ns()
         first = req.cached < 0
+        self.readmit[slot] = not first
         if first:
             req.cached = hit
             self.prefix_queries += req.prompt_len
@@ -1879,20 +1893,39 @@ class Scheduler:
             run = np.flatnonzero(self.aid > 0)
             n_out = self.n_out[run]
             known = self.plen[run] + n_out
-            end = known + self._reply_share(self.max_out[run] - n_out, self.ignore_eos[run])
-            peak, held = self._promised(run, known, end)
+            end = known + self._reply(self.max_out[run] - n_out, n_out, self.ignore_eos[run])
+            floor, held = self._promised(run, known)
             dec = self.decoding[run]
-            fin = (self.max_out[run] - n_out)[dec]  # tokens to its latest finish
-            grid = np.append(np.unique(fin), 1 << 40)
-            room = np.full(len(grid), free - int(np.maximum(peak[~dec] - held[~dec], 0).sum()), np.int64)
-            if dec.any():
+            fin = self.max_out[run] - n_out  # a decoding request's tokens to its latest finish
+            grid = np.append(np.unique(fin[dec]), 1 << 40)
+            at = np.minimum(known[:, None] + grid[None, :], end[:, None])  # its length at each point
+            grow = np.maximum(np.maximum(self._own_decoding(at, self.wown0[run, None]), floor[:, None]) - held[:, None],
+                              0)
+            room = free - grow.sum(axis=0)
+            if dec.any():  # a decoding request finished by a point frees its own pages instead
                 d = np.flatnonzero(dec)
-                at = np.minimum(known[d, None] + grid[None, :], end[d, None])  # its length at each point
-                grow = np.maximum(self._own_decoding(at, self.wown0[run[d], None]) - held[d, None], 0)
-                done = fin[:, None] < grid[None, :]
-                room -= np.where(done, -held[d, None], grow).sum(axis=0)
-            self._room, self._grid = room, grid
+                done = fin[d, None] < grid[None, :]
+                room -= np.where(done, -self._freed_at_finish(run[d])[:, None] - grow[d], 0).sum(axis=0)
+            self._room, self._grid = room.astype(np.int64), grid
         return self._room
+
+    def _freed_at_finish(self, slots: np.ndarray) -> np.ndarray:
+        """Per running request in `slots`, the pages its finish frees: those of its page tables that no other running
+        request holds, but for the pages of a window another request may resume from (`_free_pages`'s `_kept_all`),
+        which the cache keeps."""
+        cached = self.cache.tree_refs + (self.windows.refs if self.window else 0) if self.cache is not None else 0
+        alone = (self.kv.refcount - cached) == 1  # one running request's page
+        if len(self._kept_all):
+            alone[self._kept_all] = False
+        out = np.zeros(len(slots), np.int64)
+        for i, slot in enumerate(slots.tolist()):
+            req = self.slot_req[slot]
+            out[i] = int(np.count_nonzero(alone[req.pages]))
+            if self.window:
+                own = req.wpages[int(max(self.wlo[slot], self.wown0[slot])):]
+                if own:
+                    out[i] += int(np.count_nonzero(alone[own]))
+        return out
 
     def _used(self) -> np.ndarray:
         """Per page past the null page: whether a running request references it (`kv_usage`; cached-only pages are
@@ -1908,7 +1941,7 @@ class Scheduler:
         if self.cache is None:
             return self.kv.num_free
         free = int(np.count_nonzero(~self._used()))
-        self._kept_wpages = _E64
+        self._kept_wpages = self._kept_all = _E64
         if self.window:
             seen: set[int] = set()
             pages: list[int] = []
@@ -1920,22 +1953,29 @@ class Scheduler:
                         pages += self.windows.get(node.ckpt)[1]
                     node = node.parent
             if pages:
-                kept = np.unique(np.asarray(pages, np.int64))
-                kept = kept[self.kv.refcount[kept] == self.windows.refs[kept]]  # the cache's alone
-                self._kept_wpages = kept
+                self._kept_all = np.unique(np.asarray(pages, np.int64))
+                kept = self._kept_all[self.kv.refcount[self._kept_all] == self.windows.refs[self._kept_all]]
+                self._kept_wpages = kept  # the cache's alone
                 free -= len(kept)
         return free
 
-    def _reply_share(self, left: np.ndarray, ignore_eos: np.ndarray) -> np.ndarray:
-        """The reply tokens the rule counts for requests with `left` tokens to their max_tokens, at most REPLY_CLIP:
-        none ("sequence"), all ("reply"), or under "traffic" the share of them recent requests generated (`_finish`),
-        all for an ignore_eos request."""
+    def _reply(self, left: np.ndarray, n_out: np.ndarray, ignore_eos: np.ndarray) -> np.ndarray:
+        """The reply tokens the rule counts for requests with `left` tokens to their max_tokens, having generated
+        `n_out`, at most REPLY_CLIP: none ("sequence"), all ("reply"), or under "traffic" up to the longest of the last
+        replies (`reply_tokens`), all for an ignore_eos request."""
         left = np.clip(left, 0, REPLY_CLIP)
         if self.need_mode == NEED_SEQUENCE:
             return np.zeros_like(left)
         if self.need_mode == NEED_TRAFFIC:
-            return np.where(ignore_eos, left, np.ceil(left * self.reply_share).astype(np.int64))
+            return np.where(ignore_eos, left, np.minimum(left, np.maximum(self.reply_tokens - n_out, 0)))
         return left
+
+    def _heard(self, n: int) -> None:
+        """"traffic": a reply of n tokens ended (or, from a decode row short of pages, a reply the rule must count);
+        the longest of the last RECENT_REPLIES is what the rule counts."""
+        self._replies.append(min(int(n), REPLY_CLIP))
+        if len(self._replies) >= FIRST_REPLIES:
+            self.reply_tokens = max(self._replies)
 
     def _wpeak(self, chunk: np.ndarray | int) -> np.ndarray | int:
         """Window pages a request holds at most while its rows take `chunk` positions past its window (a prefill chunk;
@@ -1971,26 +2011,27 @@ class Scheduler:
         return peak
 
     def _chunk_max(self, left: np.ndarray | int) -> np.ndarray | int:
-        """The longest prefill chunk of a request with `left` prompt tokens to compute."""
+        """The longest prefill chunk of a request with `left` prompt tokens to compute: the chunk cap holds but for a
+        bidirectional image span, which goes whole into one chunk (`_span_end`)."""
         chunk = np.minimum(left, self.max_tokens)
-        return np.minimum(chunk, self.chunk_cap) if self.chunk_cap else chunk
+        return np.minimum(chunk, self.chunk_cap) if self.chunk_cap and not self.bidi else chunk
 
-    def _promised(self, run: np.ndarray, known: np.ndarray, end: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Per running request (slots `run`, of `known` tokens, the rule counting its reply to `end`): the pages it
-        holds at most of its own (`_own_peak`) and those it holds now; of a window only its own pages, not those of its
-        hit, which it releases without freeing what the cache holds."""
-        held = self.num_pages[run]
-        if not self.window:
-            return self._own_peak(known, end, 0, 0, None), held
-        own0, wlo = self.wown0[run], self.wlo[run]
-        held = held + self.num_wpages[run] - np.maximum(wlo, own0)
-        peak = self._own_peak(known, end, own0, wlo, None)
+    def _promised(self, run: np.ndarray, known: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Per running request (slots `run`, of `known` tokens): the pages it holds at most of its own until its prompt
+        ends (`_own_peak` at its prompt's end; 0 when decoding, past it), and those it holds now; of a window only its
+        own pages, not those of its hit, which it releases without freeing what the cache holds."""
+        held = self.num_pages[run].copy()
+        floor = np.zeros(len(run), np.int64)
+        own0, wlo = (self.wown0[run], self.wlo[run]) if self.window else (0, 0)
+        if self.window:
+            held += self.num_wpages[run] - np.maximum(wlo, own0)
         pre = np.flatnonzero(~self.decoding[run])
         if len(pre):
             s = run[pre]
-            peak[pre] = self._own_peak(self.total[s], end[pre], own0[pre], wlo[pre],
-                                       self._chunk_max(self.total[s] - self.num_sched[s]))
-        return peak, held
+            chunk = self._chunk_max(self.total[s] - self.num_sched[s])
+            floor[pre] = self._own_peak(known[pre], known[pre], own0[pre] if self.window else 0,
+                                        wlo[pre] if self.window else 0, chunk)
+        return floor, held
 
     def _admission_need(self, req: Req, m: Match) -> np.ndarray:
         """The pages admitting `req` with the hit `m` takes from the free ones (`_free_pages`), at each point of the
@@ -1999,7 +2040,8 @@ class Scheduler:
         that `_free_pages` counted free."""
         ps, hit = self.ps, m.hit
         known = len(req.tokens)
-        end = known + int(self._reply_share(np.asarray([req.max_out - req.n_out]), np.asarray([req.ignore_eos]))[0])
+        end = known + int(self._reply(np.asarray([req.max_out - req.n_out]), np.asarray([req.n_out]),
+                                      np.asarray([req.ignore_eos]))[0])
         copied = bool(self.draft_kv and hit and not hit % ps)  # the full page of hit − 1 is copied (`_admit_one`)
         own0 = hit // self.wps if self.window else 0
         prompt = int(self._own_peak(known, known, own0, self._wlow(hit) if self.window else 0,
@@ -3349,10 +3391,8 @@ class Scheduler:
 
     def _finish(self, slot: int) -> None:
         req = self.slot_req[slot]
-        if self.need_mode == NEED_TRAFFIC and not self.ignore_eos[slot] and self.max_out[slot] > 0:
-            # the largest share of a reply that a request generated, as the next finishes forget it
-            f = float(self.n_out[slot]) / float(self.max_out[slot])
-            self.reply_share = min(1.0, max(f, self.reply_share - TRAFFIC_DECAY))
+        if self.need_mode == NEED_TRAFFIC and not self.ignore_eos[slot]:
+            self._heard(int(self.n_out[slot]))
         self._release(req, keep=True)
         self._to_finished(req)
 
@@ -3738,8 +3778,8 @@ class Scheduler:
         self.num_preemptions += 1
         if path >= 0:
             self.preempted_by[path] += 1
-            if path == PREEMPT_DECODE and self.need_mode == NEED_TRAFFIC:  # the share counted too few of the replies
-                self.reply_share = min(1.0, 2 * self.reply_share)
+            if path == PREEMPT_DECODE and self.need_mode == NEED_TRAFFIC:  # the rule counted too short a reply
+                self._heard(2 * self.reply_tokens)
         self._to_waiting(req)
         log.debug("preempted request %s after %d tokens", req.label, k)
 

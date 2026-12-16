@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from llm_mini_infer.engine.messages import FinishReason
-from llm_mini_infer.sched.scheduler import REPLY_CLIP, Scheduler
+from llm_mini_infer.sched.scheduler import RECENT_REPLIES, REPLY_CLIP, Scheduler
 
 from ..support.harness import Harness, Spec
 from ..support.sched_cases import VOCAB, shared, stem
@@ -37,8 +37,8 @@ def closed_loop(h: Harness, specs: list[Spec], clients: int, max_turns: int = 50
 
 
 def recomputed(s: Scheduler) -> int:
-    """Prompt tokens computed more than once: computed, less those of first admissions the cache did not serve."""
-    return s.prompt_tokens - (s.prefix_queries - s.prefix_hits)
+    """Tokens computed again: those readmissions computed."""
+    return s.recomputed_tokens
 
 
 def issue(need: str, num_pages: int) -> Harness:
@@ -60,21 +60,24 @@ def twin(need: str, num_pages: int, k: int = 0, n: int = 48, **kw) -> tuple[Harn
 
 @pytest.mark.parametrize("pages", [2000, 110])
 def test_the_issues_reproduction(pages) -> None:
-    """#53: the small pool preempted 11 times. With the rule nothing is preempted or recomputed; with pages enough the
-    rule defers nothing and the plans are those without it."""
+    """#53: the small pool preempted. Counting the replies, nothing is preempted or computed again; counting the known
+    tokens alone, fewer requests are preempted, at the decode rows' growth. With pages enough no value defers an
+    admission and the plans are those without the rule."""
     runs = {}
-    for need in ("off", "traffic"):
+    for need in ("off", "sequence", "traffic"):
         h = issue(need, pages)
         h.run(check_every_turn=True)
         h.check()
         runs[need] = h
-    off, on = runs["off"].sched, runs["traffic"].sched
-    assert on.num_preemptions <= off.num_preemptions // 2 and recomputed(on) <= recomputed(off)
+    off, seq, on = runs["off"].sched, runs["sequence"].sched, runs["traffic"].sched
     if pages == 110:
-        assert off.num_preemptions == 11 and on.num_preemptions == 0 and on.admissions_deferred > 0
+        assert off.num_preemptions > 0 and recomputed(off) > 0
+        assert on.num_preemptions == recomputed(on) == 0 and on.admissions_deferred > 0
+        assert 0 < seq.num_preemptions <= off.num_preemptions // 2 and seq.preempted_by == [seq.num_preemptions, 0]
         assert on.page_waits_by[0] >= on.admissions_deferred
     else:
-        assert on.admissions_deferred == 0 and runs["off"].plans == runs["traffic"].plans
+        assert on.admissions_deferred == seq.admissions_deferred == 0
+        assert runs["off"].plans == runs["traffic"].plans == runs["sequence"].plans
 
 
 @pytest.mark.parametrize(("k", "pages"), [(0, 760), (0, 830), (5, 725), (5, 795)])
@@ -103,14 +106,21 @@ def own_pages(s: Scheduler, slot: int) -> int:
     return own
 
 
-@pytest.mark.parametrize("geometry", ["plain", "plain-mtp", "window", "window-mtp"])
+@pytest.mark.parametrize("geometry", ["plain", "plain-mtp", "window", "window-mtp", "window-images"])
 def test_the_need_covers_what_a_request_comes_to_hold(geometry) -> None:
     """Under "reply", with replies that run to max_tokens: the pages a request holds of its own at each turn never
-    exceed the need its admission counted, over hits on a shared prefix and readmissions after preemption."""
+    exceed the need its admission counted, over hits on a shared prefix and readmissions after preemption, and over
+    bidirectional image spans that a chunk takes whole past the chunk cap (Gemma 4's)."""
     k = 3 if geometry.endswith("mtp") else 0
     specs = [Spec(rid=i, prompt_len=0, prompt=shared(48, 20 + 7 * i, i), max_tokens=30 + 9 * i, seed=300 + i,
                   ignore_eos=True, arrive=3 * i, preempt_at=40 + 5 * i if i % 4 == 1 else None) for i in range(12)]
-    if geometry.startswith("window"):
+    if geometry == "window-images":
+        specs = [Spec(rid=i, prompt_len=0, prompt=stem(i, 90), max_tokens=20 + 3 * i, seed=300 + i, ignore_eos=True,
+                      arrive=2 * i, images=[(10, 16, 16, 50 + i)]) for i in range(10)]
+        h = window_harness(specs, window=16, page_size=4, full=20, num_pages=400, max_tokens=96, max_model_len=256,
+                           max_num_seqs=3, chunk_cap=8, bidirectional=True, encoder_rows=512, encoder_budget=128,
+                           admission_need="reply")
+    elif geometry.startswith("window"):
         h = window_harness(specs, window=16, page_size=4, full=20, num_pages=400, max_tokens=64, max_model_len=256,
                            max_num_seqs=4, mtp_k=k, draft_kv=False, admission_need="reply")
     else:
@@ -141,7 +151,10 @@ def test_the_need_covers_what_a_request_comes_to_hold(geometry) -> None:
     checked = [aid for aid in held if aid in counted]
     assert len(checked) >= 8, "too few admissions counted with something running"
     assert all(held[aid] <= counted[aid] for aid in checked), {a: (held[a], counted[a]) for a in checked}
-    assert min(counted[aid] - held[aid] for aid in checked) <= (2 if k else 0)  # tight; drafts: two pages of slack
+    if geometry == "window-images":  # its prompt's peak is counted with chunks past the cap: not tight
+        assert s.encoder_images > 0
+    else:  # tight; drafts: two pages of slack
+        assert min(counted[aid] - held[aid] for aid in checked) <= (2 if k else 0)
 
 
 def test_a_lone_request_is_admitted_whatever_it_may_hold() -> None:
@@ -171,16 +184,16 @@ def reference_room(s: Scheduler) -> np.ndarray:
     # request's path in a window another request resumed from or below which the tree forks
     tables = {p for req in s.slot_req if req is not None for p in [*req.pages, *(q for q in req.wpages if q)]}
     free = s.kv.num_pages - 1 - len(tables)
+    kept: set[int] = set()  # the pages of windows other requests may resume from, on the running requests' paths
     if s.window:
-        kept = set()
         for req in s.slot_req:
             node = req.lock if req is not None else None
             while node is not None:
                 if node.ckpt and (node.served or s.cache.forks(node)):
-                    kept |= {p for p in s.windows.get(node.ckpt)[1] if p not in tables}
+                    kept |= set(s.windows.get(node.ckpt)[1])
                 node = node.parent
-        free -= len(kept)
-    rows, prefill = [], 0
+        free -= len(kept - tables)
+    rows, prefill = [], []
     for slot, req in enumerate(s.slot_req):
         if req is None:
             continue
@@ -190,7 +203,7 @@ def reference_room(s: Scheduler) -> np.ndarray:
         if s.need_mode == 1:
             share = 0
         elif s.need_mode == 3 and not req.ignore_eos:
-            share = int(np.ceil(share * s.reply_share))
+            share = min(share, max(s.reply_tokens - n_out, 0))
         end = known + share
         own0, wlo = int(s.wown0[slot]), int(s.wlo[slot])
 
@@ -200,18 +213,23 @@ def reference_room(s: Scheduler) -> np.ndarray:
 
         held = int(s.num_pages[slot]) + (int(s.num_wpages[slot]) - max(wlo, own0) if s.window else 0)
         if s.decoding[slot]:
-            rows.append((left, held, lambda t, known=known, end=end, at=at: at(min(known + t, end))))
+            own = [*req.pages, *(q for q in req.wpages[max(wlo, own0):] if q)]
+            others = [p for other in s.slot_req if other is not None and other is not req
+                      for p in [*other.pages, *(q for q in other.wpages if q)]]
+            freed = sum(1 for p in own if p not in others and p not in kept)
+            rows.append((left, held, freed, lambda t, known=known, end=end, at=at: at(min(known + t, end))))
             continue
-        peak = at(end)
+        floor = at(known)  # in prefill: at the prompt's end, decoding from there one token a step, never finished
         if s.window:
             total = int(s.total[slot])
             chunk = min(total - int(s.num_sched[slot]), s.max_tokens, s.chunk_cap or 1 << 40)
             seq = -(-(total + r) // s.wps)
             pcap = -(-(s.window + chunk + r + s.wps - 2) // s.wps)
-            peak = max(peak, -(-(total + r) // ps) + min(seq - wlo, pcap, seq - own0))
-        prefill += max(peak - held, 0)
-    grid = [*sorted({left for left, _, _ in rows}), 1 << 40]
-    return np.asarray([free - prefill - sum(-held if left < g else max(f(g) - held, 0) for left, held, f in rows)
+            floor = max(floor, -(-(total + r) // ps) + min(seq - wlo, pcap, seq - own0))
+        prefill.append((held, lambda t, known=known, end=end, at=at, floor=floor: max(floor, at(min(known + t, end)))))
+    grid = [*sorted({left for left, _, _, _ in rows}), 1 << 40]
+    return np.asarray([free - sum(max(f(g) - held, 0) for held, f in prefill)
+                       - sum(-freed if left < g else max(f(g) - held, 0) for left, held, freed, f in rows)
                        for g in grid], np.int64)
 
 
@@ -229,7 +247,7 @@ def test_the_room_is_recounted_at_each_pass(geometry) -> None:
     else:
         h = Harness(specs=specs, vocab=VOCAB, page_size=4, num_pages=160, max_num_seqs=5, max_tokens=48,
                     max_model_len=256, checkpoint_slots=8, grid=8)
-    s, seen = h.sched, {"running": 0, "idle": 0, "kept": 0}
+    s, seen = h.sched, {"running": 0, "idle": 0, "kept": 0, "carried": 0}
     step = h.core.step
 
     def check():
@@ -246,10 +264,25 @@ def test_the_room_is_recounted_at_each_pass(geometry) -> None:
         s._room = None
         return report
 
+    admit = s._admit
+
+    def carried(admitted):  # what a pass leaves, against a recount once it ends
+        admit(admitted)
+        if admitted and s._room is not None and all(r.slot and not s.decoding[r.slot] for r in admitted):
+            room, grid = s._room.copy(), s._grid.copy()
+            s._room = None
+            new = s._admission_room()
+            assert np.array_equal(s._grid, grid), (h.turn, grid, s._grid)
+            # equal, but in window mode, where a request's remaining chunks, shorter by its first, may peak lower
+            assert (new >= room).all() if s.window else np.array_equal(new, room), (h.turn, room, new)
+            seen["carried"] += 1
+
+    s._admit = carried
     h.core.step = check
     h.run(check_every_turn=True)
     h.check(failed_ok=True)
     assert seen["running"] > 50 and seen["idle"] > 0 and s.num_aborts > 0 and s.num_failed > 0
+    assert seen["carried"] > 0
     assert s.num_preemptions > 0 and (geometry == "plain" or seen["kept"] > 0)
 
 
@@ -266,16 +299,151 @@ def test_replies_far_shorter_than_max_tokens_do_not_hold_the_pool_empty() -> Non
         return h.sched, float(np.mean(running[len(running) // 2:-100]))
 
     (_, a), (_, b), (traffic, c) = go("off"), go("reply"), go("traffic")
-    assert traffic.num_preemptions == 0 and traffic.reply_share < 0.05
+    assert traffic.num_preemptions == 0 and traffic.reply_tokens == 21  # the replies: 20 tokens and the EOS
     assert b < a - 1 and c >= a - 0.25, (a, b, c)
 
 
-def test_the_reply_counted_is_clipped() -> None:
-    """At most REPLY_CLIP reply tokens count, and under "traffic" an ignore_eos request's whole reply."""
+def test_the_reply_counted() -> None:
+    """At most REPLY_CLIP reply tokens count; under "traffic" up to the longest of the last replies, less what the
+    request generated, and an ignore_eos request's whole reply."""
     s = Harness(admission_need="traffic").sched
-    s.reply_share = 0.25
-    left = np.asarray([10, 9000, 9000, -3])
-    assert s._reply_share(left, np.asarray([False, False, True, False])).tolist() == [3, 1024, REPLY_CLIP, 0]
+    for n in (40, 7, 60):
+        s._heard(n)
+        assert s.reply_tokens == REPLY_CLIP  # too few heard yet: the whole reply
+    s._heard(3)
+    assert s.reply_tokens == 60
+    for _ in range(RECENT_REPLIES - 2):
+        s._heard(5)
+    assert s.reply_tokens == 60  # still among the last RECENT_REPLIES
+    left, n_out = np.asarray([10, 9000, 9000, -3, 100]), np.asarray([0, 0, 0, 0, 70])
+    ign = np.asarray([False, False, True, False, False])
+    assert s._reply(left, n_out, ign).tolist() == [10, 60, REPLY_CLIP, 0, 0]
+    s._heard(5)
+    assert s.reply_tokens == 5
+    s.need_mode = 2  # reply
+    assert s._reply(left, n_out, ign).tolist() == [10, REPLY_CLIP, REPLY_CLIP, 0, 100]
+
+
+def traffic_loop(specs: list[Spec], need: str, stop_at: int | None = None, pages: int = 300,
+                 max_model_len: int = 8192) -> tuple[Scheduler, float]:
+    """A plain pool of 16-token pages, 16 clients in a closed loop; `stop_at`: the frontend aborts a request once it
+    has that many tokens (its stop string). Returns the scheduler and the mean running requests over the run's second
+    half, but its last turns (where the clients run out)."""
+    from llm_mini_infer.engine.messages import ABORT_STOP, Abort
+
+    h = Harness(specs=specs, vocab=VOCAB, page_size=16, num_pages=pages, max_num_seqs=16, max_tokens=512,
+                max_model_len=max_model_len, checkpoint_slots=8, grid=16, admission_need=need)
+    queue, live, running = list(specs), set(), []
+    while h.turn < 60_000:
+        while queue and len(live) < 16:
+            sp = queue.pop(0)
+            h.add(sp)
+            live.add(sp.rid)
+        report = h.core.step()
+        if report is not None:
+            h.collect(report)
+        if stop_at is not None:
+            stop = [r for r in live if not h.results[r].finish and len(h.results[r].tokens) >= stop_at]
+            if stop:
+                h.core.handle(Abort(rids=stop, reason=ABORT_STOP))
+                for r in stop:
+                    h.results[r].finish = FinishReason.ABORT
+        h.sched.check_accounting()
+        running.append(h.sched.num_running)
+        live = {r for r in live if not h.results[r].finish}
+        h.turn += 1
+        if not queue and not live and not h.core.busy:
+            h.check()
+            return h.sched, float(np.mean(running[len(running) // 2:-60]))
+    raise AssertionError("not idle")
+
+
+@pytest.mark.parametrize("case", ["mixed", "stop strings", "past the clip"])
+def test_traffic_counts_the_replies_requests_generate(case) -> None:
+    """Replies that stop far below max_tokens: a quarter of the requests are calls with max_tokens 4 that end there,
+    and the others stop after 41 tokens of 4,000; or every reply ends on a frontend's stop string (an abort) after 20;
+    or every reply is 301 tokens of 32,000 (past REPLY_CLIP). "reply" holds pages for the whole replies and runs one
+    request at a time. Once "traffic" has heard the replies, it runs as many as admitting on the first chunk does in
+    the first two, and counts the 301 tokens in the third, with no preemption: there the pool holds 11 replies at
+    once, and the first chunk alone runs 15 by preempting."""
+    stop_at, max_model_len = None, 8192
+    if case == "mixed":
+        specs = [Spec(rid=i, prompt_len=100, max_tokens=4, seed=1000 + i) if i % 4 == 0 else
+                 Spec(rid=i, prompt_len=100, max_tokens=4000, seed=1000 + i, eos_after=40) for i in range(200)]
+    elif case == "stop strings":
+        specs = [Spec(rid=i, prompt_len=100, max_tokens=4000, seed=1000 + i, stop_strings=True) for i in range(120)]
+        stop_at = 20
+    else:
+        specs = [Spec(rid=i, prompt_len=100, max_tokens=32000, seed=1000 + i, eos_after=300) for i in range(120)]
+        max_model_len = 33000
+    off, a = traffic_loop(specs, "off", stop_at, max_model_len=max_model_len)
+    _, b = traffic_loop(specs, "reply", stop_at, max_model_len=max_model_len)
+    traffic, c = traffic_loop(specs, "traffic", stop_at, max_model_len=max_model_len)
+    assert traffic.num_preemptions == 0 and b < 1.5, (a, b, c)
+    if case == "past the clip":
+        assert traffic.reply_tokens == 301 and off.num_preemptions > 0 and c > 9, (a, b, c)
+    else:
+        assert c >= 0.97 * a, (a, b, c)
+
+
+def test_traffic_learns_longer_replies() -> None:
+    """Replies of 21 tokens, then of 301: the requests admitted on the short ones' count grow past it, a decode row
+    short of pages preempts and counts twice the longest reply, and the preemptions stop once the long replies are
+    heard."""
+    specs = [Spec(rid=i, prompt_len=100, max_tokens=4000, seed=1000 + i, eos_after=20 if i < 64 else 300)
+             for i in range(200)]
+    bumps = []
+    heard = Scheduler._heard
+
+    def spy(self, n):
+        before = self.reply_tokens
+        heard(self, n)
+        if n == 2 * before:  # a decode row short of pages: twice what the rule counted
+            bumps.append((before, self.reply_tokens))
+
+    Scheduler._heard = spy
+    try:
+        s, _ = traffic_loop(specs, "traffic", pages=200)
+    finally:
+        Scheduler._heard = heard
+    assert 0 < s.preempted_by[0] == s.num_preemptions <= 16 and s.reply_tokens == 301
+    assert bumps and bumps[0] == (21, 42), bumps  # the first preemption: twice the short replies
+
+
+def test_traffic_hears_no_ignore_eos_reply() -> None:
+    """An ignore_eos request's reply is its max_tokens, counted whole: it tells nothing of where others stop, and the
+    rule counts the others at the replies that stopped on their own (the chat and the scene halves of a mixed load)."""
+    specs = [Spec(rid=i, prompt_len=60, max_tokens=120, seed=1000 + i, ignore_eos=True) if i % 2 else
+             Spec(rid=i, prompt_len=60, max_tokens=4000, seed=1000 + i, eos_after=10) for i in range(40)]
+    s, _ = traffic_loop(specs, "traffic", pages=600)
+    assert s.reply_tokens == 11
+
+
+def test_the_window_bound_is_the_largest_a_row_holds() -> None:
+    """`Scheduler._wpeak`: over every length a row reaches and every offset of the window pages, the most window pages
+    a decode row or a prefill chunk holds is the bound, which it reaches."""
+    for window, wps, k in ((16, 4, 0), (16, 4, 3), (256, 4, 5), (1024, 16, 5), (24, 8, 2)):
+        h = window_harness([], window=window, page_size=wps, full=5 * wps, mtp_k=k, draft_kv=False,
+                           max_model_len=4 * window + 64)
+        s, r = h.sched, h.sched.reserve
+        for chunk in (0, 1, wps, 3 * wps + 1, window):
+            held = [-(-(end + r) // wps) - max(0, end - chunk - window + 1) // wps
+                    for end in range(chunk, 3 * window + chunk)]  # a row's pages to end + reserve, from its query on
+            assert max(held) == s._wpeak(chunk), (window, wps, k, chunk, max(held), s._wpeak(chunk))
+
+
+@pytest.mark.parametrize("pages", range(104, 120, 3))
+def test_a_finish_frees_only_the_pages_no_other_request_holds(pages) -> None:
+    """Two requests on one 64-token prefix and a third: when the first, short one finishes, the prefix pages it shared
+    stay held by the second. The rule credits only its own pages, so nothing is preempted."""
+    specs = [Spec(rid=0, prompt_len=0, prompt=shared(64, 4, 0), max_tokens=8, seed=11, ignore_eos=True),
+             Spec(rid=1, prompt_len=0, prompt=shared(64, 4, 1), max_tokens=200, seed=12, ignore_eos=True),
+             Spec(rid=2, prompt_len=0, prompt=stem(7, 8), max_tokens=200, seed=13, ignore_eos=True, arrive=4)]
+    h = Harness(specs=specs, vocab=VOCAB, page_size=4, num_pages=pages, max_num_seqs=4, max_tokens=64,
+                max_model_len=512, checkpoint_slots=8, grid=8, hybrid=False, admission_need="reply")
+    h.run(check_every_turn=True)
+    h.check()
+    assert h.sched.num_preemptions == 0 and h.sched.prefix_hits >= 64
 
 
 def test_a_waiting_request_evicts_nothing_for_the_rule() -> None:

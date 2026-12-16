@@ -20,7 +20,7 @@ from llm_mini_infer.engine.messages import CHECKPOINT_SOURCES, FinishReason
 from llm_mini_infer.sched.plan import reserve_positions
 
 from ..support.fuzzing import campaign_settings, saved_on_failure
-from ..support.harness import Harness, Spec
+from ..support.harness import Harness, Spec, pressure_need
 from ..support.sched_cases import VOCAB, check_plans, output_of, shared, stem
 from ..support.workloads import cache_workloads, pressure_pairs, run_cache_workload
 
@@ -36,7 +36,7 @@ def test_random_cache_workloads(w) -> None:
 @given(pressure_pairs())
 def test_random_pressure_pairs(w) -> None:
     with saved_on_failure("cache_pressure", w):
-        run_cache_workload(w)
+        run_cache_workload({**w, **pressure_need()})
 
 
 def test_siblings_wait_one_step_then_hit_the_branch_point() -> None:

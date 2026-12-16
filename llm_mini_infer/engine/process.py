@@ -232,6 +232,7 @@ class EngineLoop:
                            step_images_counts=list(c.images_hist), step_images_sum=c.images_sum,
                            page_waits=s.page_waits, page_waits_by=list(s.page_waits_by),
                            preemptions=list(s.preempted_by), admissions_deferred=s.admissions_deferred,
+                           recomputed_tokens=s.recomputed_tokens,
                            structured_requests=s.structured_requests, grammar_rejects=s.grammar_rejects,
                            backpressure_pauses=self.pauses, backpressure_paused=s.paused,
                            backpressure_waits=self.waits,

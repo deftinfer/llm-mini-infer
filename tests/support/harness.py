@@ -28,9 +28,25 @@ BATCH_INVARIANT_ENV = "LLM_MINI_INFER_TEST_BATCH_INVARIANT"
 # Set to 1: the strict checks' reference implementations (`FakeRunner(full_checks=True)`, `check_accounting(full=True)`,
 # `RadixCache.check(full=True)`), slower, with the same results and errors (docs/development.md, "Fuzzing")
 FULL_CHECKS_ENV = "LLM_MINI_INFER_TEST_FULL_CHECKS"
-# Set to one of the scheduler's ADMISSION_NEEDS: every harness without an explicit `admission_need` runs with it (the
-# fuzz campaign and the plan-diff harness with one value of `dev.scheduler.admission_need`; docs/development.md)
+# Set to one of the scheduler's ADMISSION_NEEDS: every scheduler the tests build without an explicit `admission_need`
+# runs with it (a pass of the fuzz campaign or the plan-diff harness with one value of
+# `dev.scheduler.admission_need`; docs/development.md); unset, the scheduler's default, but in the pressure suites
+# (`pressure_need`)
 ADMISSION_NEED_ENV = "LLM_MINI_INFER_TEST_ADMISSION_NEED"
+# The fuzz suites drawn to preempt and readmit (small pools), which the default admission prevents: they admit on the
+# first chunk's pages unless ADMISSION_NEED_ENV says otherwise
+PRESSURE_SUITES = ("cache_pressure", "window_pressure", "arena_pressure")
+
+
+def need_kw(need: str | None = None) -> dict[str, str]:
+    """A scheduler's `admission_need` keyword: `need`, else ADMISSION_NEED_ENV's, else none (its default)."""
+    need = need or os.environ.get(ADMISSION_NEED_ENV)
+    return {"admission_need": need} if need else {}
+
+
+def pressure_need() -> dict[str, str]:
+    """A pressure suite's admission (`PRESSURE_SUITES`): ADMISSION_NEED_ENV's, else "off"."""
+    return {"admission_need": os.environ.get(ADMISSION_NEED_ENV) or "off"}
 PAD = 990  # the image placeholder token of the harness's prompts
 QWEN = QwenVision(start_id=988, pad_id=PAD, end_id=989, patch=16, merge=2, temporal=2, min_pixels=1,
                   max_pixels=1 << 30, mean=(0.5,) * 3, std=(0.5,) * 3, rescale=1 / 255, mrope=True)
@@ -171,8 +187,7 @@ class Harness:
         wps = (window_page_size or page_size) if window else 0
         want = batch_invariant if batch_invariant is not None else os.environ.get(BATCH_INVARIANT_ENV) == "1"
         self.full_checks = os.environ.get(FULL_CHECKS_ENV) == "1"
-        need = admission_need if admission_need is not None else os.environ.get(ADMISSION_NEED_ENV)
-        need_arg = {} if need is None else dict(admission_need=need)
+        need_arg = need_kw(admission_need)
 
         def scheduler(inv: bool) -> Scheduler:
             return Scheduler(max_num_seqs=max_num_seqs, max_num_batched_tokens=max_tokens,

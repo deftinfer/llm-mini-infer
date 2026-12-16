@@ -264,8 +264,8 @@ class DevSchedulerConfig(_Group):
     mixed_step_row_tokens: int | None = None
     # What admission secures of a request beyond its first chunk's pages (architecture.md, "The scheduler"): "off",
     # nothing; else it waits until the pages it will come to hold fit beside what the running requests will still
-    # take: its known tokens ("sequence"), and its remaining reply ("reply"), or the share of it that recent requests
-    # generated ("traffic")
+    # take: its known tokens ("sequence"), and its remaining reply ("reply"), or of it up to the longest of the last
+    # replies ("traffic")
     admission_need: Literal["off", "sequence", "reply", "traffic"] = "traffic"
 
 
