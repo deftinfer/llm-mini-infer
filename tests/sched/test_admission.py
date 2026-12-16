@@ -611,3 +611,32 @@ def test_counting_the_replies_nothing_is_preempted(first) -> None:
         h.run(max_turns=20_000, check_every_turn=True)
         h.check()
         assert h.sched.preempted_by == [0, 0], (seed, geom, h.sched.preempted_by)
+
+
+def test_a_match_into_a_long_cached_reply_counts_only_what_it_reaches() -> None:
+    """A newcomer matches a few tokens past its hit into a long cached prompt: its insert splits that node where they
+    part, and locks only the tree's pages up to there. It counts those, not the long prompt's other pages, and is
+    admitted beside a long running request at once."""
+    x = stem(3, 160)
+    specs = [Spec(rid=0, prompt_len=0, prompt=shared(64, 0, 0) + x, max_tokens=2, seed=11),
+             Spec(rid=1, prompt_len=0, prompt=stem(5, 20), max_tokens=300, seed=12, ignore_eos=True, arrive=20),
+             Spec(rid=2, prompt_len=0, prompt=shared(64, 0, 0) + x[:6] + stem(9, 10), max_tokens=10, seed=13,
+                  ignore_eos=True, arrive=40)]
+    h = Harness(specs=specs, vocab=VOCAB, page_size=4, num_pages=120, max_num_seqs=4, max_tokens=64,
+                max_model_len=512, hybrid=False, admission_need="reply")
+    s, need = h.sched, h.sched._admission_need
+    counted = []
+
+    def spy(req, m):
+        n = need(req, m)
+        if req.rid == 2:
+            counted.append((m.hit, m.kv_len, int(n[-1])))
+        return n
+
+    s._admission_need = spy
+    h.run(check_every_turn=True)
+    h.check()
+    hit, kv_len, n = counted[0]
+    assert (hit, kv_len) == (68, 70) and s.admissions_deferred == 0 and s.num_preemptions == 0, counted
+    # its own pages, its hit's (the cache's alone since the first request finished), and the one page past its hit
+    assert n == -(-(80 + 10 + s.reserve) // 4) + 1, counted

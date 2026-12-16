@@ -865,7 +865,7 @@ class Scheduler:
         self._grid = _E64
         self._kept_wpages = _E64
         self._kept_all = _E64
-        self._owner = self._fin = self._locks = _E64
+        self._owner = self._fin = self._locks = self._shared = _E64
         self._replies: deque[int] = deque(maxlen=RECENT_REPLIES)
         self.reply_tokens = REPLY_CLIP
         self.recomputed_tokens = 0  # prompt (and output) tokens readmissions computed: computed again
@@ -1799,6 +1799,8 @@ class Scheduler:
         self.fe_rid[slot] = req.rid
         if self._room is not None:
             self._room -= need
+            if len(self._shared):
+                self._owner[self._shared] = -1
         self.plen[slot] = req.prompt_len
         self.wown0[slot] = hit // wps if self.window else 0
         self.mirror[slot] = self.num_sched[slot] = hit  # its chunk's row moves both (`_chunk_row`)
@@ -1927,7 +1929,8 @@ class Scheduler:
         cached = self.cache.tree_refs + (self.windows.refs if self.window else 0) if self.cache is not None else 0
         alone = (self.kv.refcount - cached) == 1  # one running request's page
         alone[0] = False
-        alone[self._locks >= 2] = False  # another request's lock keeps it in the tree once this one finishes
+        if len(self._locks):  # another request's lock keeps it in the tree once this one finishes
+            alone[self._locks >= 2] = False
         if len(self._kept_all):
             alone[self._kept_all] = False
         owner = np.full(self.kv.num_pages, -1, np.int64)
@@ -2087,28 +2090,41 @@ class Scheduler:
         if not m.path:
             return need
         full, tail = self.cache.hit_pages(m) if hit else ([], 0)
-        shared, copies, wshared = full[:len(full) - copied], [tail] if tail else full[len(full) - copied:], []
-        # the tree's pages past the hit on the matched path: its insert locks them though it computes its own
-        taken = {*full, *copies}
-        shared += sorted({p for node in m.path if node.end > hit for p in (*node.pages, node.tail) if p} - taken)
+        shared, copies = full[:len(full) - copied], [tail] if tail else full[len(full) - copied:]
+        wcopies: list[int] = []
+        wshared: list[int] = []
+        # the tree's pages past the hit on the matched path, up to the match's end, where its insert splits the path:
+        # it locks them though it computes its own
+        last = (min(m.kv_len, known) - 1) // ps  # the last page index the match reaches
+        past = set()
+        for node in m.path:
+            if node.end > hit:
+                lo = node.start // ps
+                past |= {p for j, p in enumerate(node.pages) if lo + j <= last}
+                if node.tail and node.end // ps <= last:
+                    past.add(node.tail)
+        shared += sorted(past - {*full, *copies})
         if self.window and hit:
             lo, wp = self.windows.get(m.node.ckpt)
             wshared = wp[:hit // self.wps - lo]
             if hit % self.wps:
-                copies.append(wp[-1])
-        pages = np.asarray(shared + wshared + copies, np.int64)
+                wcopies.append(wp[-1])
+        full_pages = shared + copies  # the full pages it shares, or that its lock keeps in the tree
+        pages = np.asarray(full_pages + wshared + wcopies, np.int64)
         cached = self.cache.tree_refs[pages] + (self.windows.refs[pages] if self.window else 0)
         only = self.kv.refcount[pages] == cached  # the cache's alone: counted free
         if len(self._kept_wpages):
             only &= ~np.isin(pages, self._kept_wpages)
         need += int(np.count_nonzero(only))
         # A running request's alone (`_exclusive`): a full page is free in the room after its finish, a window page is
-        # also among those it holds, so that it takes a page in its place when it slides past it
-        owner = self._owner[pages[:len(shared)]]
+        # also among those it holds, so that it takes a page in its place when it slides past it. Once admitted, this
+        # request shares them: no later admission of the pass counts them again (`_admit_one`)
+        owner = self._owner[pages[:len(full_pages)]]
         fins = self._fin[owner[owner >= 0]]
         if len(fins):
             need += (fins[:, None] < self._grid[None, :]).sum(axis=0)
-        need += int(np.count_nonzero(self._owner[pages[len(shared):len(shared) + len(wshared)]] >= 0))
+        need += int(np.count_nonzero(self._owner[pages[len(full_pages):]] >= 0))
+        self._shared = pages[self._owner[pages] >= 0]
         return need
 
     # -- structured output ------------------------------------------------------------------------------------
