@@ -3,7 +3,8 @@ each split step's sampling graph in the variant its heads name (dense and whole 
 sparse and universe `_p`), through the scheduler in window mode on `gemma_gpu`'s tiny pair (the real head
 dims). Under batch invariance, on the FP8 pair, the sparse head changes no token. Plus the numerics the sparse head
 rests on, at Gemma 4 31B's head width: under batch invariance (`ops.invariant_logits`) the gathered head's logits are
-the dense head's columns bit for bit at every row count.
+the dense head's columns bit for bit at every row count; without it (the model's `head_logits`), bit for bit at up to
+`models.gemma4.model.SMALL_M` rows and at least as exact as the dense head's from cuBLAS above.
 
 Two BF16 runs agree token for token up to a near tie of transformers' fp32 logits (`gemma_gpu.agree`).
 CUDA only."""
@@ -22,7 +23,7 @@ from ..support.gemma_gpu import NEAR, gpu_run, reference
 from ..support.gemma_gpu import fp8_pair as fp8_pair  # the fixture: an FP8 target and its assistant
 from ..support.gemma_gpu import pair as pair  # the fixture: test_gemma4_mtp_gpu's tiny pair in BF16
 from ..support.gemma_heads_gpu import MANY, VOCAB, json_like
-from ..support.kernel_cases import gemm_exactness
+from ..support.kernel_cases import bf16_key, gemm_exactness
 from ..support.mtp_common import EOS
 
 pytestmark = pytest.mark.gpu(reason="needs a CUDA GPU and the kernel library")
@@ -148,3 +149,39 @@ def test_the_gathered_head_has_the_dense_heads_bits(m) -> None:
     assert torch.equal(sub, full) and torch.equal(full, softcap(ops.invariant_gemm(h, w), 30.0).float()[:, ids])
     r = gemm_exactness(ops.invariant_gemm(h, w)[:, ids], linear(h, w)[:, ids], h, w.index_select(0, ids))
     assert r["got_exact"] >= max(0.999, r["old_exact"] - 1e-4) and r["worse"] <= 1e-4 and r["outside"] == 0, r
+
+
+@pytest.mark.parametrize("m", [1, 2, 6, 24, 48, 96, 384])
+def test_the_gathered_head_is_at_least_as_exact_as_the_dense_one(m) -> None:
+    """Without batch invariance, at Gemma 4 31B's head width (5,376; 65,536 rows here, 300 of them a union padded to
+    1,024): the sparse head's logits (`GrammarSampling.sparse_logits` with the model's `head_logits`: the rows gathered,
+    `linear` with fp32 partial sums (`fp32_reduction`), the BF16 softcap of 30) are the dense head's columns bit for bit
+    at up to SMALL_M rows (our small-M kernel), and above it at least as close to the fp32-accumulated result as the
+    dense head's (cuBLAS picks its kernel by N; with BF16 partial sums, torch's default, a narrow GEMM put 40% of them
+    off, by up to their sign): 99.9% or more exact, and the argmax over a mask's tokens the dense head's but where the
+    dense head itself is off the fp32 result."""
+    from llm_mini_infer.models.gemma4.model import SMALL_M, head_logits, softcap
+    from llm_mini_infer.runner.cuda.heads import GrammarSampling
+
+    g = torch.Generator(device="cuda").manual_seed(m)
+    w = (torch.randn((65_536, 5_376), generator=g, device="cuda") * 0.02).to(torch.bfloat16)
+    h = torch.randn((m, 5_376), generator=g, device="cuda").to(torch.bfloat16)
+    ids = torch.randperm(65_536, generator=g, device="cuda")[:300].sort().values
+    gs = GrammarSampling(grammar=True, sparse=True, universe=False, rows=1_024, vocab=65_536, head=w,
+                         logits=partial(head_logits, cap=30.0))
+    gs.allocate(m)
+    gs.sp_src.fill_(-1)
+    gs.sp_src[:300] = ids.to(torch.int32)  # padding gathers row 0
+    sub = gs.sparse_logits(h)[:, :300].to(torch.bfloat16)  # BF16 values, widened: exact back
+    full = head_logits(h, w, cap=30.0)[:, ids].to(torch.bfloat16)
+    exact = softcap((h.float() @ w.index_select(0, ids).float().t()).to(torch.bfloat16), 30.0)
+    if m <= SMALL_M:
+        assert torch.equal(sub, full)
+        return
+    ds, df = (bf16_key(sub) - bf16_key(exact)).abs(), (bf16_key(full) - bf16_key(exact)).abs()
+    s_same, f_same = float((ds == 0).float().mean()), float((df == 0).float().mean())
+    assert s_same >= max(0.999, f_same - 1e-4) and int(ds.max()) <= max(16, int(df.max())), (s_same, f_same)
+    for t in range(200):  # masks of 2-36 tokens: the argmax parts only where the dense head is off the fp32 result
+        sel = torch.randperm(300, generator=g, device="cuda")[:2 + t % 35]
+        a, b, e = (x[:, sel].float().argmax(1) for x in (sub, full, exact))
+        assert bool(((a == b) | (b != e)).all()), t

@@ -3,7 +3,8 @@ CUDA graphs, each split step's sampling graph in the variant its heads name (den
 `_q`, sparse and universe `_p`), through the scheduler and the engine loop on `qwen_gpu`'s tiny Qwen with its MTP layer
 (the dims our kernels take). Plus the numerics the sparse head rests on, at Qwen3.8's head (248,320 rows of 5,120):
 under batch invariance (`ops.invariant_logits`) the gathered head's logits are the dense head's columns bit for bit at
-every row count; and the bound on our BF16 logits' error that the near ties rest on (`qwen_gpu.NEAR`).
+every row count, and without it (cuBLAS) at least as exact as the dense head's; and the bound on our BF16 logits'
+error that the near ties rest on (`qwen_gpu.NEAR`).
 
 Two BF16 runs agree token for token up to a near tie of transformers' fp32 logits (`qwen_gpu.agree`). Gemma 4's twin is
 test_gemma4_heads_gpu.py. CUDA only."""
@@ -17,7 +18,7 @@ from llm_mini_infer.grammar.engine import Grammars
 
 from ..support.fake_grammar import FakeGrammar
 from ..support.gemma_heads_gpu import json_like
-from ..support.kernel_cases import gemm_exactness
+from ..support.kernel_cases import bf16_key, gemm_exactness
 from ..support.mtp_common import EOS, seq
 from ..support.qwen_gpu import MANY, NEAR, VOCAB, agree, gpu_run, reference
 from ..support.qwen_gpu import tiny as tiny  # the fixture: the tiny Qwen with its MTP layer, kernel-sized, in BF16
@@ -131,3 +132,37 @@ def test_the_gathered_head_has_the_dense_heads_bits(m) -> None:
     assert torch.equal(full, ops.invariant_gemm(h, w).float()[:, ids])
     r = gemm_exactness(ops.invariant_gemm(h, w)[:, ids], F.linear(h, w)[:, ids], h, w.index_select(0, ids))
     assert r["got_exact"] >= max(0.999, r["old_exact"] - 1e-4) and r["worse"] <= 1e-4 and r["outside"] == 0, r
+
+
+@pytest.mark.parametrize("m", [1, 2, 6, 24, 48, 96, 384])
+def test_the_gathered_head_is_at_least_as_exact_as_the_dense_one(m) -> None:
+    """Without batch invariance, at Qwen3.8's head (248,320 rows of 5,120; 300 of them a union padded to 1,024 with
+    −1): the sparse head's logits (`GrammarSampling.sparse_logits` as the Qwen runner builds it: the rows gathered,
+    `F.linear` with fp32 partial sums (`fp32_reduction`), `.float()`) are at least as close to the fp32-accumulated
+    result as the dense head's (`Qwen35ForCausalLM.logits`: `F.linear` over the whole head, torch's default BF16
+    partial sums) at every row count, with no kernel that gives the dense head's bits: 99.9% or more exact, and the
+    argmax over a mask's tokens the dense head's but where the dense head itself is off the fp32 result."""
+    import torch.nn.functional as F
+
+    from llm_mini_infer.runner.cuda.heads import GrammarSampling
+
+    g = torch.Generator(device="cuda").manual_seed(m)
+    w = torch.randn((248_320, 5_120), generator=g, device="cuda", dtype=torch.bfloat16).mul_(0.02)
+    h = torch.randn((m, 5_120), generator=g, device="cuda").to(torch.bfloat16)
+    ids = torch.randperm(248_320, generator=g, device="cuda")[:300].sort().values
+    gs = GrammarSampling(grammar=True, sparse=True, universe=False, rows=1_024, vocab=248_320, head=w)
+    gs.allocate(m)
+    gs.sp_src.fill_(-1)
+    gs.sp_src[:300] = ids.to(torch.int32)  # padding gathers row 0
+    sub = gs.sparse_logits(h)[:, :300]
+    full = F.linear(h, w).float()[:, ids]
+    exact = (h.float() @ w.index_select(0, ids).float().t()).to(torch.bfloat16)
+    assert sub.dtype == full.dtype == torch.float32
+    sub, full = sub.to(torch.bfloat16), full.to(torch.bfloat16)  # BF16 values, widened: exact back
+    ds, df = (bf16_key(sub) - bf16_key(exact)).abs(), (bf16_key(full) - bf16_key(exact)).abs()
+    s_same, f_same = float((ds == 0).float().mean()), float((df == 0).float().mean())
+    assert s_same >= max(0.999, f_same - 1e-4) and int(ds.max()) <= max(16, int(df.max())), (s_same, f_same)
+    for t in range(200):  # masks of 2-36 tokens: the argmax parts only where the dense head is off the fp32 result
+        sel = torch.randperm(300, generator=g, device="cuda")[:2 + t % 35]
+        a, b, e = (x[:, sel].float().argmax(1) for x in (sub, full, exact))
+        assert bool(((a == b) | (b != e)).all()), t
