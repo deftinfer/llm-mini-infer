@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -141,6 +142,66 @@ def linear_rows(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     _check(build.load().lmk_linear_rows(_p(x), x.stride(0), _p(w), w.stride(0), _p(out), n, _p(part), m, n, k, sl,
                                         _stream(x)), "linear_rows")
     return out
+
+
+INVARIANT_GEMM_VARIANTS = 6  # csrc/linear.cu's tile shapes for `invariant_gemm` (`kVariants`)
+
+
+def invariant_gemm(x: torch.Tensor, w: torch.Tensor, *, variant: int | None = None) -> torch.Tensor:
+    """x [M, K] @ w [N, K]ᵀ in BF16, each output one fp32 sum over K in a fixed order, rounded once: its bits depend on
+    its row of x and its row of w alone, at every M and N (`csrc/linear.cu`'s `invariant_gemm`; the LM head's GEMM
+    under batch invariance, docs/architecture.md). The reference, on CPU: the fp32 product, rounded once. On CUDA
+    without the kernels, or for another dtype, layout or a K not a multiple of 64: `F.linear`. `variant` (tests only):
+    one of the kernel's tile shapes, 0 to INVARIANT_GEMM_VARIANTS - 1, instead of its choice by M and N."""
+    m, k = x.shape
+    n = w.shape[0]
+    if w.shape[1] != k:
+        raise ValueError(f"invariant_gemm: x {tuple(x.shape)} and w {tuple(w.shape)}")
+    if not x.is_cuda:
+        return F.linear(x.float(), w.float()).to(x.dtype)
+    if not use_kernels(x) or x.dtype != torch.bfloat16 or w.dtype != torch.bfloat16 or x.stride(-1) != 1 or \
+            w.stride(-1) != 1 or k % 64 or x.stride(0) % 8 or w.stride(0) % 8 or x.data_ptr() % 16 or \
+            w.data_ptr() % 16:
+        if variant is not None:
+            raise ValueError(f"invariant_gemm: variant {variant} for an input the kernel does not take")
+        return F.linear(x, w)
+    if variant is not None and not 0 <= variant < INVARIANT_GEMM_VARIANTS:
+        raise ValueError(f"invariant_gemm: variant {variant}, not 0 to {INVARIANT_GEMM_VARIANTS - 1}")
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    _check(build.load().lmk_invariant_gemm(_p(x), x.stride(0), _p(w), w.stride(0), _p(out), n, m, n, k,
+                                           -1 if variant is None else variant, 0, 0.0, 0.0, _stream(x)),
+           "invariant_gemm")
+    return out
+
+
+def invariant_logits(x: torch.Tensor, w: torch.Tensor, *, softcap: float | None = None,
+                     out: torch.Tensor | None = None, variant: int | None = None) -> torch.Tensor:
+    """The LM head's fp32 logits [M, N] from `invariant_gemm`'s BF16 output: with `softcap`, Gemma 4's softcap
+    `tanh(y / cap) * cap` first, as torch computes those three ops on BF16 (`models.gemma4.model.softcap`), then the
+    widening; written into `out`'s first M rows when given (fp32, unit column stride; the logprobs' buffer:
+    `runner.cuda.logprobs`), returned. Where `invariant_gemm` runs our kernel, its epilogue does all of it with the
+    bits of those torch ops (`csrc/linear.cu`); elsewhere the torch ops do. `variant`: as `invariant_gemm`'s (tests
+    only)."""
+    m, k = x.shape
+    n = w.shape[0]
+    fused = x.is_cuda and use_kernels(x) and x.dtype == torch.bfloat16 and w.dtype == torch.bfloat16 and \
+        x.stride(-1) == 1 and w.stride(-1) == 1 and not k % 64 and not x.stride(0) % 8 and not w.stride(0) % 8 and \
+        not x.data_ptr() % 16 and not w.data_ptr() % 16 and w.shape[1] == k and \
+        (out is None or (out.dtype == torch.float32 and out.stride(-1) == 1 and out.shape[0] >= m and
+                         out.shape[1] == n))
+    if not fused:
+        y = invariant_gemm(x, w, variant=variant)
+        if softcap:
+            y = torch.tanh(y / softcap) * softcap
+        return y.float() if out is None else out[:m].copy_(y)
+    if variant is not None and not 0 <= variant < INVARIANT_GEMM_VARIANTS:
+        raise ValueError(f"invariant_logits: variant {variant}, not 0 to {INVARIANT_GEMM_VARIANTS - 1}")
+    y = torch.empty((m, n), dtype=torch.float32, device=x.device) if out is None else out[:m]
+    inv = float(np.float32(1.0 / float(softcap or 1.0)))  # torch's reciprocal of a host scalar divisor: fp64, then fp32
+    _check(build.load().lmk_invariant_gemm(_p(x), x.stride(0), _p(w), w.stride(0), _p(y), y.stride(0), m, n, k,
+                                           -1 if variant is None else variant, 2 if softcap else 1,
+                                           float(softcap or 0.0), inv, _stream(x)), "invariant_logits")
+    return y
 
 
 # -- attention input: QK norm, RoPE, KV write ---------------------------------------------------------------------

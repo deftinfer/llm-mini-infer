@@ -432,6 +432,8 @@ VERIFY_NAMES = {
         "bf16_gemm",
     "void (anonymous namespace)::linear_small_kernel<8>(__nv_bfloat16 const*, long, __nv_bfloat16 const*, long, "
     "__nv_bfloat16*, long, int, int)": "bf16_gemm",
+    "void (anonymous namespace)::invariant_gemm_kernel<128, 256, 64, 64, 2, 2>(__nv_bfloat16 const*, long, "
+    "__nv_bfloat16 const*, long, void*, long, int, int, int, int, int, float, float)": "bf16_gemm",
     "void flashinfer::BatchPrefillWithPagedKVCacheKernel<flashinfer::KernelTraits<(flashinfer::MaskMode)1, 16u, 1u, "
     "1u, 16u, 2u, 1u, 4u>, flashinfer::DefaultAttention<false, true, false, false>>(...)": "sliding_attention",
     "void flashinfer::PersistentVariableLengthMergeStatesKernel<8u, 32u, 4u, 4u, __nv_bfloat16, __nv_bfloat16, int>"

@@ -77,7 +77,7 @@ def text(n: int, seed: int) -> list[int]:
 PROMPTS = {0: [text(20, 21), png(48, 36, 1), text(12, 22)], 1: [text(9, 23), png(40, 40, 2), text(5, 24)],
            2: [text(60, 25)], 3: [text(14, 26), png(30, 60, 3), text(8, 27)]}
 ANSWERS = {r: text(30 + 7 * r, 30 + r) for r in PROMPTS}
-SWITCHES = dict(sparse_head=True, draft_universe=True, head_fixed_m=True, encode_per_image=True)
+SWITCHES = dict(sparse_head=True, draft_universe=True, invariant_head=True, encode_per_image=True)
 
 
 def forced_bits(pair, beside: bool) -> tuple[Bits, list[int]]:
@@ -97,9 +97,9 @@ def forced_bits(pair, beside: bool) -> tuple[Bits, list[int]]:
 def test_a_forced_runs_captures_map_rows_and_columns(mm_pair) -> None:
     """The captures' plumbing (`Logits`, `Capture`, `ForcedRun`) on the CPU runner, which claims nothing about bits (the
     torch references in fp32), in tests/runner/test_batch_invariance_gpu.py's image arm: a tiny multimodal FP8 model
-    with its assistant at k = 3, every step split, the sparse head at one M, the tower one image a call; request 0 (an
-    image) alone, then with requests 1-3 arriving around it (0's image and 1's in one ENCODE). Every kept position of
-    request 0 has its state and its logits; each logit is its column's token's head row applied to that position's
+    with its assistant at k = 3, every step split, both heads on the invariant GEMM, the tower one image a call; request
+    0 (an image) alone, then with requests 1-3 arriving around it (0's image and 1's in one ENCODE). Every kept position
+    of request 0 has its state and its logits; each logit is its column's token's head row applied to that position's
     state, and the forced token is among the columns (rows map to positions, columns to token ids); beside, the same
     positions are kept and the same tokens sit in other columns. Its image's encoder rows sit at the image's first
     position, one a soft token, written (the pool starts zeroed), and alike in both runs."""
@@ -133,11 +133,11 @@ def test_a_forced_runs_captures_map_rows_and_columns(mm_pair) -> None:
 
 
 def test_a_qwen_forced_runs_captures_map_rows_and_columns(tmp_path) -> None:
-    """The same plumbing over the Qwen runner (`QwenForcedRun`, CPU): a tiny multimodal Qwen with its MTP layer at
-    k = 3 under batch invariance (every step split, the sparse head at one M, the tower one image a call), request 0
-    (an image) alone and beside the others. Under MTP the runner keeps every token's final hidden state, so the
-    capture reads each sample token's own: each logit is its column's token's head row (`lm_head`, untied) applied to
-    that position's state, the forced token among the columns."""
+    """The same plumbing over the Qwen runner (`QwenForcedRun`, CPU): a tiny multimodal Qwen with its MTP layer at k = 3
+    under batch invariance (every step split, both heads on the invariant GEMM, the tower one image a call), request 0
+    (an image) alone and beside the others. Under MTP the runner keeps every token's final hidden state, so the capture
+    reads each sample token's own: each logit is its column's token's head row (`lm_head`, untied) applied to that
+    position's state, the forced token among the columns."""
     from safetensors.torch import load_file
 
     from ..support.forced import QwenForcedRun

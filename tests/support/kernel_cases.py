@@ -1,5 +1,6 @@
 """The kernels' tests' references, guarded pools and cases (tests/kernels/test_kernels.py,
-tests/kernels/test_gemma_kernels.py, tests/kernels/test_qwen_kernels_gpu.py, tests/scripts/numerics_kernels.py)."""
+tests/kernels/test_gemma_kernels.py, tests/kernels/test_qwen_kernels_gpu.py, tests/kernels/test_invariant_gemm_gpu.py,
+the heads' GPU tests, tests/scripts/numerics_kernels.py)."""
 
 from __future__ import annotations
 
@@ -31,6 +32,31 @@ def ulp_close(a: torch.Tensor, b: torch.Tensor, max_ulps: int = 1, min_equal: fl
     d = (ia - ib).abs()
     assert int(d.max()) <= max_ulps, f"max {int(d.max())} ulps"
     assert float((d == 0).float().mean()) >= min_equal, float((d == 0).float().mean())
+
+
+def bf16_key(x: torch.Tensor) -> torch.Tensor:
+    """A monotone integer key of BF16 values: neighbours differ by one (an ulp), across zero too."""
+    b = x.contiguous().view(torch.int16).int()
+    return torch.where(b < 0, -32768 - b, b)
+
+
+def gemm_exactness(got: torch.Tensor, old: torch.Tensor, x: torch.Tensor, w: torch.Tensor) -> dict:
+    """Two BF16 results of x @ wᵀ (`got`, and `old`: today's GEMM on the same inputs) against the fp64 product: each
+    one's share of outputs equal to it rounded once to BF16 and its largest distance from it in ulps (`bf16_key`); the
+    share of outputs where `got` is more than 16 ulps off and further off than `old` (`worse`: where a sum nearly
+    cancels both GEMMs' distances in ulps are large and which is larger is chance, so the largest distances are not
+    comparable, but such outputs are a few in a million); and how many outputs of `got` lie outside the bound any fp32
+    summation order rounded once to BF16 keeps, a BF16 ulp of the exact value plus 2 K 2^-24 sum_k |x_k w_k|."""
+    exact = x.double() @ w.double().t()
+    s = x.abs().double() @ w.abs().double().t()  # BF16's abs is exact
+    e = exact.to(torch.bfloat16)
+    dg, do = (bf16_key(got) - bf16_key(e)).abs(), (bf16_key(old) - bf16_key(e)).abs()
+    _, ex = torch.frexp(exact)
+    bound = torch.ldexp(torch.ones_like(exact), (ex - 8).to(torch.int32)) * (exact != 0) + 2 * x.shape[1] * 2.0**-24 * s
+    return {"got_exact": float((dg == 0).double().mean()), "old_exact": float((do == 0).double().mean()),
+            "got_max_ulps": int(dg.max()), "old_max_ulps": int(do.max()),
+            "worse": float(((dg > 16) & (dg > do)).double().mean()),
+            "outside": int(((got.double() - exact).abs() > bound).sum())}
 
 
 GUARD = 0xA5  # the byte a guarded pool's backing is filled with

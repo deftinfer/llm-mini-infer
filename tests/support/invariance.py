@@ -7,10 +7,6 @@ import numpy as np
 from .forced import Bits
 
 
-class LogitsDiffer(AssertionError):
-    """Logits of a request whose bits differ alone and beside others (the dense head's expected failure)."""
-
-
 def logits_compared(alone: Bits, beside: Bits, common: list[int]) -> tuple[int, int, list[tuple[int, int]]]:
     """(logits both runs hold at `common`'s positions, how many of them sit in another column, (position, token) of
     those whose bits differ)."""

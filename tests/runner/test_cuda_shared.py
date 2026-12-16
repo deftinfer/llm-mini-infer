@@ -7,15 +7,16 @@ tests/structured/test_split_steps.py) run them end to end."""
 
 from __future__ import annotations
 
+from functools import partial
 from types import SimpleNamespace
 from typing import ClassVar
 
 import numpy as np
 import pytest
 import torch
-import torch.nn.functional as F
 
-from llm_mini_infer.models.gemma4.model import linear, softcap
+from llm_mini_infer.kernels import ops
+from llm_mini_infer.models.gemma4 import model as gemma_model
 from llm_mini_infer.runner.cuda.gemma import GemmaRunner
 from llm_mini_infer.runner.cuda.graphs import (
     BreakableCapture,
@@ -25,7 +26,7 @@ from llm_mini_infer.runner.cuda.graphs import (
     graph_summary,
     parse_graph_name,
 )
-from llm_mini_infer.runner.cuda.heads import NO_HEADS, VARIANT, VARIANT_HEADS, GrammarSampling
+from llm_mini_infer.runner.cuda.heads import NO_HEADS, VARIANT, VARIANT_HEADS, GrammarSampling, plain_logits
 from llm_mini_infer.runner.cuda.runner import CudaRunner
 from llm_mini_infer.runner.cuda.sampler import draw, host_plan, row_keys, sample
 from llm_mini_infer.runner.cuda.step import forward_running, plan_bracket, split_step, step_timing
@@ -184,16 +185,26 @@ def grammar_sampling(head: torch.Tensor, rows: int = 64, **kw) -> GrammarSamplin
 
 
 @pytest.mark.parametrize("gemma", [False, True])
-@pytest.mark.parametrize("fixed_m", [False, True])
-def test_the_sparse_head_scores_the_dense_heads_columns(gemma, fixed_m) -> None:
+@pytest.mark.parametrize("invariant", [False, True])
+def test_the_sparse_head_scores_the_dense_heads_columns(gemma, invariant) -> None:
     """A constrained split step: the union of its masks' ids is staged (ascending, then −1 to the rows) and the sparse
-    head's logits are the dense logits' columns of those ids, through the model's GEMM and finishing (Gemma 4's
-    `linear` and BF16-order softcap, or a plain head); padding columns gather row 0, finite. At one M too."""
+    head's logits are the dense logits' columns of those ids, through the model's head logits (Gemma 4's `linear` and
+    BF16-order softcap, or a plain head); padding columns gather row 0, finite. Under batch invariance too
+    (`ops.invariant_logits`: on CPU the fp32 product rounded once, then the same ops), its GEMM at the step's 5 rows."""
     g = torch.Generator().manual_seed(0)
     head = torch.randn((V, H), generator=g)
     hidden = torch.randn((5, H), generator=g) * 4
-    gemm, finish = (linear, lambda y: softcap(y, 3.0).float()) if gemma else (F.linear, lambda y: y.float())
-    gs = grammar_sampling(head, gemm=gemm, finish=finish, fixed_m=fixed_m)
+    if invariant:
+        fn = partial(ops.invariant_logits, softcap=3.0 if gemma else None)
+    else:
+        fn = partial(gemma_model.head_logits, cap=3.0) if gemma else plain_logits
+    rows_seen = []
+
+    def spy(x, w, out=None):
+        rows_seen.append(tuple(x.shape))
+        return fn(x, w, out=out)
+
+    gs = grammar_sampling(head, logits=spy)
     rows = [[3, 290, 41], [41, 7], [299, 0, 128, 3], [64], [100, 101, 102]]
     gs.mask_np[1][:5] = masks_of(rows)
     heads = gs.choose(1, 5, True)
@@ -202,7 +213,8 @@ def test_the_sparse_head_scores_the_dense_heads_columns(gemma, fixed_m) -> None:
     ids = sorted({t for r in rows for t in r})
     assert gs.sp_src.tolist() == ids + [-1] * (64 - len(ids)) and gs.mask_src is gs.mask_host[1]
     got = gs.sparse_logits(hidden)
-    want = finish(gemm(hidden, head))
+    assert rows_seen == [(5, H)]
+    want = fn(hidden, head)
     assert got.shape == (5, 64) and got.dtype == torch.float32
     torch.testing.assert_close(got[:, :len(ids)], want[:, ids], rtol=1e-5, atol=1e-5)
     assert torch.isfinite(got).all()

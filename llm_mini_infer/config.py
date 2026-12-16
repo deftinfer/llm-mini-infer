@@ -313,7 +313,7 @@ class DevSpeculativeConfig(_Group):
     # Drafts at the grammar's forced positions (architecture.md, "Speculative decoding"): the host learns, per grammar,
     # the token a mask allowed alone after the last 4 reply tokens, and the device writes it over the assistant's draft
     # wherever those 4 tokens recur under the same grammar (`sched.forced_table`, `runner.cuda.overrides`). It changes
-    # acceptance, never the token the target samples on a step the sparse head serves (batch invariance). Gemma 4's
+    # acceptance, never the token the target samples (batch invariance). Gemma 4's
     # assistant with structured output and a grammar-aware head. The table is keyed by the grammar and the request's
     # cache_salt: requests with the same grammar and salt (or none) share it; its counts are /debug/engine's, not
     # /metrics', but the acceptance counters and response times still reflect it, so a server whose clients must not
@@ -1210,7 +1210,7 @@ def _derive_batch_invariance(cfg: Config, hf: dict[str, Any], gemma: bool, reaso
         if o.batch_invariant is None:
             o.batch_invariant = not cant
             reasons["dev.runner.cuda.batch_invariant"] = (
-                "on: Gemma 4; a row's attention, sparse head and image bits do not depend on the rows beside it (nor "
+                "on: Gemma 4; a row's attention, LM head and image bits do not depend on the rows beside it (nor "
                 "its FP8 projections': CUTLASS at every M)" if o.batch_invariant else f"off: {cant}")
         elif o.batch_invariant and cant:
             raise ValueError(f"dev.runner.cuda.batch_invariant: {cant}")
@@ -1219,7 +1219,7 @@ def _derive_batch_invariance(cfg: Config, hf: dict[str, Any], gemma: bool, reaso
     if o.batch_invariant is None:
         o.batch_invariant = short and fp8 and not cant
         reasons["dev.runner.cuda.batch_invariant"] = (
-            "on: Qwen3.8 with a block-FP8 checkpoint; a row's attention, GDN prefill, in_proj_ba, sparse head and "
+            "on: Qwen3.8 with a block-FP8 checkpoint; a row's attention, GDN prefill, in_proj_ba, LM head and "
             "image bits do not depend on the rows beside it, and a prompt's chunks are cut on the GDN prefill's "
             "64-token grid (nor its FP8 projections': CUTLASS at every M)" if o.batch_invariant else
             "off: a BF16 checkpoint, whose projections run at the step's M (cuBLAS picks its kernel by M); set it for "

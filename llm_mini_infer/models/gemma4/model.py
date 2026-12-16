@@ -51,7 +51,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -376,6 +378,9 @@ class Gemma4ForCausalLM(nn.Module):
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype)
         if not cfg.tie_word_embeddings:
             self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False, dtype=dtype)
+        # The head's logits from (hidden, weight, out) (`logits`): `head_logits`; under batch invariance the runner sets
+        # `ops.invariant_logits` with the softcap
+        self.head_logits: Callable[..., torch.Tensor] = partial(head_logits, cap=cfg.final_logit_softcapping)
         # sqrt(hidden) in the model dtype (HF's `embed_scale.to(dtype)`): 73.5 in BF16
         self.register_buffer("normalizer", torch.tensor(cfg.hidden_size ** 0.5, dtype=dtype), persistent=False)
 
@@ -413,10 +418,17 @@ class Gemma4ForCausalLM(nn.Module):
         return x, residual
 
     def logits(self, hidden: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
-        """[n, vocab] fp32: the head's GEMM in the model dtype, softcapped (BF16 ops on BF16 logits), then widened for
-        the sampler; into `out`'s first n rows when given (the logprobs' buffer: `runner.cuda.logprobs`), returned."""
-        y = softcap(linear(hidden, self.lm_head_weight), self.cfg.final_logit_softcapping)
-        return y.float() if out is None else out[:len(y)].copy_(y)
+        """[n, vocab] fp32: the head's logits (`head_logits`): its GEMM in the model dtype, softcapped (BF16 ops on BF16
+        logits), then widened for the sampler; into `out`'s first n rows when given (the logprobs' buffer:
+        `runner.cuda.logprobs`), returned."""
+        return self.head_logits(hidden, self.lm_head_weight, out=out)
+
+
+def head_logits(hidden: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None, *,
+                cap: float | None) -> torch.Tensor:
+    """The head's logits [n, N] fp32: `linear`, `softcap` and the widening; into `out`'s first n rows when given."""
+    y = softcap(linear(hidden, w), cap)
+    return y.float() if out is None else out[:len(y)].copy_(y)
 
 
 def softcap(logits: torch.Tensor, cap: float | None) -> torch.Tensor:

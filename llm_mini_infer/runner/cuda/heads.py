@@ -142,6 +142,12 @@ class GrammarHeads:
                             universe_rebuilds=self.uni_rebuilds)
 
 
+def plain_logits(hidden: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+    """A head's fp32 logits from `F.linear` (`GrammarSampling`'s default `logits`): the widening, or into `out`."""
+    y = F.linear(hidden, w)
+    return y.float() if out is None else out[:len(y)].copy_(y)
+
+
 class GrammarSampling:
     """A CUDA runner's grammar masks and grammar-aware heads (as `fp8.Fp8Runtime` and `images.ImageEncoder`): the host
     side (`heads`: `GrammarHeads`, None without `grammar`), the universe's draft head (`uni_head`: a `SubsetHead` over
@@ -150,17 +156,15 @@ class GrammarSampling:
     engine fills between `launch_forward` and `launch_sample` (the sparse head's ids are staged beside them), and the
     device buffers a split step's sampling reads (`mask_src`, `sp_src`: the step's host buffers on CPU). Per split step
     the runner calls `choose`, then `upload` and `install_universe`, then runs its sampling, where `sparse_logits`
-    scores the union. `head`: the target head's weight [vocab, hidden]; `gemm` and `finish`: the GEMM its logits take
-    and what follows it before the widening to fp32, the model's own (`sparse_logits`). `fixed_m`: the sparse head's
-    GEMM at one M for every step (`allocate`'s mask rows)."""
+    scores the union. `head`: the target head's weight [vocab, hidden]; `logits`: the model's head logits from
+    (hidden, weight, out) (`sparse_logits`): its GEMM, finishing and widening to fp32 (the models' `head_logits`; under
+    batch invariance `kernels.ops.invariant_logits`, whose columns have the dense head's bits at any M and N)."""
 
     def __init__(self, *, grammar: bool, sparse: bool, universe: bool, rows: int, vocab: int, head: torch.Tensor,
-                 draft_weight: torch.Tensor | None = None,
-                 gemm: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = F.linear,
-                 finish: Callable[[torch.Tensor], torch.Tensor] = lambda y: y, fixed_m: bool = False):
+                 draft_weight: torch.Tensor | None = None, logits: Callable[..., torch.Tensor] = plain_logits):
         if rows < 1:
             raise ValueError(f"dev.runner.cuda.sparse_head_rows {rows}: at least 1")
-        self.grammar, self.head, self.gemm, self.finish, self.fixed_m = grammar, head, gemm, finish, fixed_m
+        self.grammar, self.head, self.logits = grammar, head, logits
         self.cuda = head.device.type == "cuda"
         self.rows = min(rows, vocab)  # more rows than the vocabulary: no union is ever over
         self.sparse = sparse and grammar
@@ -190,11 +194,10 @@ class GrammarSampling:
             self.sp_dev = torch.full((self.rows,), -1, dtype=torch.int32, device=dev) if cuda else None
             self.sp_src = self.sp_dev if cuda else self.sp_host[0]
             self.sp_w = torch.zeros((self.rows, hidden), dtype=dt, device=dev)
-            self.sp_x = torch.zeros((mask_rows, hidden), dtype=dt, device=dev) if self.fixed_m else None
 
     def release(self) -> None:
         self.mask_host = self.mask_np = self.mask_dev = self.mask_src = self.mask_event = None
-        self.sp_host = self.sp_np = self.sp_dev = self.sp_src = self.sp_w = self.sp_x = None
+        self.sp_host = self.sp_np = self.sp_dev = self.sp_src = self.sp_w = None
 
     def mask_buffer(self, parity: int) -> np.ndarray:
         """The masks' host buffer of a staging parity (`Runner.mask_buffer`)."""
@@ -251,20 +254,13 @@ class GrammarSampling:
 
     def sparse_logits(self, hidden: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         """[n, rows] fp32: the head's rows of this step's union (`sp_src`: ascending ids, then −1, whose row 0 is
-        gathered, finite and never drawn), their GEMM (`gemm`, fp32 partial sums only: `draft_head.fp32_reduction`),
-        `finish` and the widening, as the model's logits compute every row's; graph-safe. With `fixed_m` the GEMM runs
-        at one M, the most sample tokens a step has (`sp_x`, the rest zeros): cuBLAS picks its kernel by M, so a row's
-        logits would otherwise depend on the step's rows. `out` ([>= n, rows] fp32, the logprobs' buffer:
-        `runner.cuda.logprobs`): the widening writes its first n rows, returned."""
+        gathered, finite and never drawn), scored at the step's n rows by `logits` as the model's logits score every
+        row (cuBLAS with fp32 partial sums only: `draft_head.fp32_reduction`); graph-safe. Under batch invariance
+        (`kernels.ops.invariant_logits`) a column's bits are the dense head's for its token, at any n. `out` ([>= n,
+        rows] fp32, the logprobs' buffer: `runner.cuda.logprobs`): the logits go into its first n rows, returned."""
         torch.index_select(self.head, 0, self.sp_src.clamp(min=0).long(), out=self.sp_w)
-        n, x = hidden.shape[0], hidden
-        if self.sp_x is not None:
-            x = self.sp_x
-            x[:n].copy_(hidden)
-            x[n:].zero_()
         with fp32_reduction():
-            y = self.finish(self.gemm(x, self.sp_w)[:n])
-        return y.float() if out is None else out[:n].copy_(y)
+            return self.logits(hidden, self.sp_w, out=out)
 
     def counters(self) -> HeadCounters:
         """`Runner.head_counters`: host ints, no device sync (zeros without grammar masks)."""

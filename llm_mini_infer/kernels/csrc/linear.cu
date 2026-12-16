@@ -222,3 +222,232 @@ LMK_API int lmk_linear_rows(const void* x, int64_t xs, const void* w, int64_t ws
   return lmk_launch(linear_rows_sum_kernel, dim3((unsigned)((mn + 255) / 256)), dim3(256), 0, stream,
                     (const float*)part, (bf16*)out, os, M, N, S);
 }
+
+// BF16 GEMM whose every output has the same bits at any M and N (the LM head under batch invariance: both grammar-aware
+// heads, `ops.invariant_gemm`; docs/architecture.md, "Batch invariance"). Each output is summed by one warp, in one
+// order: the mma.sync m16n8k16 instructions j = 0, 1, ..., K / 16 - 1 take k = 16j to 16j + 15 in
+// `linear_rows_kernel`'s fragment slots (the same swizzled 64-element stages and ldmatrix addresses); each pair of
+// instructions j = 2p, 2p + 1 sums into a register started at zero, and an IEEE fp32 add (round to nearest) adds that
+// partial into the output's running sum, started at zero; the sum is rounded to BF16 once. No K split, no sum across
+// warps or CTAs: an output's bits depend on its row of x, its row of w and K alone. The pairs' adds round to nearest;
+// on the GPUs measured an MMA's own accumulation does not, so more outputs are the exact sum rounded once than with one
+// chain of MMAs over K (tests/kernels/test_invariant_gemm_gpu.py). The tile shapes (`kVariants`: rows and outputs a
+// CTA, a warp, pipeline stages) change with M and N; they change which CTA and warp compute an output, never its
+// arithmetic.
+// x and w stream through shared memory with cp.async, ST stages deep; rows and outputs past the matrix are zero-filled
+// and never stored. The grid is 1-D, M tiles fastest, so the CTAs that read one weight tile run together.
+// The epilogue (EPI) stores the BF16 output (kBf16), or the head's fp32 logits from it in place of torch's ops after
+// the GEMM: the BF16 value widened (kWiden), or Gemma 4's BF16 softcap `tanh(y / cap) * cap` first (kSoftcap), op by
+// op as torch rounds it: the division by a host scalar as a product with its reciprocal (taken in fp64, rounded to
+// fp32), then IEEE tanhf and the product, each rounded to BF16 (no fast math: build.py). tests/kernels/test_invariant_gemm_gpu.py checks every BF16
+// value against torch's ops.
+namespace {
+
+enum { kBf16 = 0, kWiden = 1, kSoftcap = 2 };
+
+template <int BM, int BN, int WM, int WN, int ST>
+struct GemmTile {
+  static constexpr int kWarpsN = BN / WN, kThreads = (BM / WM) * kWarpsN * 32;
+  static constexpr int kMI = WM / 16, kNI = WN / 16;  // a warp's 16-row A fragments, 16-output B fragment pairs
+  static constexpr int kXBytes = BM * kStage * 2, kWBytes = BN * kStage * 2, kSmem = ST * (kXBytes + kWBytes);
+  static_assert(BM % WM == 0 && BN % WN == 0 && WM % 16 == 0 && WN % 16 == 0 && ST >= 2, "tile shape");
+  static_assert(kSmem <= 99 * 1024, "shared memory a block (SM 12.0's opt-in limit)");
+};
+
+// The epilogue's value of one output: its BF16 rounding, and with kSoftcap torch's ops on it, widened.
+template <int EPI>
+__device__ __forceinline__ float head_value(bf16 r, float cap, float inv_cap) {
+  float v = bf2f(r);
+  if (EPI == kSoftcap) {
+    v = bf2f(f2bf(fmul(v, inv_cap)));  // torch: y / cap, with cap a host scalar, is y * fp32(1 / cap) in fp32
+    v = bf2f(f2bf(tanhf(v)));
+    v = bf2f(f2bf(fmul(v, cap)));
+  }
+  return v;
+}
+
+template <int BM, int BN, int WM, int WN, int ST, int EPI>
+__global__ void __launch_bounds__(GemmTile<BM, BN, WM, WN, ST>::kThreads)
+    invariant_gemm_kernel(const bf16* __restrict__ x, int64_t xs, const bf16* __restrict__ w, int64_t ws,
+                          void* __restrict__ out, int64_t os, int M, int N, int K, int m_tiles, int paired, float cap,
+                          float inv_cap) {
+  lmk_pdl_wait();  // PDL: wait for the predecessor (common.cuh); the sparse head's weight rows are a gather's output
+  lmk_pdl_trigger();
+  using T = GemmTile<BM, BN, WM, WN, ST>;
+  extern __shared__ __align__(128) unsigned char smem[];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int m0 = (int)(blockIdx.x % m_tiles) * BM, n0 = (int)(blockIdx.x / m_tiles) * BN;
+  const int stages = K / kStage;
+  auto load = [&](int st, int buf) {
+    unsigned char* sx = smem + buf * (T::kXBytes + T::kWBytes);
+    unsigned char* sw = sx + T::kXBytes;
+    const int kb = st * kStage;
+#pragma unroll
+    for (int i = 0; i < (BM * kChunks + T::kThreads - 1) / T::kThreads; ++i) {
+      const int c = tid + i * T::kThreads, r = c / kChunks, ch = c % kChunks;
+      if (c < BM * kChunks) {
+        const bool ok = m0 + r < M;
+        cp16(smem_addr(sx + swz8(r, ch)), ok ? x + (int64_t)(m0 + r) * xs + kb + ch * 8 : x, ok);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < (BN * kChunks + T::kThreads - 1) / T::kThreads; ++i) {
+      const int c = tid + i * T::kThreads, r = c / kChunks, ch = c % kChunks;
+      if (c < BN * kChunks) {
+        const bool ok = n0 + r < N;
+        cp16(smem_addr(sw + swz8(r, ch)), ok ? w + (int64_t)(n0 + r) * ws + kb + ch * 8 : w, ok);
+      }
+    }
+  };
+#pragma unroll
+  for (int s = 0; s < ST - 1; ++s) {  // the first ST - 1 stages in flight (an empty group past K)
+    if (s < stages) load(s, s);
+    asm volatile("cp.async.commit_group;\n" ::);
+  }
+  const int wm = (warp / T::kWarpsN) * WM, wn = (warp % T::kWarpsN) * WN;  // this warp's part of the tile
+  float acc[T::kMI][2 * T::kNI][4];
+#pragma unroll
+  for (int i = 0; i < T::kMI; ++i)
+#pragma unroll
+    for (int j = 0; j < 2 * T::kNI; ++j)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+  for (int st = 0; st < stages; ++st) {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(ST - 2) : "memory");  // stage st has landed
+    __syncthreads();  // ... for every thread, and every warp is done with the buffer the next load refills
+    if (st + ST - 1 < stages) load(st + ST - 1, (st + ST - 1) % ST);
+    asm volatile("cp.async.commit_group;\n" ::);
+    const unsigned char* sx = smem + (st % ST) * (T::kXBytes + T::kWBytes);
+    const unsigned char* sw = sx + T::kXBytes;
+#pragma unroll
+    for (int kp = 0; kp < kStage / 32; ++kp) {  // instructions j = 4 st + 2 kp and j + 1
+      uint32_t a[2][T::kMI][4], b[2][T::kNI][4];
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int kk = 2 * kp + h;
+#pragma unroll
+        for (int i = 0; i < T::kMI; ++i)
+          ldsm4(smem_addr(sx + swz8(wm + 16 * i + (lane & 7) + 8 * ((lane >> 3) & 1), 2 * kk + (lane >> 4))), a[h][i]);
+#pragma unroll
+        for (int j = 0; j < T::kNI; ++j)
+          ldsm4(smem_addr(sw + swz8(wn + 16 * j + (lane & 7) + 8 * (lane >> 4), 2 * kk + ((lane >> 3) & 1))), b[h][j]);
+      }
+#pragma unroll
+      for (int i = 0; i < T::kMI; ++i)
+#pragma unroll
+        for (int j = 0; j < T::kNI; ++j) {  // the pair into a partial from zero, then one IEEE add into the sum
+          float t0[4] = {0.f, 0.f, 0.f, 0.f}, t1[4] = {0.f, 0.f, 0.f, 0.f};
+          mma16816(t0, a[0][i], b[0][j][0], b[0][j][1]);
+          mma16816(t1, a[0][i], b[0][j][2], b[0][j][3]);
+          mma16816(t0, a[1][i], b[1][j][0], b[1][j][1]);
+          mma16816(t1, a[1][i], b[1][j][2], b[1][j][3]);
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            acc[i][2 * j][e] = __fadd_rn(acc[i][2 * j][e], t0[e]);
+            acc[i][2 * j + 1][e] = __fadd_rn(acc[i][2 * j + 1][e], t1[e]);
+          }
+        }
+    }
+  }
+  const int g = lane >> 2, t4 = lane & 3;
+#pragma unroll
+  for (int i = 0; i < T::kMI; ++i)
+#pragma unroll
+    for (int j = 0; j < 2 * T::kNI; ++j)
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int m = m0 + wm + 16 * i + g + 8 * h, n = n0 + wn + 8 * j + 2 * t4;
+        if (m >= M) continue;
+        const bf16 v0 = f2bf(acc[i][j][2 * h]), v1 = f2bf(acc[i][j][2 * h + 1]);
+        if (EPI == kBf16) {
+          bf16* o = (bf16*)out + (int64_t)m * os + n;
+          if (paired && n + 1 < N) {
+            *reinterpret_cast<__nv_bfloat162*>(o) = __halves2bfloat162(v0, v1);
+          } else {
+            if (n < N) o[0] = v0;
+            if (n + 1 < N) o[1] = v1;
+          }
+        } else {
+          const float f0 = head_value<EPI>(v0, cap, inv_cap), f1 = head_value<EPI>(v1, cap, inv_cap);
+          float* o = (float*)out + (int64_t)m * os + n;
+          if (paired && n + 1 < N) {
+            *reinterpret_cast<float2*>(o) = make_float2(f0, f1);
+          } else {
+            if (n < N) o[0] = f0;
+            if (n + 1 < N) o[1] = f1;
+          }
+        }
+      }
+}
+
+template <int BM, int BN, int WM, int WN, int ST, int EPI>
+int invariant_gemm_launch(const bf16* x, int64_t xs, const bf16* w, int64_t ws, void* out, int64_t os, int M, int N,
+                          int K, float cap, float inv_cap, cudaStream_t stream) {
+  using T = GemmTile<BM, BN, WM, WN, ST>;
+  static bool init = false;
+  if (!init) {
+    cudaFuncSetAttribute(invariant_gemm_kernel<BM, BN, WM, WN, ST, EPI>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         T::kSmem);
+    init = true;
+  }
+  const int m_tiles = (M + BM - 1) / BM;
+  const int64_t tiles = (int64_t)m_tiles * ((N + BN - 1) / BN);
+  if (tiles > 0x7fffffff) return -1;
+  const int bytes = EPI == kBf16 ? 2 : 4;  // two outputs a store: an even row stride, an aligned output
+  const int paired = os % 2 == 0 && ((uintptr_t)out % (2 * bytes)) == 0;
+  return lmk_launch(invariant_gemm_kernel<BM, BN, WM, WN, ST, EPI>, dim3((unsigned)tiles), dim3(T::kThreads),
+                    T::kSmem, stream, x, xs, w, ws, out, os, M, N, K, m_tiles, paired, cap, inv_cap);
+}
+
+using InvariantGemm = int (*)(const bf16*, int64_t, const bf16*, int64_t, void*, int64_t, int, int, int, float, float,
+                              cudaStream_t);
+#define LMK_TILE(BM, BN, WM, WN, ST)                                                                \
+  {invariant_gemm_launch<BM, BN, WM, WN, ST, kBf16>, invariant_gemm_launch<BM, BN, WM, WN, ST, kWiden>, \
+   invariant_gemm_launch<BM, BN, WM, WN, ST, kSoftcap>}
+// The tile shapes (`ops.INVARIANT_GEMM_VARIANTS`): <rows, outputs> a CTA, <rows, outputs> a warp, stages; each with
+// the three epilogues.
+constexpr InvariantGemm kVariants[][3] = {
+    LMK_TILE(16, 64, 16, 16, 4),    // 0: few rows, narrow N (4 warps, 40 KB)
+    LMK_TILE(16, 128, 16, 32, 4),   // 1: few rows (4 warps, 72 KB)
+    LMK_TILE(64, 64, 32, 32, 4),    // 2: (4 warps, 64 KB)
+    LMK_TILE(64, 128, 32, 64, 3),   // 3: (4 warps, 72 KB)
+    LMK_TILE(128, 128, 64, 32, 3),  // 4: many rows (8 warps, 96 KB)
+    LMK_TILE(128, 256, 64, 64, 2),  // 5: many rows, wide N (8 warps, 96 KB)
+};
+#undef LMK_TILE
+constexpr int kNumVariants = (int)(sizeof(kVariants) / sizeof(kVariants[0]));
+
+int sm_count() {
+  static int n = 0;
+  if (!n) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) !=
+                                                  cudaSuccess || n <= 0)
+      n = 1;
+  }
+  return n;
+}
+
+// The tile shape for M and N, as timed on an RTX PRO 6000 (188 SMs). A head of a whole vocabulary (N at least 256
+// outputs an SM) streams its weight at few rows, on many narrow CTAs, and is bound by the tensor cores at many. A
+// narrower one, such as a gathered head, has few CTAs: the narrowest tiles longest. Any choice gives the same bits.
+int choose_variant(int M, int N) {
+  if ((int64_t)N >= 256 * (int64_t)sm_count()) return M <= 32 ? 0 : M <= 64 ? 2 : 5;
+  return M <= 128 ? 0 : M <= 256 ? 1 : 2;
+}
+
+}  // namespace
+
+// x [M, K] at row stride xs, w [N, K] at row stride ws (elements), out [M, N] at row stride os (elements: BF16 with
+// `epilogue` 0, fp32 with 1, the widened output, and 2, Gemma 4's softcap of `cap` first, `inv_cap` its reciprocal
+// taken in fp64 and rounded to fp32). Requires K a multiple of 64, xs and ws multiples of 8, and 16-byte-aligned x and w. `variant`: a tile
+// shape (0 to `kNumVariants` - 1) or -1 for the choice by M and N. Returns -1 otherwise.
+LMK_API int lmk_invariant_gemm(const void* x, int64_t xs, const void* w, int64_t ws, void* out, int64_t os, int M,
+                               int N, int K, int variant, int epilogue, float cap, float inv_cap, cudaStream_t stream) {
+  if (M <= 0 || N <= 0) return 0;
+  if (K <= 0 || K % kStage || xs % 8 || ws % 8 || ((uintptr_t)x & 15) || ((uintptr_t)w & 15) || variant < -1 ||
+      variant >= kNumVariants || epilogue < kBf16 || epilogue > kSoftcap)
+    return -1;
+  return kVariants[variant < 0 ? choose_variant(M, N) : variant][epilogue](
+      (const bf16*)x, xs, (const bf16*)w, ws, out, os, M, N, K, cap, inv_cap, stream);
+}

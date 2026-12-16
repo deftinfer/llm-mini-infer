@@ -76,7 +76,7 @@ def same_values(a: dict, b: dict) -> None:
 def invariant(kind: str) -> dict:
     """Batch invariance's switches of the runner (`runner.cuda.make_cuda_runner`'s, those a CPU runner takes); a hybrid
     model's budget then leaves a 64-token grid and a forced prefix beside the decode rows."""
-    return dict(batch_invariant=True, **({"head_fixed_m": True} if kind == "gemma" else {"budget": 128}))
+    return dict(batch_invariant=True, **({"invariant_head": True} if kind == "gemma" else {"budget": 128}))
 
 
 @pytest.mark.parametrize("kind", ["qwen", "gemma"])
