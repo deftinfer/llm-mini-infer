@@ -156,8 +156,11 @@ def fixed_workloads(monkeypatch, tmp_path):
 
 
 @needs_git
-def test_a_planted_decision_is_flagged_with_its_fields(trees, fixed_workloads, tmp_path) -> None:
+def test_a_planted_decision_is_flagged_with_its_fields(trees, fixed_workloads, tmp_path, monkeypatch) -> None:
     clean, planted = trees
+    # The workers' harnesses admit on the first chunk's pages, as when the fixed workloads were drawn: under the default
+    # rule a request may wait where it reached the bound (tests/support/harness.py, ADMISSION_NEED_ENV)
+    monkeypatch.setenv("LLM_MINI_INFER_TEST_ADMISSION_NEED", "off")
     # Two suites that reach the bound on fixed workloads, and radix, which draws its own. If the fixed ones stop
     # reaching it (the scheduler or the example format moved), draw new ones: unpack HEAD twice (`git archive`), make
     # the `trees` fixture's edit in one copy, and run `python -m tests.scripts.plandiff --base <clean> --new <planted>
