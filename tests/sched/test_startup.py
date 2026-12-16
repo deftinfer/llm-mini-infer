@@ -106,3 +106,7 @@ def test_draft_counts_the_runner_did_not_capture_are_refused(tmp_path) -> None:
     assert built == [1]
     kw = scheduler_args(cfg, msgspec.structs.replace(caps, draft_counts=(1, 2, 3, 5)), s, grammars=lambda: None)
     assert (kw["mtp_k"], kw["draft_counts"], kw["draft_cap"]) == (7, (1, 2, 3, 5), (24, 5))
+    assert kw["admission_need"] == "traffic"  # dev.scheduler.admission_need, its default
+    cfg.dev.scheduler.admission_need = "off"
+    kw = scheduler_args(cfg, msgspec.structs.replace(caps, draft_counts=(1, 2, 3, 5)), s, grammars=lambda: None)
+    assert kw["admission_need"] == "off"

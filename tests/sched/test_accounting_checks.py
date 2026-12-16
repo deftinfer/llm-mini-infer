@@ -37,6 +37,7 @@ from llm_mini_infer.cache.radix import Node, RadixCache
 from llm_mini_infer.sched.scheduler import Scheduler
 
 from ..support.fuzzing import event, fuzz_settings
+from ..support.harness import PRESSURE_SUITES, pressure_need
 from ..support.mtp_workloads import mtp_workloads, run_mtp_workload
 from ..support.nan_cases import nan_workloads, run_nan_workload
 from ..support.radix_model import run_scenario, scenarios
@@ -365,6 +366,8 @@ def test_default_checks_fail_as_the_reference(suite: str, data: st.DataObject) -
     workloads, run, kinds = SUITES[suite]
     f = data.draw(faults(COMMON + kinds + METHOD), label="fault")
     w = data.draw(workloads(), label="workload")
+    if suite in PRESSURE_SUITES:  # drawn to preempt: the admission that lets them (`harness.pressure_need`)
+        w = {**w, **pressure_need()}
     run_faulty(lambda: run(w), f)
 
 

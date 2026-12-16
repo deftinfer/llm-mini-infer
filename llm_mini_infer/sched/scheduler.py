@@ -865,6 +865,7 @@ class Scheduler:
         self._grid = _E64
         self._kept_wpages = _E64
         self._kept_all = _E64
+        self._owner = self._fin = self._locks = _E64
         self._replies: deque[int] = deque(maxlen=RECENT_REPLIES)
         self.reply_tokens = REPLY_CLIP
         self.recomputed_tokens = 0  # prompt (and output) tokens readmissions computed: computed again
@@ -1526,6 +1527,9 @@ class Scheduler:
                 continue
             n = max(0, int(need[i]))
             nw = max(0, int(needw[i])) if needw is not None else 0
+            if (n > 0 or nw > 0) and not self._ensure_pages(n, nw) and self.need_mode == NEED_TRAFFIC \
+                    and not self.ignore_eos[slot]:  # its reply outgrew the rule's count: twice it, from now on
+                self._heard(2 * int(self.n_out[slot]))
             while (n > 0 or nw > 0) and not self._ensure_pages(n, nw):
                 victim = self._pick_victim(order)
                 self._preempt(victim, PREEMPT_DECODE)
@@ -1881,20 +1885,21 @@ class Scheduler:
     # -- the admission rule (dev.scheduler.admission_need) --------------------------------------------------------
 
     def _admission_room(self) -> np.ndarray:
-        """The pages the admission pass under way may still promise, at each point of its grid (`_grid`): as running
-        requests decode, each one token a step, the newest admission's growth meets them first at the finish of each
-        decoding request (its latest: its whole max_tokens), and last when all have finished (the last point). At a
-        point, the free pages (`_free_pages`) less what the running requests that have not finished will have taken
-        by then (`_promised`: a request in prefill at its peak), plus the pages the finished ones held, less what
-        the pass admitted (`_admit_one`). Counted once a pass, at its first request the rule checks, so nothing is
-        kept across steps."""
+        """The pages the admission pass under way may still promise, at each point of its grid (`_grid`): running
+        requests are taken to decode one token a step from the end of their prompts, and a newer request's growth
+        meets them first at the finish of each decoding request (its latest: its whole max_tokens), and last when all
+        have finished (the last point). At a point, the free pages (`_free_pages`) less what the running requests that
+        have not finished will have taken by then of their own (`_own_decoding`, at least a prompt's peak in prefill:
+        `_promised`), plus the pages the finished ones held alone (`_exclusive`), less what the pass admitted
+        (`_admit_one`). Counted once a pass, at its first request the rule checks, so nothing is kept across steps."""
         if self._room is None:
             free = self._free_pages()
             run = np.flatnonzero(self.aid > 0)
             n_out = self.n_out[run]
             known = self.plen[run] + n_out
             end = known + self._reply(self.max_out[run] - n_out, n_out, self.ignore_eos[run])
-            floor, held = self._promised(run, known)
+            alone, held = self._exclusive(run)
+            floor = self._promised(run, known)
             dec = self.decoding[run]
             fin = self.max_out[run] - n_out  # a decoding request's tokens to its latest finish
             grid = np.append(np.unique(fin[dec]), 1 << 40)
@@ -1902,30 +1907,46 @@ class Scheduler:
             grow = np.maximum(np.maximum(self._own_decoding(at, self.wown0[run, None]), floor[:, None]) - held[:, None],
                               0)
             room = free - grow.sum(axis=0)
-            if dec.any():  # a decoding request finished by a point frees its own pages instead
+            if dec.any():  # a decoding request finished by a point frees the pages it held alone instead
                 d = np.flatnonzero(dec)
                 done = fin[d, None] < grid[None, :]
-                room -= np.where(done, -self._freed_at_finish(run[d])[:, None] - grow[d], 0).sum(axis=0)
+                room -= np.where(done, -alone[d, None] - grow[d], 0).sum(axis=0)
             self._room, self._grid = room.astype(np.int64), grid
+            self._fin = np.full(self.max_num_seqs + 1, 1 << 40, np.int64)  # by slot: a decoding request's finish
+            self._fin[run[dec]] = fin[dec]
         return self._room
 
-    def _freed_at_finish(self, slots: np.ndarray) -> np.ndarray:
-        """Per running request in `slots`, the pages its finish frees: those of its page tables that no other running
-        request holds, but for the pages of a window another request may resume from (`_free_pages`'s `_kept_all`),
-        which the cache keeps."""
+    def _exclusive(self, run: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Per running request (slots `run`): the pages its finish frees, those of its page tables that no other
+        running request holds, but for the pages of a window another request may resume from (`_free_pages`'s
+        `_kept_all`), which the cache keeps; and those it holds of its own: its full pages (it releases none before its
+        finish) and its window pages that it holds alone (one another request holds, or a kept window, stays taken when
+        it slides past it, so the pages it takes in their place are all growth); a page on a node another request locks
+        stays in the tree, which cannot evict it. Sets `_owner`: by page, the slot of the running request that holds it
+        alone (−1: none)."""
         cached = self.cache.tree_refs + (self.windows.refs if self.window else 0) if self.cache is not None else 0
         alone = (self.kv.refcount - cached) == 1  # one running request's page
+        alone[0] = False
+        alone[self._locks >= 2] = False  # another request's lock keeps it in the tree once this one finishes
         if len(self._kept_all):
             alone[self._kept_all] = False
-        out = np.zeros(len(slots), np.int64)
-        for i, slot in enumerate(slots.tolist()):
+        owner = np.full(self.kv.num_pages, -1, np.int64)
+        freed = np.zeros(len(run), np.int64)
+        held = self.num_pages[run].copy()
+        for i, slot in enumerate(run.tolist()):
             req = self.slot_req[slot]
-            out[i] = int(np.count_nonzero(alone[req.pages]))
+            pages = np.asarray(req.pages, np.int64)
+            mine = pages[alone[pages]]
+            owner[mine] = slot
+            freed[i] = len(mine)
             if self.window:
-                own = req.wpages[int(max(self.wlo[slot], self.wown0[slot])):]
-                if own:
-                    out[i] += int(np.count_nonzero(alone[own]))
-        return out
+                w = np.asarray(req.wpages[int(max(self.wlo[slot], self.wown0[slot])):], np.int64)
+                w = w[alone[w]] if len(w) else w
+                owner[w] = slot
+                freed[i] += len(w)
+                held[i] += len(w)
+        self._owner = owner
+        return freed, held
 
     def _used(self) -> np.ndarray:
         """Per page past the null page: whether a running request references it (`kv_usage`; cached-only pages are
@@ -1934,29 +1955,44 @@ class Scheduler:
         return self.kv.refcount[1:] > cached
 
     def _free_pages(self) -> int:
-        """Pages no running request references (`kv_usage`'s free pages), less the window pages that only the cache
-        holds on a path a running request holds, for a window another request may resume from: evicting those frees
-        pages only as the last resort before a preemption, and costs the requests that resume from it their prefix
-        (architecture.md, "Sliding-window models"). Sets `_kept_wpages`, those pages."""
+        """Pages no running request references (`kv_usage`'s free pages), less those that only the cache holds on a
+        path a running request holds: its nodes' full pages (eviction takes unlocked nodes only), and the window pages
+        of a window another request may resume from (evicting those frees pages only as the last resort before a
+        preemption, and costs the requests that resume from it their prefix: architecture.md, "Sliding-window
+        models"). Sets `_kept_wpages`, those window pages, and `_kept_all`, all of those windows' pages."""
         if self.cache is None:
             return self.kv.num_free
-        free = int(np.count_nonzero(~self._used()))
+        used = self._used()
+        free = int(np.count_nonzero(~used))
         self._kept_wpages = self._kept_all = _E64
-        if self.window:
-            seen: set[int] = set()
-            pages: list[int] = []
-            for req in self.slot_req:
-                node = req.lock if req is not None else None
-                while node is not None and node.id not in seen:  # a node seen: its path too
-                    seen.add(node.id)
-                    if node.ckpt and not node.dead and (node.served or self.cache.forks(node)):
+        seen: set[int] = set()
+        pages: list[int] = []  # the kept windows' pages
+        locked: list[int] = []  # the locked nodes' full pages
+        locks: list[int] = []  # ... and each one's node's locks
+        for req in self.slot_req:
+            node = req.lock if req is not None else None
+            while node is not None and node.id not in seen:  # a node seen: its path too
+                seen.add(node.id)
+                if not node.dead:
+                    n = len(node.pages) + (1 if node.tail else 0)
+                    locked += node.pages
+                    if node.tail:
+                        locked.append(node.tail)
+                    locks += [node.lock] * n
+                    if self.window and node.ckpt and (node.served or self.cache.forks(node)):
                         pages += self.windows.get(node.ckpt)[1]
-                    node = node.parent
-            if pages:
-                self._kept_all = np.unique(np.asarray(pages, np.int64))
-                kept = self._kept_all[self.kv.refcount[self._kept_all] == self.windows.refs[self._kept_all]]
-                self._kept_wpages = kept  # the cache's alone
-                free -= len(kept)
+                node = node.parent
+        self._locks = np.zeros(self.kv.num_pages, np.int64)
+        if locked:  # pages that only the tree holds on a locked path: eviction cannot take them
+            arr = np.asarray(locked, np.int64)
+            np.maximum.at(self._locks, arr, np.asarray(locks, np.int64))
+            only = np.unique(arr)
+            free -= int(np.count_nonzero(~used[only - 1]))
+        if pages:
+            self._kept_all = np.unique(np.asarray(pages, np.int64))
+            kept = self._kept_all[self.kv.refcount[self._kept_all] == self.windows.refs[self._kept_all]]
+            self._kept_wpages = kept  # the cache's alone
+            free -= len(kept)
         return free
 
     def _reply(self, left: np.ndarray, n_out: np.ndarray, ignore_eos: np.ndarray) -> np.ndarray:
@@ -2010,34 +2046,34 @@ class Scheduler:
             peak = np.maximum(peak, pre)
         return peak
 
-    def _chunk_max(self, left: np.ndarray | int) -> np.ndarray | int:
+    def _chunk_max(self, left: np.ndarray | int, images: np.ndarray | bool = False) -> np.ndarray | int:
         """The longest prefill chunk of a request with `left` prompt tokens to compute: the chunk cap holds but for a
-        bidirectional image span, which goes whole into one chunk (`_span_end`)."""
+        request with images whose spans are bidirectional, each of which goes whole into one chunk (`_span_end`)."""
         chunk = np.minimum(left, self.max_tokens)
-        return np.minimum(chunk, self.chunk_cap) if self.chunk_cap and not self.bidi else chunk
+        if not self.chunk_cap:
+            return chunk
+        return np.where(np.logical_and(images, self.bidi), chunk, np.minimum(chunk, self.chunk_cap))
 
-    def _promised(self, run: np.ndarray, known: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _promised(self, run: np.ndarray, known: np.ndarray) -> np.ndarray:
         """Per running request (slots `run`, of `known` tokens): the pages it holds at most of its own until its prompt
-        ends (`_own_peak` at its prompt's end; 0 when decoding, past it), and those it holds now; of a window only its
-        own pages, not those of its hit, which it releases without freeing what the cache holds."""
-        held = self.num_pages[run].copy()
+        ends (`_own_peak` at its prompt's end; 0 when decoding, past it)."""
         floor = np.zeros(len(run), np.int64)
-        own0, wlo = (self.wown0[run], self.wlo[run]) if self.window else (0, 0)
-        if self.window:
-            held += self.num_wpages[run] - np.maximum(wlo, own0)
         pre = np.flatnonzero(~self.decoding[run])
         if len(pre):
             s = run[pre]
-            chunk = self._chunk_max(self.total[s] - self.num_sched[s])
-            floor[pre] = self._own_peak(known[pre], known[pre], own0[pre] if self.window else 0,
-                                        wlo[pre] if self.window else 0, chunk)
-        return floor, held
+            images = np.asarray([bool(self.slot_req[x].images) for x in s.tolist()])
+            chunk = self._chunk_max(self.total[s] - self.num_sched[s], images)
+            own0, wlo = (self.wown0[s], self.wlo[s]) if self.window else (0, 0)
+            floor[pre] = self._own_peak(known[pre], known[pre], own0, wlo, chunk)
+        return floor
 
     def _admission_need(self, req: Req, m: Match) -> np.ndarray:
         """The pages admitting `req` with the hit `m` takes from the free ones (`_free_pages`), at each point of the
         pass's grid (`_admission_room`): those it will hold of its own by then, decoding one token a step from the end
-        of its prompt (`_own_peak`; at the last point its peak), and the pages of its hit that only the cache holds and
-        that `_free_pages` counted free."""
+        of its prompt (`_own_peak`; at the last point its peak); the pages of its hit that only the cache holds and
+        that `_free_pages` counted free, and those a decoding request holds alone from that request's finish on (the
+        room counts them free then: `_exclusive`); and the tree's page of a hit's partial last page (or, under a
+        drafter with KV, its last full page), which the admission copies and its lock keeps."""
         ps, hit = self.ps, m.hit
         known = len(req.tokens)
         end = known + int(self._reply(np.asarray([req.max_out - req.n_out]), np.asarray([req.n_out]),
@@ -2045,23 +2081,34 @@ class Scheduler:
         copied = bool(self.draft_kv and hit and not hit % ps)  # the full page of hit − 1 is copied (`_admit_one`)
         own0 = hit // self.wps if self.window else 0
         prompt = int(self._own_peak(known, known, own0, self._wlow(hit) if self.window else 0,
-                                    self._chunk_max(known - hit)))  # its prompt's peak
+                                    self._chunk_max(known - hit, bool(req.images))))  # its prompt's peak
         need = np.maximum(self._own_decoding(np.minimum(known + self._grid, end), own0), prompt)
         need -= hit // ps - copied
-        shared: list[int] = []
-        if hit:
-            full, _ = self.cache.hit_pages(m)
-            shared += full[:len(full) - copied]
-            if self.window:
-                lo, wp = self.windows.get(m.node.ckpt)
-                shared += wp[:hit // self.wps - lo]
-        if shared:
-            pages = np.asarray(shared, np.int64)
-            cached = self.cache.tree_refs[pages] + (self.windows.refs[pages] if self.window else 0)
-            only = self.kv.refcount[pages] == cached
-            if len(self._kept_wpages):
-                only &= ~np.isin(pages, self._kept_wpages)
-            need += int(np.count_nonzero(only))
+        if not m.path:
+            return need
+        full, tail = self.cache.hit_pages(m) if hit else ([], 0)
+        shared, copies, wshared = full[:len(full) - copied], [tail] if tail else full[len(full) - copied:], []
+        # the tree's pages past the hit on the matched path: its insert locks them though it computes its own
+        taken = {*full, *copies}
+        shared += sorted({p for node in m.path if node.end > hit for p in (*node.pages, node.tail) if p} - taken)
+        if self.window and hit:
+            lo, wp = self.windows.get(m.node.ckpt)
+            wshared = wp[:hit // self.wps - lo]
+            if hit % self.wps:
+                copies.append(wp[-1])
+        pages = np.asarray(shared + wshared + copies, np.int64)
+        cached = self.cache.tree_refs[pages] + (self.windows.refs[pages] if self.window else 0)
+        only = self.kv.refcount[pages] == cached  # the cache's alone: counted free
+        if len(self._kept_wpages):
+            only &= ~np.isin(pages, self._kept_wpages)
+        need += int(np.count_nonzero(only))
+        # A running request's alone (`_exclusive`): a full page is free in the room after its finish, a window page is
+        # also among those it holds, so that it takes a page in its place when it slides past it
+        owner = self._owner[pages[:len(shared)]]
+        fins = self._fin[owner[owner >= 0]]
+        if len(fins):
+            need += (fins[:, None] < self._grid[None, :]).sum(axis=0)
+        need += int(np.count_nonzero(self._owner[pages[len(shared):len(shared) + len(wshared)]] >= 0))
         return need
 
     # -- structured output ------------------------------------------------------------------------------------
@@ -3778,8 +3825,6 @@ class Scheduler:
         self.num_preemptions += 1
         if path >= 0:
             self.preempted_by[path] += 1
-            if path == PREEMPT_DECODE and self.need_mode == NEED_TRAFFIC:  # the rule counted too short a reply
-                self._heard(2 * self.reply_tokens)
         self._to_waiting(req)
         log.debug("preempted request %s after %d tokens", req.label, k)
 

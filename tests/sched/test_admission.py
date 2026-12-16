@@ -166,7 +166,7 @@ def test_a_lone_request_is_admitted_whatever_it_may_hold() -> None:
                 arrive=60 + i) for i in range(2)]
     never = [Spec(rid=99, prompt_len=0, prompt=stem(99, 320), max_tokens=4, seed=99, arrive=5)]  # past the pool
     h = Harness(specs=warm + big + never, vocab=VOCAB, page_size=4, num_pages=80, max_num_seqs=4, max_tokens=64,
-                max_model_len=512, checkpoint_slots=4, grid=8)
+                max_model_len=512, checkpoint_slots=4, grid=8, admission_need="traffic")
     s = h.sched
     h.run(check_every_turn=True)
     h.check(failed_ok=True)
@@ -185,14 +185,18 @@ def reference_room(s: Scheduler) -> np.ndarray:
     tables = {p for req in s.slot_req if req is not None for p in [*req.pages, *(q for q in req.wpages if q)]}
     free = s.kv.num_pages - 1 - len(tables)
     kept: set[int] = set()  # the pages of windows other requests may resume from, on the running requests' paths
-    if s.window:
-        for req in s.slot_req:
-            node = req.lock if req is not None else None
-            while node is not None:
-                if node.ckpt and (node.served or s.cache.forks(node)):
+    locked: dict[int, int] = {}  # the tree's pages on those paths: how many running requests' paths hold each
+    for req in s.slot_req:
+        node, path = (req.lock if req is not None else None), set()
+        while node is not None:
+            if not node.dead:  # a rollback removed it: the tree holds none of its pages
+                path |= {*node.pages, node.tail} - {0}  # a node's partial tail is the next one's first page
+                if s.window and node.ckpt and (node.served or s.cache.forks(node)):
                     kept |= set(s.windows.get(node.ckpt)[1])
-                node = node.parent
-        free -= len(kept - tables)
+            node = node.parent
+        for p in path:
+            locked[p] = locked.get(p, 0) + 1
+    free -= len((kept | set(locked)) - tables)
     rows, prefill = [], []
     for slot, req in enumerate(s.slot_req):
         if req is None:
@@ -211,18 +215,19 @@ def reference_room(s: Scheduler) -> np.ndarray:
             pages = -(-(n + r) // ps)
             return pages + (min(-(-(n + r) // s.wps) - own0, wcap) if s.window else 0)
 
-        held = int(s.num_pages[slot]) + (int(s.num_wpages[slot]) - max(wlo, own0) if s.window else 0)
-        if s.decoding[slot]:
-            own = [*req.pages, *(q for q in req.wpages[max(wlo, own0):] if q)]
-            others = [p for other in s.slot_req if other is not None and other is not req
-                      for p in [*other.pages, *(q for q in other.wpages if q)]]
-            freed = sum(1 for p in own if p not in others and p not in kept)
+        others = [p for other in s.slot_req if other is not None and other is not req
+                  for p in [*other.pages, *(q for q in other.wpages if q)]]
+        own_w = [q for q in req.wpages[max(wlo, own0):] if q and q not in others and q not in kept]
+        held = int(s.num_pages[slot]) + len(own_w)  # its window pages: those it holds alone
+        if s.decoding[slot]:  # its finish frees what no other running request holds or locks
+            freed = sum(1 for p in req.pages if p not in others and p not in kept and locked.get(p, 0) < 2) + len(own_w)
             rows.append((left, held, freed, lambda t, known=known, end=end, at=at: at(min(known + t, end))))
             continue
         floor = at(known)  # in prefill: at the prompt's end, decoding from there one token a step, never finished
         if s.window:
             total = int(s.total[slot])
-            chunk = min(total - int(s.num_sched[slot]), s.max_tokens, s.chunk_cap or 1 << 40)
+            chunk = min(total - int(s.num_sched[slot]), s.max_tokens,
+                        (1 << 40 if s.bidi and req.images else s.chunk_cap) or 1 << 40)
             seq = -(-(total + r) // s.wps)
             pcap = -(-(s.window + chunk + r + s.wps - 2) // s.wps)
             floor = max(floor, -(-(total + r) // ps) + min(seq - wlo, pcap, seq - own0))
@@ -243,10 +248,10 @@ def test_the_room_is_recounted_at_each_pass(geometry) -> None:
              for i in range(12)]
     if geometry == "window":
         h = window_harness(specs, window=16, page_size=4, full=20, num_pages=300, max_tokens=48, max_model_len=256,
-                           max_num_seqs=5)
+                           max_num_seqs=5, admission_need="traffic")
     else:
         h = Harness(specs=specs, vocab=VOCAB, page_size=4, num_pages=160, max_num_seqs=5, max_tokens=48,
-                    max_model_len=256, checkpoint_slots=8, grid=8)
+                    max_model_len=256, checkpoint_slots=8, grid=8, admission_need="traffic")
     s, seen = h.sched, {"running": 0, "idle": 0, "kept": 0, "carried": 0}
     step = h.core.step
 
@@ -273,8 +278,9 @@ def test_the_room_is_recounted_at_each_pass(geometry) -> None:
             s._room = None
             new = s._admission_room()
             assert np.array_equal(s._grid, grid), (h.turn, grid, s._grid)
-            # equal, but in window mode, where a request's remaining chunks, shorter by its first, may peak lower
-            assert (new >= room).all() if s.window else np.array_equal(new, room), (h.turn, room, new)
+            # never more than a recount: the need counts all of the tree's pages on its matched path, and a request's
+            # remaining chunks, shorter by its first, may peak lower
+            assert (new >= room).all(), (h.turn, room, new)
             seen["carried"] += 1
 
     s._admit = carried
@@ -392,22 +398,29 @@ def test_traffic_learns_longer_replies() -> None:
     heard."""
     specs = [Spec(rid=i, prompt_len=100, max_tokens=4000, seed=1000 + i, eos_after=20 if i < 64 else 300)
              for i in range(200)]
-    bumps = []
-    heard = Scheduler._heard
+    bumps, short = [], []
+    heard, decode = Scheduler._heard, Scheduler._decode_with_preemption
 
     def spy(self, n):
-        before = self.reply_tokens
+        if short:  # a decode row short of pages: twice its length so far
+            bumps.append(n)
         heard(self, n)
-        if n == 2 * before:  # a decode row short of pages: twice what the rule counted
-            bumps.append((before, self.reply_tokens))
 
-    Scheduler._heard = spy
+    def watch(self, *a, **kw):
+        short.append(1)
+        try:
+            return decode(self, *a, **kw)
+        finally:
+            short.pop()
+
+    Scheduler._heard, Scheduler._decode_with_preemption = spy, watch
     try:
         s, _ = traffic_loop(specs, "traffic", pages=200)
     finally:
-        Scheduler._heard = heard
+        Scheduler._heard, Scheduler._decode_with_preemption = heard, decode
     assert 0 < s.preempted_by[0] == s.num_preemptions <= 16 and s.reply_tokens == 301
-    assert bumps and bumps[0] == (21, 42), bumps  # the first preemption: twice the short replies
+    # each twice a row's length past the count (21), not twice the count again: it never ratchets to REPLY_CLIP
+    assert bumps and all(42 < n <= 2 * 301 for n in bumps), bumps
 
 
 def test_traffic_hears_no_ignore_eos_reply() -> None:
@@ -496,9 +509,10 @@ def test_a_readmission_counts_its_whole_sequence() -> None:
     assert readmit, seen
     _, tokens, n_out, hit, counted = readmit[0]
     assert tokens == 20 + n_out and hit > 20
+    assert s.num_preemptions == 1 and s.recomputed_tokens == tokens - hit  # its chunks computed again what it held
     # its whole sequence and the rest of its reply: its own pages past its hit, and the hit's, which only the cache
-    # holds since its preemption
-    assert counted == -(-(20 + 60 + s.reserve) // 4)
+    # holds since its preemption, with the tree's page of the hit's partial last one, which its lock keeps
+    assert counted == -(-(20 + 60 + s.reserve) // 4) + (1 if hit % 4 else 0)
 
 
 def test_arrival_order_is_kept() -> None:
@@ -508,7 +522,7 @@ def test_arrival_order_is_kept() -> None:
              Spec(rid=1, prompt_len=40, max_tokens=100, seed=2, ignore_eos=True, arrive=1),
              Spec(rid=2, prompt_len=4, max_tokens=2, seed=3, ignore_eos=True, arrive=2)]
     h = Harness(specs=specs, vocab=VOCAB, page_size=4, num_pages=60, max_num_seqs=3, max_tokens=64,
-                max_model_len=256, checkpoint_slots=4, grid=8)
+                max_model_len=256, checkpoint_slots=4, grid=8, admission_need="traffic")
     s, order = h.sched, []
     admit = s._admit
 
@@ -520,3 +534,80 @@ def test_arrival_order_is_kept() -> None:
     h.run(check_every_turn=True)
     h.check()
     assert s.admissions_deferred > 0 and order == [0, 1, 2] and s.num_preemptions == 0
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_a_hit_on_a_decoding_requests_prefix(hybrid) -> None:
+    """A request admitted on a hit of a prefix that a decoding request holds alone: that request's finish frees the
+    prefix pages in the room, but the newcomer keeps them, so its need counts them from that finish on."""
+    for pages in range(86, 106, 2):
+        specs = [Spec(rid=0, prompt_len=0, prompt=shared(64, 4, 0), max_tokens=8, seed=11, ignore_eos=True),
+                 Spec(rid=1, prompt_len=0, prompt=stem(5, 40), max_tokens=150, seed=12, ignore_eos=True),
+                 Spec(rid=2, prompt_len=0, prompt=shared(64, 4, 1), max_tokens=150, seed=13, ignore_eos=True,
+                      arrive=4)]
+        h = Harness(specs=specs, vocab=VOCAB, page_size=4, num_pages=pages, max_num_seqs=4, max_tokens=64,
+                    max_model_len=512, checkpoint_slots=8 if hybrid else 0, grid=8, hybrid=hybrid,
+                    admission_need="reply")
+        h.run(check_every_turn=True)
+        h.check()
+        assert h.sched.num_preemptions == 0 and h.sched.prefix_hits >= 64, pages
+
+
+def test_a_resume_from_a_running_writers_window() -> None:
+    """Requests resume from a window checkpoint whose pages the request that wrote it, still decoding, holds: when it
+    slides past them they stay taken, so it takes new pages in their place. Its held pages and the newcomers' needs
+    count that, and nothing is preempted."""
+    sufs, mts, arr = [7, 11, 15, 3], [259, 44, 277, 129], [28, 36, 62, 77]
+    specs = [Spec(rid=i, prompt_len=0, prompt=shared(100, sufs[i], i), max_tokens=mts[i], seed=11 + i,
+                  ignore_eos=True, arrive=arr[i], hints=[100]) for i in range(4)]
+    specs.append(Spec(rid=4, prompt_len=0, prompt=stem(7, 50), max_tokens=200, seed=50, ignore_eos=True))
+    h = window_harness(specs, window=256, page_size=4, full=80, num_pages=148, max_tokens=64, max_model_len=1024,
+                       max_num_seqs=4, admission_need="reply")
+    h.run(check_every_turn=True)
+    h.check()
+    assert h.sched.num_preemptions == 0 and sum(h.sched.ckpt_resumes) > 0
+
+
+@pytest.mark.parametrize("first", range(0, 240, 40))
+def test_counting_the_replies_nothing_is_preempted(first) -> None:
+    """Random workloads under "reply" with replies that run to max_tokens and no drafts, where every request
+    advances one token a step: shared prefixes and their hits, matches past a hit, client hints, aborts, a test's
+    preemptions, chunk caps, small pools on every geometry. Nothing else is preempted."""
+    import random
+
+    for seed in range(first, first + 40):
+        rng = random.Random(seed)
+        geom = rng.choice(["plain", "hybrid", "window", "window", "nocache"])
+        n, prefix, budget = rng.randint(2, 12), rng.randint(4, 80), rng.choice([8, 16, 32, 64, 128])
+        specs = []
+        for i in range(n):
+            kind = rng.choice(["shared", "shared", "stem", "rand"])
+            if kind == "shared":
+                prompt = shared(prefix, rng.randint(1, 40), i)
+            elif kind == "stem":
+                prompt = stem(rng.randint(0, 3), rng.randint(4, 120))
+            else:
+                prompt = [rng.randint(1, VOCAB - 2) for _ in range(rng.randint(2, 100))]
+            mt = min(rng.randint(1, 256 - len(prompt)), rng.choice([4, 16, 40, 100, 200]))
+            r = rng.random()
+            specs.append(Spec(rid=i, prompt_len=0, prompt=prompt, max_tokens=mt, ignore_eos=True,
+                              seed=1000 + i + 100 * rng.randint(0, 9), arrive=rng.choice([0, 0, rng.randint(0, 60)]),
+                              abort_at=rng.randint(1, 120) if r < 0.15 else None,
+                              preempt_at=rng.randint(1, 120) if 0.15 <= r < 0.3 else None))
+        kw = dict(max_tokens=budget, max_model_len=256, max_num_seqs=rng.randint(2, 6), admission_need="reply",
+                  chunk_cap=rng.choice([0, 0, 8, 16]))
+        if geom == "window":
+            window, wps = rng.choice([1, 2, 5, 8, 16, 33, 64]), rng.choice([1, 2, 4, 8])
+            full = wps * rng.choice([1, 2, 3, 5])
+            lone = -(-(256 + 4) // full) + -(-(window + budget + 4 + wps) // wps) + 4
+            h = window_harness(specs, window=window, page_size=wps, full=full, num_pages=rng.randint(lone, 3 * lone),
+                               **kw)
+        else:
+            ps = rng.choice([1, 2, 4, 8, 16])
+            lone = -(-(256 + 4) // ps) + 2
+            h = Harness(specs=specs, vocab=VOCAB, page_size=ps, num_pages=rng.randint(lone, 3 * lone),
+                        checkpoint_slots=8 if geom == "hybrid" else 0, hybrid=geom == "hybrid",
+                        grid=ps * rng.choice([1, 2, 4]), prefix_caching=geom != "nocache", **kw)
+        h.run(max_turns=20_000, check_every_turn=True)
+        h.check()
+        assert h.sched.preempted_by == [0, 0], (seed, geom, h.sched.preempted_by)
