@@ -209,6 +209,15 @@ def test_refusals_are_vllms(body, param, message) -> None:
     assert isinstance(e.value, LogprobsLimit) == (param == "logprobs")
 
 
+@pytest.mark.parametrize("value", [2.0, "2"])
+def test_top_logprobs_float_or_string_is_a_400(value) -> None:
+    """Unlike vLLM, which converts 2.0 to 2, a non-integer top_logprobs is refused."""
+    with pytest.raises(ApiError) as e:
+        checked({"logprobs": True, "top_logprobs": value})
+    assert e.value.status == 400 and e.value.param is None
+    assert e.value.message.startswith("invalid request: ") and e.value.message.endswith(" - at `$.top_logprobs`")
+
+
 # -- end to end on the fake --------------------------------------------------------------------------------------------
 
 
