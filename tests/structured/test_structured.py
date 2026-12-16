@@ -301,7 +301,7 @@ def test_preemption_rebuilds_matchers_from_the_generated_tokens() -> None:
              for i in range(3)]
     for k in (0, 3):
         h = run(specs, mtp_k=k, accept_p=0.8, page_size=4, num_pages=1 + 36, max_num_seqs=3, max_tokens=64,
-                max_model_len=128, checkpoint_slots=4, grid=16)
+                max_model_len=128, checkpoint_slots=4, grid=16, admission_need="off")  # the page pressure it needs
         assert h.sched.num_preemptions > 0
 
 

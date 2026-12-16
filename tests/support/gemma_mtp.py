@@ -28,7 +28,7 @@ class Run:
                  num_pages: int = 512, interval: int = 8, grammars=None, make=gemma_cpu_runner, window: int = W,
                  wps: int = 4, forced_prefix: bool = False, max_model_len: int = 256,
                  draft_counts: tuple[int, ...] = (), count_schedule: tuple[int, ...] = (), adaptive: bool = False,
-                 **runner_kw):
+                 admission_need: str = "traffic", **runner_kw):
         target, assistant = pair
         if draft_counts:
             runner_kw["draft_counts"] = draft_counts
@@ -48,7 +48,8 @@ class Run:
                                draft_kv=caps.draft_kv, grammars=grammars, forced_prefix=forced_prefix,
                                batch_invariant=caps.batch_invariant, count_schedule=count_schedule,
                                draft_counts=caps.draft_counts if adaptive else (),
-                               mixed_draft_counts=caps.mixed_draft_counts, draft_overrides=caps.draft_overrides, **mm)
+                               mixed_draft_counts=caps.mixed_draft_counts, draft_overrides=caps.draft_overrides,
+                               admission_need=admission_need, **mm)
         self.core = EngineCore(self.sched, self.r)
         self.out: dict[int, list[int]] = {}
         self.finish: dict[int, int] = {}

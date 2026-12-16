@@ -512,12 +512,12 @@ def test_a_preemption_around_the_failure_fails_the_request_once(mtp_k: int) -> N
                  Spec(rid=1, prompt_len=6, max_tokens=30, seed=2, grammar=T)], mtp_k=mtp_k)
         s = r.h.sched
 
-        def watch(slot: int, s: Scheduler = s, preempt: Any = s._preempt) -> None:
+        def watch(slot: int, path: int = -1, s: Scheduler = s, preempt: Any = s._preempt) -> None:
             nonlocal held
             q = s.slot_req[slot]
             m, a = q.matcher, q.aside
             held += s.pending[slot] == 1 and m is not None and (m.is_error() or (a is not None and a[1].is_error()))
-            preempt(slot)
+            preempt(slot, path)
 
         s._preempt = watch
         r.h.run()

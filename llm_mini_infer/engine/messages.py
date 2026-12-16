@@ -107,6 +107,12 @@ ABORT_DISCONNECT, ABORT_STOP, ABORT_FAILED, ABORT_SHUTDOWN = range(4)
 # EngineStats.lost_tokens order: why an admission recomputed what the prefix cache held for it (`cache.radix`, Lost
 # tokens)
 LOST_CAUSES = ("writing", "checkpoint", "page")
+# EngineStats.preemptions order: the scheduler's path that preempted, a decode row's next pages or a running prefill's
+# next chunk; and EngineStats.page_waits_by order: where a request waited for pages, its admission or a later chunk
+PREEMPT_PATHS = ("decode", "chunk")
+PREEMPT_DECODE, PREEMPT_CHUNK = range(2)
+PAGE_WAIT_SITES = ("admission", "chunk")
+WAIT_ADMISSION, WAIT_CHUNK = range(2)
 
 
 class EngineStats(_Msg):
@@ -210,6 +216,12 @@ class EngineStats(_Msg):
     step_images_counts: list[int] = []
     step_images_sum: int = 0
     page_waits: int = 0  # cumulative: admissions and running prefill chunks that waited for KV pages
+    # ... per PAGE_WAIT_SITES; num_preemptions per PREEMPT_PATHS; and the admissions that waited because the pages the
+    # request will come to hold did not fit beside what running requests will still take (`dev.scheduler.
+    # admission_need`), counted in page_waits too (cumulative; /debug/engine's only)
+    page_waits_by: list[int] = []
+    preemptions: list[int] = []
+    admissions_deferred: int = 0
     # structured output (cumulative)
     structured_requests: int = 0  # requests with a grammar the engine accepted
     grammar_compiles: int = 0  # grammars compiled (cache misses, failed ones included)

@@ -28,6 +28,9 @@ BATCH_INVARIANT_ENV = "LLM_MINI_INFER_TEST_BATCH_INVARIANT"
 # Set to 1: the strict checks' reference implementations (`FakeRunner(full_checks=True)`, `check_accounting(full=True)`,
 # `RadixCache.check(full=True)`), slower, with the same results and errors (docs/development.md, "Fuzzing")
 FULL_CHECKS_ENV = "LLM_MINI_INFER_TEST_FULL_CHECKS"
+# Set to one of the scheduler's ADMISSION_NEEDS: every harness without an explicit `admission_need` runs with it (the
+# fuzz campaign and the plan-diff harness with one value of `dev.scheduler.admission_need`; docs/development.md)
+ADMISSION_NEED_ENV = "LLM_MINI_INFER_TEST_ADMISSION_NEED"
 PAD = 990  # the image placeholder token of the harness's prompts
 QWEN = QwenVision(start_id=988, pad_id=PAD, end_id=989, patch=16, merge=2, temporal=2, min_pixels=1,
                   max_pixels=1 << 30, mean=(0.5,) * 3, std=(0.5,) * 3, rescale=1 / 255, mrope=True)
@@ -126,7 +129,8 @@ class Harness:
                  eos_free_finish: bool = False, batch_invariant: bool | None = None,
                  count_schedule: tuple[int, ...] | list[int] = (),
                  adaptive: bool = False, mixed_draft_counts: bool = True,
-                 adaptive_cap: tuple[int, int] | None = None, draft_overrides: bool = False):
+                 adaptive_cap: tuple[int, int] | None = None, draft_overrides: bool = False,
+                 admission_need: str | None = None):
         """`bidirectional` (Gemma 4's images): image spans attend bidirectionally, positions are 1-D (no M-RoPE).
         `draft_kv` (MTP): False for a drafter that writes no KV (Gemma 4's assistant). `report_unsampled`: the fake
         reports NONFINITE on rows that do not sample too (a runner checking every row, as Gemma 4's CUDA runner checks
@@ -139,7 +143,8 @@ class Harness:
         below k (`sched.draft_counts`), which the fake takes all of, and `adaptive_cap` its cap (rows, count);
         `mixed_draft_counts`: plans with explicit rows draft the count too (the fake's and the scheduler's; False: they
         draft k). `draft_overrides` (MTP): the scheduler learns the forced-token table and stages it with the masks
-        (`sched.forced_table`; the fake takes the input and drafts as without it)."""
+        (`sched.forced_table`; the fake takes the input and drafts as without it). `admission_need`: the scheduler's
+        (`dev.scheduler.admission_need`); None: `ADMISSION_NEED_ENV`'s, else the scheduler's default."""
         self.vocab = vocab
         self.mrope = bool(encoder_rows) and not bidirectional
         self.grammar = FakeGrammar(vocab, (EOS,))
@@ -166,6 +171,8 @@ class Harness:
         wps = (window_page_size or page_size) if window else 0
         want = batch_invariant if batch_invariant is not None else os.environ.get(BATCH_INVARIANT_ENV) == "1"
         self.full_checks = os.environ.get(FULL_CHECKS_ENV) == "1"
+        need = admission_need if admission_need is not None else os.environ.get(ADMISSION_NEED_ENV)
+        need_arg = {} if need is None else dict(admission_need=need)
 
         def scheduler(inv: bool) -> Scheduler:
             return Scheduler(max_num_seqs=max_num_seqs, max_num_batched_tokens=max_tokens,
@@ -182,7 +189,7 @@ class Harness:
                              logprobs=True, penalties_vocab=vocab, count_schedule=tuple(count_schedule),
                              draft_counts=tuple(range(1, mtp_k)) if adaptive else (),
                              mixed_draft_counts=mixed_draft_counts and mtp_k > 1, draft_cap=adaptive_cap,
-                             draft_overrides=CONTEXT if draft_overrides and mtp_k else 0)
+                             draft_overrides=CONTEXT if draft_overrides and mtp_k else 0, **need_arg)
 
         try:
             self.sched = scheduler(want)
@@ -389,6 +396,8 @@ class Harness:
         s = self.sched
         assert s.num_running == 0 and s.num_waiting == 0 and not s.reqs
         self.check_spec_counts()
+        # page waits by site add up; preemptions by path too, but for a test's own (`Spec.preempt_at`)
+        assert sum(s.page_waits_by) == s.page_waits and sum(s.preempted_by) <= s.num_preemptions
         with_images = {rid for rid, sp in self.specs.items() if sp.images}
         assert self.released == with_images, f"pixel releases {sorted(self.released)} != {sorted(with_images)}"
         s.check_accounting(self.full_checks)

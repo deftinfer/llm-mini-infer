@@ -130,7 +130,8 @@ def test_preemption_with_decode_rows_in_flight(model) -> None:
     for i, p in enumerate(prompts):
         off.add(i, p, max_tokens=40)
     off.run()
-    on = Run(model, 3, caching=True, num_pages=1 + 52, max_num_seqs=3, ckpt_slots=4, interval=64)
+    on = Run(model, 3, caching=True, num_pages=1 + 52, max_num_seqs=3, ckpt_slots=4, interval=64,
+             admission_need="off")  # admission secures only the first chunk: the page pressure this test needs
     for i, p in enumerate(prompts):
         on.add(i, p, max_tokens=40)
     on.run({i: off.out[i] for i in range(3)}, np.random.default_rng(5))
@@ -340,7 +341,9 @@ def test_no_real_row_touches_the_null_page(model, k, page_size, budget, caching,
         first.append(seq(max(n, 2), 40 + i))
     tokens = 32 if tight else 12
     need = [-(-(len(p) + tokens + 12 + reserve_positions(2, k)) // page_size) for p in first]  # a follow-up's too
-    pages = {"num_pages": 1 + max(max(need), 7 * sum(sorted(need)[-3:]) // 10)} if tight else {}
+    # tight: admission secures only the first chunk, so that the pool preempts
+    pages = {"num_pages": 1 + max(max(need), 7 * sum(sorted(need)[-3:]) // 10),
+             "admission_need": "off"} if tight else {}
     runs = []
     for kk in (0, k):
         r = Run(model, kk, budget=budget, page_size=page_size, caching=caching, ckpt_slots=8, interval=32,

@@ -805,7 +805,8 @@ def test_page_pressure_preempts_a_final_chunk_in_flight(mode, k) -> None:
                         Spec(rid=2, prompt_len=0, prompt=stem(51, 20), max_tokens=12, seed=0x9A1, arrive=arrive,
                              grammar=spec(51, 9, 9, lead=2, tail=1))]
 
-            kw = dict(max_num_seqs=3, num_pages=full + extra, max_model_len=160)
+            # admission secures only the first chunk: the page pressure this test needs
+            kw = dict(max_num_seqs=3, num_pages=full + extra, max_model_len=160, admission_need="off")
             h = make(mode, specs(), k, forced_prefix=True, eos_free_finish=True, **kw)
             h.probe = Probe(h)
             run(h)
