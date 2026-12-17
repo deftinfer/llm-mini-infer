@@ -661,6 +661,76 @@ def test_mtp_stream_and_spec_decode_metrics(tmp_path) -> None:
         assert srv.stop() == 0, srv.log_path.read_text()[-2000:]
 
 
+def one_token_stops(pred: Predictor, prompt: list[int], n: int) -> list[tuple[int, str, int, str]]:
+    """`n` seeds whose output has a stop string inside one token j (3 to 9, its whole text), occurring first there:
+    (seed, stop, j, the text before it)."""
+    out = []
+    for seed in range(20_000, 24_000):
+        text, pieces = pred.text(prompt, pred.tokens(prompt, seed, 12))
+        for j in range(3, 10):
+            piece, at = pieces[j], len("".join(pieces[:j]))
+            if len(piece.strip()) >= 3 and piece.isprintable() and text.find(piece) == at:
+                out.append((seed, piece, j, text[:at]))
+                break
+        if len(out) == n:
+            return out
+    raise AssertionError("no suitable seeds")
+
+
+def test_a_stop_string_end_reports_its_verify_steps(tmp_path) -> None:
+    """MTP on (the fake runner drafts 3 and accepts some): a request that a stop string ends logs its verify steps and
+    their tokens and is observed once in llm_mini_infer:request_tokens_per_verify_step. Its counts are the engine's up
+    to the step that delivered the token completing the stop string (that step's tokens after it included): for a stop
+    string inside one token, at least one step, and verify_tokens − (out − 1) from 0 to k. A request with stop strings
+    that the engine ends (max_tokens) logs and is observed as any other; one whose client leaves logs `-` and is not
+    observed."""
+    model = require_qwen()
+    pred = Predictor(model)
+    prompt = pred.prompt(MSG, **KW)
+    name = "llm_mini_infer:request_tokens_per_verify_step"
+    srv = Server(model, tmp_path, mtp=3, step_ms=20,
+                 extra={"observability": {"log_requests": True, "log_level": "info"}}).start()
+
+    pattern = r" finish=(\S+) .* out=(\d+) .* verify_steps=(\S+) verify_tokens=(\S+)"
+
+    def line(n: int) -> tuple[str, int, str, str]:
+        """The n-th request line (from 1): its finish, out, verify_steps and verify_tokens."""
+        _until(lambda: len(re.findall(pattern, srv.log_path.read_text())) >= n, f"no request line {n}")
+        fin, out, steps, toks = re.findall(pattern, srv.log_path.read_text())[n - 1]
+        return fin, int(out), steps, toks
+
+    try:
+        for n, (seed, stop, j, expected) in enumerate(one_token_stops(pred, prompt, 4), 1):
+            body = chat(max_tokens=12, seed=seed, stop=[stop])
+            if n % 2:
+                assert content_of(srv.stream(body)) == expected
+            else:
+                status, r = srv.post("/v1/chat/completions", body)
+                assert status == 200 and r["choices"][0]["message"]["content"] == expected, r
+                assert r["choices"][0]["finish_reason"] == "stop" and r["usage"]["completion_tokens"] == j + 1
+            fin, out, steps, toks = line(n)
+            assert fin == "stop" and out == j + 1 and steps != "-", (seed, fin, out, steps, toks)
+            assert int(steps) >= 1 and 0 <= int(toks) - (out - 1) <= 3, (seed, out, steps, toks)
+            assert srv.metric(name + "_count") == n
+        status, r = srv.post("/v1/chat/completions", chat(max_tokens=12, seed=SEED + 40, stop=["@@never@@"]))
+        assert status == 200 and r["choices"][0]["finish_reason"] == "length"
+        fin, out, steps, toks = line(5)
+        assert (fin, out) == ("length", 12) and int(steps) >= 1 and int(toks) == out - 1
+        assert srv.metric(name + "_count") == 5
+        s = _send(srv, chat(max_tokens=3000, seed=SEED + 41, stream=True, stop=["@@never@@"]))
+        got = b""
+        while got.count(b"data: ") < 4:
+            chunk = s.recv(65536)
+            assert chunk, got
+            got += chunk
+        s.close()
+        fin, out, steps, toks = line(6)
+        assert fin == "abort" and out >= 3 and (steps, toks) == ("-", "-")
+        assert srv.metric(name + "_count") == 5
+    finally:
+        assert srv.stop() == 0, srv.log_path.read_text()[-2000:]
+
+
 def test_vllm_latency_series_start_and_end_where_vllms_do(tmp_path) -> None:
     """vLLM's TTFT and e2e start at its arrival_time, the request parsed and checked, and its queue, prefill,
     decode and inference times run on the engine's clock (queue from the engine's receipt of the request). A body sent

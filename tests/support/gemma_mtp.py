@@ -3,6 +3,8 @@ tests/models/test_gemma4_mtp_depth.py)."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 import torch
 
@@ -151,3 +153,159 @@ def counters(s: Scheduler, k: int, masked: bool = False) -> np.ndarray:
     assert (np.diff(per) <= 0).all() and per[0] <= s.spec_drafts, per
     assert (per <= offered).all() and (np.diff(offered) <= 0).all() and offered[0] == s.spec_drafts, offered
     return per
+
+
+# Five requests on three slots (`Slots`): two wait, then take the slots the first to finish free, beside verify rows
+MANY_SLOTS = [(seq(13, 7), 6), (seq(29, 2), 14), (seq(4, 3), 9), (seq(40, 4), 12), (seq(21, 5), 8)]
+
+
+@dataclass
+class SlotState:
+    """One slot's state after a step: its request, seq_len, pending token and drafts; whether the slot had a sample
+    row in that step (its drafts are that step's), whether the step held explicit rows, and how many drafts the slot's
+    verify row accepted in it (−1: no verify row)."""
+
+    rid: int
+    slot: int
+    at: int
+    pending: int
+    drafts: list[int]
+    step: int
+    sampled: bool
+    explicit: bool
+    accepted: int
+
+
+class Slots:
+    """Every live slot's state after each engine turn (`Run.after_step`), one record per (request, position): a slot
+    without a row in a step repeats its state. With `oracle` (a reference run's outputs), the oracle's drafts are
+    written after the record, so the record holds the drafter's own. A spy on `Scheduler.process` keeps the drafts the
+    scheduler took for each step's sample rows (its copy, `Scheduler.drafts`, which the grammar masks walk)."""
+
+    def __init__(self, r: Run, oracle: dict[int, list[int]] | None = None, rng: np.random.Generator | None = None):
+        self.r, self.oracle, self.rng = r, oracle, rng
+        self.states: list[SlotState] = []
+        self.host: dict[tuple[int, int], list[int]] = {}  # (step, slot) -> the drafts process took
+        self._seen: set[tuple[int, int]] = set()
+        self._last: dict[int, tuple[int, int, int]] = {}  # slot -> (rid, at, step) of its last record
+        process = r.sched.process
+
+        def spy(inf, tokens, n_out, gpu_busy_ns, status=None, drafts=None, *a, **kw):
+            if drafts is not None:
+                for i in np.flatnonzero(inf.sample).tolist():
+                    self.host[(inf.step_id, int(inf.slots[i]))] = np.asarray(drafts)[i].tolist()
+            return process(inf, tokens, n_out, gpu_busy_ns, status, drafts, *a, **kw)
+
+        r.sched.process = spy
+        r.after_step = self.record
+
+    def record(self) -> None:
+        r, tb = self.r, self.r.r.tables
+        inf = r.sched._last_inf
+        for slot in range(1, len(r.sched.slot_req)):
+            req = r.sched.slot_req[slot]
+            if req is None:
+                continue
+            at, pending = int(tb.seq_len[slot]), int(tb.pending[slot])
+            rows = np.flatnonzero(inf.slots == slot) if inf is not None else []
+            i = int(rows[0]) if len(rows) else -1
+            last = self._last.get(slot)
+            accepted = at - last[1] - 1 if i >= 0 and inf.device[i] and last is not None and last[0] == req.rid \
+                and last[2] != inf.step_id else -1
+            self._last[slot] = (req.rid, at, inf.step_id if inf is not None else -1)
+            if at <= len(r.prompts[req.rid]) - 1 or pending < 0 or (req.rid, at) in self._seen:
+                continue
+            self._seen.add((req.rid, at))
+            self.states.append(SlotState(req.rid, slot, at, pending, tb.drafts[slot].tolist(), inf.step_id,
+                                         i >= 0 and bool(inf.sample[i]), not bool(inf.device.all()), accepted))
+        if self.oracle is not None:
+            r._oracle(self.oracle, self.rng)
+
+
+# The CPU drafter's logits differ from transformers' by up to 0.0073 on `MANY_SLOTS` (fp32) in a chain's first three
+# drafts. The tiny random assistant amplifies such differences about tenfold per later draft, alone or on several
+# slots, so chains are compared that deep at most
+CPU_NEAR, CPU_DEPTH = 0.02, 3
+
+
+def assistant_chain(ht, ha, full: list[int], at: int, pending: int, k: int, window: int, near: float | None = None,
+                    ours: list[int] | None = None, nxt: bool = False) -> list[int]:
+    """transformers' assistant's greedy chain of k drafts from the committed sequence `full[:at]` (the target's hidden
+    at the last committed position p = at − 1 and the pending token after it, every step at p, or p + 1 with `nxt`, over
+    the target's KV of [0, p]; sliding layers: the last `window` positions). With `near` alone it stops before the first
+    step whose top two logits lie within `near` (a near tie: a BF16 run may pick either). With `ours` (the drafts under
+    test) too, it stops at the first draft of `ours` that differs from its own, which must lie within `near` of its top
+    logit there."""
+    p = at - 1
+    with torch.no_grad():
+        out = ht.model(torch.tensor([full[:at]]), return_shared_kv_states=True)
+        kv = out.shared_kv_states
+        lo = max(0, p - window + 1)
+        shared = {"full_attention": (kv["full_attention"][0][:, :, :p + 1], kv["full_attention"][1][:, :, :p + 1]),
+                  "sliding_attention": (kv["sliding_attention"][0][:, :, lo:p + 1],
+                                        kv["sliding_attention"][1][:, :, lo:p + 1])}
+        h, tok, want = out.last_hidden_state[:, p:p + 1], torch.tensor([[pending]]), []
+        for j in range(k):
+            res = ha(inputs_embeds=torch.cat([ht.model.embed_tokens(tok), h], -1),
+                     position_ids=torch.tensor([[p + nxt]]), shared_kv_states=shared)
+            logits = res.logits[0, -1]
+            top = logits.topk(2)
+            if near is not None and ours is not None and ours[j] != int(top.indices[0]):
+                gap = (top.values[0] - logits[ours[j]]).item()
+                assert gap < near, (at, j, ours, want, int(top.indices[0]), gap)
+                break
+            if near is not None and ours is None and (top.values[0] - top.values[1]).item() < near:
+                break
+            tok, h = top.indices[:1].view(1, 1), res.last_hidden_state
+            want.append(int(tok))
+    return want
+
+
+def check_slots(rec: Slots, ht, ha, window: int, near: float | None = None, per_request: int = 2,
+                oracle: bool = False) -> dict[str, int]:
+    """Each recorded chain (its request's committed sequence at the record, `full[at]` the pending token) equals
+    transformers' (`assistant_chain`: up to a near tie with `near`; without, its first `CPU_DEPTH` drafts, up to a
+    differing draft within `CPU_NEAR` of transformers' top logit), and the scheduler's copy of a step's drafts equals
+    the device table's. The coverage the multi-slot tests assert, counting only chains whose slot had a sample row in
+    the step recorded: chains on at least three slots after one step, on a slot after another request used it, after a
+    step with explicit rows, and (`oracle`) after a step in which the slot accepted a draft, on two slots; at least
+    `per_request` chains for each request. Returns the counts."""
+    r, k = rec.r, rec.r.k
+    holders: dict[int, list[int]] = {}  # slot -> its requests in order
+    for s in rec.states:
+        if not holders.setdefault(s.slot, []) or holders[s.slot][-1] != s.rid:
+            holders[s.slot].append(s.rid)
+    per_step: dict[int, set[int]] = {}
+    reused: set[int] = set()
+    accepted: set[int] = set()
+    explicit = checked = 0
+    per_rid = dict.fromkeys(r.prompts, 0)
+    for s in rec.states:
+        full = r.prompts[s.rid] + r.out[s.rid]
+        if s.at + 1 > len(full) or full[s.at] != s.pending:
+            continue  # the slot moved on before this turn's outputs were read
+        assert len(s.drafts) == k
+        # On CPU `assistant_chain` checks the chain itself (it stops at a differing draft, which must be a near tie);
+        # on the GPU it stops before a near tie, and the chain must equal it up to there
+        want = assistant_chain(ht, ha, full, s.at, s.pending, k if near else min(k, CPU_DEPTH), window,
+                               near or CPU_NEAR, None if near else s.drafts)
+        assert s.drafts[:len(want)] == want, (s, want)
+        if (s.step, s.slot) in rec.host:
+            assert rec.host[(s.step, s.slot)] == s.drafts, (s, rec.host[(s.step, s.slot)])
+        if not s.sampled or not want:
+            continue
+        checked += 1
+        per_rid[s.rid] += 1
+        per_step.setdefault(s.step, set()).add(s.slot)
+        if holders[s.slot].index(s.rid) > 0:
+            reused.add(s.slot)
+        explicit += s.explicit
+        if s.accepted > 0:
+            accepted.add(s.slot)
+    cover = dict(checked=checked, widest=max(map(len, per_step.values()), default=0), reused=len(reused),
+                 explicit=explicit, accepted_slots=len(accepted), fewest=min(per_rid.values()))
+    assert cover["widest"] >= 3 and cover["reused"] >= 1 and cover["explicit"] >= 1, cover
+    assert cover["fewest"] >= per_request, (cover, per_rid)
+    if oracle:
+        assert cover["accepted_slots"] >= 2, cover
+    return cover

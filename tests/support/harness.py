@@ -307,7 +307,8 @@ class Harness:
         self.turn = 0
         self.dropped_after_finish = 0
         # every output token the engine sent each request (those after its finish on our side too), and the verify
-        # rows and tokens it reported with each finish (MTP): `check_spec_counts`
+        # rows and tokens it reported last (MTP; with its finish, or with each row of a request with stop strings):
+        # `check_spec_counts`
         self.sent: dict[int, int] = {}
         self.spec: dict[int, tuple[int, int]] = {}
 
@@ -362,8 +363,14 @@ class Harness:
                 self.released.add(rid)
             for rid, cached in zip(out.first_rids.tolist(), out.first_cached.tolist()):
                 self.results[rid].cached = cached
+            finishing = {rid for rid, fin in zip(out.rids.tolist(), out.finish.tolist()) if fin}
             for rid, n, t in zip(out.spec_rids, out.spec_rows, out.spec_tokens):
-                assert rid not in self.spec, f"request {rid}: its verify counts reported twice"
+                if self.specs[rid].stop_strings:  # with every row, its running counts
+                    old = self.spec.get(rid, (0, 0))
+                    assert n >= old[0] and t >= old[1], f"request {rid}: its verify counts fell, {old} to {(n, t)}"
+                else:  # once, with its finish
+                    assert rid not in self.spec, f"request {rid}: its verify counts reported twice"
+                    assert rid in finishing, f"request {rid}: verify counts reported without its finish"
                 self.spec[rid] = (n, t)
             lp = out.logprobs
             if lp is not None:
@@ -435,9 +442,10 @@ class Harness:
         """The speculative-decoding counters reconcile with the tokens sent (MTP): every output token after a request's
         first is a verify row's (drafts and accepted drafts, less the accepted ones a finish cut:
         `Scheduler.spec_trimmed`), a forced prefix's, the EOS an EOS-free finish appended, or a readmission's first
-        sample (`Scheduler.resampled`); and the verify rows and tokens each finish reported (`Scheduler.verify_rows`)
-        sum to those counters. Exactly when every request finished in the engine; an abort or a failure leaves counted
-        tokens unsent (a forced prefix not yet reported, rows of a request that reported none), never the reverse."""
+        sample (`Scheduler.resampled`); and the verify rows and tokens each request reported last
+        (`Scheduler.verify_rows`) sum to those counters. Exactly when every request finished in the engine; an abort or
+        a failure leaves counted tokens unsent (a forced prefix not yet reported, rows of a request that reported none),
+        never the reverse."""
         s = self.sched
         if not s.k:
             assert not self.spec

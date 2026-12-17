@@ -436,7 +436,8 @@ class FrontendOutputs:
     first_runner_ns: np.ndarray
     released: list[int] = field(default_factory=list)  # requests whose pixels the frontend may free
     first_t_queued_ns: list[int] = field(default_factory=list)  # the first rows' requests' `Req.t_queued_ns`
-    # MTP: requests finishing in these rows, with their verify rows and the tokens those delivered (`verify_rows`)
+    # MTP: requests finishing in these rows and every row's request with stop strings, with their verify rows and the
+    # tokens those delivered so far (`verify_rows`)
     spec_rids: list[int] = field(default_factory=list)
     spec_rows: list[int] = field(default_factory=list)
     spec_tokens: list[int] = field(default_factory=list)
@@ -787,9 +788,11 @@ class Scheduler:
         self.has_first = np.zeros(s, bool)
         self.runner_ns = np.zeros(s, np.int64)
         # MTP, per request (all admissions): its verify rows whose results it got, and the tokens they delivered
-        # (llm_mini_infer:request_tokens_per_verify_step, the request log line)
+        # (llm_mini_infer:request_tokens_per_verify_step, the request log line); `ss`: the slots whose request has stop
+        # strings, whose rows carry these running counts (the frontend may end it: `FrontendOutputs.spec_rids`)
         self.verify_rows = np.zeros(s, np.int64)
         self.verify_tokens = np.zeros(s, np.int64)
+        self.ss = np.zeros(s, bool)
         self.out_buf = np.zeros((s, _OUT_W), np.int32)  # the slots' output rings (`Req.out_chunks`)
         self.stop_ids = np.full((s, 4), -1, np.int32)
         self.next_ckpt = np.zeros(s, np.int64)  # the decode checkpoint target: a multiple of the interval
@@ -819,6 +822,7 @@ class Scheduler:
         self._next_arrival = 0
         self._admissions = 0
         self._n_stop_reqs = 0  # running requests with extra stop token IDs
+        self._n_ss = 0  # MTP: running requests with stop strings (`ss`)
         self.step_id = 0
         self._done_step = 0  # results of every step up to this one have been processed (`process`)
         self._plan_rows: dict[int, tuple[int, int, int, int]] = {}  # aid -> (SCHED row, pos0, end, slot), plan built
@@ -1847,6 +1851,9 @@ class Scheduler:
             self.out_buf[slot, :req.n_out - full_rows] = gen[full_rows:]
             req.out_chunks = [gen[:full_rows]] if full_rows else []
         self._set_stop_ids(slot, req.stop_ids)
+        if self.k and req.stop_strings:
+            self.ss[slot] = True
+            self._n_ss += 1
         self._order_dirty = True
         flags = 0
         if start is not None:
@@ -3321,7 +3328,7 @@ class Scheduler:
                 if lp is not None:
                     lp = _lp_cat([forced_logprobs(req.unrep), lp])
                 new, req.unrep = req.unrep + new, []
-            spec = (req.verify_rows, req.verify_tokens) if finish and self.k else None
+            spec = (req.verify_rows, req.verify_tokens) if self.k and (finish or req.stop_strings) else None
             self._held_rows.append((req.rid, new, int(finish), first, spec,
                                     (lp, req.logprobs) if lp is not None else None))
             if finish:
@@ -3396,8 +3403,8 @@ class Scheduler:
                 fo.first_t_launch_ns = np.fromiter((r.t_launch_ns for r in first_reqs), np.int64, n)
                 fo.first_runner_ns = self.runner_ns[first_slots].copy()
                 fo.first_t_queued_ns = np.fromiter((r.t_queued_ns for r in first_reqs), np.int64, n).tolist()
-            if self.k and finish.any():  # MTP: the finishing requests' verify rows and tokens
-                fi = np.flatnonzero(finish)
+            if self.k and (self._n_ss or finish.any()):  # MTP: the verify rows and tokens of the finishing requests
+                fi = np.flatnonzero((finish != 0) | self.ss[s])  # and of every row of a request with stop strings
                 fo.spec_rids, fo.spec_rows, fo.spec_tokens = (a.tolist() for a in (
                     rids[fi], self.verify_rows[s[fi]], self.verify_tokens[s[fi]]))
             if lp is not None:
@@ -3701,6 +3708,9 @@ class Scheduler:
         self.slots.release(slot)
         if len(req.stop_ids):  # as `_set_stop_ids` counted it
             self._n_stop_reqs -= 1
+        if self.ss[slot]:
+            self.ss[slot] = False
+            self._n_ss -= 1
         self.stop_ids[slot] = -1
         self.aid[slot] = 0
         self.decoding[slot] = False
@@ -4077,6 +4087,8 @@ class Scheduler:
                     r.lock is None and all(e is None for e in r.enc), f"request {r.label}: compiling, but admitted"
         assert self._n_stop_reqs == sum(r is not None and len(r.stop_ids) > 0 for r in self.slot_req), \
             "stop-table count out of sync"
+        assert self.ss.tolist() == [bool(self.k) and r is not None and r.stop_strings for r in self.slot_req] and \
+            self._n_ss == int(self.ss.sum()), "stop-string slots out of sync"
         assert self._held_fault.keys() <= self._held.keys(), "a grammar fault kept for no held sample"
         # The flags' counts, and each slot's phase: a free slot (aid 0) neither decodes nor holds flags; samples and
         # device-input rows in flight only once the final chunk was scheduled, after which nothing is left to prefill

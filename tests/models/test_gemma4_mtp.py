@@ -15,7 +15,7 @@ import torch
 
 from llm_mini_infer.engine.messages import FinishReason
 
-from ..support.gemma_mtp import PROMPTS, Run, W
+from ..support.gemma_mtp import MANY_SLOTS, PROMPTS, Run, Slots, W, check_slots
 from ..support.mtp_common import EOS, draft_positions_spy, seq
 from ..support.tiny_gemma import hf_assistant, hf_model, make_tiny_assistant, make_tiny_gemma
 
@@ -217,3 +217,112 @@ def test_masked_outputs_equal_with_and_without_mtp(pair, params) -> None:
         outs.append((r.out, r.finish))
     assert outs[1] == outs[0]
     assert outs[0][1][0] == FinishReason.STOP and outs[0][0][0][-1] == EOS
+
+
+def test_a_right_draft_after_a_wrong_one_is_rejected_end_to_end(pair, monkeypatch) -> None:
+    """A verify row whose first draft is wrong and whose second is right (`mtp_verify`'s leading-run scan), made
+    deterministic by a grammar with a forced tail: at the last free position the oracle drafts a token the grammar
+    allows but the target does not sample, then the tokens the grammar forces after it, which the target's masks then
+    sample. The row accepts nothing and the reply equals MTP off's (a count of all matches would accept the wrong
+    draft). The scheduler's copy of the drafts is the oracle's too, so the masks follow them."""
+    from llm_mini_infer.grammar.engine import Grammars
+    from llm_mini_infer.runner.cuda import gemma
+    from llm_mini_infer.runner.cuda.step import _VERIFY
+
+    from ..support.fake_grammar import FakeGrammar, spec
+
+    hi, tail, k = 12, 3, 3
+    text = spec(5, hi, hi, tail=tail)
+    prompt = seq(13, 7)
+    runs = []
+    for kk in (0, k):
+        grammar = FakeGrammar(512, (EOS,))
+        runs.append((Run(pair, kk, grammars=Grammars(grammar), caching=False), grammar))
+    base, _ = runs[0]
+    base.add(0, prompt, max_tokens=20, ignore_eos=False, grammar=text)
+    ref = base.run().out[0]
+    assert len(ref) == hi + 1 and ref[-1] == EOS
+    r, grammar = runs[1]
+    r.add(0, prompt, max_tokens=20, ignore_eos=False, grammar=text)
+    free = hi - tail - 1  # the reply's last free position
+    planted: list[int] = []
+    seen: list[tuple[list[int], list[int], int]] = []  # each verification of slot 1: its window's samples, drafts, a
+
+    def plant() -> None:
+        tb = r.r.tables
+        if planted or r.sched.slot_req[1] is None or int(tb.pending[1]) < 0:
+            return
+        n = int(tb.seq_len[1]) - len(prompt) + 1  # the reply's tokens through the pending one
+        if n != free:
+            return
+        assert int(tb.pending[1]) == ref[n - 1]
+        m = grammar.instance(grammar.compile(text))
+        assert m.consume_tokens(ref[:n])
+        d = [int(next(t for t in np.flatnonzero(m.allowed()) if t not in (ref[n], EOS)))]  # not the target's choice
+        assert m.consume_tokens(d)
+        while len(d) < k:  # the forced tail after it
+            d.append(m.forced_token())
+            assert m.consume_tokens(d[-1:])
+        with torch.inference_mode():
+            r.r.tables.drafts[1] = torch.tensor(d)
+        planted.extend(d)
+
+    process, calls = r.sched.process, []
+
+    def taken(inf, tokens, n_out, gpu_busy_ns, status=None, drafts=None, *a, **kw):
+        """The step that drafted before the oracle ran: the scheduler takes the oracle's drafts (the next masks)."""
+        rows = np.flatnonzero((inf.slots == 1) & inf.sample)
+        if planted and len(rows) and not calls:
+            calls.append(inf.step_id)
+            drafts = np.array(drafts)
+            drafts[rows[0]] = planted
+        return process(inf, tokens, n_out, gpu_busy_ns, status, drafts, *a, **kw)
+
+    verify = gemma.mtp_verify
+
+    def spy(s, tb, r_slot, rp, cr, st, kk):
+        rows = (r_slot == 1) & (s.r_kind[:rp] == _VERIFY)
+        i = int(rows.nonzero()[0, 0]) if rows.any() else -1
+        if i >= 0:
+            win = [int(s.y[min(int(s.r_s0[i]) + j, st - 1)]) for j in range(1 + kk)]
+            d = tb.drafts[1, :kk].tolist()
+        out = verify(s, tb, r_slot, rp, cr, st, kk)
+        if i >= 0:
+            seen.append((win, d, int(out[0][i])))
+        return out
+
+    monkeypatch.setattr(gemma, "mtp_verify", spy)
+    r.sched.process = taken
+    r.after_step = plant
+    r.run()
+    assert r.sched.grammars.errors == 0
+    assert r.out[0] == ref
+    hit = [(w, d, a) for w, d, a in seen if d == planted]
+    assert len(hit) == 1, (planted, seen)
+    window, d, a = hit[0]
+    assert window[0] != d[0] and window[1:k] == d[1:] and a == 0, (window, d, a)
+
+
+@pytest.mark.parametrize("oracle", [False, True], ids=["assistant", "oracle"])
+def test_drafts_match_transformers_assistant_on_several_slots(pair, oracle) -> None:
+    """`test_drafts_match_transformers_assistant` on three slots: five requests of different lengths, so the last two
+    take the slots the first to finish free, in steps with explicit rows beside verify rows. Each slot's chain is
+    transformers' at its own request's committed sequence: a drafter that read another row's hidden state or pending
+    token, or stored its drafts in another slot, changes no token but fails here. The assistant's own drafts are
+    almost never accepted, so the oracle variant (a random number right) chains from accepted drafts too."""
+    target, assistant = pair
+    ht, ha = hf_model(target), hf_assistant(assistant)
+    ref = None
+    if oracle:
+        base = Run(pair, 0, max_num_seqs=3)
+        for i, (p, n) in enumerate(MANY_SLOTS):
+            base.add(i, p, max_tokens=n)
+        ref = base.run().out
+    r = Run(pair, 3, caching=False, max_num_seqs=3)
+    for i, (p, n) in enumerate(MANY_SLOTS):
+        r.add(i, p, max_tokens=n)
+    rec = Slots(r, ref, np.random.default_rng(4))
+    r.run()
+    if ref is not None:
+        assert r.out == ref
+    check_slots(rec, ht, ha, W, oracle=oracle)
