@@ -284,7 +284,8 @@ class StepOutputs(_Msg):
     # then completed (an abort in flight included). Sent once per request, finished or not.
     released: list[int] = []
     seq: int = 0  # the message's number (from 1), which the frontend acknowledges (`Ack`)
-    # MTP: requests finishing in this message, with their verify rows and the tokens those delivered (all admissions)
+    # MTP: requests finishing in this message and every row's request with stop strings, with their verify rows and the
+    # tokens those delivered so far (all admissions)
     spec_rids: list[int] = []
     spec_rows: list[int] = []
     spec_tokens: list[int] = []

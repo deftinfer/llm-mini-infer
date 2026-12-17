@@ -526,10 +526,10 @@ class SpecMetrics:
                                       "Engine steps with decode rows, by the drafts each row verified (k, or the count "
                                       "dev.speculative.adaptive chose).", base, labels=("count",))
         self.tokens_per_verify_step = Histogram("llm_mini_infer:request_tokens_per_verify_step",
-                                                "Per request the engine finished with MTP verify steps (not one a stop "
-                                                "string ended in the frontend): the tokens they delivered over their "
-                                                "number, 1 to 1 + k (the mean acceptance length of one request: 1 + "
-                                                "accepted drafts per verify step; a finish cuts the last step's "
-                                                "tokens). The request log line carries both (verify_steps, "
-                                                "verify_tokens).", base,
+                                                "Per request with MTP verify steps that the engine finished or a stop "
+                                                "string ended (not one that failed or whose client left): the tokens "
+                                                "they delivered over their number, 1 to 1 + k (the mean acceptance "
+                                                "length of one request: 1 + accepted drafts per verify step; an engine "
+                                                "finish cuts the last step's tokens, a stop string does not). The "
+                                                "request log line carries both (verify_steps, verify_tokens).", base,
                                                 acceptance_buckets(k))

@@ -10,8 +10,9 @@ row is in flight (one at a time the gate leaves it to that row), so drafts + acc
 of the tokens after the first by exactly `llm_mini_infer:grammar_eos_free_finishes_total`.
 
 Per request (`Scheduler.verify_rows`, `verify_tokens`, folded into the request at preemption): its verify rows and the
-tokens they delivered, reported with its finish; the frontend observes their ratio in
-llm_mini_infer:request_tokens_per_verify_step and writes both on the request log line (tests/api/test_api.py).
+tokens they delivered, reported with its finish, and so far with each of its rows when it has stop strings (the
+frontend may end it); the frontend observes their ratio in llm_mini_infer:request_tokens_per_verify_step and writes
+both on the request log line (tests/api/test_api.py, tests/api/test_admission.py).
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from llm_mini_infer.engine.messages import ABORT_STOP, Abort, FinishReason
 from llm_mini_infer.sched.scheduler import WAITING
 
 from ..support.fake_grammar import spec as grammar_spec
@@ -136,3 +138,120 @@ def test_each_request_reports_its_verify_rows_and_tokens(mode, k) -> None:
             if rid in (1, 2, 3):
                 assert (rows, toks) == ((6 if p else n_out - 1), rows * per_row), (p, rid, rows, toks)
         assert sum(r for r, _ in h.spec.values()) == s.spec_drafts
+
+
+def messages(h: Harness) -> list[dict[str, Any]]:
+    """Each message the harness collects (`Harness.collect` wrapped): its loop turn, its rows (rid, tokens, finish) and
+    its verify count entries."""
+    got: list[dict[str, Any]] = []
+    collect = h.collect
+
+    def _collect(report: Any) -> None:
+        out = report.outputs
+        if out is not None:
+            got.append({"turn": h.turn, "rows": list(zip(out.rids.tolist(), out.n_new.tolist(), out.finish.tolist())),
+                        "spec": list(zip(out.spec_rids, out.spec_rows, out.spec_tokens))})
+        collect(report)
+
+    h.collect = _collect
+    return got
+
+
+def stop_aborts(h: Harness) -> None:
+    """The harness's aborts (`Spec.abort_at`) as the frontend's when a stop string ends a request (ABORT_STOP)."""
+    handle = h.core.handle
+
+    def _handle(msg: Any) -> Any:
+        return handle(Abort(rids=msg.rids, reason=ABORT_STOP) if isinstance(msg, Abort) else msg)
+
+    h.core.handle = _handle
+
+
+@pytest.mark.parametrize("k", [3, 5])
+@pytest.mark.parametrize("mode", ["window16", "gdn", "attention"])
+def test_a_request_with_stop_strings_reports_its_running_counts(mode, k) -> None:
+    """Requests 0 and 2 have stop strings (no grammar, no preemption, so every row after a request's first is a verify
+    row): every message that carries one of their rows carries their counts so far, that row's included; request 2 is
+    aborted as a stop string ends it, after which nothing of it comes. Requests 1 and 3 report once, with their finish.
+    Request 0's last report, and those of 1 and 3, equal a run without stop strings."""
+    def specs(stop: bool) -> list[Spec]:
+        out = [Spec(rid=i, prompt_len=0, prompt=stem(80 + i, 14 + 5 * i), max_tokens=24 + 3 * i, seed=0x8B0 + i,
+                    ignore_eos=True, arrive=i, stop_strings=stop and i in (0, 2)) for i in range(4)]
+        out[2].abort_at = 9
+        return out
+
+    plain = make(mode, specs(False), k, max_num_seqs=4, accept_p=0.6)
+    stop_aborts(plain)
+    run(plain)
+    h = make(mode, specs(True), k, max_num_seqs=4, accept_p=0.6)
+    stop_aborts(h)
+    got = messages(h)
+    run(h)
+    tally = {0: [0, 0, 0], 2: [0, 0, 0]}  # its rows so far, and the rows and tokens after its first
+    rows_after = {0: 0, 2: 0}
+    for msg in got:
+        spec = {rid: (n, t) for rid, n, t in msg["spec"]}
+        for rid, n, fin in msg["rows"]:
+            if rid in tally:
+                c = tally[rid]
+                if c[0]:
+                    c[1], c[2] = c[1] + 1, c[2] + n
+                c[0] += 1
+                assert spec[rid] == (c[1], c[2]), (rid, spec, c)
+                rows_after[rid] = c[1]
+            elif fin:
+                assert rid in spec
+        assert set(spec) <= {r for r, _, _ in msg["rows"]}
+        assert msg["turn"] < 9 or (2 not in spec and 2 not in {r for r, _, _ in msg["rows"]}), msg  # aborted at 9
+    assert rows_after[2] >= 2 and h.results[2].finish == FinishReason.ABORT
+    assert h.spec[0] == plain.spec[0] and h.spec[1] == plain.spec[1] and h.spec[3] == plain.spec[3]
+
+
+@pytest.mark.parametrize("k", [3, 5])
+@pytest.mark.parametrize("mode", ["window16", "gdn", "attention"])
+def test_a_preempted_request_with_stop_strings_reports_with_its_held_row(mode, k) -> None:
+    """`test_held_verify_rows_count_as_drafts` with stop strings on the preempted request: each of its rows, the held
+    ones delivered while it waits included, comes with its counts so far, which never fall, and its last report equals
+    a run without stop strings."""
+    held = 0
+    for at in range(2, 14):
+        reports = []
+        for stop in (False, True):
+            specs = [Spec(rid=0, prompt_len=0, prompt=stem(30, 24), max_tokens=40, seed=0x5C0, priority=5,
+                          ignore_eos=True, preempt_at=at, stop_strings=stop),
+                     Spec(rid=1, prompt_len=0, prompt=stem(31, 12), max_tokens=6, seed=0x5C1, priority=0, arrive=at)]
+            h = make(mode, specs, k, max_num_seqs=1, policy="priority", accept_p=0.6)
+            want = verified_rows(h)
+            got = messages(h)
+            run(h)
+            assert h.sched.num_preemptions == 1
+            reports.append(h.spec[0])
+            if stop:
+                held += want["held"]
+                last = (0, 0)
+                for msg in got:
+                    spec = {rid: (n, t) for rid, n, t in msg["spec"]}
+                    if 0 in {r for r, _, _ in msg["rows"]}:
+                        assert spec[0] >= last and spec[0][1] >= last[1], (at, spec[0], last)
+                        last = spec[0]
+                    else:
+                        assert 0 not in spec
+        assert reports[0] == reports[1], at
+    assert held, "no preemption caught a decode row in flight"
+
+
+@pytest.mark.parametrize("k", [1, 3])
+@pytest.mark.parametrize("mode", ["window16", "attention"])
+def test_without_stop_strings_a_message_reports_its_finishing_requests(mode, k) -> None:
+    """With no stop strings, each message's count entries are its finishing requests, each once."""
+    specs = [Spec(rid=i, prompt_len=0, prompt=stem(90 + i, 10 + 4 * i), max_tokens=5 + 7 * i, seed=0x9C0 + i,
+                  ignore_eos=i % 2 == 0, arrive=2 * i) for i in range(6)]
+    h = make(mode, specs, k, max_num_seqs=3, accept_p=0.5)
+    got = messages(h)
+    run(h)
+    finished = 0
+    for msg in got:
+        ids = [rid for rid, _, _ in msg["spec"]]
+        assert sorted(ids) == sorted(rid for rid, _, fin in msg["rows"] if fin), msg
+        finished += len(ids)
+    assert finished == len(specs)
