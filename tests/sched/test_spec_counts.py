@@ -211,8 +211,9 @@ def test_a_request_with_stop_strings_reports_its_running_counts(mode, k) -> None
 @pytest.mark.parametrize("mode", ["window16", "gdn", "attention"])
 def test_a_preempted_request_with_stop_strings_reports_with_its_held_row(mode, k) -> None:
     """`test_held_verify_rows_count_as_drafts` with stop strings on the preempted request: each of its rows, the held
-    ones delivered while it waits included, comes with its counts so far, which never fall, and its last report equals
-    a run without stop strings."""
+    ones delivered while it waits included, comes with its counts so far: one more verify row and that row's tokens,
+    but for its first row and its readmission's first sample (`Scheduler.resampled`), which add none. Its last report
+    equals a run without stop strings."""
     held = 0
     for at in range(2, 14):
         reports = []
@@ -228,14 +229,19 @@ def test_a_preempted_request_with_stop_strings_reports_with_its_held_row(mode, k
             reports.append(h.spec[0])
             if stop:
                 held += want["held"]
-                last = (0, 0)
+                last, none = (0, 0), 0
                 for msg in got:
                     spec = {rid: (n, t) for rid, n, t in msg["spec"]}
-                    if 0 in {r for r, _, _ in msg["rows"]}:
-                        assert spec[0] >= last and spec[0][1] >= last[1], (at, spec[0], last)
-                        last = spec[0]
-                    else:
+                    rows = [n for rid, n, _ in msg["rows"] if rid == 0]
+                    if not rows:
                         assert 0 not in spec
+                        continue
+                    assert len(rows) == 1, (at, msg)
+                    step = (spec[0][0] - last[0], spec[0][1] - last[1])
+                    assert step in ((1, rows[0]), (0, 0)), (at, spec[0], last, rows)
+                    none += step == (0, 0)
+                    last = spec[0]
+                assert none == 1 + h.sched.resampled, (at, none, h.sched.resampled)
         assert reports[0] == reports[1], at
     assert held, "no preemption caught a decode row in flight"
 

@@ -463,12 +463,14 @@ def counted_output(rid: int, tokens: list[int], finish: int, spec: tuple[int, in
     return msg
 
 
-@pytest.mark.parametrize("ending", ["finish", "stop_string", "crash", "cancel", "cancel_by_server", "fail"])
+@pytest.mark.parametrize("ending", ["finish", "stop_string", "engine_error", "crash", "cancel", "cancel_by_server",
+                                    "fail"])
 def test_a_request_takes_its_verify_counts_at_its_finish_or_its_stop_string_only(rig, ending) -> None:
     """A request with stop strings gets its verify counts so far with every output (MTP). It takes the last ones when
     the engine finishes it or its output completes a stop string, and observes them once in
-    llm_mini_infer:request_tokens_per_verify_step; one that fails, crashes or is cancelled takes none, so its log line
-    shows `-` and it is not observed, as before the counts came with every output."""
+    llm_mini_infer:request_tokens_per_verify_step; one that the engine fails without counts (a finish of no tokens),
+    fails, crashes or is cancelled takes none, so its log line shows `-` and it is not observed, as before the counts
+    came with every output."""
     r = rig()
     tok = r.app.renderer.tokenizer
     stop = "zebra"
@@ -491,6 +493,8 @@ def test_a_request_takes_its_verify_counts_at_its_finish_or_its_stop_string_only
                                               (3, 6)))
             assert st.done and st.finish_reason == "stop"
             r.client._on_step(counted_output(st.rid, [1000], 0, (4, 9)))  # steps before the abort landed
+        elif ending == "engine_error":
+            r.client._on_step(output(st.rid, [], int(FinishReason.ERROR)))
         elif ending == "crash":
             st.crash()
         elif ending == "cancel":

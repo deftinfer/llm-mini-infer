@@ -720,7 +720,9 @@ def test_a_stop_string_end_reports_its_verify_steps(tmp_path) -> None:
         s = _send(srv, chat(max_tokens=3000, seed=SEED + 41, stream=True, stop=["@@never@@"]))
         got = b""
         while got.count(b"data: ") < 4:
-            got += s.recv(65536)
+            chunk = s.recv(65536)
+            assert chunk, got
+            got += chunk
         s.close()
         fin, out, steps, toks = line(6)
         assert fin == "abort" and out >= 3 and (steps, toks) == ("-", "-")

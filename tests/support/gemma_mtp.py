@@ -285,6 +285,8 @@ def check_slots(rec: Slots, ht, ha, window: int, near: float | None = None, per_
         if s.at + 1 > len(full) or full[s.at] != s.pending:
             continue  # the slot moved on before this turn's outputs were read
         assert len(s.drafts) == k
+        # On CPU `assistant_chain` checks the chain itself (it stops at a differing draft, which must be a near tie);
+        # on the GPU it stops before a near tie, and the chain must equal it up to there
         want = assistant_chain(ht, ha, full, s.at, s.pending, k if near else min(k, CPU_DEPTH), window,
                                near or CPU_NEAR, None if near else s.drafts)
         assert s.drafts[:len(want)] == want, (s, want)
