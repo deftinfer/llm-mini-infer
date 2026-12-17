@@ -186,7 +186,7 @@ These rules follow the reference too.
 
 ### Scheduling and start-up
 
-- **Admission.** A request waits until the pages it will come to hold, its reply included, fit beside what the running requests will still take (`dev.scheduler.admission_need`). vLLM admits when the request's known tokens fit (`scheduler_reserve_full_isl`) and preempts when replies outgrow the pool.
+- **Admission.** A request waits until the pages it will come to hold fit beside what the running requests will still take (`dev.scheduler.admission_need`): its known tokens, and on Gemma 4 its reply too. vLLM admits when the request's known tokens fit (`scheduler_reserve_full_isl`) and preempts when replies outgrow the pool.
 - **Preemption.** A page shortage preempts the lowest priority first, and a waiting request never preempts a running one.
 - **`vllm:kv_cache_usage_perc`** leaves out pages that only the cache holds.
 - **A shared GPU.** The server refuses to start when its memory share is not free.
