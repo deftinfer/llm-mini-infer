@@ -15,7 +15,7 @@ from ..cache.pools import size_arena, size_pools
 from ..config import Config, capped_invariance_note
 from ..runner.base import PoolConfig, Runner
 from ..sched.plan import reserve_positions
-from ..sched.scheduler import Scheduler, derive_mixed_step_row_tokens
+from ..sched.scheduler import Scheduler, derive_admission_need, derive_mixed_step_row_tokens
 from .core import EngineCore, derive_plan_at_boundary
 
 log = logging.getLogger("llm_mini_infer.engine")
@@ -113,9 +113,10 @@ def size_from(cfg: Config, caps: Any) -> Sizing:
 def scheduler_args(cfg: Config, caps: Any, s: Sizing, *, grammars: Callable[[], Any],
                    images: Callable[[int], Any] | None = None) -> dict[str, Any]:
     """The scheduler's keywords over the configured pools (`s`), deriving what the settings leave to the runner's
-    measured step costs: the mixed-step bound; and `engine.plan_at_boundary`, which the engine loop takes, not the
-    scheduler. `images(grid)`, called when images are on: the family's positions (`engine_main` loads the family
-    there); `grammars()`: the engine's grammars or None. Refuses draft counts the runner did not capture."""
+    measured step costs and its pool: the mixed-step bound, what admission counts (`dev.scheduler.admission_need`),
+    and `engine.plan_at_boundary`, which the engine loop takes, not the scheduler. `images(grid)`, called when images
+    are on: the family's positions (`engine_main` loads the family there); `grammars()`: the engine's grammars or
+    None. Refuses draft counts the runner did not capture."""
     sc, cc, dsc = cfg.scheduler, cfg.dev.cache, cfg.dev.scheduler
     if dsc.mixed_step_row_tokens is None:
         dsc.mixed_step_row_tokens, cfg.reasons["dev.scheduler.mixed_step_row_tokens"] = derive_mixed_step_row_tokens(
@@ -124,6 +125,10 @@ def scheduler_args(cfg: Config, caps: Any, s: Sizing, *, grammars: Callable[[], 
             max_num_seqs=sc.max_num_seqs)
     log.info("dev.scheduler.mixed_step_row_tokens = %d (%s)", dsc.mixed_step_row_tokens,
              cfg.reasons.get("dev.scheduler.mixed_step_row_tokens", "set"))
+    if dsc.admission_need is None:
+        dsc.admission_need, cfg.reasons["dev.scheduler.admission_need"] = derive_admission_need(caps.window)
+    log.info("dev.scheduler.admission_need = %s (%s)", dsc.admission_need,
+             cfg.reasons.get("dev.scheduler.admission_need", "set"))
     ec = cfg.engine
     if ec.plan_at_boundary is None:
         ec.plan_at_boundary = False

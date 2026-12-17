@@ -8,9 +8,9 @@ import numpy as np
 import pytest
 
 from llm_mini_infer.engine.messages import FinishReason
-from llm_mini_infer.sched.scheduler import RECENT_REPLIES, REPLY_CLIP, Scheduler
+from llm_mini_infer.sched.scheduler import ADMISSION_NEEDS, RECENT_REPLIES, REPLY_CLIP, Scheduler, derive_admission_need
 
-from ..support.harness import Harness, Spec
+from ..support.harness import ADMISSION_NEED_ENV, Harness, Spec
 from ..support.sched_cases import VOCAB, shared, stem
 from ..support.window_workloads import harness as window_harness
 
@@ -307,6 +307,19 @@ def test_replies_far_shorter_than_max_tokens_do_not_hold_the_pool_empty() -> Non
     (_, a), (_, b), (traffic, c) = go("off"), go("reply"), go("traffic")
     assert traffic.num_preemptions == 0 and traffic.reply_tokens == 21  # the replies: 20 tokens and the EOS
     assert b < a - 1 and c >= a - 0.25, (a, b, c)
+
+
+def test_the_default_follows_the_pool(monkeypatch) -> None:
+    """With no value given, a scheduler counts replies ("traffic") on a sliding-window pool and the known tokens
+    alone ("sequence") elsewhere (`derive_admission_need`); a value given is kept."""
+    monkeypatch.delenv(ADMISSION_NEED_ENV, raising=False)  # a campaign's value would stand in for the default
+    assert derive_admission_need(1024)[0] == "traffic" and derive_admission_need(0)[0] == "sequence"
+    plain = Harness(admission_need=None).sched
+    window = window_harness([], window=256, page_size=4, full=80, admission_need=None).sched
+    assert (plain.window, ADMISSION_NEEDS[plain.need_mode]) == (0, "sequence")
+    assert (window.window, ADMISSION_NEEDS[window.need_mode]) == (256, "traffic")
+    assert ADMISSION_NEEDS[window_harness([], window=256, page_size=4, full=80, admission_need="off").sched.need_mode] \
+        == "off"
 
 
 def test_the_reply_counted() -> None:

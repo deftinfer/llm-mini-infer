@@ -132,7 +132,7 @@ _LEXER_ERROR = re.compile(r"lexer error: [a-z ]+(?:: \d+ >= \d+)?")
 # reply ("reply"), or of the reply recent requests generated ("traffic"); a reply at most REPLY_CLIP tokens (SGLang's
 # CLIP_MAX_NEW_TOKENS). "traffic" counts a request's reply up to the longest of the last RECENT_REPLIES replies
 # that ended on their own (an EOS, a stop, max_tokens, a frontend's stop string; not an ignore_eos one), once it has
-# heard FIRST_REPLIES of them (before: the whole reply)
+# heard FIRST_REPLIES of them (before: the whole reply). The default follows the pool (`derive_admission_need`)
 ADMISSION_NEEDS = ("off", "sequence", "reply", "traffic")
 NEED_OFF, NEED_SEQUENCE, NEED_REPLY, NEED_TRAFFIC = range(4)
 REPLY_CLIP = 4096
@@ -501,6 +501,19 @@ PREFILL, PREEMPT = CHECKPOINT_SOURCES.index("prefill"), CHECKPOINT_SOURCES.index
 COMPILE_TIMEOUT_S = 60.0
 
 
+def derive_admission_need(window: int) -> tuple[str, str]:
+    """`dev.scheduler.admission_need`'s default and its reason, by the pool. On a sliding-window model (`window`
+    positions) a reply costs one full page in many positions, so counting it costs little and stops a wave of
+    decode rows from taking the pages that requests in prefill need: "traffic". Elsewhere every position of a
+    reply costs pages: counting replies keeps fewer rows running than admitting them and preempting does where
+    replies are long and prompts short, and holds requests out of a pool with room where a few replies run long:
+    "sequence", the known tokens alone."""
+    if window:
+        return "traffic", "traffic: a sliding-window pool, where a reply adds one full page in many positions"
+    return "sequence", ("sequence: every position of a reply costs pages on this pool, so only a request's known "
+                        "tokens count; traffic suits long prompts with short replies")
+
+
 def derive_mixed_step_row_tokens(*, decode_ms: float, decode_rows: int, prefill_ms: float, prefill_tokens: int,
                                  max_num_batched_tokens: int, max_num_seqs: int) -> tuple[int, str]:
     """The default `dev.scheduler.mixed_step_row_tokens` and its reason, from the runner's measured step costs (its
@@ -672,13 +685,15 @@ class Scheduler:
                  compile_timeout_s: float = COMPILE_TIMEOUT_S,
                  draft_counts: tuple[int, ...] = (), count_schedule: tuple[int, ...] = (),
                  mixed_draft_counts: bool = False, draft_cap: tuple[int, int] | None = None,
-                 draft_overrides: int = 0, admission_need: str = "traffic"):
+                 draft_overrides: int = 0, admission_need: str | None = None):
         self.max_num_seqs = max_num_seqs
         self.max_tokens = max_num_batched_tokens
         self.max_model_len = max_model_len
         self.ps = page_size
         self.policy = policy
         self.chunk_cap = long_prefill_token_threshold
+        if admission_need is None:  # by the pool: traffic on a sliding-window one, sequence elsewhere
+            admission_need = derive_admission_need(window)[0]
         if admission_need not in ADMISSION_NEEDS:
             raise ValueError(f"admission_need {admission_need!r}: one of {', '.join(ADMISSION_NEEDS)}")
         self.need_mode = ADMISSION_NEEDS.index(admission_need)
