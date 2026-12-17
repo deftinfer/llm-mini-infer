@@ -80,7 +80,8 @@ def test_preemption_keeps_the_counts(kind: str, k: int, qwen, gemma) -> None:
                  temperature=0.0 if i % 2 else 0.9, seed=77 + i) for i in range(3)]
     ref = {q["rid"]: run(kind, model, [q], k=k, hook=False)[0][q["rid"]] for q in reqs}
     pages = (1 + 30) if kind == "qwen" else 26
-    out, logits, sched = run(kind, model, reqs, k=k, num_pages=pages, max_num_seqs=3, ckpt_slots=4)
+    out, logits, sched = run(kind, model, reqs, k=k, num_pages=pages, max_num_seqs=3, ckpt_slots=4,
+                             admission_need="off")  # admission secures only the first chunk: page pressure
     assert sched.num_preemptions > 0
     assert out == ref
     assert check_oracle(reqs, out, logits) > 30

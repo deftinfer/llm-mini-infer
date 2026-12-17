@@ -262,6 +262,12 @@ class DevSchedulerConfig(_Group):
     # Default: derived from the runner's measured step costs (sched.scheduler.derive_mixed_step_row_tokens); 0 = off
     # (every step may fill max_num_batched_tokens)
     mixed_step_row_tokens: int | None = None
+    # What admission secures of a request beyond its first chunk's pages (architecture.md, "The scheduler"): "off",
+    # nothing; else it waits until the pages it will come to hold fit beside what the running requests will still
+    # take: its known tokens ("sequence"), and its remaining reply ("reply"), or of it up to the longest of the last
+    # replies ("traffic"). Default: by the pool, "traffic" on a sliding-window model (Gemma 4), where a reply costs
+    # few pages, and "sequence" elsewhere (sched.scheduler.derive_admission_need)
+    admission_need: Literal["off", "sequence", "reply", "traffic"] | None = None
 
 
 class DevCacheConfig(_Group):

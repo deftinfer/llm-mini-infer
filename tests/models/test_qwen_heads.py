@@ -282,7 +282,8 @@ def test_the_heads_with_preemption(model) -> None:
     decode row, the readmission resumes from it in a prefill row, its grammar where it was; the heads give the dense
     heads' outputs."""
     reqs = [dict(rid=i, prompt=seq(30, 20 + i), grammar=json_like(40 + i, 30, 40), max_tokens=40) for i in range(3)]
-    kw = dict(caching=True, num_pages=1 + 52, max_num_seqs=3, ckpt_slots=4, interval=64)
+    # admission secures only the first chunk: the page pressure this test needs
+    kw = dict(caching=True, num_pages=1 + 52, max_num_seqs=3, ckpt_slots=4, interval=64, admission_need="off")
     base = go(model, 3, reqs, sparse=False, **kw)
     r = go(model, 3, reqs, sparse=True, universe=True, **kw)
     assert r.sched.num_preemptions > 0

@@ -61,9 +61,11 @@ def test_idle_before_a_step_launched_ahead_is_the_cpus() -> None:
 
 def test_preemption_and_readmission_recompute_the_same_tokens() -> None:
     # Two long requests in a pool that holds one: the second preempts nothing (FCFS admits only what fits);
-    # growth of the first two forces the lowest-priority one out and back in.
+    # growth of the first two forces the lowest-priority one out and back in (with admission securing only the first
+    # chunk: the rule would wait for the pages instead)
     specs = [Spec(rid=i, prompt_len=20, max_tokens=40, seed=(i + 1) * 0x9E3779B9) for i in range(3)]
-    h = Harness(specs=specs, page_size=4, num_pages=1 + 30, max_num_seqs=3, max_tokens=64, max_model_len=128)
+    h = Harness(specs=specs, page_size=4, num_pages=1 + 30, max_num_seqs=3, max_tokens=64, max_model_len=128,
+                admission_need="off")
     h.run()
     check_plans(h)
     h.check()

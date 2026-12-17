@@ -16,7 +16,7 @@ from hypothesis import given
 from llm_mini_infer.engine.messages import CHECKPOINT_SOURCES, FinishReason
 
 from ..support.fuzzing import campaign_settings, saved_on_failure
-from ..support.harness import Harness, Spec
+from ..support.harness import Harness, Spec, pressure_need
 from ..support.sched_cases import output_of, shared, stem
 from ..support.window_workloads import (
     arena_bound,
@@ -274,7 +274,7 @@ def test_random_window_workloads(w) -> None:
 @given(window_pressure())
 def test_random_window_pressure(w) -> None:
     with saved_on_failure("window_pressure", w):
-        run_window_workload(w)
+        run_window_workload({**w, **pressure_need()})
 
 
 # -- the KV arena under pressure -----------------------------------------------------------------------------------
@@ -284,7 +284,7 @@ def test_random_window_pressure(w) -> None:
 @given(arena_pressure())
 def test_random_arena_pressure(w) -> None:
     with saved_on_failure("arena_pressure", w):
-        run_window_workload(w)
+        run_window_workload({**w, **pressure_need()})
 
 
 @campaign_settings(300)

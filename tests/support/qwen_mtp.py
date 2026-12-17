@@ -12,6 +12,7 @@ from llm_mini_infer.engine.messages import AddRequest
 from llm_mini_infer.sched.scheduler import Scheduler
 
 from .fake_grammar import spec
+from .harness import need_kw
 from .mtp_common import EOS, seq
 from .tiny_qwen import cpu_runner, make_tiny_model, pools
 
@@ -30,7 +31,7 @@ class Run:
     def __init__(self, model, k: int, *, caching: bool = False, max_num_seqs: int = 4, budget: int = 128,
                  num_pages: int = 512, ckpt_slots: int = 0, interval: int = 256, page_size: int = 4, grammars=None,
                  forced_prefix: bool = False, eos_free_finish: bool = False, make=cpu_runner, max_model_len: int = 1024,
-                 **runner_kw):
+                 admission_need: str | None = None, **runner_kw):
         pc = pools(max_num_seqs=max_num_seqs, budget=budget, mtp_k=k, num_pages=num_pages, page_size=page_size,
                    state_slots=max_num_seqs + 1 + ckpt_slots, max_model_len=max_model_len)
         self.r = make(model, pc, **runner_kw)
@@ -47,7 +48,7 @@ class Run:
                                num_state_slots=pc.num_state_slots, eos_token_ids=(EOS,), mtp_k=k,
                                prefix_caching=caching, decode_checkpoint_interval=interval, grammars=grammars,
                                forced_prefix=forced_prefix, eos_free_finish=eos_free_finish,
-                               batch_invariant=caps.batch_invariant, **mm)
+                               batch_invariant=caps.batch_invariant, **need_kw(admission_need), **mm)
         self.core = EngineCore(self.sched, self.r)
         self.out: dict[int, list[int]] = {}
         self.finish: dict[int, int] = {}

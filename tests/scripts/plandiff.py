@@ -206,16 +206,32 @@ def _plain_value(v: Any) -> Any:
     return v
 
 
+# The schedulers' counters an example's record sums, beside its digest (they are not digested): a tree without one
+# counts 0
+COUNTERS = ("num_preemptions", "page_waits", "admissions_deferred", "step_id", "prompt_tokens")
+
+
 class Recorder:
-    """One example's events: their digests, and (detail mode) each event in full."""
+    """One example's events: their digests, and (detail mode) each event in full; and the engine loops it built."""
 
     def __init__(self) -> None:
         self.digests: list[bytes] = []
         self.full: list[dict] | None = None
+        self.cores: list[Any] = []
 
     def reset(self, detail: bool = False) -> None:
         self.digests = []
-        self.full = [] if detail else None
+        self.full = None if not detail else []
+        self.cores = []
+
+    def counters(self) -> dict[str, int]:
+        """`COUNTERS` summed over the example's schedulers (prompt_tokens: the prompt tokens computed, a
+        readmission's again)."""
+        out = dict.fromkeys(COUNTERS, 0)
+        for core in self.cores:
+            for name in COUNTERS:
+                out[name] += int(getattr(core.sched, name, 0))
+        return out
 
     def add(self, event: tuple[str, list[tuple[str, Any]]]) -> None:
         kind, fields = event
@@ -233,7 +249,11 @@ def install_hooks(suite: str) -> None:
     from llm_mini_infer.engine.core import EngineCore
     from llm_mini_infer.runner.fake import FakeRunner
 
-    fwd, smp, step = FakeRunner.launch_forward, FakeRunner.launch_sample, EngineCore.step
+    fwd, smp, step, init = FakeRunner.launch_forward, FakeRunner.launch_sample, EngineCore.step, EngineCore.__init__
+
+    def core_init(self, *a, **kw):
+        init(self, *a, **kw)
+        REC.cores.append(self)
 
     def launch_forward(self, plan, *a, **kw):
         REC.add(plan_event(plan))
@@ -261,6 +281,7 @@ def install_hooks(suite: str) -> None:
         return report
 
     FakeRunner.launch_forward, FakeRunner.launch_sample, EngineCore.step = launch_forward, launch_sample, engine_step
+    EngineCore.__init__ = core_init
     if suite == "radix":
         from llm_mini_infer.cache.radix import RadixCache
 
@@ -382,7 +403,7 @@ def run_examples(suite: str, lines: list[dict], detail: bool = False) -> dict[st
             h = hashlib.blake2b(outcome.encode(), digest_size=DIGEST_BYTES)
             for d in REC.digests:
                 h.update(d)
-            rec = {"outcome": outcome, "digest": h.hexdigest(), "events": len(REC.digests)}
+            rec = {"outcome": outcome, "digest": h.hexdigest(), "events": len(REC.digests), "counters": REC.counters()}
             if error:
                 rec["error"] = error
             if detail:
@@ -540,7 +561,13 @@ def compare(base: dict[str, dict], new: dict[str, dict]) -> dict:
     changed = [h for h in both if base[h]["digest"] != new[h]["digest"]]
     broke = [h for h in both if base[h]["outcome"] == "passed" != new[h]["outcome"]]
     base_failed = [base[h] for h in both if base[h]["outcome"] != "passed"]
+
+    def total(side: dict[str, dict]) -> dict[str, int]:
+        return {k: sum(side[h].get("counters", {}).get(k, 0) for h in both) for k in COUNTERS}
+
+    deferred = sum(1 for h in changed if new[h].get("counters", {}).get("admissions_deferred"))
     return {"examples": len(both), "identical": len(both) - len(changed), "changed": changed, "new_failures": broke,
+            "counters": {"base": total(base), "new": total(new)}, "changed_deferred": deferred,
             "only_base": len(set(base) - set(new)), "only_new": len(set(new) - set(base)),
             "base_errors": sum(1 for h in both if base[h]["outcome"] != "passed"),
             "new_errors": sum(1 for h in both if new[h]["outcome"] != "passed"),
@@ -773,6 +800,16 @@ def _report(results: list[dict], args: argparse.Namespace, names: dict, out: Pat
                 lines.append(f"- `{name}`{at}: base {json.dumps(v['base'])} → new {json.dumps(v['new'])}")
         for f in r.get("detail_failed", ()):
             lines += ["", f"## {r['suite']}: a detail run failed: {f[:600]}"]
+    lines += ["", "## The schedulers' counters, summed (base / new)", "",
+              "| suite | preemptions | page waits | admissions deferred | steps | prompt tokens computed | "
+              "changed with a deferred admission |", "|---|---|---|---|---|---|---|"]
+    for r in results:
+        c = r.get("compare")
+        if c is None:
+            continue
+        b, n = c["counters"]["base"], c["counters"]["new"]
+        cells = " | ".join(f"{b[k]:,} / {n[k]:,}" for k in COUNTERS)
+        lines.append(f"| {r['suite']} | {cells} | {c['changed_deferred']:,} of {len(c['changed']):,} |")
     verdict = ("identical" if not changed_total and status == 0 else
                "changed only where expected" if status == 0 else
                "UNEXPECTED CHANGES" if status == 1 else "WORKER FAILURE")

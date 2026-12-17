@@ -114,8 +114,9 @@ def test_preemption_with_a_decode_step_in_flight_keeps_its_tokens() -> None:
     flight; that row's tokens (up to 1 + k) reach the waiting request, and its readmission resumes from the donated
     state, folded to the in-flight row's first token (FOLD 1)."""
     specs = [Spec(rid=i, prompt_len=24, max_tokens=60, seed=(i + 3) * 0x9E3779B9) for i in range(3)]
+    # admission secures only the first chunk: the page pressure this test needs
     h = run(specs, mtp_k=3, accept_p=0.8, page_size=4, num_pages=1 + 36, max_num_seqs=3, max_tokens=64,
-            max_model_len=128, checkpoint_slots=4, grid=16)
+            max_model_len=128, checkpoint_slots=4, grid=16, admission_need="off")
     assert h.sched.num_preemptions > 0
     assert any(n == 1 for p in h.plans for _, n in p["fold"])
 
@@ -139,8 +140,10 @@ def test_long_outputs_through_preemption(k) -> None:
     """Outputs past the scheduler's 256-token output ring, several tokens per step, with preemptions that rebuild a
     request's tokens from it (readmission) and cache keys from it (donations, decode checkpoints)."""
     specs = [Spec(rid=i, prompt_len=30, max_tokens=700, seed=(i + 7) * 0x9E3779B97, ignore_eos=True) for i in range(3)]
+    # admission secures only the first chunk: the page pressure this test needs
     h = run(specs, mtp_k=k, accept_p=0.8, page_size=16, num_pages=1 + 2 * 50, max_num_seqs=3, max_tokens=256,
-            max_model_len=1024, checkpoint_slots=4, grid=64, decode_checkpoint_interval=128)
+            max_model_len=1024, checkpoint_slots=4, grid=64, decode_checkpoint_interval=128,
+            admission_need="off")
     assert h.sched.num_preemptions > 0 and all(len(h.results[i].tokens) == 700 for i in range(3))
 
 

@@ -92,7 +92,7 @@ uv run python -m tests.scripts.plandiff --base main                             
 uv run python -m tests.scripts.plandiff --base main --new HEAD --expect-changed structured,window
 ```
 
-The harness runs the fuzz suites' workloads through both trees and compares every `StepPlan`, mask set and step report. A refactor must report "identical". A change may change only the suites that `--expect-changed` names. With `--compare-draws` (after a change to the fuzz strategies) both trees draw the workloads, and a seed must draw the same ones in both. The fuzz workloads run without batch invariance's cuts. `LLM_MINI_INFER_TEST_BATCH_INVARIANT=1` turns them on, for a second pass with `fuzz_campaign --seeds 1 2 3 4`.
+The harness runs the fuzz suites' workloads through both trees and compares every `StepPlan`, mask set and step report. A refactor must report "identical". A change may change only the suites that `--expect-changed` names. With `--compare-draws` (after a change to the fuzz strategies) both trees draw the workloads, and a seed must draw the same ones in both. The fuzz workloads run without batch invariance's cuts. `LLM_MINI_INFER_TEST_BATCH_INVARIANT=1` turns them on, for a second pass with `fuzz_campaign --seeds 1 2 3 4`. `LLM_MINI_INFER_TEST_ADMISSION_NEED` sets `dev.scheduler.admission_need` in the schedulers that the test harness and the fuzz suites' helpers build without their own value. Unset, the pressure suites (`cache_pressure`, `window_pressure`, `arena_pressure`) admit on the first chunk's pages (`off`), so that they preempt, and the others run the default. A change to admission runs plan-diff and the fuzz campaign once with it set to `off` and once to the default.
 
 ## Numerics
 

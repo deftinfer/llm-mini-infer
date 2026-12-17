@@ -159,14 +159,14 @@ class Probe:
                 self.donated[req.rid] = end
             return donated
 
-        def _preempt(slot: int) -> None:
+        def _preempt(slot: int, path: int = -1) -> None:
             if s.unrep[slot]:
                 self.events["preempted with unreported tokens"] += 1
                 if s.pending[slot]:
                     self.events["preempted with its final chunk in flight"] += 1
             elif s.pending[slot]:
                 self.events["preempted with a row in flight"] += 1
-            preempt(slot)
+            preempt(slot, path)
 
         def _deliver_held(inf: Inflight, *a: Any) -> int:
             waiting = {aid: r for aid, r in s._held.items() if r.unrep}

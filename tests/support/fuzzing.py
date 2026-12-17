@@ -150,6 +150,10 @@ PRECISE_KEYS = ("precise", "refine_after", "refine_min", "precise_cost", "precis
 
 
 def run_example(suite: str, example: Any) -> None:
+    from .harness import PRESSURE_SUITES, pressure_need
+
+    if suite in PRESSURE_SUITES:  # drawn to preempt: the admission that lets them (`harness.pressure_need`)
+        example = {**example, **pressure_need()}
     if suite in ("cache_sched", "cache_pressure"):
         from .workloads import run_cache_workload as run
     elif suite == "radix":

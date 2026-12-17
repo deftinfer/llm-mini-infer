@@ -16,6 +16,7 @@ from llm_mini_infer.runner.cuda.sampler import GREEDY_EPS, plan_sampling, row_ke
 from llm_mini_infer.sched.scheduler import Scheduler
 
 from .fake_grammar import FakeGrammar, spec
+from .harness import need_kw
 from .tiny_gemma import gemma_cpu_runner, gemma_pools
 from .tiny_qwen import cpu_runner, pools
 
@@ -56,7 +57,7 @@ def add_request(q: dict) -> AddRequest:
 def run(kind: str, model: Any, reqs: list[dict], *, k: int = 0, penalties: bool = True, budget: int = 64,
         num_pages: int = 512, max_num_seqs: int = 4, ckpt_slots: int = 0, caching: bool = True,
         sequential: bool = False, hook: bool = True, window: int = 8, wps: int = 4, make: Any = None,
-        **kw: Any) -> tuple[dict, dict, Scheduler]:
+        admission_need: str | None = None, **kw: Any) -> tuple[dict, dict, Scheduler]:
     """`reqs` through the scheduler and engine loop until idle (`sequential`: each to completion before the next is
     added, so later ones hit earlier ones' prefixes): ({rid: (tokens, finish)}, {(rid, position): the logits there,
     the last computed}, the scheduler). `penalties`: the runner and scheduler take them (`server.penalties`); `make`:
@@ -76,7 +77,7 @@ def run(kind: str, model: Any, reqs: list[dict], *, k: int = 0, penalties: bool 
                       eos_token_ids=(EOS,), mtp_k=k, grammars=Grammars(FakeGrammar(VOCAB, (EOS,))),
                       forced_prefix=True, eos_free_finish=True, prefix_caching=caching,
                       batch_invariant=r.capabilities().batch_invariant, penalties_vocab=VOCAB if penalties else 0,
-                      **extra)
+                      **need_kw(admission_need), **extra)
     core = EngineCore(sched, r)
     logits: dict[tuple[int, int], torch.Tensor] = {}
     rids: list[int] = []

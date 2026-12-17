@@ -20,6 +20,7 @@ from llm_mini_infer.vision import arena as px_arena
 from llm_mini_infer.vision.family import span_key, transposed
 from llm_mini_infer.vision.probe import probe
 
+from .harness import need_kw
 from .tiny_gemma import MM_IMAGE, hf_mm_model
 
 pytest.importorskip("transformers")
@@ -117,7 +118,8 @@ class Engine:
                                decode_checkpoint_interval=16, window=caps.window, window_page_size=wps,
                                encoder_rows=caps.encoder_rows, encoder_budget=caps.encoder_budget,
                                positions=self.fam.positions, mixed_step_row_tokens=row_tokens,
-                               bidirectional_images=caps.bidirectional_images, mtp_k=mtp_k, draft_kv=caps.draft_kv)
+                               bidirectional_images=caps.bidirectional_images, mtp_k=mtp_k, draft_kv=caps.draft_kv,
+                               **need_kw())
         self.core = EngineCore(self.sched, self.runner)
         self.logits: dict[tuple[int, int], torch.Tensor] = {}
         self._slot_rid: dict[int, dict[int, int]] = {}

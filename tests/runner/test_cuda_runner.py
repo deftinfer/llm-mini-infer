@@ -16,6 +16,7 @@ from llm_mini_infer.engine.messages import AddRequest, FinishReason
 from llm_mini_infer.runner.base import PoolConfig
 from llm_mini_infer.sched.scheduler import Scheduler
 
+from ..support.harness import need_kw
 from ..support.mtp_common import seq
 from ..support.tiny_qwen import Driver, Row, Step, cpu_runner, make_tiny_model, pools
 
@@ -151,7 +152,8 @@ def test_mixed_prefill_and_decode_batches_equal_alone(runner) -> None:
 
 def run_engine(runner, reqs: list[dict], *, max_num_seqs: int, budget: int, num_pages: int = 256,
                page_size: int = 4, max_model_len: int = 256, chunk_cap: int = 0, policy: str = "fcfs",
-               max_turns: int = 5000) -> tuple[dict[int, tuple[list[int], int]], list[dict], Scheduler]:
+               max_turns: int = 5000, admission_need: str | None = None
+               ) -> tuple[dict[int, tuple[list[int], int]], list[dict], Scheduler]:
     pc = PoolConfig(page_size=page_size, num_pages=num_pages, num_state_slots=max_num_seqs + 1,
                     max_num_seqs=max_num_seqs, max_num_batched_tokens=budget, max_model_len=max_model_len,
                     eos_token_ids=(EOS,))
@@ -159,7 +161,7 @@ def run_engine(runner, reqs: list[dict], *, max_num_seqs: int, budget: int, num_
     runner.configure(pc)
     sched = Scheduler(max_num_seqs=max_num_seqs, max_num_batched_tokens=budget, max_model_len=max_model_len,
                       page_size=page_size, num_pages=num_pages, num_state_slots=max_num_seqs + 1, eos_token_ids=(EOS,),
-                      long_prefill_token_threshold=chunk_cap, policy=policy)
+                      long_prefill_token_threshold=chunk_cap, policy=policy, **need_kw(admission_need))
     core = EngineCore(sched, runner)
     plans: list[dict] = []
     orig = runner.launch_forward
@@ -233,6 +235,7 @@ def test_engine_preemption_and_recompute_reproduce_the_same_tokens(runner) -> No
     recomputed from its prompt and generated tokens; seeded sampling reproduces the same tokens."""
     reqs = [{"rid": i, "prompt": seq(20, 10 + i), "max_tokens": 40, "seed": 77 + i} for i in range(3)]
     ref = {r["rid"]: solo(runner, r) for r in reqs}
-    out, _, sched = run_engine(runner, reqs, max_num_seqs=3, budget=64, num_pages=1 + 30, max_model_len=128)
+    out, _, sched = run_engine(runner, reqs, max_num_seqs=3, budget=64, num_pages=1 + 30, max_model_len=128,
+                               admission_need="off")  # admission secures only the first chunk: page pressure
     assert sched.num_preemptions > 0
     assert {rid: toks for rid, (toks, _) in out.items()} == ref

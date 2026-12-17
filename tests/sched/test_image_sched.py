@@ -204,8 +204,9 @@ def test_preemption_mid_span_resumes_exactly() -> None:
     specs = [Spec(rid=i, prompt_len=0, prompt=image_prompt(text(20 + i, 6), 64, text(30 + i, 8)), max_tokens=20,
                   seed=80 + i, images=[(6, 16, 16, 200 + i)], priority=i % 2, arrive=i) for i in range(3)]
     min_pages = pages_for_one_request(160, 4, reserve_positions(2, 0), True) + 1
+    # admission secures only the first chunk: the page pressure this test needs
     h = run(specs, max_num_seqs=3, max_tokens=24, page_size=4, num_pages=min_pages, checkpoint_slots=2, grid=8,
-            max_model_len=160, policy="priority", encoder_rows=128)
+            max_model_len=160, policy="priority", encoder_rows=128, admission_need="off")
     assert h.sched.num_preemptions > 0
 
 
@@ -220,8 +221,9 @@ def test_a_chunk_waiting_for_pages_gives_back_the_rows_a_request_ahead_waits_for
                   images=[(64, 4, 8, 2)]),
              Spec(rid=1, prompt_len=0, prompt=image_prompt(text(3, 48), 24, text(4, 8)), max_tokens=4, seed=8,
                   images=[(48, 8, 12, 4)])]
+    # admission secures only the first chunk: the page pressure this test needs
     h = run(specs, max_num_seqs=2, max_tokens=16, chunk_cap=8, page_size=1, grid=8, num_pages=133, max_model_len=96,
-            prefix_caching=False, encoder_rows=32, encoder_budget=24)
+            prefix_caching=False, encoder_rows=32, encoder_budget=24, admission_need="off")
     assert [p["pos0"] for p in h.plans[6:9]] == [[48, 48], [56, 56], [64]] and h.plans[8]["encode"] == [8]
     assert h.plans[8]["free"] == [2] and h.sched.num_preemptions == 1 and h.sched.encoder_images == 3
 
@@ -237,8 +239,10 @@ def test_a_look_ahead_given_back_is_read_again_from_another_copy() -> None:
                   images=[(64, 4, 4, 2)]),
              Spec(rid=1, prompt_len=0, prompt=image_prompt(text(3, 56), 24, text(4, 8)), max_tokens=4, seed=8,
                   images=[(56, 8, 12, 4)])]
+    # admission secures only the first chunk: the page pressure this test needs
     h = run(specs, max_num_seqs=2, max_tokens=16, chunk_cap=8, page_size=1, grid=8, num_pages=127, max_model_len=96,
-            prefix_caching=False, encoder_rows=32, encoder_budget=24, mtp_k=2, draft_kv=True, accept_p=0.0)
+            prefix_caching=False, encoder_rows=32, encoder_budget=24, mtp_k=2, draft_kv=True, accept_p=0.0,
+            admission_need="off")
     assert h.plans[6]["next_emb"] == [-1, 0] and [p["pos0"] for p in h.plans[7:10]] == [[56], [63], [56]]
     assert h.plans[9]["encode"] == [24] and h.plans[9]["next_emb"] == [24]  # the new copy's token 8 (was row 8)
     assert h.sched.num_preemptions == 0 and h.sched.encoder_images == 3

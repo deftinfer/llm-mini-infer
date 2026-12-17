@@ -106,3 +106,24 @@ def test_draft_counts_the_runner_did_not_capture_are_refused(tmp_path) -> None:
     assert built == [1]
     kw = scheduler_args(cfg, msgspec.structs.replace(caps, draft_counts=(1, 2, 3, 5)), s, grammars=lambda: None)
     assert (kw["mtp_k"], kw["draft_counts"], kw["draft_cap"]) == (7, (1, 2, 3, 5), (24, 5))
+    # dev.scheduler.admission_need, its default by the pool: every position of a reply costs pages on a hybrid one
+    assert kw["admission_need"] == cfg.dev.scheduler.admission_need == "sequence"
+    assert cfg.reasons["dev.scheduler.admission_need"].startswith("sequence: every position of a reply costs pages")
+    cfg.dev.scheduler.admission_need = "off"
+    kw = scheduler_args(cfg, msgspec.structs.replace(caps, draft_counts=(1, 2, 3, 5)), s, grammars=lambda: None)
+    assert kw["admission_need"] == "off"
+
+
+def test_admission_counts_replies_by_default_on_a_sliding_window_pool(tmp_path) -> None:
+    """`dev.scheduler.admission_need` unset: "traffic" where the runner reports a window (a reply costs one full page
+    in many positions there), with its reason; a set value is kept and gets no reason."""
+    (tmp_path / "m").mkdir()
+    over = {"model.path": str(_model(tmp_path / "m", 4096, 1)), "runner.kind": "fake"}
+    cfg = config.derive(config.load(None, over))
+    assert cfg.dev.scheduler.admission_need is None
+    kw = scheduler_args(cfg, WINDOW, size(WINDOW, **SETTINGS), grammars=lambda: None)
+    assert kw["admission_need"] == cfg.dev.scheduler.admission_need == "traffic"
+    assert cfg.reasons["dev.scheduler.admission_need"].startswith("traffic: a sliding-window pool")
+    cfg = config.derive(config.load(None, {**over, "dev.scheduler.admission_need": "sequence"}))
+    kw = scheduler_args(cfg, WINDOW, size(WINDOW, **SETTINGS), grammars=lambda: None)
+    assert kw["admission_need"] == "sequence" and "dev.scheduler.admission_need" not in cfg.reasons

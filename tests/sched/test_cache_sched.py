@@ -20,7 +20,7 @@ from llm_mini_infer.engine.messages import CHECKPOINT_SOURCES, FinishReason
 from llm_mini_infer.sched.plan import reserve_positions
 
 from ..support.fuzzing import campaign_settings, saved_on_failure
-from ..support.harness import Harness, Spec
+from ..support.harness import Harness, Spec, pressure_need
 from ..support.sched_cases import VOCAB, check_plans, output_of, shared, stem
 from ..support.workloads import cache_workloads, pressure_pairs, run_cache_workload
 
@@ -36,7 +36,7 @@ def test_random_cache_workloads(w) -> None:
 @given(pressure_pairs())
 def test_random_pressure_pairs(w) -> None:
     with saved_on_failure("cache_pressure", w):
-        run_cache_workload(w)
+        run_cache_workload({**w, **pressure_need()})
 
 
 def test_siblings_wait_one_step_then_hit_the_branch_point() -> None:
@@ -472,15 +472,18 @@ def dedup_harness(workload: str) -> Harness:
             return Harness(specs=specs, vocab=VOCAB, page_size=1, grid=8, max_model_len=160, max_num_seqs=3,
                            max_tokens=64, num_pages=400, checkpoint_slots=4)
         specs.append(Spec(rid=2, prompt_len=0, prompt=stem(40, 120), max_tokens=4, seed=77, arrive=30))
+        # admission secures only the first chunk: the page pressure this test needs
         return Harness(specs=specs, vocab=VOCAB, page_size=1, grid=8, max_model_len=200, max_num_seqs=3,
-                       max_tokens=64, num_pages=240, checkpoint_slots=1, decode_checkpoint_interval=16)
+                       max_tokens=64, num_pages=240, checkpoint_slots=1, decode_checkpoint_interval=16,
+                       admission_need="off")
     a, b = stem(11, 30), stem(12, 30)  # ten requests over two prefixes, in an arena for about one
     specs = [Spec(rid=i, prompt_len=0, prompt=(a if i % 2 else b)[:20 + i % 7] + stem(20 + i, 12), max_tokens=24,
                   seed=100 + i, arrive=2 * i, ignore_eos=True) for i in range(10)]
     reserve = reserve_positions(2, 0)
     bound = pages_for_one_request(160, 20, reserve, True) + window_pages_for_one_request(16, 64, 4, reserve)
+    # admission secures only the first chunk: the page pressure this test needs
     return Harness(specs=specs, vocab=VOCAB, window=16, window_page_size=4, page_size=20, grid=4, max_num_seqs=6,
-                   max_tokens=64, max_model_len=160, num_pages=int(1.2 * bound) + 1)
+                   max_tokens=64, max_model_len=160, num_pages=int(1.2 * bound) + 1, admission_need="off")
 
 
 @pytest.mark.parametrize("workload", ["recompute", "window"])
