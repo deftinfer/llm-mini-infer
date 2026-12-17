@@ -120,19 +120,20 @@ def test_drafts_match_transformers_assistant(pair) -> None:
 @pytest.mark.parametrize("oracle", [False, True], ids=["assistant", "oracle"])
 def test_drafts_match_transformers_assistant_on_several_slots(pair, oracle) -> None:
     """`test_drafts_match_transformers_assistant` on three slots in decode graphs (`test_gemma4_mtp`'s CPU test of the
-    same name: five requests, slots reused, steps with explicit rows), up to the first near tie of each chain."""
+    same name: five requests, slots reused, steps with explicit rows), up to the first near tie of each chain. BF16's
+    near ties end many chains at their first draft, so the replies are three times as long as on CPU."""
     target, assistant = pair
     ht, ha = hf_model(target), hf_assistant(assistant)
     ref = None
     if oracle:
         base = gpu_run(pair, 0, max_num_seqs=3)
         for i, (p, n) in enumerate(MANY_SLOTS):
-            base.add(i, p, max_tokens=n)
+            base.add(i, p, max_tokens=3 * n)
         ref = base.run().out
         base.r.shutdown()
     r = gpu_run(pair, 3, caching=False, max_num_seqs=3)
     for i, (p, n) in enumerate(MANY_SLOTS):
-        r.add(i, p, max_tokens=n)
+        r.add(i, p, max_tokens=3 * n)
     rec = Slots(r, ref, np.random.default_rng(4))
     r.run()
     r.r.shutdown()
