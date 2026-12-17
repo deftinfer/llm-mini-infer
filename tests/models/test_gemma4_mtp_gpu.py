@@ -15,7 +15,7 @@ import torch
 
 from ..support.gemma_gpu import NEAR, W, agree, gpu_run, reference, run_prompts
 from ..support.gemma_gpu import pair as pair  # the fixture
-from ..support.gemma_mtp import Run
+from ..support.gemma_mtp import MANY_SLOTS, Run, Slots, check_slots
 from ..support.mtp_common import seq
 from ..support.tiny_gemma import hf_assistant, hf_model
 
@@ -115,6 +115,29 @@ def test_drafts_match_transformers_assistant(pair) -> None:
                 checked += 1
                 tok, h = top.indices[:1].view(1, 1), res.last_hidden_state
     assert checked >= 8, checked
+
+
+@pytest.mark.parametrize("oracle", [False, True], ids=["assistant", "oracle"])
+def test_drafts_match_transformers_assistant_on_several_slots(pair, oracle) -> None:
+    """`test_drafts_match_transformers_assistant` on three slots in decode graphs (`test_gemma4_mtp`'s CPU test of the
+    same name: five requests, slots reused, steps with explicit rows), up to the first near tie of each chain."""
+    target, assistant = pair
+    ht, ha = hf_model(target), hf_assistant(assistant)
+    ref = None
+    if oracle:
+        base = gpu_run(pair, 0, max_num_seqs=3)
+        for i, (p, n) in enumerate(MANY_SLOTS):
+            base.add(i, p, max_tokens=n)
+        ref = base.run().out
+        base.r.shutdown()
+    r = gpu_run(pair, 3, caching=False, max_num_seqs=3)
+    for i, (p, n) in enumerate(MANY_SLOTS):
+        r.add(i, p, max_tokens=n)
+    rec = Slots(r, ref, np.random.default_rng(4))
+    r.run()
+    r.r.shutdown()
+    assert r.modes.count("decode") > 5
+    check_slots(rec, ht, ha, W, near=NEAR, oracle=oracle)
 
 
 SHARED = seq(72, 99)  # a long shared system prompt, longer than the window (cached after the first)
