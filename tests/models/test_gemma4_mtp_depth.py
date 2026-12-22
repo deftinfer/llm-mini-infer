@@ -23,7 +23,7 @@ from llm_mini_infer.cache.pools import pages_for_one_request, window_pages_for_o
 from llm_mini_infer.engine.messages import FinishReason
 from llm_mini_infer.sched.plan import reserve_positions
 
-from ..support.gemma_mtp import PROMPTS, Run, W, counters
+from ..support.gemma_mtp import MANY_SLOTS, PROMPTS, Run, Slots, W, check_slots, counters
 from ..support.harness import Spec
 from ..support.mtp_common import EOS, draft_positions_spy, seq
 from ..support.sched_cases import shared
@@ -143,6 +143,28 @@ def test_drafts_match_transformers_assistant(pair, k) -> None:
         assert drafts == want, (at, drafts, want)
         checked += 1
     assert checked >= 3
+
+
+@pytest.mark.parametrize("oracle", [False, True], ids=["assistant", "oracle"])
+def test_drafts_match_transformers_assistant_on_several_slots(pair, oracle) -> None:
+    """`test_gemma4_mtp`'s test of the same name at k = 7: the drafter reads windows of the deepest count. It compares
+    each chain's first `CPU_DEPTH` drafts; `test_drafts_match_transformers_assistant` has all seven, on one slot."""
+    target, assistant = pair
+    ht, ha = hf_model(target), hf_assistant(assistant)
+    ref = None
+    if oracle:
+        base = Run(pair, 0, max_num_seqs=3)
+        for i, (p, n) in enumerate(MANY_SLOTS):
+            base.add(i, p, max_tokens=n)
+        ref = base.run().out
+    r = Run(pair, 7, caching=False, max_num_seqs=3)
+    for i, (p, n) in enumerate(MANY_SLOTS):
+        r.add(i, p, max_tokens=n)
+    rec = Slots(r, ref, np.random.default_rng(4))
+    r.run()
+    if ref is not None:
+        assert r.out == ref
+    check_slots(rec, ht, ha, W, oracle=oracle)
 
 
 @pytest.mark.parametrize(("k", "m"), [(k, m) for k in DEPTHS for m in (0, k - 1)])

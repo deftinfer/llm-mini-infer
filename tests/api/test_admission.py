@@ -454,3 +454,59 @@ def test_the_inflight_gauge_counts_a_request_until_its_response_ends(rig) -> Non
         assert (await r.metrics())[series] == 0.0
 
     asyncio.run(main())
+
+
+def counted_output(rid: int, tokens: list[int], finish: int, spec: tuple[int, int], first: bool = False) -> StepOutputs:
+    """`output` with the request's verify counts (MTP: its finish's, or so far for a request with stop strings)."""
+    msg = output(rid, tokens, finish, first)
+    msg.spec_rids, msg.spec_rows, msg.spec_tokens = [rid], [spec[0]], [spec[1]]
+    return msg
+
+
+@pytest.mark.parametrize("ending", ["finish", "stop_string", "engine_error", "crash", "cancel", "cancel_by_server",
+                                    "fail"])
+def test_a_request_takes_its_verify_counts_at_its_finish_or_its_stop_string_only(rig, ending) -> None:
+    """A request with stop strings gets its verify counts so far with every output (MTP). It takes the last ones when
+    the engine finishes it or its output completes a stop string, and observes them once in
+    llm_mini_infer:request_tokens_per_verify_step; one that the engine fails without counts (a finish of no tokens),
+    fails, crashes or is cancelled takes none, so its log line shows `-` and it is not observed, as before the counts
+    came with every output."""
+    r = rig()
+    tok = r.app.renderer.tokenizer
+    stop = "zebra"
+    body = {**BODY, "max_tokens": 50, "stop": [stop]}
+
+    async def main() -> None:
+        await r.post(body, hold=True)
+        st = next(iter(r.client.reqs.values()))
+        seen: list[float] = []
+        spec = r.client.metrics.spec_metrics(3)  # as the engine's first stats under MTP make them
+        spec.tokens_per_verify_step.observe = seen.append  # type: ignore[method-assign]
+        words = tok.encode(" hello there", add_special_tokens=False).ids
+        r.client._on_step(counted_output(st.rid, words[:1], 0, (0, 0), first=True))
+        r.client._on_step(counted_output(st.rid, words[1:], 0, (1, 2)))
+        assert (st.verify_steps, st.verify_tokens) == (0, 0)
+        if ending == "finish":
+            r.client._on_step(counted_output(st.rid, [1000], int(FinishReason.LENGTH), (2, 4)))
+        elif ending == "stop_string":
+            r.client._on_step(counted_output(st.rid, tok.encode(f" {stop} more", add_special_tokens=False).ids, 0,
+                                              (3, 6)))
+            assert st.done and st.finish_reason == "stop"
+            r.client._on_step(counted_output(st.rid, [1000], 0, (4, 9)))  # steps before the abort landed
+        elif ending == "engine_error":
+            r.client._on_step(output(st.rid, [], int(FinishReason.ERROR)))
+        elif ending == "crash":
+            st.crash()
+        elif ending == "cancel":
+            st.cancel()
+        elif ending == "cancel_by_server":
+            st.cancel(left=False)
+        else:
+            st.fail("gone")
+        want = {"finish": (2, 4), "stop_string": (3, 6)}.get(ending, (0, 0))
+        assert (st.verify_steps, st.verify_tokens) == want
+        assert seen == ([want[1] / want[0]] if want[0] else [])
+        assert st.rid not in r.client.reqs
+        await r.end_all()
+
+    asyncio.run(main())

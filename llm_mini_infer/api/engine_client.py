@@ -73,7 +73,8 @@ class RequestState:
                  "stop_ids",
                  "stop_reason", "stream", "t_admit", "t_arrival", "t_body", "t_end", "t_fetched", "t_first_out",
                  "t_first_recv", "t_last", "t_last_out", "t_launch", "t_pixels", "t_queued", "t_recv", "t_rendered",
-                 "t_sized", "t_tokenized", "text", "tooled", "tools", "tpl", "verify_steps", "verify_tokens", "waiter")
+                 "t_sized", "t_tokenized", "text", "tooled", "tools", "tpl", "verify_seen", "verify_steps",
+                 "verify_tokens", "waiter")
 
     def __init__(self, client: EngineClient, rid: int, prompt_len: int, detok: Detokenizer, text: OutputText,
                  tpl: ChunkTemplate, stream: bool, include_usage: bool, include_stop: bool, stop_ids: Collection[int],
@@ -115,8 +116,11 @@ class RequestState:
         self.t_fetched = self.t_sized = self.t_pixels = 0
         self.error = "the engine rejected or failed the request"  # what an error finish tells the client
         self.error_status = 500
-        # MTP: its verify steps and the tokens they delivered, as the engine reports them with its finish (0: none)
+        # MTP: its verify steps and the tokens they delivered (0: none), as the engine reports them with its finish, or,
+        # when `on_output` finds a stop string, its last report (`verify_seen`: the engine sends a request with stop
+        # strings its counts so far with each output); none when it fails or its client leaves
         self.verify_steps = self.verify_tokens = 0
+        self.verify_seen = (0, 0)
         # Logprobs (`output.logprobs`; None: not asked): the entries not sent yet (a stream's step; the whole answer's)
         self.lp: RequestLogprobs | None = None
         self.lp_entries: list[bytes] = []
@@ -180,6 +184,7 @@ class RequestState:
             self.out_ids += step
             self.step_ids += step
         if hit is not None:
+            self.verify_steps, self.verify_tokens = self.verify_seen
             if feed is not None:
                 feed.cut(len(self.text.text))
             self.finish("stop", hit, now)
@@ -553,12 +558,16 @@ class EngineClient:
                     if st.queued:  # its first output: out of the prefill backlog
                         st.queued = False
                         self.queued_tokens -= st.prompt_len
-        for rid, n, t in zip(msg.spec_rids, msg.spec_rows, msg.spec_tokens):  # before their finishes are processed
-            st = reqs.get(rid)
-            if st is not None:
-                st.verify_steps, st.verify_tokens = n, t
         n_new = msg.n_new.tolist()
         fins = msg.finish.tolist()
+        if msg.spec_rids:  # before their outputs are processed: a finish's counts, or a request's so far
+            ending = {rid for rid, fin in zip(msg.rids.tolist(), fins) if fin}
+            for rid, n, t in zip(msg.spec_rids, msg.spec_rows, msg.spec_tokens):
+                st = reqs.get(rid)
+                if st is not None:
+                    st.verify_seen = (n, t)
+                    if rid in ending:
+                        st.verify_steps, st.verify_tokens = n, t
         toks = msg.tokens.tolist()
         lps = msg.logprobs
         if lps is not None:
