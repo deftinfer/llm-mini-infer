@@ -266,7 +266,9 @@ def test_a_stop_signal_while_starting_dumps_the_engines_stacks(model, tmp_path, 
         srv.stop()  # an engine still in its model load does not watch its parent: the stop kills what is left
     log = srv.log_path.read_text()
     assert code == 128 + sig and took < 15, log[-3000:]
-    assert f"{signal.Signals(sig).name} while starting (waiting for the engine)" in log, log[-3000:]
+    why = (f"{signal.Signals(sig).name} while starting (waiting for the engine): dumping the engine's stacks, then "
+           "stopping\n")
+    assert why in log and log.index(why) < log.index("Fatal Python error"), log[-3000:]  # whole, before the stacks
     assert "Fatal Python error: Aborted" in log and "in load_model" in log and "in engine_main" in log, log[-3000:]
 
 
@@ -575,6 +577,7 @@ def test_logs_never_carry_request_contents(model, tmp_path) -> None:
 # The engine process's entry point, its step loop replaced by one that fails while handling a request: its exception
 # carries the request's content in its message and a note, and so does the exception it was raised from
 CRASH = """
+import os
 import sys
 from types import SimpleNamespace
 
@@ -598,9 +601,51 @@ def run(self):
 
 
 process.EngineLoop.run = run
+if sys.argv[3] == "aborts":
+    build = process.build_runner
+
+    def build_runner(cfg, arena):
+        runner = build(cfg, arena)
+        runner.shutdown = os.abort
+        return runner
+
+    process.build_runner = build_runner
 cfg = config.derive(config.load(None, {"model.path": sys.argv[1], "runner.kind": "fake", "images.enabled": False}))
 process.engine_main(cfg, SimpleNamespace(send=lambda info: None, close=lambda: None), sys.argv[2])
 """
+
+
+# The frontend process's entry point, with a serving loop that fails: before it reported ready, or after
+FRONTEND_CRASH = """
+import sys
+from types import SimpleNamespace
+
+from llm_mini_infer import config
+from llm_mini_infer.api import server
+
+
+async def _main(*args):
+    raise RuntimeError("zq-secret-marker-7731")
+
+
+server._main = _main
+cfg = config.derive(config.load(None, {"model.path": sys.argv[1], "runner.kind": "fake", "images.enabled": False}))
+server.frontend_main(cfg, "ipc://unused", SimpleNamespace(closed=sys.argv[2] == "serving"))
+"""
+
+
+@pytest.mark.parametrize("when", ["starting", "serving"])
+def test_a_frontend_that_fails_logs_the_message_only_of_a_start(model, when) -> None:
+    """An exception that ends the frontend is one log record with its frames, and the frontend exits 1. A failed start
+    names its reason. Once the frontend serves, the message can quote a request: it is left out."""
+    env = {k: v for k, v in os.environ.items() if k not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
+    out = subprocess.run([sys.executable, "-c", FRONTEND_CRASH, str(model), when], cwd=ROOT, env=env,
+                         capture_output=True, text=True, timeout=120)
+    said = {"starting": "the frontend failed to start\n",
+            "serving": "the frontend failed (exception messages left out)\n"}
+    assert out.returncode == 1 and f"[frontend-0] {said[when]}Traceback (most recent" in out.stderr, out.stderr[-3000:]
+    assert out.stderr.count("in _main\n") == 1 and "\nRuntimeError" in out.stderr
+    assert ("zq-secret-marker-7731" in out.stderr) is (when == "starting"), out.stderr[-3000:]
 
 
 def test_a_frontends_logged_exceptions_carry_no_message() -> None:
@@ -629,10 +674,12 @@ def test_a_frontends_logged_exceptions_carry_no_message() -> None:
     assert "a secret prompt" not in out
 
 
-def test_an_engine_crash_logs_no_exception_text(model) -> None:
+@pytest.mark.parametrize("cleanup", ["works", "aborts"])
+def test_an_engine_crash_logs_no_exception_text(model, cleanup) -> None:
     """The engine loop's crash path logs the exception's type and frames, and those of the exception it was raised
     from, but none of their messages or notes, which can quote a request; the engine exits 1. An exception raised while
-    handling another is printed after it, as Python prints them, and an exception group's members after the group."""
+    handling another is printed after it, as Python prints them, and an exception group's members after the group. The
+    report is in the log also when the runner's cleanup after it crashes the process."""
     import shutil
 
     from llm_mini_infer.engine import ipc
@@ -667,12 +714,13 @@ def test_an_engine_crash_logs_no_exception_text(model) -> None:
     ipc_dir = ipc.ipc_dir()
     env = {k: v for k, v in os.environ.items() if k not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
     try:
-        out = subprocess.run([sys.executable, "-c", CRASH, str(model), ipc_dir], cwd=ROOT, env=env,
+        out = subprocess.run([sys.executable, "-c", CRASH, str(model), ipc_dir, cleanup], cwd=ROOT, env=env,
                              capture_output=True, text=True, timeout=120)
     finally:
         shutil.rmtree(ipc_dir, ignore_errors=True)
     log = out.stderr
-    assert out.returncode == 1 and "engine loop failed (exception messages left out)" in log, log[-3000:]
+    assert out.returncode == (1 if cleanup == "works" else -signal.SIGABRT), log[-3000:]
+    assert "engine loop failed (exception messages left out)" in log, log[-3000:]
     assert "zq-secret-marker-7731" not in log and "cannot parse" not in log and "step failed" not in log, log[-3000:]
     cause = log.index("The above exception was the direct cause of the following exception:")
     assert log.index("in parse") < log.index("\nValueError\n") < cause < log.index("\nRuntimeError\n")

@@ -1,7 +1,7 @@
-"""The frontends' queued log (`logutil.setup_logging(queued=True)`, `logutil.Queued`): a stderr that stops reading
-holds the log's writer thread, never the caller (a frontend's event loop); the queue is bounded, a line past it is
-dropped and counted and the count logged in its place; the lines stay whole and in order, and a process that exits
-normally writes every line it queued."""
+"""A process's queued log (`logutil.setup_logging(queued=True)`, `logutil.Queued`): a stderr that stops reading holds
+the log's writer thread, never the caller (a frontend's event loop); the queue is bounded, a line past it is dropped
+and counted and the count logged in its place; the lines stay whole and in order. A process that exits (`logutil.Exit`)
+writes every line it queued, or gives up on a stderr that takes none, with the same exit code."""
 
 from __future__ import annotations
 
@@ -14,11 +14,15 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from llm_mini_infer import logutil
 from llm_mini_infer.logutil import LOG_QUEUE_LINES, Queued, setup_logging
+
+from ..support.api_util import full_pipe
+from ..support.paths import ROOT
 
 LINE = re.compile(r"INFO \d\d-\d\d \d\d:\d\d:\d\d\.\d{3} \[([\w-]+)\] line (\d+) x+\n")
 
@@ -154,10 +158,11 @@ def test_a_frontends_loop_runs_on_while_stderr_takes_nothing_and_every_line_arri
         assert [int(m[2]) for m in mine] == list(range(n))  # in order, none lost
 
 
-def test_only_the_frontends_queue_their_log() -> None:
-    """The frontends queue (they serve the streams); the launcher, the engine and the pool's workers write directly:
-    the launcher exits by `os._exit` on a signal and the workers are killed at a stop, so a queue would lose their last
-    lines."""
+def test_who_queues_the_log() -> None:
+    """The frontend, the launcher and the engine queue: whatever stderr does, the streams, the supervision and the step
+    loop run on, and each ends through `Exit`. The launcher logs directly until its drain handlers replace
+    `exit_on_stop`'s, which leave by `os._exit`; the engine until it is built, for a start that crashes or is killed.
+    The pool's workers write directly: the launcher kills them at a stop, so a queue would lose their last lines."""
     import inspect
 
     from llm_mini_infer import launcher
@@ -165,9 +170,14 @@ def test_only_the_frontends_queue_their_log() -> None:
     from llm_mini_infer.engine import process
     from llm_mini_infer.vision import pool
 
-    assert "queued=True" in inspect.getsource(server.frontend_main)
-    for mod in (launcher, process, pool):
-        assert "queued=True" not in inspect.getsource(mod)
+    for entry in (server.frontend_main, launcher.serve, process.engine_main):
+        src = inspect.getsource(entry)
+        assert src.count("queued=True") == 1 and "with Exit(" in src, entry
+    src = inspect.getsource(launcher.serve)
+    assert src.index("prepare(cfg") < src.index("queued=True") < src.index("signal.signal(signal.SIGTERM, on_signal)")
+    src = inspect.getsource(process.engine_main)
+    assert src.index("EngineLoop(cfg") < src.index("queued=True") < src.index("_pin(")
+    assert "queued=True" not in inspect.getsource(pool)
 
 
 def test_lines_dropped_with_nothing_logged_afterwards_are_counted_at_the_writers_stop(monkeypatch) -> None:
@@ -193,9 +203,9 @@ def test_lines_dropped_with_nothing_logged_afterwards_are_counted_at_the_writers
             log.info("line %d %s", k, pad)
         assert front.dropped == extra
         gate.opened.set()
-        writer.stop()
+        assert writer.stop() is True
         assert front.dropped == 0 and writer._thread is None
-        writer.stop()  # idempotent
+        assert writer.stop() is True  # idempotent
     finally:
         gate.opened.set()
         if writer is not None:
@@ -209,9 +219,9 @@ def test_lines_dropped_with_nothing_logged_afterwards_are_counted_at_the_writers
 
 
 def test_a_stderr_that_takes_nothing_does_not_hold_the_writers_stop_for_good(monkeypatch) -> None:
-    """With stderr blocked for good, the stop gives up after `LOG_STOP_S` (here 0.3 s) and returns without the lines.
-    (The exit after it still waits for the line the writer is writing, in logging's own shutdown, as with a direct
-    handler.)"""
+    """With stderr blocked for good, the stop gives up after `LOG_STOP_S` (here 0.3 s) and says so (False), without the
+    lines. An exit after it would still wait for the line the writer is writing, in logging's own shutdown and in the
+    interpreter's last flush: `Exit` ends such a process."""
     root = logging.getLogger()
     saved = root.handlers[:], root.level
     gate = Gate()
@@ -225,13 +235,221 @@ def test_a_stderr_that_takes_nothing_does_not_hold_the_writers_stop_for_good(mon
         for k in range(5):
             log.info("line %d", k)
         t = time.monotonic()
-        writer.stop()
+        assert writer.stop() is False
         assert time.monotonic() - t < 1.0
         assert gate.lines == []
     finally:
         gate.opened.set()
         if writer is not None and writer._thread is not None:
             writer._thread.join(5)
+        root.handlers[:], root.level = saved
+
+
+LEAVER = r"""
+import logging, sys, warnings
+from llm_mini_infer.logutil import Exit, setup_logging
+
+how, n = sys.argv[1], int(sys.argv[2])
+writer = setup_logging("critical" if how == "fails-at-critical" else "info", how, queued=True)
+log = logging.getLogger("child")
+with Exit(writer, lambda exc: f"failed: {type(exc).__name__}\n  at a frame\n") as leaving:
+    for k in range(n):
+        log.info("line %d", k)
+    if how.startswith("fails"):
+        raise ValueError("a message")
+    if how == "exits-3":
+        sys.exit(3)
+    if how == "exits":
+        sys.exit()
+    if how == "returns-1":
+        leaving.code = 1
+    if how == "warns":
+        warnings.warn("two\nlines", stacklevel=1)
+log.info("after")
+sys.exit(leaving.code)
+"""
+# how: its exit code
+LEAVES = {"returns": 0, "returns-1": 1, "exits": 0, "exits-3": 3, "fails": 1, "fails-at-critical": 1, "warns": 0}
+
+
+def leave(how: str, lines: int, stderr) -> subprocess.Popen:
+    return subprocess.Popen([sys.executable, "-c", LEAVER, how, str(lines)], stderr=stderr)
+
+
+def test_a_process_whose_stderr_takes_nothing_exits_with_its_own_code() -> None:
+    """On a pipe that is full and that nobody reads, with a few lines queued and with the queue full, every way out of
+    `Exit` ends the process within `LOG_STALL_S` and a moment, with the exit code it has when stderr is read. Python's
+    own exit would wait for ever, and the writer's bound alone is `LOG_STOP_S`."""
+    r, w = full_pipe()
+    procs = {}
+    try:
+        t0 = time.monotonic()
+        for how in LEAVES:
+            for lines in (3, LOG_QUEUE_LINES + 100):
+                procs[how, lines] = leave(how, lines, w)
+        codes = {key: p.wait(30) for key, p in procs.items()}
+        took = time.monotonic() - t0
+    finally:
+        for p in procs.values():
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        os.close(r)
+        os.close(w)
+    assert codes == {(how, lines): LEAVES[how] for how, lines in procs}
+    assert took < logutil.LOG_STOP_S - 1, took
+
+
+def test_a_process_whose_stderr_is_read_writes_every_line_before_it_exits() -> None:
+    """The same ways out on a stderr that is read: every line, in order, the last ones included (a failure's report, at
+    the log level `critical` too; a warning on one line; a line logged after the block), and the same exit codes."""
+    n = 5000
+    procs = {how: leave(how, n, subprocess.PIPE) for how in LEAVES}
+    warned = LEAVER[:LEAVER.index("warnings.warn(")].count("\n") + 1
+    tails = {"returns": ["INFO after"], "returns-1": ["INFO after"], "exits": [], "exits-3": [],
+             "fails": ["CRITICAL failed: ValueError", "  at a frame"],
+             "fails-at-critical": ["CRITICAL failed: ValueError", "  at a frame"],
+             "warns": [f"WARNING <string>:{warned}: UserWarning: two lines", "INFO after"]}
+    with ThreadPoolExecutor(len(procs)) as pool:  # all read at once: a pipe that waits its turn reads as stuck
+        errs = dict(zip(procs, pool.map(lambda p: p.communicate(timeout=60)[1].decode(), procs.values()), strict=True))
+    for how, p in procs.items():
+        err = errs[how]
+        got = [re.sub(r"^(\w+) \d\d-\d\d \d\d:\d\d:\d\d\.\d{3} \[[\w-]+\] ", r"\1 ", x) for x in err.splitlines()]
+        lines = [] if how == "fails-at-critical" else [f"INFO line {k}" for k in range(n)]
+        assert got == lines + tails[how], (how, got[-5:])
+        assert p.returncode == LEAVES[how], how
+
+
+def test_a_process_whose_stderr_is_closed_exits_with_its_own_code() -> None:
+    """With stderr's reader gone (the log's collector ended), a line fails instead of waiting. The exit code stays the
+    process's own; Python's exit, on its last flush of stderr, would make it 120."""
+    r, w = os.pipe()
+    os.close(r)
+    try:
+        procs = {how: leave(how, 3, w) for how in LEAVES}
+    finally:
+        os.close(w)
+    assert {how: p.wait(30) for how, p in procs.items()} == LEAVES
+
+
+# A process whose stderr waits at the first of five lines until `Exit` stops the writer. Then lines are logged behind
+# the stop's sentinel, in the writer thread itself (as a finalizer may) and in the thread that waits for it
+LATE = r"""
+import io, logging, math, os, signal, sys, threading, time
+from llm_mini_infer import logutil
+
+how = sys.argv[1]
+log, err, stopping, first = logging.getLogger("child"), sys.stderr, threading.Event(), [1]
+
+
+class Stderr(io.TextIOBase):
+    def write(self, s):
+        if first:
+            first.clear()
+            stopping.wait()
+            while writer.queue.qsize() < 5:  # the other four lines, and the stop's sentinel
+                time.sleep(0.01)
+            for _ in range(20 if how == "dropped" else 1):
+                log.info("in the writer thread")
+            if how in ("taken", "stuck"):
+                os.kill(os.getpid(), signal.SIGUSR1)
+        if how.startswith("stuck") and ("signal handler" in s or "after" in s):
+            time.sleep(60)
+        return err.write(s)
+
+
+signal.signal(signal.SIGUSR1, lambda *a: log.info("in a signal handler"))
+if how == "dropped":
+    logutil.LOG_QUEUE_LINES = 5
+sys.stderr = Stderr()
+writer = logutil.setup_logging("info", "p", queued=True)
+sys.stderr = err
+if how in ("stuck", "stuck-after", "busy-after"):  # as `select` sees it: a full pipe
+    from tests.support.api_util import full_pipe
+
+    full = full_pipe()
+    Stderr.fileno = lambda self: full[1]
+with logutil.Exit(writer, repr, by=lambda: stopping.set() or math.inf) as leaving:
+    for k in range(5):
+        log.info("line %d", k)
+    leaving.code = 7
+if how == "busy-after":
+    threading.Timer(0.5, os.close, [full[0]]).start()  # the pipe takes writes again
+if how.endswith("after"):
+    log.info("after")
+    log.info("after")
+sys.exit(leaving.code)
+"""
+
+
+@pytest.mark.parametrize("how", ["taken", "dropped", "stuck", "stuck-after", "busy-after"])
+def test_lines_logged_while_the_writer_stops(how) -> None:
+    """A line logged during the stop is written, or counted where the queue is full. One that stderr does not take,
+    logged then or after the stop, holds up nobody for longer than `LOG_STALL_S`: the process ends with its own exit
+    code."""
+    t0 = time.monotonic()
+    out = subprocess.run([sys.executable, "-c", LATE, how], capture_output=True, text=True, timeout=30, cwd=ROOT)
+    late = {"taken": ["in the writer thread", "in a signal handler"], "stuck": ["in the writer thread"],
+            "stuck-after": ["in the writer thread"], "busy-after": ["in the writer thread", "after", "after"],
+            "dropped": ["20 log lines were dropped: stderr took none while 5 lines were queued"]}
+    got = [line.split("] ", 1)[1] for line in out.stderr.splitlines()]
+    assert got == [f"line {k}" for k in range(5)] + late[how], out.stderr
+    assert out.returncode == 7 and time.monotonic() - t0 < logutil.LOG_STOP_S - 1
+
+
+def test_a_process_whose_stderr_takes_nothing_still_starts_others() -> None:
+    """The launcher respawns image workers while its writer waits in a write: multiprocessing flushes `sys.stderr`
+    before each start, so the writer has a buffer of its own (`logutil._own_stderr`)."""
+    code = ("import logging, multiprocessing as mp, os, time\n"
+            "from llm_mini_infer.logutil import setup_logging\n"
+            "setup_logging('info', 'launcher', queued=True)\n"
+            "queue = logging.getLogger().handlers[0].queue\n"
+            "logging.getLogger('child').info('a line')\n"
+            "while queue.qsize():\n    time.sleep(0.01)\n"
+            "time.sleep(0.1)\n"  # the writer took the line and waits
+            "p = mp.get_context('fork').Process(target=os._exit, args=(7,))\n"
+            "p.start()\np.join()\nos._exit(p.exitcode)\n")
+    r, w = full_pipe()
+    p = subprocess.Popen([sys.executable, "-c", code], stderr=w)
+    try:
+        assert p.wait(10) == 7
+    finally:
+        p.kill()
+        p.wait()
+        os.close(r)
+        os.close(w)
+
+
+def test_settle_waits_for_the_lines_queued_and_not_for_a_stuck_stderr(monkeypatch) -> None:
+    """`logutil.settle`, before another process is told to write its stacks to the same stderr: it returns once stderr
+    took the lines queued before it, or after its bound."""
+    class Slow(Gate):
+        def write(self, s: str) -> int:
+            time.sleep(0.02)
+            return super().write(s)
+
+    root = logging.getLogger()
+    saved = root.handlers[:], root.level
+    gate = Slow()
+    monkeypatch.setattr(sys, "stderr", gate)
+    log = logging.getLogger("test.log_queue")
+    logutil.settle()  # a process that logs directly: nothing to wait for
+    writer = None
+    try:
+        writer = setup_logging("info", "launcher", queued=True)
+        log.info("line %d", 0)
+        t = time.monotonic()
+        logutil.settle(0.1)
+        assert 0.1 <= time.monotonic() - t < 1.0 and gate.lines == []
+        gate.opened.set()
+        for k in range(1, 5):
+            log.info("line %d", k)
+        logutil.settle(10)
+        assert len(gate.lines) == 5
+    finally:
+        gate.opened.set()
+        if writer is not None:
+            writer.stop()
         root.handlers[:], root.level = saved
 
 

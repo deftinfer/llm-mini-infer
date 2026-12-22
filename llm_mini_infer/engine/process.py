@@ -6,7 +6,8 @@ I/O thread moves the bytes).
 older than `engine.watchdog_s`. `faulthandler` is on, so a SIGABRT (the watchdog), SIGSEGV or SIGBUS prints every
 thread's stack. SIGTERM is ignored while the launcher lives: the launcher drains the frontend first and then sends
 `Shutdown`; a supervisor that signals the whole process group must not abort what they are still serving. An orphaned
-engine (the launcher gone) stops on SIGTERM, or by itself once idle.
+engine (the launcher gone) stops on SIGTERM, or by itself once idle. Once it serves, its log goes through a queue
+(`logutil.Queued`), so neither the step loop nor the exit (`logutil.Exit`) waits for a reader of stderr.
 
 **The wake-up** (architecture.md, "Structured output"). A grammar build that ends on a compile thread writes a byte to
 a pipe the poller watches beside the input socket, so a blocked loop admits its requests at once, not after its 1 s
@@ -34,7 +35,7 @@ import zmq
 
 from ..config import Config
 from ..gcstats import GcStats
-from ..logutil import setup_logging, traceback_without_messages
+from ..logutil import Exit, settle, setup_logging, traceback_without_messages
 from ..runner.base import UNION_BUCKETS, Runner
 from . import ipc
 from .core import P_BOUNDARY, P_LAUNCH, P_POLL, P_SAMPLE, P_SEND, EngineCore, StepReport
@@ -54,6 +55,7 @@ from .messages import (
 from .startup import build_core
 
 log = logging.getLogger("llm_mini_infer.engine")
+LOG_END_S = 5.0  # once the loop ended and the runner shut down, how long the log's last lines may take (`Exit`)
 LAG_PAUSE = 64
 LAG_RESUME = 16
 # The engine's grammar builds run on these (`grammar.threads`, beside the step loop): one slow build leaves the others a
@@ -512,39 +514,49 @@ def engine_main(cfg: Config, ready: Connection, ipc_path: str, heartbeat: Any = 
     """Process entry point (spawned by the launcher). `arena`: the pixel arena's handle with images on, this process's
     own descriptor of it after the spawn (`vision.arena.Handle`); it stays out of `cfg` and of the ready message."""
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl-C goes to the launcher, which drains and then stops us
+    # directly while it starts: a start can end in a native crash, or in the launcher's kill (a stop signal), and either
+    # would lose the lines still queued
     setup_logging(cfg.observability.log_level, "engine")
     faulthandler.enable()
-    try:
-        t0 = time.perf_counter()
-        runner = build_runner(cfg, arena)
-        caps = runner.capabilities()
-        core = build_core(cfg, runner, caps, grammars=lambda: _grammars(cfg, caps),
-                          images=lambda grid: _image_positions(cfg, caps, grid))
-        loop = EngineLoop(cfg, core, ipc_path, heartbeat)
-        _pin(cfg.dev.engine.cpu)
-        # the capability this process built the runner's CPU tables with (the fake runner imports no torch)
-        if cfg.runner.kind != "fake":
-            import torch
 
-            log.info("ATen CPU capability %s", torch.backends.cpu.get_cpu_capability())
-        if cfg.dev.engine.gc_freeze:
-            gc.collect()
-            gc.freeze()
-            gc.set_threshold(10_000, 50, 100)
-        cfg.runner_info = _runner_info(runner, caps, time.perf_counter() - t0)
-        ready.send(EngineReady(cfg, caps, time.perf_counter() - t0))
-        ready.close()
-    except BaseException as exc:
-        log.exception("engine startup failed")
+    def failed(exc: BaseException) -> str:  # past the loop's own report: its cleanup
+        return f"the engine failed (exception messages left out)\n{traceback_without_messages(exc)}"
+
+    with Exit(None, failed, by=lambda: time.monotonic() + LOG_END_S) as leaving:
         try:
-            ready.send(EngineFailed(f"{type(exc).__name__}: {exc}"))
+            t0 = time.perf_counter()
+            runner = build_runner(cfg, arena)
+            caps = runner.capabilities()
+            core = build_core(cfg, runner, caps, grammars=lambda: _grammars(cfg, caps),
+                              images=lambda grid: _image_positions(cfg, caps, grid))
+            loop = EngineLoop(cfg, core, ipc_path, heartbeat)
+            # queued from here, and before `_pin`: the writer's thread keeps the process's CPUs, as ZMQ's does
+            leaving.writer = setup_logging(cfg.observability.log_level, "engine", queued=True)
+            _pin(cfg.dev.engine.cpu)
+            # the capability this process built the runner's CPU tables with (the fake runner imports no torch)
+            if cfg.runner.kind != "fake":
+                import torch
+
+                log.info("ATen CPU capability %s", torch.backends.cpu.get_cpu_capability())
+            if cfg.dev.engine.gc_freeze:
+                gc.collect()
+                gc.freeze()
+                gc.set_threshold(10_000, 50, 100)
+            cfg.runner_info = _runner_info(runner, caps, time.perf_counter() - t0)
+            ready.send(EngineReady(cfg, caps, time.perf_counter() - t0))
+            ready.close()
+        except BaseException as exc:
+            log.exception("engine startup failed")
+            try:
+                ready.send(EngineFailed(f"{type(exc).__name__}: {exc}"))
+            finally:
+                sys.exit(1)
+        try:
+            loop.run()
+        except Exception as exc:  # its message, and its causes', can quote a request: the types and frames only
+            log.error("engine loop failed (exception messages left out)\n%s", traceback_without_messages(exc).rstrip())
+            settle()  # the cleanup below may crash after a device's error
+            raise SystemExit(1) from None  # unchained: a cleanup error below is reported without it
         finally:
-            sys.exit(1)
-    try:
-        loop.run()
-    except Exception as exc:  # its message, and its causes', can quote a request: the types and frames only
-        log.error("engine loop failed (exception messages left out)\n%s", traceback_without_messages(exc).rstrip())
-        raise SystemExit(1) from None  # unchained: the traceback of a cleanup error below (multiprocessing prints it)
-    finally:
-        runner.shutdown()
-        loop.close()
+            runner.shutdown()
+            loop.close()

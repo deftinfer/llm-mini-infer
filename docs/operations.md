@@ -193,6 +193,8 @@ A deployment sets the rest with `--set`, the chart's `config`, or a file mounted
 
 The supervisor's grace period (`docker stop -t`, `stop_grace_period`, `terminationGracePeriodSeconds`) must exceed `drain_grace_s + drain_timeout_s` by about 20 s. A second signal fails the requests at once (exit 1). SIGINT drains without the grace.
 
+The stop needs no reader of stderr. If nothing reads the log and its pipe is full, each process gives up on its last lines after about 2 s, and the server drains and exits as it would otherwise.
+
 **Other stops.** A signal before the server is ready ends the start: the engine's stacks go to the log, and the container exits 143 (130 for SIGINT). A signal during a model download ends it at once, with the same codes. With `server.stop_with_parent` on, the exit of the launcher's parent process (a wrapper such as `uv run`, if one started it) sends the server SIGTERM within about two seconds, and the stop then goes as for SIGTERM; a parent of PID 1, or none (the launcher is PID 1), is not watched. Turn it on under a supervisor that is not PID 1 and may die without stopping the server, such as a test runner or a script. In a container it does nothing.
 
 **Failures.** An engine or frontend that exits, or a step loop stuck for `engine.watchdog_s`, fails the requests in flight (503, or an error event on a stream), and the container exits 1. The launcher replaces an image pool worker that crashes or holds an image past its deadline (45 s at the default): that image fails with a 400, and nothing else stops. More than 3 worker deaths in 60 s stop the container. A non-finite result or a grammar error fails only its request, with a 500.
