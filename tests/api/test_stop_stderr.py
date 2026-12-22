@@ -25,6 +25,13 @@ from ..support.paths import ROOT
 LOG = {"observability": {"log_level": "info", "log_requests": True}}
 
 
+@pytest.fixture(autouse=True)
+def buffered_stderr(monkeypatch) -> None:
+    """The children buffer stderr, as Python does by default. CI and the image set PYTHONUNBUFFERED; without the buffer
+    a stderr that is full or closed has fewer ways to harm a process."""
+    monkeypatch.delenv("PYTHONUNBUFFERED", raising=False)
+
+
 def chat(tokens: int, **kw) -> dict:
     return {"messages": [{"role": "user", "content": "Hello!"}], "max_tokens": tokens, **kw}
 

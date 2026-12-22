@@ -24,6 +24,14 @@ from llm_mini_infer.logutil import LOG_QUEUE_LINES, Queued, setup_logging
 from ..support.api_util import full_pipe
 from ..support.paths import ROOT
 
+
+@pytest.fixture(autouse=True)
+def buffered_stderr(monkeypatch) -> None:
+    """The children buffer stderr, as Python does by default. CI and the image set PYTHONUNBUFFERED; without the buffer
+    a stderr that is full or closed has fewer ways to harm a process."""
+    monkeypatch.delenv("PYTHONUNBUFFERED", raising=False)
+
+
 LINE = re.compile(r"INFO \d\d-\d\d \d\d:\d\d:\d\d\.\d{3} \[([\w-]+)\] line (\d+) x+\n")
 
 
