@@ -17,7 +17,8 @@ table (`table`):
 - `cutlass`: the CUTLASS SM120 blockwise kernel, vendored into our CUTLASS library (`kernels/cutlass/`), in its
   three configurations: 0 swap-AB 128×32×128, 1 ping-pong 64×128×128, 2 cooperative 128×128×128; and 3 swap-AB
   128×64×128, SGLang's tile for 128 < M ≤ 256;
-- `torch`: `torch._scaled_mm` with 1×128 and 128×128 block scales (cuBLASLt), where torch supports it.
+- `torch`: `torch._scaled_mm` with 1×128 and 128×128 block scales (cuBLASLt), where torch supports it: not on SM120
+  (RTX PRO 6000 Blackwell, RTX 5090) with torch 2.14.1, whose cuBLASLt refuses the call. `require_torch` tries it.
 The default table is set from measurements on SM120, see `DEFAULT_TABLE`. Every backend runs on the caller's stream
 with no host synchronisation, so the GEMMs are captured in the runner's CUDA graphs; the CUTLASS workspace is
 allocated once per device (before any capture: the runner's first steps are eager). Every configuration gives the
@@ -322,6 +323,25 @@ def gemm_torch(a: QuantAct, w: torch.Tensor, ws: torch.Tensor) -> torch.Tensor:
     ap = _padded(a)
     out = torch._scaled_mm(ap.q, w.t(), scale_a=ap.s.t(), scale_b=ws.t(), out_dtype=torch.bfloat16)
     return out[:m]
+
+
+def probe_operands(device: torch.device | str) -> tuple[QuantAct, torch.Tensor, torch.Tensor]:
+    """A small block-scaled GEMM's operands for `require_torch`: 32 rows, K = N = 256."""
+    a = quant_ref(torch.linspace(-1, 1, 32 * 256, device=device).view(32, 256))
+    w = torch.linspace(-4, 4, 256 * 256, device=device).view(256, 256).to(FP8)
+    return a, w, torch.full((2, 2), 2.0 ** -8, device=device)
+
+
+def require_torch(setting: str, device: torch.device | str = "cuda") -> None:
+    """Run one small GEMM through `gemm_torch`; a RuntimeError that names `setting` and gives torch's reason where torch
+    cannot. A try, not a check of the GPU's generation: it stays right when cuBLASLt's support changes."""
+    a, w, ws = probe_operands(device)
+    try:
+        gemm_torch(a, w, ws)
+    except RuntimeError as exc:
+        reason = next((line.strip() for line in str(exc).splitlines() if line.strip()), type(exc).__name__)
+        raise RuntimeError(f"{setting} torch: torch cannot run the block-FP8 GEMM on this GPU ({reason}); use auto, "
+                           "the default") from None
 
 
 def gemm(a: QuantAct, w: torch.Tensor, ws: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16,
