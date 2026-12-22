@@ -361,6 +361,8 @@ class Stderr(io.TextIOBase):
                 log.info("in the writer thread")
             if how in ("taken", "stuck"):
                 os.kill(os.getpid(), signal.SIGUSR1)
+                while writer.queue.qsize() < 7:  # and these two, all behind the line being written
+                    time.sleep(0.01)
         if how.startswith("stuck") and ("signal handler" in s or "after" in s):
             time.sleep(60)
         return err.write(s)
