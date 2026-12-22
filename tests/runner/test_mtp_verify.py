@@ -103,19 +103,22 @@ def test_all_drafts_right_are_all_accepted() -> None:
 
 
 def test_a_stop_token_ends_the_run_and_is_the_bonus() -> None:
-    """The sample at window index 1 is a stop token: draft 1 (equal to it) is refused, so the stop token is the bonus;
-    the draft after it matches too."""
-    y = [10, 11, 12, 13]
-    r = run([Row(_VERIFY, 1, 4, 0)], y, {1: [10, 11, 12]}, stop={1: [5, 11]})
-    check(r, [1], {1: LEN + 2}, {1: 11}, [([10, 11], 0)])
+    """Slot 1's sample at window index 1 is its stop token: draft 1 (equal to it) is refused, so the stop token is the
+    bonus; the draft after it matches too. Slot 2's own stop token comes one position later, and each row reads its own
+    slot's stop tokens."""
+    y = [10, 11, 12, 13, 20, 21, 22, 23]
+    r = run([Row(_VERIFY, 1, 4, 0), Row(_VERIFY, 2, 4, 4)], y, {1: [10, 11, 12], 2: [20, 21, 22]},
+            stop={1: [5, 11], 2: [22]})
+    check(r, [1, 2], {1: LEN + 2, 2: LEN + 3}, {1: 11, 2: 22}, [([10, 11], 0), ([20, 21, 22], 0)])
 
 
-def test_a_nonzero_status_ends_the_run_and_is_reported() -> None:
-    """Status 1 at window index 1 (a non-finite sample or an empty mask): the run stops there and the row reports the
-    bonus's status. The drafts after it match too."""
+@pytest.mark.parametrize("status", [1, 2])
+def test_a_nonzero_status_ends_the_run_and_is_reported(status: int) -> None:
+    """A non-zero status at window index 1 (a non-finite sample or an empty mask): the run stops there and the row
+    reports the bonus's status. The drafts after it match too."""
     y = [10, 11, 12, 13]
-    r = run([Row(_VERIFY, 1, 4, 0)], y, {1: [10, 11, 12]}, y_st=[0, 1, 0, 0])
-    check(r, [1], {1: LEN + 2}, {1: 11}, [([10, 11], 1)])
+    r = run([Row(_VERIFY, 1, 4, 0)], y, {1: [10, 11, 12]}, y_st=[0, status, 0, 0])
+    check(r, [1], {1: LEN + 2}, {1: 11}, [([10, 11], status)])
 
 
 def test_accepted_drafts_and_a_nonzero_status_at_the_bonus() -> None:
@@ -127,10 +130,12 @@ def test_accepted_drafts_and_a_nonzero_status_at_the_bonus() -> None:
 
 @pytest.mark.parametrize("cap,accepted", [(LEN + 2, 0), (LEN + 3, 1), (LEN + 4, 2), (LEN + 5, 3)])
 def test_max_len_caps_the_accepted_drafts(cap: int, accepted: int) -> None:
-    """Draft j is accepted only while seq_len + 2 + j ≤ max_len − 1, so the bonus stays below max_len."""
-    y = [10, 11, 12, 13]
-    r = run([Row(_VERIFY, 2, 4, 0)], y, {2: [10, 11, 12]}, max_len={2: cap})
-    check(r, [accepted], {2: LEN + 1 + accepted}, {2: y[accepted]}, [(y[:1 + accepted], 0)])
+    """Slot 2's draft j is accepted only while seq_len + 2 + j ≤ max_len − 1, so the bonus stays below max_len. Slot 1,
+    in the same step, has no cap."""
+    y = [20, 21, 22, 23, 10, 11, 12, 13]
+    r = run([Row(_VERIFY, 1, 4, 0), Row(_VERIFY, 2, 4, 4)], y, {1: [20, 21, 22], 2: [10, 11, 12]}, max_len={2: cap})
+    check(r, [3, accepted], {1: LEN + 4, 2: LEN + 1 + accepted}, {1: 23, 2: y[4 + accepted]},
+          [(y[:4], 0), (y[4:5 + accepted], 0)])
 
 
 def test_a_row_narrower_than_k_verifies_its_own_drafts_only() -> None:

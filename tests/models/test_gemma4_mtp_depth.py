@@ -147,7 +147,8 @@ def test_drafts_match_transformers_assistant(pair, k) -> None:
 
 @pytest.mark.parametrize("oracle", [False, True], ids=["assistant", "oracle"])
 def test_drafts_match_transformers_assistant_on_several_slots(pair, oracle) -> None:
-    """`test_gemma4_mtp`'s test of the same name at k = 7: the windows' and chains' slots at the deepest count."""
+    """`test_gemma4_mtp`'s test of the same name at k = 7: the drafter reads windows of the deepest count. It compares
+    each chain's first `CPU_DEPTH` drafts; `test_drafts_match_transformers_assistant` has all seven, on one slot."""
     target, assistant = pair
     ht, ha = hf_model(target), hf_assistant(assistant)
     ref = None
