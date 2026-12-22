@@ -160,7 +160,8 @@ def decode_rgb(data: bytes, header: Header) -> Any:
     the probed format only (`exif_transpose`, then `convert("RGB")`; EXIF that `exif_transpose` cannot read leaves the
     image as stored, as vLLM's `normalize_image` does). An image with transparency (RGBA, LA, PA, or a `transparency`
     entry: a PNG tRNS chunk, an RGB one's colour key included, a GIF's transparent index) is pasted onto white through
-    its alpha instead, as vLLM's `convert_image_mode` does.
+    its alpha instead, as vLLM's `convert_image_mode` does. A PNG whose pixels are whole and whose trailing chunks are
+    malformed is served as stored (`_load`).
     Raises ProbeError when the decoded size disagrees with the header's stored size (a GIF's first frame may extend past
     the logical screen the probe reads, and Pillow sizes the image by it; a JPEG's later frame header declares another
     size): before the decode, and after the orientation, when the image is neither as stored nor turned."""
@@ -181,10 +182,11 @@ def decode_rgb(data: bytes, header: Header) -> Any:
     if im.size != (header.width, header.height):
         raise ProbeError(f"the decoded image is {im.size[0]}x{im.size[1]}, but its header says "
                          f"{header.width}x{header.height}")
-    im.load()  # the pixels first, so that only the EXIF's errors are suppressed: a truncated image still fails
-    with contextlib.suppress(Exception):  # a broken EXIF leaves the image as stored
-        if im.getexif().get(0x0112, 1) in _TRANSPOSED:  # else exif_transpose only copies the image (its cached EXIF)
-            im = ImageOps.exif_transpose(im)
+    # the pixels first, so that only the EXIF's errors are suppressed: a truncated image still fails
+    if _load(im):
+        with contextlib.suppress(Exception):  # a broken EXIF leaves the image as stored
+            if im.getexif().get(0x0112, 1) in _TRANSPOSED:  # else exif_transpose only copies the image
+                im = ImageOps.exif_transpose(im)
     if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
         rgba = im if im.mode == "RGBA" else im.convert("RGBA")  # pasted onto white, as vLLM does
         im = Image.new("RGB", rgba.size, (255, 255, 255))
@@ -196,6 +198,36 @@ def decode_rgb(data: bytes, header: Header) -> Any:
         raise ProbeError(f"the decoded image is {img.shape[2]}x{img.shape[1]}, but its header says "
                          f"{header.width}x{header.height}")
     return img
+
+
+def _load(im: Any) -> bool:
+    """Load the image's pixels; False for a PNG with a malformed chunk after them, which is then served as stored.
+
+    Pillow reads a PNG's trailing chunks at the end of `load` (`load_end`), after the pixels are decoded and before it
+    raises the decoder's own error. vLLM suppresses whatever that call raises and serves the image without its turn,
+    also with a valid eXIf chunk. Here only `load_end`'s errors are suppressed: image data that the decoder finds
+    truncated or corrupt still raises.
+
+    The wrapper makes a reference cycle, so it is removed however `load` ends, and only a flag is kept: the exception's
+    traceback would hold the image too, and each such file's pixels would stay until the cyclic collector ran."""
+    if im.format != "PNG":
+        im.load()
+        return True
+    read_chunks, whole = im.load_end, True
+
+    def load_end() -> None:
+        nonlocal whole
+        try:
+            read_chunks()
+        except Exception:
+            whole = False
+
+    im.load_end = load_end
+    try:
+        im.load()
+    finally:
+        del im.load_end
+    return whole
 
 
 def target(img: Any, header: Header, size: ImageSize) -> tuple[int, int]:

@@ -182,6 +182,7 @@ These rules follow the reference too.
 ### Images
 
 - **EXIF** that cannot be read leaves the image as stored.
+- **A PNG whose image data Pillow finds corrupt** (a broken deflate stream, a wrong checksum) gets a 400. The reference serves the pixels it decoded before the error. A malformed chunk after the image data is ignored, as in the reference: the image is served as stored, without its EXIF turn.
 - **Transparency** (RGBA, LA, PA, or a `transparency` entry) is composited onto white.
 
 ### Scheduling and start-up

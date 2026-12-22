@@ -15,6 +15,8 @@ import random
 import re
 import struct
 import types
+import weakref
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -75,13 +77,14 @@ def test_probe_rejects_what_it_cannot_read() -> None:
             probe(data)
 
 
+def png_chunk(kind: bytes, body: bytes) -> bytes:
+    return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+
 def png_with_chunk(kind: bytes, body: bytes) -> bytes:
     """A small PNG with one more chunk right after its IHDR."""
-    import zlib
-
     plain = encoded(pattern(8, 6, 1), "PNG")
-    chunk = struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
-    return plain[:33] + chunk + plain[33:]
+    return plain[:33] + png_chunk(kind, body) + plain[33:]
 
 
 def test_a_png_text_chunk_past_pillows_cap_passes_the_probe_and_fails_in_the_pool_with_pillows_error() -> None:
@@ -1584,20 +1587,125 @@ def test_an_image_past_pillows_pixel_limit_warns_and_twice_it_fails(monkeypatch)
             decode_rgb(data, probe(data))
 
 
+# -- a PNG's chunks after its image data ------------------------------------------------------------------------------
+
+
+def malformed_chunks() -> dict[str, bytes]:
+    """Chunks that Pillow raises on when it reads them, at the end of `load` when they come after the image data."""
+    long = zlib.compress(bytes(PngImagePlugin.MAX_TEXT_CHUNK + 1))
+    return {"cut-in-its-data": struct.pack(">I", 1 << 20) + b"tEXtkey",  # the file ends in it
+            "zTXt-unknown-compression": png_chunk(b"zTXt", b"k\0\1" + zlib.compress(b"text")),
+            "zTXt-past-the-text-limit": png_chunk(b"zTXt", b"k\0\0" + long),
+            "iTXt-past-the-text-limit": png_chunk(b"iTXt", b"k\0\1\0\0\0" + long),
+            "fcTL-short": png_chunk(b"fcTL", bytes(4)),
+            "gAMA-short": png_chunk(b"gAMA", bytes(1)),
+            "pHYs-short": png_chunk(b"pHYs", bytes(1))}
+
+
+def png_with(plain: bytes, after: bytes, before: bytes = b"") -> bytes:
+    """The PNG `plain` with whole chunks put before its image data and after it."""
+    idat, iend = plain.index(b"IDAT") - 4, plain.rindex(b"IEND") - 4
+    return plain[:idat] + before + plain[idat:iend] + after + plain[iend:]
+
+
+@pytest.mark.parametrize("turn", ["no-exif", "exif-before-the-data", "exif-after-the-data", "exif-after-the-chunk"])
+@pytest.mark.parametrize("name", list(malformed_chunks()))
+def test_a_png_with_a_malformed_chunk_after_its_image_data_is_served_as_stored(name, turn) -> None:
+    """The pixels are whole, and vLLM serves them: as stored, without the turn a valid eXIf chunk asks for, because its
+    `exif_transpose` runs the load that raises."""
+    plain, bad = encoded(pattern(40, 30, 3), "PNG"), malformed_chunks()[name]
+    exif6 = png_chunk(b"eXIf", exif(6)[6:])
+    data = {"no-exif": png_with(plain, bad), "exif-before-the-data": png_with(plain, bad, before=exif6),
+            "exif-after-the-data": png_with(plain, exif6 + bad), "exif-after-the-chunk": png_with(plain, bad + exif6)}
+    with pytest.raises((OSError, SyntaxError, ValueError)):  # Pillow does raise on it
+        Image.open(io.BytesIO(data[turn])).load()
+    got = pool_pixels(data[turn])
+    assert torch.equal(got, pillow_pixels(data[turn])) and torch.equal(got, pool_pixels(plain))
+    assert pool_pixels(png_with(plain, exif6)).shape == (3, 40, 30)  # turned without the malformed chunk
+
+
+@pytest.mark.parametrize("name", ["png-rgba", "png-la", "png-p-alphas", "png-l-trns", "png-rgb-trns"])
+def test_a_transparent_png_with_a_malformed_chunk_after_its_image_data_is_still_composited(name) -> None:
+    """The bytes of the same file without the malformed chunk, vLLM's (`VLLM_DIGESTS`)."""
+    import hashlib
+
+    plain = dict(transparent_images())[name]
+    for bad in malformed_chunks().values():
+        got = pool_pixels(png_with(plain, bad)).permute(1, 2, 0).contiguous().numpy()
+        assert hashlib.sha256(got.tobytes()).hexdigest() == VLLM_DIGESTS[name]
+
+
+def broken_pngs() -> dict[str, tuple[bytes, str]]:
+    """PNGs whose image data is cut short or corrupt, with Pillow's words for each."""
+    noise = np.random.default_rng(7).integers(0, 256, (40, 56, 3), dtype=np.uint8)
+    plain = encoded(Image.fromarray(noise), "PNG")
+    idat = plain.index(b"IDAT") - 4
+    n = struct.unpack(">I", plain[idat:idat + 4])[0]
+    stream, mid = plain[idat + 8:idat + 8 + n], n // 2
+
+    def png(stream: bytes) -> bytes:
+        return plain[:idat] + png_chunk(b"IDAT", stream) + png_chunk(b"IEND", b"")
+
+    return {"cut": (plain[:idat + 8 + mid], "image file is truncated"),
+            "short-stream": (png(stream[:mid]), "image file is truncated"),
+            "corrupt-stream": (png(stream[:mid] + b"\xff" * 8 + stream[mid + 8:]),
+                               "unrecognized data stream contents when reading image file"),
+            "bad-checksum": (png(stream[:-1] + bytes([stream[-1] ^ 1])),
+                             "broken data stream when reading image file")}
+
+
+@pytest.mark.parametrize("name", list(broken_pngs()))
+def test_a_png_with_truncated_or_corrupt_image_data_fails_with_pillows_words(name) -> None:
+    """Never served, unlike vLLM, which serves what it decoded of corrupt data: Pillow's own error, also with a
+    malformed chunk after the image data, whose error Pillow would raise first."""
+    data, words = broken_pngs()[name]
+    with pytest.raises(OSError, match=words):
+        pool_pixels(data)
+    if name != "cut":  # that file ends in its image data
+        for bad in malformed_chunks().values():
+            with pytest.raises(OSError, match=words):
+                pool_pixels(png_with(data, bad))
+
+
+def test_a_malformed_pngs_image_is_freed_with_its_decode(monkeypatch) -> None:
+    """Served or refused, the image and its pixels go when the decode ends, by their reference counts: with a reference
+    cycle, each such file would hold them until Python's cyclic collector ran."""
+    import gc
+
+    made: list[weakref.ref] = []
+    pil_open = Image.open
+
+    def tracked(*args, **kw) -> Image.Image:
+        im = pil_open(*args, **kw)
+        made.append(weakref.ref(im))
+        return im
+
+    monkeypatch.setattr(Image, "open", tracked)
+    served = png_with(encoded(pattern(40, 30, 3), "PNG"), malformed_chunks()["zTXt-unknown-compression"])
+    refused = png_with(broken_pngs()["corrupt-stream"][0], malformed_chunks()["zTXt-unknown-compression"])
+    gc.disable()
+    try:
+        assert pool_pixels(served).shape == (3, 30, 40)
+        try:  # not pytest.raises: it keeps the traceback, whose frames hold the image
+            pool_pixels(refused)
+        except OSError:
+            pass
+        else:
+            pytest.fail("corrupt image data was served")
+        assert len(made) == 2 and [ref() for ref in made] == [None, None]
+    finally:
+        gc.enable()
+
+
 # -- transparency: vLLM's composite onto white ------------------------------------------------------------------------
 
 
 def png16(w: int, h: int, ctype: int, samples: np.ndarray, trns: bytes | None = None) -> bytes:
     """A 16-bit PNG of colour type `ctype` (Pillow writes none): `samples` uint16 [h, w, channels]."""
-    import zlib
-
-    def chunk(kind: bytes, body: bytes) -> bytes:
-        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
-
     rows = b"".join(b"\x00" + samples[y].astype(">u2").tobytes() for y in range(h))
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 16, ctype, 0, 0, 0)) +
-            (chunk(b"tRNS", trns) if trns is not None else b"") + chunk(b"IDAT", zlib.compress(rows)) +
-            chunk(b"IEND", b""))
+    return (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 16, ctype, 0, 0, 0)) +
+            (png_chunk(b"tRNS", trns) if trns is not None else b"") + png_chunk(b"IDAT", zlib.compress(rows)) +
+            png_chunk(b"IEND", b""))
 
 
 def bmp_rgba(rgba: np.ndarray) -> bytes:
