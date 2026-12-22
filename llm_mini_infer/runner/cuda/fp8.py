@@ -1,7 +1,7 @@
 """Block-FP8 checkpoints in the CUDA runners (docs/architecture.md, "FP8"): one implementation for the Qwen runner and
 Gemma 4's. Before the model loads (`Fp8Runtime.__init__`), `dev.runner.cuda.fp8_gemm` picks the GEMMs' backend
-(`kernels.fp8.use_backend`; auto: the measured table), and the CUTLASS library must load when the table uses it, or
-startup fails with the reason.
+(`kernels.fp8.use_backend`; auto: the measured table), and startup fails with the reason when that backend cannot run:
+the CUTLASS library must load for a table that uses it, and torch must run a small GEMM (`kernels.fp8.require_torch`).
 """
 
 from __future__ import annotations
@@ -32,6 +32,8 @@ class Fp8Runtime:
             return
         if dtype != torch.bfloat16 and cuda:
             raise ValueError("block-FP8 checkpoints run with BF16 activations (dev.runner.cuda.dtype)")
+        if fp8_gemm == "torch" and cuda and kernels:  # before the process's table changes
+            fp8.require_torch("dev.runner.cuda.fp8_gemm")
         fp8.use_backend(fp8_gemm)
         if kernels and fp8_gemm in ("auto", "cutlass", "sglang"):
             kbuild.require_cutlass("dev.runner.cuda.fp8_gemm")

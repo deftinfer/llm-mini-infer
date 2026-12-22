@@ -31,6 +31,12 @@ signals (docker sends SIGTERM to PID 1 only); it passes the stop on to the front
 The engine and the pool workers ignore SIGTERM while the launcher lives (a supervisor that signals the whole process
 group must not abort requests the frontend is still draining); the launcher stops them itself.
 
+**The stop's time.** A stop has one budget, in absolute deadlines from its first signal (`lifecycle.StopBudget`): the
+drain, then about 20 s at the most. A frontend still there 7 s after the drain's end is killed (exit 1), an engine 15 s
+after it. Nor does a stop wait for a reader of stderr: the launcher's log, from the moment it takes stop signals, the
+frontend's, and the engine's while it serves go through a queue (`logutil.Queued`), and a process whose last lines
+stderr does not take gives up on them after 2 s and ends with the same exit code (`logutil.Exit`).
+
 **Exit codes:**
 
 | code    | when                                                                                      |
@@ -65,8 +71,8 @@ from . import hub
 from .config import Config, derive, effective_lines
 from .engine import ipc
 from .engine.messages import EngineFailed, Shutdown
-from .lifecycle import Lifecycle
-from .logutil import setup_logging
+from .lifecycle import Lifecycle, StopBudget
+from .logutil import Exit, settle, setup_logging, takes_a_line, traceback_with_messages
 
 log = logging.getLogger("llm_mini_infer.launcher")
 # The image pool's crash-loop breaker: it respawns this many worker deaths within the window, and one more takes the
@@ -123,10 +129,13 @@ def exit_on_stop() -> None:
     """Until `serve` installs its drain: SIGTERM or SIGINT ends the process at once with 128 + the signal's number. A
     model download runs before then, and as PID 1 (a pod without an init) a signal without a handler is ignored, so the
     stop would wait for SIGKILL. `os._exit`, not `SystemExit`: huggingface_hub's executor waits for its threads on the
-    way out, each fetching a file of gigabytes. No child process exists yet, and the next start resumes the download."""
+    way out, each fetching a file of gigabytes. No child process exists yet, and the next start resumes the download.
+    It says so on stderr if stderr takes it at once."""
 
     def stop(signum: int, _frame: Any) -> None:
-        os.write(2, f"{signal.Signals(signum).name} before the server started: exiting\n".encode())
+        with contextlib.suppress(OSError):
+            if takes_a_line(2):
+                os.write(2, f"{signal.Signals(signum).name} before the server started: exiting\n".encode())
         os._exit(128 + signum)
 
     signal.signal(signal.SIGTERM, stop)
@@ -218,14 +227,27 @@ def serve(cfg: Config) -> int:
     except (OSError, ValueError) as exc:  # a setting the model or the host refuses, a model file it cannot read
         log.error("configuration: %s", exc)
         return 2
-    ipc_path = ipc.ipc_dir()
-    ctx = mp.get_context("spawn")
 
     def on_signal(signum: int, _frame: Any) -> None:
         signals.append(signum)
 
+    # queued just before the handlers: `exit_on_stop`'s leaves at once and would lose what is queued, and from here on a
+    # write to stderr would hold up the supervision and the stop
+    writer = setup_logging(cfg.observability.log_level, "launcher", queued=True)
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
+    stop = StopBudget()
+    with Exit(writer, lambda exc: f"the launcher failed\n{traceback_with_messages(exc)}",
+              by=lambda: stop.launcher) as leaving:
+        leaving.code = _run(cfg, t0, signals, stop)
+    return leaving.code
+
+
+def _run(cfg: Config, t0: float, signals: list[int], stop: StopBudget) -> int:
+    """`serve` past the checks: start the processes, supervise them until the server stops, and stop them. The exit
+    code."""
+    ipc_path = ipc.ipc_dir()
+    ctx = mp.get_context("spawn")
     wake_r, wake_w = socket.socketpair()  # wakes the supervision wait() at once on a signal
     wake_w.setblocking(False)
     signal.set_wakeup_fd(wake_w.fileno())
@@ -278,7 +300,7 @@ def serve(cfg: Config) -> int:
         _recv(r, p, 300, "the frontend", signals, check=lambda: _check_started(engine, watchdog, pool))
         log.info("ready in %.1f s: http://%s:%d (%s runner)", time.perf_counter() - t0, cfg.server.host,
                  cfg.server.port, cfg.runner.kind)
-        code = _supervise(cfg, procs, frontends, engine, watchdog, signals, wake_r, pool)
+        code = _supervise(cfg, procs, frontends, engine, watchdog, signals, wake_r, stop, pool)
     except StopWhileStarting as exc:
         log.error("%s: dumping %s, then stopping", exc, "the engine's stacks" if exc.proc is engine else
                   f"the stacks of {exc.what} and of the engine")
@@ -297,7 +319,7 @@ def serve(cfg: Config) -> int:
     finally:
         if pool is not None:
             pool.close()
-        _shutdown(cfg, frontends, engine, ipc_path, pool)
+        _shutdown(stop, frontends, engine, ipc_path, pool)
         if pool is not None:
             pool.stop()
             pool.arena.close()  # last: until here a respawn could still take the arena from it
@@ -333,30 +355,35 @@ class Stage(IntEnum):
     FAILING = 2
 
 
-def _fail_now(frontends: list[Any], fmt: str | None = None, *args: Any) -> int:
+def _fail_now(frontends: list[Any], stop: StopBudget, fmt: str | None = None, *args: Any) -> int:
     """The supervision's failure exit: `fmt % args` logged as an error (unless the caller logged already), SIGUSR1 to
     the frontends (they fail their in-flight requests at once), and the exit code, 1."""
     if fmt is not None:
         log.error(fmt, *args)
+    stop.drain(0.0)
     _signal(frontends, signal.SIGUSR1)
     return 1
 
 
 def _supervise(cfg: Config, procs: list[Any], frontends: list[Any], engine: Any, watchdog: Watchdog,
-               signals: list[int], wake_r: socket.socket, pool: ImagePool | None = None) -> int:
+               signals: list[int], wake_r: socket.socket, stop: StopBudget, pool: ImagePool | None = None) -> int:
     """0 once the frontends have drained after a stop signal; 1 once they have exited after a second one, or after a
     drain in which a frontend exited non-zero or the engine died, or at a failure, after SIGUSR1 told them to fail
-    their in-flight requests (module docstring). `watchdog`: armed when the engine reported ready."""
+    their in-flight requests (module docstring), or with a frontend still there at the stop's deadline for it, which
+    `_shutdown` then kills. `watchdog`: armed when the engine reported ready. `stop`: started here, by the first
+    signal or a failure."""
     stage = Stage.RUNNING
     while True:
         if signals and stage is Stage.RUNNING:
             grace = 0.0 if signals[0] == signal.SIGINT else cfg.server.drain_grace_s
             log.info("%s: draining (new requests served for %g s more, in-flight ones finish within %g s)",
                      signal.Signals(signals[0]).name, grace, grace + cfg.server.drain_timeout_s)
+            stop.drain(grace + cfg.server.drain_timeout_s)
             _signal(frontends, signal.SIGINT if signals[0] == signal.SIGINT else signal.SIGTERM)
             stage = Stage.DRAINING
         if len(signals) > 1 and stage is Stage.DRAINING:
             log.warning("%s again: failing in-flight requests now", signal.Signals(signals[-1]).name)
+            stop.drain(0.0)
             _signal(frontends, signal.SIGUSR1)
             stage = Stage.FAILING
         if stage is not Stage.RUNNING and not any(p.is_alive() for p in frontends):
@@ -367,21 +394,23 @@ def _supervise(cfg: Config, procs: list[Any], frontends: list[Any], engine: Any,
                 return 1
             log.info("frontends drained")
             return 0 if stage is Stage.DRAINING else 1
+        if not stop.left(stop.frontend, TURN_S):
+            return 1
         if pool is not None and pool.supervise(failing=stage is Stage.FAILING):  # a crash loop: the exit path
-            return _fail_now(frontends)  # `supervise` logged it
+            return _fail_now(frontends, stop)  # `supervise` logged it
         dead = [p for p in procs if not p.is_alive() and not (stage is not Stage.RUNNING and p in frontends)]
         if dead:
-            return _fail_now(frontends, "%s exited unexpectedly (code %s): failing in-flight requests and stopping",
-                             dead[0].name, dead[0].exitcode)
+            return _fail_now(frontends, stop, "%s exited unexpectedly (code %s): failing in-flight requests and "
+                             "stopping", dead[0].name, dead[0].exitcode)
         stale = watchdog.check()
         if stale is not None:
             # SIGUSR1 first: the stack dump below can take seconds (a stopped process)
-            code = _fail_now(frontends, "the engine loop made no progress for %.0f s (engine.watchdog_s): stopping "
-                             "it, failing in-flight requests", stale)
+            code = _fail_now(frontends, stop, "the engine loop made no progress for %.0f s (engine.watchdog_s): "
+                             "stopping it, failing in-flight requests", stale)
             _kill_engine(engine)
             return code
         waits = [*(p.sentinel for p in procs), *(pool.waitables() if pool is not None else ()), wake_r]
-        if wake_r in wait(waits, timeout=TURN_S):
+        if wake_r in wait(waits, timeout=stop.left(stop.frontend, TURN_S)):
             wake_r.recv(64)
 
 
@@ -426,6 +455,7 @@ def _kill_engine(engine: Any) -> None:
     """A hung engine: SIGABRT first (its faulthandler prints every thread's stack to the log), then SIGKILL."""
     if engine is None or not engine.is_alive():
         return
+    settle()  # the line that says why, before the stacks
     os.kill(engine.pid, signal.SIGABRT)
     engine.join(3)
     if engine.is_alive():
@@ -686,6 +716,7 @@ def _decoding(blamed: int) -> str:
 def _dump_stack(p: Any) -> None:
     """A pool worker's or a frontend's Python stack to the log: their faulthandler dumps it on SIGUSR2
     (`vision.pool.worker_main`, `api.server.frontend_main`)."""
+    settle()  # the line that says why, before the stack
     with contextlib.suppress(ProcessLookupError):
         os.kill(p.pid, signal.SIGUSR2)
 
@@ -698,14 +729,16 @@ def _exit(code: int | None) -> str:
     return f"code {code}"
 
 
-def _shutdown(cfg: Config, frontends: list[Any], engine: Any, ipc_path: str, pool: ImagePool | None = None) -> None:
-    """After `_supervise` (or a failed startup): the frontends are exiting (drained, or failing their requests); give
-    them their drain time, then stop the engine. Meanwhile the closed pool is still watched (`reap_stopping`): an image
-    worker that dies or hangs still has its images failed or sent elsewhere, which a frontend may be waiting on."""
-    deadline = time.monotonic() + cfg.server.drain_grace_s + cfg.server.drain_timeout_s + 5
+def _shutdown(stop: StopBudget, frontends: list[Any], engine: Any, ipc_path: str,
+              pool: ImagePool | None = None) -> None:
+    """After `_supervise` (or a failed startup): the frontends have drained, or were told to fail their requests; give
+    those still there the rest of their time (`stop`), then stop the engine. Meanwhile the closed pool is still watched
+    (`reap_stopping`): an image worker that dies or hangs still has its images failed or sent elsewhere, which a
+    frontend may be waiting on."""
+    stop.drain(0.0)
     for p in frontends:
-        while p.is_alive() and time.monotonic() < deadline:
-            p.join(min(0.25, max(0.0, deadline - time.monotonic())))
+        while p.is_alive() and (left := stop.left(stop.frontend, 0.25)):
+            p.join(left)
             if pool is not None:
                 pool.reap_stopping()
         if p.is_alive():
@@ -718,7 +751,7 @@ def _shutdown(cfg: Config, frontends: list[Any], engine: Any, ipc_path: str, poo
         ipc.configure_socket(sock)
         sock.connect(ipc.engine_input_addr(ipc_path))
         sock.send_multipart(ipc.Encoder().encode(Shutdown(reason="launcher stopping")))
-        engine.join(10)
+        engine.join(stop.left(stop.engine, 10))
         sock.close(0)
         zctx.term()
         if engine.is_alive():

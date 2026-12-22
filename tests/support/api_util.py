@@ -19,12 +19,14 @@ import http.client
 import json
 import os
 import re
+import select
 import signal
 import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -344,16 +346,91 @@ class Server:
         return wait_for_log(self.log_path, *texts, timeout=timeout)
 
 
+def running_group(pgid: int) -> list[int]:
+    """The processes of a group that have not ended (a zombie has: only its parent has yet to read its exit code)."""
+    pids = []
+    for proc in psutil.process_iter():
+        try:
+            if os.getpgid(proc.pid) == pgid and proc.status() != psutil.STATUS_ZOMBIE:
+                pids.append(proc.pid)
+        except (OSError, psutil.Error):
+            pass
+    return pids
+
+
+def full_pipe() -> tuple[int, int]:
+    """A pipe (its read and write ends) with no byte free, that nobody reads: every write to it waits. Closing the read
+    end frees the writers."""
+    r, w = os.pipe()
+    fill_pipe(w)
+    return r, w
+
+
+def fill_pipe(w: int) -> None:
+    """Take every byte free in the pipe with the write end `w`, by one write longer than any pipe, from a thread that
+    then waits in it."""
+    end = os.dup(w)
+
+    def write() -> None:
+        try:
+            with contextlib.suppress(OSError):  # the read end was closed
+                os.write(end, b"." * (4 << 20))
+        finally:
+            os.close(end)
+
+    threading.Thread(target=write, daemon=True, name="fill-pipe").start()
+    deadline = time.monotonic() + 5
+    while select.select((), (w,), (), 0)[1]:
+        assert time.monotonic() < deadline, "the pipe did not fill"
+        time.sleep(0.005)
+    time.sleep(0.05)  # the last bytes, below the size that `select` counts as writable
+
+
+class PipedServer(Server):
+    """A server whose stdout and stderr are one pipe. The test copies it into the log file (`log_path`) until
+    `stop_reading`, which leaves the pipe full: every later write of a line waits."""
+
+    def _prepare(self) -> tuple[dict[str, str], list[str]]:
+        env, cmd = super()._prepare()
+        self.log.close()
+        self._read_end, w = os.pipe()
+        self.log = os.fdopen(w, "wb", buffering=0)
+        self._reading = True
+        self._reader = threading.Thread(target=self._copy, daemon=True, name="read-log")
+        self._reader.start()
+        return env, cmd
+
+    def _copy(self) -> None:
+        with self.log_path.open("ab", buffering=0) as out:
+            while self._reading:
+                if select.select((self._read_end,), (), (), 0.02)[0]:
+                    if not (chunk := os.read(self._read_end, 1 << 16)):
+                        return
+                    out.write(chunk)
+
+    def stop_reading(self) -> None:
+        self._reading = False
+        self._reader.join(5)
+        fill_pipe(self.log.fileno())
+
+    def _end(self) -> None:
+        ended = self._ended
+        super()._end()  # it closes this process's write end
+        if not ended:
+            self._reader.join(5)  # to the end of the log, when the pipe is still read
+            os.close(self._read_end)
+
+
 def wait_for_log(path: Path, *texts: str, timeout: float = 10) -> str:
     """The text of the log at `path`, once it holds each of `texts`; an AssertionError after `timeout` seconds, with
     the texts still missing and the log's end.
 
-    A frontend's log lines go through a queue to a writer thread (`llm_mini_infer.logutil`, `Queued`), so a line reaches
-    the file some time after the response it describes: a test that reads a running server's log for a frontend's line
-    waits for it here. The launcher, the engine and the image pool write their lines directly, and a frontend that
-    exits by itself, as at a server's stop, first writes every line it queued (one that is killed loses them). For a
-    line that must be absent, wait first for a line the same frontend logged after it (the queue keeps the order), then
-    assert on the text returned."""
+    A frontend's log lines go through a queue to a writer thread (`llm_mini_infer.logutil`, `Queued`), and so do the
+    launcher's and the serving engine's, so a line reaches the file some time after the response or the event it
+    describes: a test that reads a running server's log for one waits for it here. The image pool writes its lines
+    directly, and a process that exits by itself, as at a server's stop, first writes every line it queued (one that is
+    killed loses them). For a line that must be absent, wait first for a line the same process logged after it (the
+    queue keeps the order), then assert on the text returned."""
     deadline = time.monotonic() + timeout
     while True:
         log = path.read_text(errors="replace")

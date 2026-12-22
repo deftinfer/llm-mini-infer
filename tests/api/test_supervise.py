@@ -19,6 +19,7 @@ import pytest
 
 from llm_mini_infer import config, launcher
 from llm_mini_infer.launcher import Watchdog
+from llm_mini_infer.lifecycle import StopBudget
 
 from ..support.api_util import Server
 from ..support.fixtures import require_qwen
@@ -29,7 +30,8 @@ class Proc:
     """A process the launcher holds: alive until `exitcode` is set."""
 
     def __init__(self, name: str, exitcode: int | None = None) -> None:
-        self.name, self.exitcode, self.pid = name, exitcode, 0
+        self.name, self.exitcode, self.pid = name, exitcode, None
+        self.sentinel = -1  # for a `wait` that a test replaces
 
     def is_alive(self) -> bool:
         return self.exitcode is None
@@ -47,7 +49,7 @@ def drain(frontends: list[Proc], engine: Proc, caplog) -> int:
     try:
         with caplog.at_level(logging.INFO, logger="llm_mini_infer.launcher"):
             return launcher._supervise(config.Config(), [engine, *frontends], frontends, engine,
-                                       Watchdog(SimpleNamespace(value=0), 0.0), [signal.SIGTERM], wake_r)
+                                       Watchdog(SimpleNamespace(value=0), 0.0), [signal.SIGTERM], wake_r, StopBudget())
     finally:
         wake_r.close()
         wake_w.close()
@@ -68,6 +70,61 @@ def test_a_frontend_that_failed_during_the_drain_exits_1(caplog) -> None:
 def test_an_engine_that_died_during_the_drain_exits_1(caplog) -> None:
     assert drain([Proc("llm-mini-infer-frontend-0", 0)], Proc("llm-mini-infer-engine", 1), caplog) == 1
     assert "frontends drained, but llm-mini-infer-engine exited during the drain (code 1)" in caplog.text
+
+
+@pytest.mark.parametrize(("signals", "second_at", "ends"), [
+    ([signal.SIGTERM], None, 3 + 20 + 7),  # the grace, the drain, and the frontend's 7 s after them
+    ([signal.SIGINT], None, 20 + 7),  # no grace
+    ([signal.SIGTERM], 4.0, 4 + 7),  # a second signal ends the drain
+], ids=["sigterm", "sigint", "twice"])
+def test_a_frontend_that_never_exits_is_killed_at_the_stops_deadline(monkeypatch, caplog, signals, second_at,
+                                                                     ends) -> None:
+    """The drain has a deadline (`StopBudget.frontend`): `_supervise` returns 1 there, at once, and `_shutdown` kills
+    the frontend without another wait. On a clock that the supervision's waits move."""
+    now = [100.0]
+
+    def wait(_waits, timeout: float) -> list:
+        assert now[0] < 1000, "the supervision waits for ever"
+        now[0] += max(timeout, 0.001)
+        if second_at is not None and len(signals) == 1 and now[0] >= 100 + second_at:
+            signals.append(signal.SIGTERM)
+        return []
+
+    sent: list[int] = []
+    monkeypatch.setattr(launcher, "wait", wait)
+    monkeypatch.setattr(launcher, "TURN_S", 0.5)
+    monkeypatch.setattr(launcher, "_signal", lambda procs, sig: sent.append(sig))  # the fakes have no pid
+    cfg = config.Config()
+    cfg.server.drain_grace_s, cfg.server.drain_timeout_s = 3.0, 20.0
+    hung, engine = Proc("llm-mini-infer-frontend-0"), Proc("llm-mini-infer-engine")
+    stop = StopBudget(clock=lambda: now[0])
+    signals, first = list(signals), signals[0]
+    assert launcher._supervise(cfg, [engine, hung], [hung], engine, Watchdog(SimpleNamespace(value=0), 0.0), signals,
+                               None, stop) == 1
+    assert now[0] - 100 == pytest.approx(ends, abs=0.6) and hung.is_alive()
+    assert sent == [first, *([signal.SIGUSR1] if second_at is not None else [])]
+    with caplog.at_level(logging.WARNING, logger="llm_mini_infer.launcher"):
+        launcher._shutdown(stop, [hung], None, "/nonexistent")
+    assert hung.exitcode == -9 and now[0] - 100 < ends + 0.6
+    assert "llm-mini-infer-frontend-0 did not drain in time; killing it" in caplog.text
+
+
+def test_the_stops_deadlines_are_counted_from_the_earliest_end_of_the_drain() -> None:
+    """`StopBudget`: no deadline before a stop; then one time axis, on which a later signal or a failure can bring the
+    drain's end forward and never put it off, and a wait gets what is left of its own deadline."""
+    now = [50.0]
+    stop = StopBudget(clock=lambda: now[0])
+    assert stop.left(stop.frontend, 0.5) == 0.5
+    stop.drain(30.0)
+    order = [stop.drained, stop.drained + 5, stop.frontend_log, stop.frontend, stop.engine, stop.launcher]
+    assert order == sorted(order) and order[0] == 80 and order[-1] < 100  # the documented 20 s
+    now[0] = 60.0
+    stop.drain(40.0)
+    assert stop.drained == 80
+    stop.drain(0.0)
+    assert stop.drained == 60 and stop.left(stop.frontend, 100) == 7
+    now[0] = 90.0
+    assert stop.left(stop.launcher, 5) == 0
 
 
 class Never:

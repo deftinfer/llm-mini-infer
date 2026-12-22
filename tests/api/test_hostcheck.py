@@ -25,14 +25,13 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-import psutil
 import pytest
 
 from llm_mini_infer import cli, hostcheck, synthetic
 from llm_mini_infer.vision.gemma import GemmaVision
 from llm_mini_infer.vision.probe import probe
 
-from ..support.api_util import env_has_model, free_port
+from ..support.api_util import env_has_model, free_port, running_group
 from ..support.metrics_pages import VLLM_METRICS
 from ..support.paths import MODELS_DIR
 
@@ -679,17 +678,6 @@ def test_stop_uses_the_shared_helper_and_closes_the_log(tmp_path, monkeypatch) -
     assert calls == [(srv.proc, signal.SIGINT, (120, 10))]
 
 
-def _running_group(pgid: int) -> list[int]:
-    pids = []
-    for proc in psutil.process_iter():
-        try:
-            if os.getpgid(proc.pid) == pgid and proc.status() != psutil.STATUS_ZOMBIE:
-                pids.append(proc.pid)
-        except (OSError, psutil.Error):
-            pass
-    return pids
-
-
 @pytest.mark.skipif(not hasattr(os, "killpg"), reason="no process groups on this platform")
 def test_stop_kills_a_leftover_group_member_without_the_gemma_fixture(tmp_path) -> None:
     child = ("import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); "
@@ -703,13 +691,13 @@ def test_stop_kills_a_leftover_group_member_without_the_gemma_fixture(tmp_path) 
     srv.proc, srv.log, srv._stopped = proc, (tmp_path / "server.log").open("w"), False
     try:
         assert proc.stdout.readline() == b"child-ready\n"
-        assert _running_group(pgid)
+        assert running_group(pgid)
         srv.stop(wait=30, kill_wait=5)
         assert proc.returncode == 0
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and _running_group(pgid):
+        while time.monotonic() < deadline and running_group(pgid):
             time.sleep(0.05)
-        assert _running_group(pgid) == []
+        assert running_group(pgid) == []
         assert srv.log.closed
     finally:
         if proc.poll() is None:
@@ -735,9 +723,9 @@ def test_stop_kills_the_hostcheck_group_after_the_launcher_is_stopped(tmp_path) 
         srv.stop(wait=0.1)
         assert srv.proc.returncode == -signal.SIGKILL
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and _running_group(pgid):
+        while time.monotonic() < deadline and running_group(pgid):
             time.sleep(0.05)
-        assert _running_group(pgid) == []
+        assert running_group(pgid) == []
         assert srv.log.closed
     finally:
         with contextlib.suppress(OSError):

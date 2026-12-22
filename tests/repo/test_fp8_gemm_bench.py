@@ -4,6 +4,7 @@ CUTLASS's tile scheduler on SM120, the arms and tables it runs, and its read of 
 
 from __future__ import annotations
 
+import argparse
 import json
 
 import pytest
@@ -186,3 +187,16 @@ def test_the_bits_check_draws_the_shapes_attention_first() -> None:
     order = fb.layer_order(projs)
     got = sorted(order, key=order.get)
     assert got == [(16384, 5376), (18432, 5376), (5376, 8192), (5376, 16384), (43008, 5376), (5376, 21504)]
+
+
+def test_every_modes_help_prints(capsys) -> None:
+    """`--help` of the bench and of each of its modes: argparse formats the help strings only then, and a bare `%` in
+    one raises there."""
+    ap = fb.parser()
+    (modes,) = (a.choices for a in ap._actions if isinstance(a, argparse._SubParsersAction))
+    assert {"layout", "ceiling", "shapes", "step", "bits"} <= set(modes)
+    for args in ([], *([mode] for mode in modes)):
+        with pytest.raises(SystemExit) as done:
+            fb.main([*args, "--help"])
+        out = capsys.readouterr().out
+        assert done.value.code == 0 and out.startswith("usage: ") and " ".join(args) in out

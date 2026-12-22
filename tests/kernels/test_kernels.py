@@ -1206,6 +1206,34 @@ def test_fp8_gemm_tail_split_gives_the_one_launch_bits(pdl, monkeypatch) -> None
         pytest.skip(f"no M up to 2,048 splits on {sms} SMs")
 
 
+def test_fp8_gemm_torch_starts_only_where_torch_runs_the_gemm() -> None:
+    """`dev.runner.cuda.fp8_gemm=torch` (`Fp8Runtime`) against the raw call on this GPU and this torch: where the call
+    raises, the start is refused with the setting's name and the call's own reason, and the table is unchanged; where it
+    works, it gives the reference's product and the start goes on."""
+    from llm_mini_infer.runner.cuda.fp8 import Fp8Runtime
+
+    a, w, ws = fp8.probe_operands(DEV)
+    error = ""
+    try:
+        y = fp8.gemm_torch(a, w, ws)
+    except RuntimeError as exc:
+        error = str(exc)
+    fp8.use_backend("auto")
+    try:
+        if error:
+            with pytest.raises(RuntimeError, match=r"^dev\.runner\.cuda\.fp8_gemm torch: ") as err:
+                Fp8Runtime(True, cuda=True, kernels=True, dtype=BF, fp8_gemm="torch")
+            assert error.strip().splitlines()[0].strip() in str(err.value) and "\n" not in str(err.value)
+            assert fp8.table() == fp8.DEFAULT_TABLE
+        else:
+            want = fp8.gemm_ref(a, w, ws).float()
+            assert (y.float() - want).abs().max() <= want.abs().max() / 64
+            Fp8Runtime(True, cuda=True, kernels=True, dtype=BF, fp8_gemm="torch")
+            assert {backend for _, _, backend, _ in fp8.table()} == {"torch"}
+    finally:
+        fp8.use_backend("auto")
+
+
 def test_dequant_fp8_and_linear_bf16_exact() -> None:
     """The dequantized weight of BF16 activations (`fp8.bf16_activations`): w x its block's scale in fp32, rounded once
     to BF16, as the reference; linear_bf16 is then F.linear on it."""

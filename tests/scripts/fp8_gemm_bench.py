@@ -991,7 +991,7 @@ def launches(args) -> int:
 # -- main -----------------------------------------------------------------------------------------------------------
 
 
-def main(argv: list[str] | None = None) -> int:
+def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="mode", required=True)
 
@@ -1024,7 +1024,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--swizzle", default="auto", help="scheduler swizzles (auto, 1, 2, 4, 8; comma list): "
                    "a policy that gives auto's swizzle for a cell is skipped")
     p.add_argument("--shapes", default="", help="only these shapes (labels or NxK, comma list)")
-    p.add_argument("--ceiling", type=Path, help="a `ceiling` report: each cell's % of its best read")
+    p.add_argument("--ceiling", type=Path, help="a `ceiling` report: each cell's %% of its best read")
     p = sub.choices["step"]
     p.add_argument("--arms", default="default,c0,c1,c2,c3")
     p.add_argument("--tables", type=Path, help="JSON {name: [[max M, max N, backend, config], ...]}: named arms")
@@ -1040,7 +1040,11 @@ def main(argv: list[str] | None = None) -> int:
     p = add("launches", launches)
     p.add_argument("--ms", default="6,144,513,640")
     p.add_argument("--configs", default="0,1,2,3")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
     return args.fn(args)
 
 

@@ -12,6 +12,7 @@ from safetensors.torch import load_file
 
 from llm_mini_infer.kernels import build, fp8, ops
 from llm_mini_infer.models.qwen3_5.model import Fp8Linear, Qwen35Config, build_model, map_weight_name
+from llm_mini_infer.runner.cuda.fp8 import Fp8Runtime
 
 from ..support.fixtures import fresh_kernel_lookup, require_qwen, simulated_cuda
 from ..support.tiny_qwen import GREEDY, Driver, Row, Step, cpu_runner, hf_logits, make_tiny_fp8_model, pools
@@ -362,6 +363,67 @@ def test_dispatch_table_keeps_qwens_choices_and_takes_gemmas() -> None:
     for n in (5376, 16384, 18432, 43008):  # every Gemma 4 31B N from 129 to 192 rows: the ping-pong 64x128
         assert {fp8._pick(m, n) for m in range(129, 193)} == {("cutlass", 1)}, n
     assert fp8._pick(193, 43008) == ("cutlass", 2) and fp8._pick(193, 18432) == ("cutlass", 2)
+
+
+def probed(monkeypatch, gemm) -> list[str]:
+    """`gemm` in place of torch's block-scaled GEMM, the probe's operands on the CPU, and the CUTLASS library found: the
+    list gets an entry for each GEMM the probe runs."""
+    ran: list[str] = []
+    operands = fp8.probe_operands
+    monkeypatch.setattr(fp8, "probe_operands", lambda device: operands("cpu"))
+    monkeypatch.setattr(fp8, "gemm_torch", lambda *args: ran.append("gemm") or gemm(*args))
+    monkeypatch.setattr(build, "require_cutlass", lambda setting: None)
+    monkeypatch.setitem(build.stats_cutlass, "load_s", 0.0)
+    return ran
+
+
+def test_fp8_gemm_torch_is_refused_by_name_where_torch_cannot_run_the_gemm(monkeypatch) -> None:
+    """`dev.runner.cuda.fp8_gemm=torch` runs one small GEMM through torch before the model loads. Where it raises
+    (SM120's cuBLASLt), the start fails with one line that names the setting and gives torch's reason, and the process's
+    table is unchanged; where it works, every GEMM goes to torch."""
+    def refuses(a, w, ws):
+        raise RuntimeError("\nCUDA error: cublasLtMatmul failed\nException raised from gemm at Blas.cpp:1 (stack)")
+
+    fp8.use_backend("auto")
+    try:
+        ran = probed(monkeypatch, refuses)
+        with pytest.raises(RuntimeError) as err:
+            Fp8Runtime(True, cuda=True, kernels=True, dtype=torch.bfloat16, fp8_gemm="torch")
+        assert str(err.value) == ("dev.runner.cuda.fp8_gemm torch: torch cannot run the block-FP8 GEMM on this GPU "
+                                  "(CUDA error: cublasLtMatmul failed); use auto, the default")
+        assert ran == ["gemm"] and fp8.table() == fp8.DEFAULT_TABLE
+        ran = probed(monkeypatch, fp8.gemm_ref)
+        Fp8Runtime(True, cuda=True, kernels=True, dtype=torch.bfloat16, fp8_gemm="torch")
+        assert ran == ["gemm"] and {backend for _, _, backend, _ in fp8.table()} == {"torch"}
+    finally:
+        fp8.use_backend("auto")
+
+
+def test_only_fp8_gemm_torch_on_the_kernels_is_probed(monkeypatch) -> None:
+    """The other three backends start without a GEMM through torch, and so does `torch` where no GEMM will use it: a
+    checkpoint without FP8 weights, the CPU, the torch references."""
+    ran = probed(monkeypatch, fp8.gemm_ref)
+    try:
+        for name in ("auto", "cutlass", "sglang"):
+            Fp8Runtime(True, cuda=True, kernels=True, dtype=torch.bfloat16, fp8_gemm=name)
+        for case in ({"quantized": False}, {"cuda": False}, {"kernels": False}):
+            Fp8Runtime(**{"quantized": True, "cuda": True, "kernels": True, "dtype": torch.bfloat16,
+                          "fp8_gemm": "torch", **case})
+    finally:
+        fp8.use_backend("auto")
+    assert ran == []
+
+
+def test_the_probes_operands_are_a_valid_block_scaled_gemm() -> None:
+    """Wrong operands would raise on every GPU and read as a refusal: they have the shapes and types of a projection's,
+    and the reference multiplies them."""
+    a, w, ws = fp8.probe_operands("cpu")
+    (m, k), (n, kw) = a.q.shape, w.shape
+    assert k == kw and not k % fp8.GROUP and not n % fp8.GROUP
+    assert a.q.dtype == w.dtype == fp8.FP8 and a.s.dtype == ws.dtype == torch.float32
+    assert a.s.shape[0] == k // fp8.GROUP and a.s.shape[1] >= m and ws.shape == (n // fp8.GROUP, k // fp8.GROUP)
+    y = fp8.gemm_ref(a, w, ws)
+    assert y.shape == (m, n) and y.isfinite().all() and y.any()
 
 
 def test_the_tail_split_takes_the_last_row_of_tiles_past_a_round() -> None:

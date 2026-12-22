@@ -28,6 +28,7 @@ import pytest
 
 from llm_mini_infer import config, launcher
 from llm_mini_infer.engine import ipc as engine_ipc
+from llm_mini_infer.lifecycle import StopBudget
 from llm_mini_infer.synthetic import pattern
 from llm_mini_infer.vision import arena as px_arena
 from llm_mini_infer.vision.pool import (
@@ -819,7 +820,7 @@ def test_a_crash_loop_fails_every_dead_workers_jobs(monkeypatch) -> None:
     pool = pools[0]
     pool.procs[2].die(1)
     epoch = pool.state.epoch(2)
-    launcher._shutdown(config.Config(), [FinishingFrontend()], None, "/nonexistent", pool)
+    launcher._shutdown(StopBudget(), [FinishingFrontend()], None, "/nonexistent", pool)
     assert pool.state.epoch(2) == epoch + 1 and not pool.state.ready(2)
     for p in pools:
         p.stop()
@@ -853,7 +854,7 @@ def test_closing_the_pool_stops_the_workers_still_starting(monkeypatch, caplog) 
     made = len(FakeProcess.made)
     pool.state.start(0, 7 << 12)
     ns[0] = int((pool.deadline_s + 1) * 1e9)
-    launcher._shutdown(config.Config(), [FinishingFrontend()], None, "/nonexistent", pool)
+    launcher._shutdown(StopBudget(), [FinishingFrontend()], None, "/nonexistent", pool)
     assert stacks == [pool.procs[0]] and pool.procs[0].killed and pool.state.lost(0, 0) == 7 << 12
     assert len(FakeProcess.made) == made and pool.state.hangs == 1 and not pool.state.ready(0)
     pool.stop()
