@@ -70,7 +70,9 @@ def gelu_tanh_mul(gu: torch.Tensor) -> torch.Tensor:
                "gelu_tanh_mul")
         return out
     g, u = gu.chunk(2, dim=-1)
-    return (F.gelu(g.float(), approximate="tanh") * u.float()).to(gu.dtype)
+    # contiguous: on an Arm CPU torch gives a contiguous GELU to oneDNN and a strided one to its own kernel, which
+    # rounds otherwise
+    return (F.gelu(g.float().contiguous(), approximate="tanh") * u.float()).to(gu.dtype)
 
 
 def rmsnorm_quant(x: torch.Tensor, w: torch.Tensor, eps: float) -> QuantAct:

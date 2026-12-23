@@ -12,7 +12,7 @@ prefill moves bits between identical calls.
     python3 -m tests.scripts.numerics_kernels timing
     python3 -m tests.scripts.numerics_kernels attn-timing [--parts qwen-full,gemma-full] [--max-model-len 262144]
 
-They run on an SM120 GPU (an RTX PRO 6000: 188 SMs) with the kernel library and FlashInfer 0.7.7, from the GPU tests'
+They run on an SM120 GPU (an RTX PRO 6000: 188 SMs) with the kernel library and FlashInfer 0.7.8, from the GPU tests'
 image (`/opt/llm-mini-infer/test`); `--help` and the host-side helpers (tests/repo/test_numerics.py) run anywhere. Each
 subcommand prints markdown tables and writes them, with its JSON results, into `--out` (default
 `results/numerics/kernels/<UTC time>/`): `<subcommand>.md` and `<subcommand>.json` (non-finite numbers as null).
@@ -436,11 +436,11 @@ def cmd_smid(args: argparse.Namespace) -> int:
     spinning `--spin-us` first so that the launch spreads over every SM, record every CTA's `%smid` and `%nsmid`,
     `--launches` times: the ids' min, max and distinct count against the SM count (`multiProcessorCount`), the ids at
     or above it, those below it never seen, and CTAs per id. FlashInfer's GDN prefill kernels on SM120 place a
-    sequence's tail-tile TMA descriptor at `buffer + %smid × 128` in a buffer of SM count × 128 bytes
+    sequence's tail-tile TMA descriptor at `buffer + %smid × 128` in a buffer of `%nsmid` × 128 bytes
     (`gdn_kernels/delta_rule_dsl/collective_store_tma.py`; the buffers `gdn_prefill_tensormaps` and
-    `gdn_cp_sm120_prefill_tensormaps`), and from 0.7.6 the per-sequence route's K and V tail loads place two more at
-    `gdn_prefill_load_tensormaps + %smid × 256 + {0, 128}` in a buffer of 2 × SM count × 128 bytes, so the probe checks
-    that every id stays below the SM count."""
+    `gdn_cp_sm120_prefill_tensormaps`), and the per-sequence route's K and V tail loads place two more at
+    `gdn_prefill_load_tensormaps + %smid × 256 + {0, 128}` in a buffer of 2 × `%nsmid` × 128 bytes (up to 0.7.7 both
+    were sized by the SM count), so the probe checks that every id stays below `%nsmid`."""
     torch = _cuda()
     out = _out(args)
     dev = _device()
@@ -482,7 +482,7 @@ def cmd_smid(args: argparse.Namespace) -> int:
                   at_or_above_sm_count=seen[seen >= sms].tolist(),
                   unseen_below_sm_count=sorted(set(range(sms)) - set(seen.tolist())),
                   ctas_per_id={int(i): int(c) for i, c in zip(*np.unique(ids[written], return_counts=True))},
-                  past_the_buffer=bool(seen.max() >= sms))
+                  past_the_buffer=bool(seen.max() >= nsm[written].min()))
     table = md_table("%smid over every CTA", ["GPU", "SMs", "CTAs a launch", "backend", "%nsmid", "min", "max",
                                               "distinct", ">= SMs", "unseen < SMs", "a descriptor at %smid x 128"],
                      [[dev["name"], sms, blocks, result["backend"], result["nsmid"], result["smid_min"],

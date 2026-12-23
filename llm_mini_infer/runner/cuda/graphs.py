@@ -51,10 +51,11 @@ def no_gc() -> Iterator[None]:
 
 
 def warm_libraries(device: torch.device) -> None:
-    """Create the cuBLAS handle (and its workspace on the current stream) eagerly, before any capture: cuBLAS cannot
-    create a handle inside one (`CUBLAS_STATUS_NOT_INITIALIZED` from `cublasCreate`, which invalidates it). A BF16 model
-    runs a cuBLAS GEMM in its first eager step; a block-FP8 one may not (Gemma 4's projections are CUTLASS, its head at
-    one row our small-M kernel), and its first cuBLAS call would then be the head inside the first capture."""
+    """Create the cuBLAS handle eagerly, before any capture: cuBLAS cannot create a handle inside one
+    (`CUBLAS_STATUS_NOT_INITIALIZED` from `cublasCreate`, which invalidates it). A BF16 model runs a cuBLAS GEMM in its
+    first eager step; a block-FP8 one may not (Gemma 4's projections are CUTLASS, its head at one row our small-M
+    kernel), and its first cuBLAS call would then be the head inside the first capture. A GEMM takes its workspace from
+    torch's allocator, inside a capture from the graphs' pool, and gives it back."""
     torch.cuda.current_blas_handle()
     x = torch.zeros((16, 64), dtype=torch.bfloat16, device=device)
     torch.nn.functional.linear(x, torch.zeros((64, 64), dtype=torch.bfloat16, device=device))

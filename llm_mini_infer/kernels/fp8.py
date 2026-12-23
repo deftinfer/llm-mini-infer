@@ -18,7 +18,7 @@ table (`table`):
   three configurations: 0 swap-AB 128×32×128, 1 ping-pong 64×128×128, 2 cooperative 128×128×128; and 3 swap-AB
   128×64×128, SGLang's tile for 128 < M ≤ 256;
 - `torch`: `torch._scaled_mm` with 1×128 and 128×128 block scales (cuBLASLt), where torch supports it: not on SM120
-  (RTX PRO 6000 Blackwell, RTX 5090) with torch 2.14.1, whose cuBLASLt refuses the call. `require_torch` tries it.
+  (RTX PRO 6000 Blackwell, RTX 5090) with torch 2.16.0, whose cuBLASLt refuses the call. `require_torch` tries it.
 The default table is set from measurements on SM120, see `DEFAULT_TABLE`. Every backend runs on the caller's stream
 with no host synchronisation, so the GEMMs are captured in the runner's CUDA graphs; the CUTLASS workspace is
 allocated once per device (before any capture: the runner's first steps are eager). Every configuration gives the

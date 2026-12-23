@@ -96,13 +96,35 @@ def test_drafts_take_the_noise_of_the_positions_they_fill(pair, k) -> None:
         assert keyed == fill, (keyed, fill)
 
 
+def chain(ht, ha, ids: list[int], k: int, tokens: list[int] | None = None) -> torch.Tensor:
+    """transformers' assistant's logits [k, V] along its greedy chain of k drafts (along `tokens`, if given) after the
+    pending token `ids[-1]`: from the target's hidden at the position p before it, every step at position p over the
+    target's KV of [0, p] (sliding layers: the last W positions)."""
+    p, tok, rows = len(ids) - 2, ids[-1], []
+    lo = max(0, p - W + 1)
+    with torch.no_grad():
+        out = ht.model(torch.tensor([ids[:-1]]), return_shared_kv_states=True)
+        shared = {name: tuple(x[:, :, 0 if name == "full_attention" else lo:p + 1] for x in kv)
+                  for name, kv in out.shared_kv_states.items()}
+        h = out.last_hidden_state[:, p:p + 1]
+        for i in range(k):
+            res = ha(inputs_embeds=torch.cat([ht.model.embed_tokens(torch.tensor([[tok]])), h], -1),
+                     position_ids=torch.tensor([[p]]), shared_kv_states=shared)
+            h = res.last_hidden_state
+            rows.append(res.logits[0, -1])
+            tok = tokens[i] if tokens else int(rows[-1].argmax())
+    return torch.stack(rows)
+
+
 @pytest.mark.parametrize("k", DEPTHS)
 def test_drafts_match_transformers_assistant(pair, k) -> None:
     """After every step, a running request's k drafts are transformers' assistant's greedy chain from the committed
-    sequence: the target's hidden at the last committed position p and the token after it, every step at position p
-    over the target's KV of [0, p] (sliding layers: the last W positions)."""
+    sequence (`chain`), computed in fp64. The tiny random assistant amplifies a rounding difference, about twofold a
+    draft and at times more than tenfold: a chain is compared up to the first draft whose lead is within four times what
+    fp32 moves transformers' own logits by."""
     target, assistant = pair
-    ht, ha = hf_model(target), hf_assistant(assistant)
+    single = hf_model(target), hf_assistant(assistant)
+    double = hf_model(target, torch.float64), hf_assistant(assistant, torch.float64)
     r = Run(pair, k, caching=False)
     prompt = seq(13, 7)
     r.add(0, prompt, max_tokens=14)
@@ -120,29 +142,19 @@ def test_drafts_match_transformers_assistant(pair, k) -> None:
     r.after_step = record
     r.run()
     full = prompt + r.out[0]
-    checked = 0
+    chains = compared = 0
     for at, pending, drafts in states:
         if at + 1 > len(full) or full[at] != pending:
             continue  # the slot moved on before this turn's outputs were read
         assert len(drafts) == k
-        p = at - 1
-        with torch.no_grad():
-            out = ht.model(torch.tensor([full[:at]]), return_shared_kv_states=True)
-            kv = out.shared_kv_states
-            lo = max(0, p - W + 1)
-            shared = {"full_attention": (kv["full_attention"][0][:, :, :p + 1], kv["full_attention"][1][:, :, :p + 1]),
-                      "sliding_attention": (kv["sliding_attention"][0][:, :, lo:p + 1],
-                                            kv["sliding_attention"][1][:, :, lo:p + 1])}
-            h, tok, want = out.last_hidden_state[:, p:p + 1], torch.tensor([[pending]]), []
-            for _ in range(k):
-                res = ha(inputs_embeds=torch.cat([ht.model.embed_tokens(tok), h], -1),
-                         position_ids=torch.tensor([[p]]), shared_kv_states=shared)
-                tok = res.logits[:, -1].argmax(-1, keepdim=True)
-                h = res.last_hidden_state
-                want.append(int(tok))
-        assert drafts == want, (at, drafts, want)
-        checked += 1
-    assert checked >= 3
+        exact = chain(*double, full[:at + 1], k)
+        want = exact.argmax(-1).tolist()
+        off = (chain(*single, full[:at + 1], k, want) - exact).abs().amax(-1)
+        lead = -exact.topk(2).values.diff()[:, 0]
+        n = int((lead > 4 * off).cumprod(0).sum())
+        assert drafts[:n] == want[:n], (at, n, drafts, want)
+        chains, compared = chains + 1, compared + n
+    assert chains >= 3 and compared > 0.85 * chains * k, (chains, compared)
 
 
 @pytest.mark.parametrize("oracle", [False, True], ids=["assistant", "oracle"])
