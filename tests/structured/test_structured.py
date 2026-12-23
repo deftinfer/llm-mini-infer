@@ -240,7 +240,7 @@ def test_fake_grammar_states_and_draft_rule() -> None:
     m2.rollback(1)
     assert m2.n == 0 and not could_end(m2, toks[:1]) and could_end(m2, toks)  # toks reach hi = 4: only EOS after
     assert m2.n == 0
-    # llguidance's EOS rule (1.9.1, as 1.7.6): taken while accepting (recorded), or in the call that stops the grammar
+    # llguidance's EOS rule (1.11.0, as 1.7.6): taken while accepting (recorded), or in the call that stops the grammar
     # (not recorded by the fake, where llguidance records it), and never after the end: a later call errs, a try takes
     # nothing
     end = g.instance(c)

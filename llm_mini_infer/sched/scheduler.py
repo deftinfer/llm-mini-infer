@@ -569,13 +569,13 @@ def could_end(m: Any, drafts: list[int]) -> bool:
 def grammar_fault(req: Req) -> tuple[Any, int]:
     """Whether a request's grammar failed at the masks of its step in flight: the matcher in its error state, and how
     many of the step's tokens came from masks before the failed one; (None, 0) when it did not. llguidance's lexer is
-    shared by every matcher of one compile and its error at the library's limits (its states, or one mask's fuel) is
-    sticky, but each matcher's flag rises only at its own next mask or token that needs the lexer: so the matchers read
-    are those that computed the step's masks (`fill_masks`). The request's own: none came before (its one mask, or the
-    first, failed). The one set aside after walking its drafts, while the copy standing in for it computed nothing: the
-    rows of its walk taken to come before the failure (`Req.aside`'s walk, cut there by `fill_masks`: none or one). A
-    failed mask allows the EOS alone and a failed matcher reads as stopped, so a row that sampled there got an EOS that
-    ends no document."""
+    shared by every matcher of one compile and its error at its limits (its states, or one mask's fuel, which
+    `grammar.spec` sets) is sticky, but each matcher's flag rises only at its own next mask or token that needs the
+    lexer: so the matchers read are those that computed the step's masks (`fill_masks`). The request's own: none came
+    before (its one mask, or the first, failed). The one set aside after walking its drafts, while the copy standing in
+    for it computed nothing: the rows of its walk taken to come before the failure (`Req.aside`'s walk, cut there by
+    `fill_masks`: none or one). A failed mask allows the EOS alone and a failed matcher reads as stopped, so a row that
+    sampled there got an EOS that ends no document."""
     m = req.matcher
     if m is not None and m.is_error():
         return m, 0
@@ -2326,13 +2326,13 @@ class Scheduler:
           gives the same w as the list cut at a drafted EOS (nothing before e is an EOS): one walk a row. A row whose
           w is 0 needs only the mask at its state: the backend gets no drafts for it;
         - **the drafts never leave a mask behind.** The backend walks the first w drafts on the request's matcher and
-          rolls them back, and llguidance (through 1.9.1) keeps the last mask a matcher computed across a rollback: had
-          the target rejected one of those drafts, a later state of the other branch with the same lexer state and
+          rolls them back, and llguidance before 1.10 kept the last mask a matcher computed across a rollback (#390):
+          had the target rejected one of those drafts, a later state of the other branch with the same lexer state and
           row index would get the abandoned branch's mask. So the matcher that walks is set aside, a copy taken before
           the walk stands in as the request's matcher until the step's tokens come back, and the matcher that walked
-          comes back only if the request took every draft it walked (`_advance_grammars`): then the masks its walk
-          cached lie on the request's path, and the next step's first mask can reuse them. A llguidance release with
-          its fix (#390, "invalidate token mask cache after rollback") makes the copy unneeded;
+          comes back only if the request took every draft it walked (`_advance_grammars`). The pinned llguidance clears
+          that mask itself, so the masks no longer need the copy; a lexer that fails inside a walk still does
+          (`grammar_fault`);
         - **a lexer that fails** (`grammar_fault`): a walk whose lexer fails at one of its masks writes that one (the
           EOS alone) and leaves the rows after it as the buffer held them; one whose lexer fails in a consume leaves
           every row after the last mask it wrote (at a forced position on a lexer another request failed, llguidance

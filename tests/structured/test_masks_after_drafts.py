@@ -1,11 +1,13 @@
 """Every mask verification reads after a rejected draft is the mask a fresh matcher computes at the same tokens.
 
-llguidance (1.9.1, read from its source: `parser/src/earley/parser.rs`) keeps the last full mask a matcher computed in
-a one-entry cache, keyed by the lexer's state, the Earley row's index and one flag; `rollback` leaves the entry and
-`deep_copy` copies it. Under MTP the backend writes a row's masks along its drafts and rolls them back
+llguidance (read from its source: `parser/src/earley/parser.rs`) keeps the last full mask a matcher computed in a
+one-entry cache, keyed by the lexer's state, the Earley row's index and one flag; `deep_copy` copies the entry, and
+before 1.10 `rollback` left it. Under MTP the backend writes a row's masks along its drafts and rolls them back
 (`LLGuidance.fill`), and the target may then reject a draft the grammar took: another branch can reach the same row
 index and lexer state with other rows behind it, where the abandoned branch's mask is wrong. A wrongly allowed token
 fails its request when sampled (`_advance_grammars`), and a wrongly refused one changes its reply silently.
+`fill_masks` walks the drafts on a matcher it sets aside; the pinned llguidance clears the entry on a rollback too
+(`test_llguidance_keeps_no_mask_across_rollback`).
 
 The oracle is always a matcher of the same grammar fed the same tokens from the start, never a copy of the matcher
 under test (which would carry its cache). Both checks drive the scheduler as a step does: `fill_masks` over a plan of
@@ -382,13 +384,13 @@ def test_random_walks(request, tokenizer, compact) -> None:
     assert stats["walked back"] > masks // 50 and stats["copy kept"] > masks // 50, stats  # both outcomes, often
 
 
-def test_llguidance_keeps_a_mask_across_rollback(gemma) -> None:
-    """Why `fill_masks` sets the walking matcher aside, as the pinned llguidance behaves: after a walk along drafts and
-    its rollback, the same matcher serves a later state of another branch the abandoned one's mask (the first case by
-    hand, on the backend alone). When this fails, llguidance clears the cache on rollback (#390, after 1.9.1): the
-    copy in `fill_masks` and `Req.aside` can go, and this test with them."""
+@pytest.mark.parametrize("case", list(CASES))
+def test_llguidance_keeps_no_mask_across_rollback(gemma, case) -> None:
+    """The cases by hand on the backend alone: after a walk along drafts and its rollback, the same matcher computes a
+    fresh matcher's mask at a later state of another branch. llguidance before 1.10 served the abandoned branch's
+    (guidance-ai/llguidance#390), so its masks needed the copy in `fill_masks`. While this passes they do not."""
     be = gemma
-    schema, compact, before, drafts1, took, drafts2, row = CASES["optional keys, any whitespace"]
+    schema, compact, before, drafts1, took, drafts2, row = CASES[case]
     compiled = be.g.compile(json_schema_grammar(schema, "guidance", compact))
     m = be.g.matcher(compiled)
     hist = [be.ids(x) for x in before]
@@ -398,5 +400,5 @@ def test_llguidance_keeps_a_mask_across_rollback(gemma) -> None:
     t = [be.ids(x) for x in took]
     assert m.consume_tokens(t + [be.ids(x) for x in drafts2[:row]])
     fresh = be.fresh(compiled, hist + t + [be.ids(x) for x in drafts2[:row]])
-    assert not np.array_equal(be.mask(m), be.mask(fresh)), \
-        f"llguidance {be.g.backend.version} no longer serves a rolled-back branch's mask: drop fill_masks's copy"
+    assert np.array_equal(be.mask(m), be.mask(fresh)), \
+        f"llguidance {be.g.backend.version} serves a rolled-back branch's mask"

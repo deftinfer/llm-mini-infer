@@ -274,6 +274,22 @@ def test_guidance_compact_json_forces_two_tokens(gemma) -> None:
     assert len(third) > 1 and not any(g.only(m, int(t)) for t in third)
 
 
+def test_the_prefix_ends_before_a_value_that_can_be_zero(gemma) -> None:
+    """It may start with the minus sign of `-0`, and Gemma has tokens for `":-`, so the end of the key before it is not
+    forced, nor what follows, even where the value is fixed."""
+    from llm_mini_infer.grammar.spec import json_schema_grammar
+
+    def prefix(node: dict) -> tuple[int, ...]:
+        return gemma[0].forced_prefix(json_schema_grammar(
+            {"type": "object", "properties": {"a": node, "b": {"const": "xyz"}}, "required": ["a", "b"]}, "guidance",
+            True))
+
+    one = prefix({"type": "integer", "minimum": 1})
+    assert len(one) == 3 and len(prefix({"const": 1})) > 6
+    for node in ({"type": "integer", "minimum": 0}, {"const": 0}, {"enum": [0, 1]}, {"minimum": 0, "maximum": 0}):
+        assert prefix({"type": "integer", **node}) == one[:2]
+
+
 def test_flexible_whitespace_and_the_auto_backend_force_nothing(gemma) -> None:
     """Where the first mask allows several tokens nothing is forced: guidance with any whitespace, the auto backend
     (xgrammar's language, no canonical forcing), and compact guidance's `json_object` (an object may start with a key

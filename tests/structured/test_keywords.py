@@ -140,23 +140,67 @@ def test_the_list_is_llguidance_s() -> None:
     assert {k for k, n in changed.items() if n} == {k for k in names if verdict(k) == "refused"}, changed
 
 
-def test_a_content_schema_holding_an_id_is_refused() -> None:
-    """llguidance's resolver reads the schemas inside `contentSchema` as resources: one whose `$id` is the root's
-    stands for the root, and the grammar becomes its: an integer in place of an object, with no error
-    (guidance-ai/llguidance#442). The subset walks past it, so one that holds an `$id` or an `id` is refused; without,
-    it is an annotation."""
-    swap = {"contentSchema": {"$id": "json-schema:///", "type": "integer"}, **obj({"a": S})}
-    got = child(LOG.split("S = {")[0] + f"""
-a, b = compiled({json.dumps(swap)!r} and json.loads({json.dumps(swap)!r})), compiled({json.dumps(obj({"a": S}))!r} and
-json.loads({json.dumps(obj({"a": S}))!r}))
-print(a != b)
-""", 60)
-    assert got.returncode == 0 and got.stdout.strip() == "True", got.stderr[-1000:]
-    for schema in (swap, {"contentSchema": {"type": "object", "properties": {"x": {"id": "a.json"}}}, **obj({"a": S})}):
-        with pytest.raises(GrammarError, match="the 'contentSchema' at # is not supported"):
-            json_schema_grammar(schema, "guidance", True)
-    plain = {"contentMediaType": "application/json", "contentSchema": obj({"foo": S}), **obj({"a": S})}
-    assert compiled_on_threads(json_schema_grammar(plain, "guidance", True)) == ""
+CONTENT = LOG.split("S = {")[0] + r'''
+IDS = ("json-schema:///", "https://example.com/r.json", "https://example.com/r.json#", "other.json", "#")
+differ = []
+for key, head in (("$id", {}), ("id", {"$schema": "http://json-schema.org/draft-04/schema#"})):
+    for own in (None, *IDS[:2]):
+        root = {**head, **({key: own} if own else {}), "type": "object", "$defs": {"A": {"enum": ["x", "yy"]}},
+                "properties": {"a": {"$ref": "#/$defs/A"}, "b": {"type": "boolean"}, "c": {"$ref": "#"}}}
+        plain = compiled(root)
+        assert plain[1] and not plain[0], plain
+        for i in IDS:
+            inner = {"contentSchema": {key: i, "type": "integer", "$defs": {"A": {"type": "integer"}}}}
+            for doc in ({**inner, **root}, {**root, "$defs": {"A": {"enum": ["x", "yy"], **inner}}},
+                        {**root, "properties": {**root["properties"], "b": {"type": "boolean", **inner}}}):
+                if compiled(doc) != plain:
+                    differ.append([key, own, i, compiled(doc)[0]])
+print(json.dumps(differ))
+'''
+
+
+def test_llguidance_ignores_a_content_schema_with_an_id_at_its_top() -> None:
+    """In a child: llguidance's verdict and compiled grammar are the same with a `contentSchema` that holds an `$id`
+    (draft-04: an `id`) at its top and without, at the root, in a property and in a definition, whether that id is the
+    root's, the default root URI's or another's. Before llguidance 1.10.0 the root's made that schema stand for the
+    root, with no error (guidance-ai/llguidance#442). One nested deeper still does, so `grammar.compilable` leaves
+    `contentSchema` out (test_compilable.py)."""
+    got = child(CONTENT, 60)
+    assert got.returncode == 0, got.stderr[-2000:]
+    assert json.loads(got.stdout) == []
+    for schema in ({"$id": "json-schema:///", "type": "integer"}, obj({"x": {"id": "a.json"}}), obj({"foo": S})):
+        doc = {"contentMediaType": "application/json", "contentSchema": schema, **obj({"a": S})}
+        assert compiled_on_threads(json_schema_grammar(doc, "guidance", True)) == ""
+
+
+KNOWN = [f"{scheme}://json-schema.org/{name}{end}" for scheme in ("http", "https") for end in ("", "#")
+         for name in ("draft-04/schema", "draft-06/schema", "draft-07/schema", "draft/2019-09/schema",
+                      "draft/2020-12/schema", "schema")]
+
+
+@pytest.mark.parametrize("backend", ["auto", "guidance"])
+def test_schema_names_a_known_draft(backend) -> None:
+    """`$schema` names a draft from 4 on, or the newest (`/schema`), at the root and nested. Any other value is
+    llguidance's error, which names it; before its 1.10.0 it read some of them as 2020-12 (draft-03, `draft/next`, none
+    at all, the short form without `/schema`). A tool's grammar passes a parameter's `$schema` on in Qwen's `%json`
+    items alone, and never the root's."""
+    def docs(uri: str) -> tuple[dict, dict]:
+        return {"$schema": uri, **obj({"a": S})}, obj({"a": {"$schema": uri, **obj({"b": S})}})
+
+    for uri in KNOWN:
+        for doc in docs(uri):
+            assert compiled_on_threads(json_schema_grammar(doc, backend, backend == "guidance")) == "", uri
+            assert compiled_on_threads(grammar("qwen3_coder", doc)) == "", uri
+    for uri in ("https://json-schema.org/draft/2020-12", "http://json-schema.org/draft-03/schema#", "draft-07",
+                "https://json-schema.org/draft/next/schema", "", "https://example.com/mine.json"):
+        root, nested = docs(uri)
+        error = f"Unknown specification: {uri}".rstrip()
+        for doc in (root, nested):
+            text = json_schema_grammar(doc, backend, backend == "guidance")
+            assert error in compiled_on_threads(text)
+            assert compiled_on_threads(grammar("gemma4", doc)) == ""
+        assert compiled_on_threads(grammar("qwen3_coder", root)) == ""
+        assert error in compiled_on_threads(grammar("qwen3_coder", nested))
 
 
 @pytest.mark.parametrize("backend", ["auto", "guidance"])

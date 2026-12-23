@@ -2,14 +2,14 @@
 it afresh.
 
 llguidance's Python `deep_copy` is a shallow clone, so every request on one compiled grammar shares its lexer, and the
-lexer's error at the library's limits (its states, or one mask's fuel) is sticky. A matcher's own error flag rises at
-the call that fails the lexer, and on a failed one only at its own next mask or token that needs it; its mask then
-allows the EOS alone and it reads as stopped. Before the fix, a request whose lexer failed ended as an ordinary stop
-with a document its grammar never finished (or went on unconstrained under ignore_eos), and every later request on the
-same text ended after one EOS, with no counter moved. Now the scheduler reads the flags of the matchers that computed a
-step's masks (`grammar_fault`), and of a request's matcher after its lookahead walk (`end_drafts`): a request that
-sampled where its grammar failed fails with the engine's error, counted once, and the failed compile leaves the caches
-by identity (`Grammars.drop`), builds of its prefix in flight included.
+lexer's error at its limits (its states, or one mask's fuel, which `grammar.spec` sets) is sticky. A matcher's own
+error flag rises at the call that fails the lexer, and on a failed one only at its own next mask or token that needs
+it; its mask then allows the EOS alone and it reads as stopped. Before the fix, a request whose lexer failed ended as
+an ordinary stop with a document its grammar never finished (or went on unconstrained under ignore_eos), and every
+later request on the same text ended after one EOS, with no counter moved. Now the scheduler reads the flags of the
+matchers that computed a step's masks (`grammar_fault`), and of a request's matcher after its lookahead walk
+(`end_drafts`): a request that sampled where its grammar failed fails with the engine's error, counted once, and the
+failed compile leaves the caches by identity (`Grammars.drop`), builds of its prefix in flight included.
 - On the fake grammar (`fake_grammar.spec(..., fail=)`: a lexer shared by a compile's matchers that fails at a token
   count), through the engine loop: a failure mid-document; at a request's first mask; inside a verify row's walk, the
   target rejecting the walked draft; past the tokens a row could deliver; in the lookahead walk, before the EOS-free
@@ -17,8 +17,8 @@ by identity (`Grammars.drop`), builds of its prefix in flight included.
   a fresh compile. Requests on other texts, and those whose document finished first, are untouched; a request after
   the failure compiles again and completes.
 - On llguidance with Gemma 4's tokenizer: a schema whose integer `multipleOf` has a large range runs out of the lexer's
-  fuel at the mask after its first digit 1 (`{"s":1`), at the default limits; the scheduler's own calls are driven as a
-  step drives them (as in `test_masks_after_drafts.py`), with the failure at a row's first mask and inside a walk.
+  fuel at the mask after its first digit 1 (`{"s":1`), at the server's limits; the scheduler's own calls are driven as
+  a step drives them (as in `test_masks_after_drafts.py`), with the failure at a row's first mask and inside a walk.
 - The library's behaviour itself (`test_llguidance_shares_a_lexer_and_keeps_its_error`), so that the eviction is
   revisited when a release gives each copy a lexer of its own.
 """
@@ -606,10 +606,10 @@ def test_an_old_request_failing_after_a_fresh_compile_leaves_it_cached() -> None
 # -- llguidance --------------------------------------------------------------------------------------------------------
 
 GEMMA = MODELS_DIR / "gemma-4-31b-it"
-# An integer whose multipleOf has a large range: at the default limits the mask after its first digit 1 runs out of
-# the lexer's fuel; the only multiple in range that starts with 1 is 172800
+# An integer whose multipleOf has a large range: at the server's limits (`grammar.spec.MASK_FUEL`) the mask after its
+# first digit 1 runs out of the lexer's fuel; the only multiple in range that starts with 1 is 129600
 SCHEMA = {"type": "object", "required": ["s"], "additionalProperties": False,
-          "properties": {"s": {"type": "integer", "multipleOf": 86400, "minimum": 0, "maximum": 1000000}}}
+          "properties": {"s": {"type": "integer", "multipleOf": 129600, "minimum": 0, "maximum": 1000000}}}
 FUEL = "lexer error: too many expressions constructed"
 
 
@@ -702,7 +702,7 @@ class Rig:
 
 
 def test_llguidance_shares_a_lexer_and_keeps_its_error(gemma: Grammars) -> None:
-    """llguidance 1.9.1's behaviour the eviction answers (`Grammars.drop`): copies of a compiled grammar share its
+    """llguidance 1.11.0's behaviour the eviction answers (`Grammars.drop`): copies of a compiled grammar share its
     lexer; its fuel error is sticky, and a copy made before or after it reads it at its own next mask or token, the
     flag rising only then (a refused forced prefix leaves it down); the compile reads no error; a fresh compile of the
     text lexes. When a release gives each copy a lexer of its own, the eviction can go."""
@@ -748,7 +748,7 @@ def test_llguidance_a_request_failing_at_a_mask_fails_and_the_next_compiles_afre
 
 
 def test_llguidance_a_lexer_failing_inside_a_walk_fails_the_request_that_samples_there(gemma: Grammars) -> None:
-    """A verify row walking the drafts 1 7 2 (172800): the mask after the first fails the walker's lexer, while the copy
+    """A verify row walking the drafts 1 2 9 (129600): the mask after the first fails the walker's lexer, while the copy
     standing in for it reads no error, and the rows the library left after the failed one allow the EOS alone. The
     target takes the first draft and samples the EOS, rejecting the second: the request fails. One whose row ends at
     the first draft (max_tokens) never sampled there: it ends LENGTH, and the compile goes all the same."""
@@ -757,7 +757,7 @@ def test_llguidance_a_lexer_failing_inside_a_walk_fails_the_request_that_samples
         d = rig.admit(0)
         x = d.compiled
         rig.walk(0, '{"s":')
-        drafts = rig.ids("1") + rig.ids("7") + rig.ids("2")
+        drafts = rig.ids("1") + rig.ids("2") + rig.ids("9")
         assert len(drafts) == 3
         buf = rig.fill(0, drafts)
         assert d.aside[1].is_error() and not d.matcher.is_error()

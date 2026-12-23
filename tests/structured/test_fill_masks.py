@@ -431,7 +431,7 @@ def gemma():
 
 
 def test_every_case_on_llguidance(gemma) -> None:
-    """The same cases with llguidance (1.9.1) over Gemma 4's tokenizer, guidance with compact JSON on the catalog
+    """The same cases with llguidance (1.11.0) over Gemma 4's tokenizer, guidance with compact JSON on the catalog
     schema: drafts are a valid document's next tokens, perturbed. Its fill writes the masks the oracle reads, and the
     scheduler the rest."""
     g, compiled, ids = gemma
@@ -483,7 +483,7 @@ def test_every_case_on_llguidance(gemma) -> None:
 
 
 def test_llguidance_writes_the_masks_along_drafts_and_no_others(gemma) -> None:
-    """The rule the scheduler's EOS-only masks rely on (llguidance 1.9.1, probed, as 1.7.6): along drafts, fill writes
+    """The rule the scheduler's EOS-only masks rely on (llguidance 1.11.0, probed, as 1.7.6): along drafts, fill writes
     the mask at the state and one after each of the first w = min(v, e) drafts, none after: v from `validate_tokens` (0
     once stopped), e the first EOS's index. (A grammar that takes an EOS while it may go on gets one more, after the
     EOS; a JSON document's grammar stops at its end. The scheduler writes over every mask past w either way.)"""

@@ -90,8 +90,12 @@ def test_truncated_json_reports_length(server) -> None:
 @pytest.mark.parametrize(("schema", "msg"), [
     ({"type": "object", "properties": {"a": {"type": "strin"}}}, "Invalid type: strin"),
     ({"type": "object", "properties": {"a": {"type": "string", "format": "whatever"}}}, "Unknown format"),
+    ({"type": "object", "properties": {"a": {"type": "string", "format": ["ipv6"], "minLength": 24}}},
+     "Expected string for 'format'"),
     ({"type": "array", "uniqueItems": True}, "Unimplemented keys"),
     ({"$ref": "#/$defs/nowhere"}, "does not exist"),
+    ({"$schema": "https://json-schema.org/draft/2020-12", "type": "object"},
+     "Unknown specification: https://json-schema.org/draft/2020-12"),
 ])
 def test_invalid_schemas_are_400s_with_llguidance_s_message(server, schema, msg) -> None:
     status, r = server.post("/v1/chat/completions", chat(response_format=schema_format(schema)))

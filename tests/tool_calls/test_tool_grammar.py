@@ -690,7 +690,7 @@ def test_the_fixed_output_counts_each_family_s_syntax(fam) -> None:
     would not rewrite."""
     s = get_setup(fam)
     floats = obj({f"p{i}": {"const": 1.5e300} for i in range(30)})
-    heads = obj({"k>\nz": {"const": "x" * 2050}, "k": {"const": "x" * 2050}})
+    heads = obj({"k>\nz": {"const": "x" * 2400}, "k": {"const": "x" * 2400}})
     for params in (floats, heads) if fam == QWEN3 else (heads,):
         with pytest.raises(ToolSchemaError, match="bytes of output in a row"):
             s.grammar(tools=[tool("f", params)])

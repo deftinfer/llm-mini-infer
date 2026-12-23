@@ -12,17 +12,18 @@
   defaults, and one that is not an object is replaced by them. Compact (`disable_any_whitespace`): no whitespace
   anywhere. tests/structured/test_grammar_parity.py runs vLLM's own code at the release that `REV` names
   (tests/support/vllm_ref.py): the same text, tokenizer and masks, on the same llguidance. (That release pins an
-  llguidance below 1.8, which differs in two places: it does not let the number after a `multipleOf` key start with a
-  minus sign, and it takes an escaped slash and lone surrogates in the keys an object takes beside its named
-  properties.)
+  llguidance below 1.8, which differs: it lets neither the number after a `multipleOf` key nor the zero of a `const`, an
+  `enum` and most bounded ranges start with a minus sign, refuses some decimals just inside a decimal bound and an IPv4
+  tail in an ipv6 address, takes an escaped slash and lone surrogates in the keys an object takes beside its named
+  properties, and reads some unknown `$schema`s as 2020-12.)
 - **auto** (the default) and **xgrammar** (the same here) emulate xgrammar's JSON language with
   `any_whitespace` (any whitespace between JSON tokens, none before the value or after it), which auto picks for these
   schemas. We compile it with llguidance as Lark: `%json` embeds the schema, its `x-guidance` options make whitespace
   flexible, and `%llguidance {"no_forcing": true}` lets the model choose how to tokenize bytes the grammar fixes, as
   xgrammar does. With canonical forcing the masks differ from xgrammar's wherever such bytes have non-canonical splits
   (a key's first letter as a token of its own, before the rest of the key), which xgrammar allows; with `no_forcing`
-  they match xgrammar's bit for bit, and cost less. llguidance allows `-0` after a minus sign, which xgrammar 0.2.7 and
-  0.2.8 do not. Not emulated: auto's fallback from xgrammar to guidance for schemas xgrammar cannot compile, and
+  they match xgrammar's bit for bit, and cost less. llguidance allows `-0` where zero is in range, which xgrammar 0.2.7
+  and 0.2.8 do not. Not emulated: auto's fallback from xgrammar to guidance for schemas xgrammar cannot compile, and
   xgrammar's compact form (", " and ": " separators in vLLM; the same `-0` difference), which the
   configuration refuses.
 
@@ -61,6 +62,7 @@ import msgspec
 
 from . import GrammarError, forced
 from .bounds import BoundError, check_json_schema, json_nesting
+from .compilable import document
 from .threads import CompileThreads
 
 BACKENDS = ("auto", "guidance", "xgrammar")
@@ -71,6 +73,10 @@ CACHE_SIZE = 256
 
 BYTE_TOKENS, SPARE_IDS = 257, 16  # `check`'s tokenizer: 256 bytes and an end token, then ids for a grammar's tokens
 MAX_SYMBOLS = (1 << 16) - 12  # llguidance's parser takes fewer symbols than u16::MAX - 10
+# llguidance's limits on a lexer's expressions, in a compile and in one mask. Its own are 1,000,000 and 200,000, which
+# 1.11 reaches with fewer decimal bounds and `ipv6` strings than 1.9 did: up to 2.25 and 1.5 times the expressions. A
+# compile at the limit takes up to 1.5 s, a mask about 7 ms
+COMPILE_FUEL, MASK_FUEL = 2_500_000, 300_000
 _SYMBOLS = "panic: assertion failed: grammar.symbols.len() < u16::MAX"
 
 _enc = msgspec.json.Encoder()
@@ -83,7 +89,7 @@ def json_schema_grammar(schema: dict[str, Any], backend: str = "auto", disable_a
     options win over ours, as with llguidance's `grammar_from_json_schema(defaults=...)`."""
     if not isinstance(schema, dict):
         raise GrammarError("the JSON schema must be an object")
-    _bounded(schema)
+    schema = _bounded(schema)
     if _guidance(backend, disable_any_whitespace):
         return _guidance_text(json.dumps(schema), disable_any_whitespace)
     own = schema.get("x-guidance")
@@ -99,12 +105,14 @@ def json_object_grammar(backend: str = "auto", disable_any_whitespace: bool = Fa
     return json_schema_grammar({"type": "object"})
 
 
-def _bounded(schema: dict) -> None:
-    """A `response_format` schema's checks: vLLM's JSON nesting cap first (a `NestingError`), then the subset's."""
+def _bounded(schema: dict) -> dict:
+    """A `response_format` schema's checks: vLLM's JSON nesting cap first (a `NestingError`), then the subset's; the
+    schema to compile (`grammar.compilable`)."""
     json_nesting(schema)
     try:
         check_json_schema(schema)
         forced.check_json_schema(schema)
+        return document(schema)
     except BoundError as exc:
         raise GrammarError(str(exc)) from exc
     except RecursionError:  # a schema nested past what the walks take (the subset refuses any it can reach)
@@ -148,19 +156,26 @@ def clean_error(err: str) -> str:
     return first.removeprefix("failed to compile JSON schema: ") or err.strip()
 
 
+def matcher(tokenizer: Any, grammar: str) -> Any:
+    """llguidance's matcher of a grammar text, under this server's limits; in its error state if the text does not
+    compile."""
+    import llguidance
+
+    return llguidance.LLMatcher(tokenizer, grammar, log_level=0, limits=llguidance.LLParserLimits(
+        initial_lexer_fuel=COMPILE_FUEL, step_lexer_fuel=MASK_FUEL))
+
+
 def check(grammar: str, token_ids: Sequence[int] = ()) -> str:
     """'' if llguidance compiles the grammar, else its error. The compile builds a matcher over a small byte tokenizer
     (`_check_tokenizer`), at about the cost of `LLMatcher.validate_grammar`, which stops before the parser and so
     misses the parser's size limit the engine's compile meets. `token_ids`: the ids the grammar names (`<[48]>`),
     renamed to the small tokenizer's spare ids."""
-    import llguidance
-
     if token_ids:
         spare = {f"<[{t}]>": f"<[{BYTE_TOKENS + i}]>" for i, t in enumerate(sorted(set(token_ids)))}
         if len(spare) > SPARE_IDS:
             raise ValueError(f"at most {SPARE_IDS} token ids, not {len(spare)}")
         grammar = _TOKEN.sub(lambda m: spare.get(m.group(0), m.group(0)), grammar)
-    m = llguidance.LLMatcher(_check_tokenizer(), grammar, log_level=0)
+    m = matcher(_check_tokenizer(), grammar)
     return clean_error(m.get_error()) if m.is_error() else ""
 
 
@@ -226,13 +241,14 @@ class GrammarSpecs:
         text = b"o" if schema is None else b"s" + (schema if isinstance(schema, bytes | msgspec.Raw)
                                                     else _enc.encode(schema))
         return self._get(b"r" + key + b"\0" + text,
-                         lambda: f"{self.header()}start: {prefix} {self.json_item(schema)}\n", token_ids)
+                         lambda: f"{self.header()}start: {prefix} {self.json_item(schema)[0]}\n", token_ids)
 
-    def json_item(self, schema: Any) -> str:
+    def json_item(self, schema: Any) -> tuple[str, int]:
         """`response_format`'s schema as a Lark `%json` item (the branch of a tool-call grammar), with the server's
         whitespace: compact under guidance's `disable_any_whitespace`, else any. A schema's own `x-guidance` options
         win. One that is not an object is ignored under guidance, as llguidance's JSON form ignores it
-        (`json_schema_grammar`). Under auto and xgrammar it is refused."""
+        (`json_schema_grammar`). Under auto and xgrammar it is refused. Also given: how many bytes the form llguidance
+        can compile (`grammar.compilable`) added."""
         if schema is None:
             schema = {"type": "object"}
         elif isinstance(schema, bytes | msgspec.Raw):
@@ -244,10 +260,10 @@ class GrammarSpecs:
             if self.backend != "guidance":
                 raise GrammarError("'x-guidance' must be an object")
             own = None
-        _bounded(schema)
         flexible = not (self.backend == "guidance" and self.disable_any_whitespace)
         opts = {"whitespace_flexible": flexible, **(own or {})}
-        return "%json " + _enc.encode({**schema, "x-guidance": opts}).decode()
+        item, sent = (_enc.encode({**s, "x-guidance": opts}) for s in (_bounded(schema), schema))
+        return "%json " + item.decode(), len(item) - len(sent)
 
     def tool_calls(self, key: bytes, build: Any, token_ids: Sequence[int] = ()) -> str:
         """A tool-call grammar (`grammar.tools`), checked and cached by `key`: the request's tools and choice, as it
