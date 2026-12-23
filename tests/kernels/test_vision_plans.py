@@ -1,6 +1,6 @@
 """The vision tower's attention plans in flight (`kernels.flashinfer.FlashInferVisionAttention`), on CPU: a stand-in
 for FlashInfer's ragged wrapper over a model of the stream. A plan writes its bytes into the next of the wrapper's two
-page-locked buffers (0.7.7's double buffering) and queues that buffer's copy to the wrapper's device int workspace; a
+page-locked buffers (0.7.8's double buffering) and queues that buffer's copy to the wrapper's device int workspace; a
 run queues a kernel that reads the int workspace with the plan the host passed it; an event completes when the stream
 reaches it. The stream lags behind the host, as when the runner queues a step's ENCODE while the step before still
 runs, and works only when a test or a host wait lets it. With one tower call per image (batch invariance), no plan may
@@ -83,7 +83,7 @@ def fake_flashinfer(stream: Stream) -> types.ModuleType:
         def __init__(self, float_workspace_buffer: torch.Tensor, kv_layout: str = "NHD", backend: str = "auto"):
             assert backend == "fa2"  # the kernel the tower's batch invariance was proved on
             self._float_workspace_buffer = float_workspace_buffer
-            # FlashInfer 0.7.7 allocates the int buffer and two page-locked ones with an event each (the attention may
+            # FlashInfer 0.7.8 allocates the int buffer and two page-locked ones with an event each (the attention may
             # give it another int buffer)
             self._int_workspace_buffer = torch.zeros(64, dtype=torch.uint8)
             self._pin_memory_int_workspace_buffers = [torch.zeros(64, dtype=torch.uint8) for _ in range(2)]

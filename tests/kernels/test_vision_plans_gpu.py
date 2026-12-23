@@ -52,7 +52,7 @@ def attend(attn, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def test_a_ragged_wrapper_alternates_between_two_page_locked_buffers() -> None:
-    """FlashInfer 0.7.7's double buffering, which the CPU stand-in encodes: three plans on one ragged wrapper write
+    """FlashInfer 0.7.8's double buffering, which the CPU stand-in encodes: three plans on one ragged wrapper write
     two distinct buffers, the third the first's again, and `_pin_memory_int_workspace_buffer` names the one used."""
     from llm_mini_infer.kernels.flashinfer import FlashInferVisionAttention, _pinned32
 

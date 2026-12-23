@@ -284,7 +284,7 @@ Designs followed, with no code copied:
 NVIDIA CUTLASS (https://github.com/NVIDIA/cutlass), BSD 3-Clause License (below)
 Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-llm-mini-infer's FP8 GEMM library (llm_mini_infer/kernels/cutlass/) is compiled from CUTLASS's headers (CUTLASS 4.5,
+llm-mini-infer's FP8 GEMM library (llm_mini_infer/kernels/cutlass/) is compiled from CUTLASS's headers (CUTLASS 4.9,
 as FlashInfer ships it), so the compiled library in llm-mini-infer's image contains CUTLASS code.
 
 

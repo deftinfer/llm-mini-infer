@@ -1,5 +1,5 @@
 """The FlashInfer self-check's reading of the plan info (`kernels/flashinfer.py`), against stand-in wrappers on CPU:
-FlashInfer 0.7.7's layout (the plan info reads the same from 0.6.18) passes; a moved chunk-size offset, a missing split
+FlashInfer 0.7.8's layout (the plan info reads the same from 0.6.18) passes; a moved chunk-size offset, a missing split
 flag, a missing plan argument or plans that do not alternate the wrapper's two page-locked buffers are reported (the
 runner then plans uncertain lengths without a split). `check_buffers` refuses a wrapper without the two buffers, and
 `_plan` counts the plans that wait for one. Then the rules a split plan for uncertain lengths follows, at k = 3 and 5,
@@ -55,14 +55,14 @@ class Event:
 
 
 class Pinned:
-    """FlashInfer 0.7.7's double buffering of a wrapper's plans (flashinfer-ai/flashinfer#7157): two page-locked
+    """FlashInfer 0.7.8's double buffering of a wrapper's plans (flashinfer-ai/flashinfer#7157): two page-locked
     buffers of `size` bytes, an event for each and the index of the next. `take` is what plan() does before the
     planner writes: wait on the host for the next buffer's last copy, point `_pin_memory_int_workspace_buffer` at it;
     `planned` after its copy is queued: record the event, advance the index. `pinning` simulates another version: "one
     buffer" (0.7.2's: every plan into the buffer the caller set, the index never advances) and "no alternation" (the
     index advances, every plan takes the first buffer)."""
 
-    def __init__(self, size: int = 4096, pinning: str = "0.7.7"):
+    def __init__(self, size: int = 4096, pinning: str = "0.7.8"):
         self.pinning = pinning
         self._pin_memory_int_workspace_buffers = [torch.zeros(size, dtype=torch.uint8) for _ in range(2)]
         self._pin_memory_copy_events = [Event(), Event()]
@@ -87,12 +87,12 @@ class Pinned:
 
 
 class Wrapper(Pinned):
-    """FlashInfer's plan() (0.7.7; the plan info reads the same from 0.6.18): a 15-entry plan info, the work items
+    """FlashInfer's plan() (0.7.8; the plan info reads the same from 0.6.18): a 15-entry plan info, the work items
     (query tiles times chunks) at 0, the query tile at 3, the split flag at 14, the chunk size (tokens) written at the
     offset entry 9 names into the page-locked buffer the plan takes (`Pinned`). `layout` shifts things to simulate
     another version."""
 
-    def __init__(self, layout: str = "0.7.7", size: int = 4096, pinning: str = "0.7.7"):
+    def __init__(self, layout: str = "0.7.8", size: int = 4096, pinning: str = "0.7.8"):
         super().__init__(size, pinning)
         self.layout = layout
         self._plan_info = None
@@ -168,7 +168,7 @@ def test_plans_that_do_not_alternate_their_buffers_are_reported() -> None:
 
 
 def test_check_buffers_refuses_a_wrapper_without_two_buffers(monkeypatch) -> None:
-    """`check_buffers` passes 0.7.7's wrapper, and refuses, naming 0.7.7, one without the two buffers (0.7.2's), without
+    """`check_buffers` passes 0.7.8's wrapper, and refuses, naming 0.7.8, one without the two buffers (0.7.2's), without
     their events, with one buffer twice, or with buffers smaller than the int workspace."""
     monkeypatch.setattr(fl, "versions", lambda: {"flashinfer": "0.7.2"})
     full = fl.INT_WORKSPACE_BYTES
@@ -178,7 +178,7 @@ def test_check_buffers_refuses_a_wrapper_without_two_buffers(monkeypatch) -> Non
     del no_events._pin_memory_copy_events
     twice._pin_memory_int_workspace_buffers[1] = twice._pin_memory_int_workspace_buffers[0][:]
     for w in (old, no_events, twice, Wrapper(size=full - 1)):
-        with pytest.raises(RuntimeError, match=r"FlashInfer 0\.7\.2: .* use flashinfer-python 0\.7\.7"):
+        with pytest.raises(RuntimeError, match=r"FlashInfer 0\.7\.2: .* use flashinfer-python 0\.7\.8"):
             fl.check_buffers(w)
 
 
@@ -231,7 +231,7 @@ def stub_checks(monkeypatch, info: list[str | None], lengths) -> list[str]:
     found = iter(info)
     monkeypatch.setattr(fl, "_checked", {})
     monkeypatch.setattr(fl, "_plan_info_ok", True)
-    monkeypatch.setattr(fl, "versions", lambda: {"flashinfer": "0.7.7"})
+    monkeypatch.setattr(fl, "versions", lambda: {"flashinfer": "0.7.8"})
     monkeypatch.setattr(fl, "check_plan_info", lambda attn: runs.append("info") or next(found))
     monkeypatch.setattr(fl, "check_lengths", lambda attn, kv_dtype: runs.append("lengths") or lengths(attn))
     return runs
@@ -260,7 +260,7 @@ def test_a_graph_caller_is_checked_after_a_graphless_one(monkeypatch) -> None:
     runs = stub_checks(monkeypatch, [None, "the chunk size moved"],
                        lambda attn: "a wrapper's buffer is not its own" if attn.max_rows else None)
     first = fl.self_check(plain, torch.bfloat16)
-    assert first == {"flashinfer": "0.7.7", "plan_info": "ok", "lengths": "ok"}
+    assert first == {"flashinfer": "0.7.8", "plan_info": "ok", "lengths": "ok"}
     first["lengths"] = "changed by its caller"
     assert fl.self_check(plain, torch.bfloat16)["lengths"] == "ok"  # a copy each time
     for _ in range(2):
@@ -350,7 +350,7 @@ def test_a_graph_keeps_its_split_within_its_grid_at_k_5() -> None:
     assert fl.safe_chunk_pages(lb, ub, 16, 65, keep_split=True, max_work=49, tiles=1, **lay) == 63
 
 
-# -- FlashInfer's CUDA-graph plan on CPU (0.7.7) -----------------------------------------------------------------------
+# -- FlashInfer's CUDA-graph plan on CPU (0.7.8) -----------------------------------------------------------------------
 
 
 class GraphWrapper(Pinned):
@@ -562,7 +562,7 @@ def test_the_real_classes_set_what_the_model_instances_set(monkeypatch) -> None:
 
 def test_the_real_constructor_refuses_a_wrapper_without_two_buffers(monkeypatch) -> None:
     """`FlashInferAttention.__init__` runs `check_buffers` on its wrapper: a wrapper of one buffer (0.7.2's: no buffers
-    list, no events) is refused, naming the double buffering; 0.7.7's constructs."""
+    list, no events) is refused, naming the double buffering; 0.7.8's constructs."""
     import sys
 
     class Current(Pinned):
