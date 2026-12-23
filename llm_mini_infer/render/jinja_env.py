@@ -13,6 +13,11 @@ is regenerated:
   - `raise_exception` raising `TemplateError`, and `strftime_now`;
   - `{% generation %}` blocks. HF uses them to compute assistant masks for training; serving only needs the
     passthrough, so the tracker is dropped.
+transformers 5.27 also hardens the sandbox against a hostile template (its own `dict` and `namespace`, plain inputs),
+which renders the corpus the same; ours does not, as the template comes with the operator's model. And it changes the
+messages before the template sees them: it drops a key whose value is None and copies a message's reasoning to
+`reasoning_content` and `thinking`. `render.messages` makes no such key and sets `reasoning` and `reasoning_content`, so
+only a template that reads `thinking` renders otherwise.
 
 Ours alone: a render counts its operations (attribute and item reads, calls) against a budget (`operations`), since a
 template's cost grows with the conversation and the frontend renders on its event loop. Gemma 4's template is

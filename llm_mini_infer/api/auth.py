@@ -40,7 +40,10 @@ class ApiKeys:
     def __init__(self, environ: Mapping[str, str] | None = None):
         env = os.environ if environ is None else environ
         self.sources = [v for v in ENV_VARS if env.get(v)]
-        self._digests = list(dict.fromkeys(hashlib.sha256(env[v].encode()).digest() for v in self.sources))
+        # the spaces and tabs at its end are no part of a header's value (RFC 9110, 5.5): uvicorn drops the client's, so
+        # the key's go too, but for a key of nothing else, which then matches no request
+        keys = [env[v].rstrip(" \t") or env[v] for v in self.sources]
+        self._digests = list(dict.fromkeys(hashlib.sha256(k.encode()).digest() for k in keys))
 
     @property
     def enabled(self) -> bool:

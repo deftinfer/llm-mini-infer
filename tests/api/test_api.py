@@ -547,7 +547,7 @@ def test_other_error_routes(server) -> None:
     for path, raw in (("/v1/chat/completions", b'{"messages": [{"role": "user", "content": "\xff"}], "max_tokens": 2}'),
                       ("/tokenize", b'{"prompt": "caf\xc3"}')):  # strings that are not UTF-8
         code, body = server.post(path, None, raw=raw)
-        assert code == 400 and body["error"]["message"].startswith("invalid JSON: 'utf-8' codec"), (path, body)
+        assert code == 400 and body["error"]["message"] == "invalid JSON: Invalid UTF-8 encoded string", (path, body)
     assert server.get("/v1/chat/completions")[0] == 405
     assert server.get("/nope")[0] == 404
 
