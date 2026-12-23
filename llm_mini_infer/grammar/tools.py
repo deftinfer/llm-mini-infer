@@ -41,7 +41,7 @@ from typing import Any
 
 from . import forced
 from .bounds import DEFS, MAX_NESTING, BoundError, Caps, deepest, def_key, json_depth, keep_apart
-from .compilable import Formats, compilable
+from .compilable import compilable, spelled
 
 log = logging.getLogger(__name__)
 
@@ -206,7 +206,6 @@ class _Schema:
         self.defs = {**(root.get("definitions") or {}), **(root.get("$defs") or {})}
         caps.defined(len(self.defs))
         self.place = {k: i for i, k in enumerate(self.defs)}  # declaration order
-        self.formats = Formats(root)
         self._text: dict[str, str] = {}  # a definition as Qwen's `%json` items carry it
         self._compilable: dict[str, str] = {}  # the same, as llguidance gets it
         self._refs: dict[str, list[str]] = {}  # the definitions a definition's `$ref`s name
@@ -366,7 +365,7 @@ class _Schema:
         """`def_text`, in the form llguidance can compile (`grammar.compilable`), made once."""
         got = self._compilable.get(key)
         if got is None:
-            s = compilable(_map_refs(self.defs[key], _to_defs, close=True), self.formats)
+            s = compilable(_map_refs(self.defs[key], _to_defs, close=True))
             got = self._compilable[key] = json.dumps(s, ensure_ascii=False)
         return got
 
@@ -755,10 +754,10 @@ class _Qwen:
             room += len(json.dumps(sub["$defs"], ensure_ascii=False))
         keys = w.reachable(s, None if room is None else room - len(own))
         came = self._item(sub, {k: w.def_text(k) for k in keys})
-        sub, defs = compilable(sub, w.formats), {k: w.compilable_text(k) for k in keys}
+        sub, defs = compilable(sub), {k: w.compilable_text(k) for k in keys}
         text = self._item(sub, defs)
-        if formats := w.formats.definitions(text):
-            text = self._item(sub, {**defs, **{k: json.dumps(v) for k, v in formats.items()}})
+        if formats := spelled(text):
+            text = self._item({**sub, **formats}, defs)
         got = self._items[own] = (text, came)
         return got
 

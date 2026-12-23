@@ -15,13 +15,12 @@ import functools
 import ipaddress
 import json
 import random
-import time
 
 import numpy as np
 import pytest
 
+from llm_mini_infer.grammar import GrammarError, spec
 from llm_mini_infer.grammar import compilable as shapes
-from llm_mini_infer.grammar import spec
 from llm_mini_infer.grammar.spec import json_schema_grammar
 from llm_mini_infer.grammar.tools import ToolSchemaError, call_grammar
 
@@ -93,49 +92,72 @@ def test_they_compile_wherever_a_schema_stands(mode) -> None:
     assert compiled_on_threads(build(mode, obj(props, **defs))) == ""
 
 
-@pytest.mark.parametrize("head", [{}, {"$schema": "http://json-schema.org/draft-04/schema#", "id": "http://x/r.json"},
-                                  {"$schema": "http://json-schema.org/draft-07/schema#", "$id": "http://x/r.json"}],
-                         ids=["no draft", "draft-04", "draft-07"])
-def test_a_document_keeps_its_definitions(head) -> None:
-    """A rewritten string refers to its format's definition, under a name that the document has not: under any draft,
-    beside an `$id` of the root's, and where the document's own `$defs` is no object, which llguidance passes over."""
-    address, ours = "2001:0db8:1:2:3:4:5:6666", ("ipv6-format-1", "ipv6-format-2")
-    for key in ("$defs", "definitions"):
-        schema = {**head, **obj({"a": IP, "b": {"$ref": f"#/{key}/{ours[0]}"}, "c": {"$ref": f"#/{key}/{ours[1]}"}}),
-                  key: {ours[0]: {"type": "boolean"}, ours[1]: {"type": "integer"}}}
-        assert takes(schema, f'{{"a":"{address}","b":true,"c":1}}')
-        assert not takes(schema, f'{{"a":"{address}","b":"{address}","c":1}}') and not takes(schema, '{"a":true')
-        for none in (5, [1], "x", True, None):
-            assert takes({**head, **obj({"a": IP}), key: none}, f'{{"a":"{address}"}}')
+HEADS = pytest.mark.parametrize("head", [
+    {}, {"$schema": "http://json-schema.org/draft-04/schema#", "id": "http://x/r.json"},
+    {"$schema": "http://json-schema.org/draft-07/schema#", "$id": "http://x/r.json"}],
+    ids=["no draft", "draft-04", "draft-07"])
+LONG, OTHER = "2001:0db8:1:2:3:4:5:6666", "2001:0db8:1:2:3:4:5:7777"
+BESIDE = {"type": "string", "format": "ipv6", "anyOf": [{"minLength": 24}]}  # the subset refuses it where it reads it
+
+
+@HEADS
+@pytest.mark.parametrize("key", ["$defs", "definitions"])
+def test_a_document_keeps_its_definitions(key, head) -> None:
+    """A rewritten string refers to its format in the document's root: under any draft, beside an `$id` of the root's,
+    and whatever its `$defs` holds. llguidance passes over one that is neither an object nor a list."""
+    schema = {**head, **obj({"a": IP, "b": {"$ref": f"#/{key}/B"}, "c": {"$ref": f"#/{key}/C"}}),
+              key: {"B": {"type": "boolean"}, "C": IP}}
+    assert takes(schema, f'{{"a":"{LONG}","b":true,"c":"{LONG}"}}')
+    assert not takes(schema, f'{{"a":"{LONG}","b":true,"c":true}}') and not takes(schema, '{"a":true')
+    assert shapes.document(schema)[key]["B"] == {"type": "boolean"}
+    mine = {**head, **obj({"a": IP}), f"{shapes.KEY}ipv6": True}  # a client's key of that name
+    assert takes(mine, f'{{"a":"{LONG}"}}') and not takes(mine, f'{{"a":"{"x" * 24}"}}')
+    for none in (5, "x", True, None):
+        assert takes({**head, **obj({"a": IP}), key: none}, f'{{"a":"{LONG}"}}')
+
+
+@HEADS
+@pytest.mark.parametrize("key", ["$defs", "definitions"])
+@pytest.mark.parametrize("member, taken, refused", [
+    (IP, [LONG], [True, "::1"]), (URL, ["http://[::1]/"], [True, "http://h/"]), (SMALL, [0, -1], [1, "::1"]),
+    ({"type": "boolean"}, [True], [LONG]), (True, [True, LONG, 1], []),
+    ({**IP, "allOf": [{"pattern": "6$"}]}, [LONG], [OTHER, "::6"]), ({**IP, "enum": [LONG, "::1"]}, [LONG], ["::1"]),
+    (BESIDE, [LONG], ["::1", True]), ({"type": "array", "items": BESIDE}, [[LONG], []], [["::1"], [True]]),
+    ({"anyOf": [BESIDE, {"type": "boolean"}]}, [LONG, True], ["::1"]),
+    ({"type": "object", "patternProperties": {"^h": BESIDE}, "additionalProperties": False}, [{"h": LONG}, {}],
+     [{"h": "::1"}, {"g": LONG}]),
+    ({"type": "array", "items": [IP], "additionalItems": IP}, [[LONG, LONG], []], [[LONG, "::1"]]),
+    ({"$id": "http://y/", "type": "string", "format": "ipv6"}, ["::1"], [True]),
+    ({"id": "http://y/", "type": "string", "format": "ipv6"}, ["::1"], [True])], ids=json.dumps)
+def test_definitions_in_a_list(member, taken, refused, key, head) -> None:
+    """No draft allows them, yet llguidance finds each by its index. The subset does not check them, so a string there
+    keeps what stands beside its format, and what nothing refers to is not read."""
+    unread = {"$ref": "http://x/y"}
+    schema = {**head, **obj({"a": IP, "b": {"$ref": f"#/{key}/1"}}), key: [unread, member]}
+    for value in taken:
+        assert takes(schema, json.dumps({"a": LONG, "b": value}, separators=(",", ":"))), value
+    for value in refused:
+        assert not takes(schema, json.dumps({"a": LONG, "b": value}, separators=(",", ":"))), value
+    assert shapes.document(schema)[key][0] == unread
 
 
 def test_a_tool_keeps_its_definitions() -> None:
-    schema = obj({"a": obj({"x": IP, "y": {"$ref": "#/$defs/ipv6-format-1"}})},
-                 **{"$defs": {"ipv6-format-1": {"type": "boolean"}}})
-    text = grammar("qwen3_coder", schema)
-    assert '"ipv6-format-1": {"type": "boolean"}' in text and '"#/$defs/ipv6-format-2"' in text
+    """Each item of its grammar has the formats that it refers to in its root."""
+    schema = obj({"a": obj({"x": IP, "y": {"$ref": "#/$defs/T"}}), "b": obj({"z": {"type": "boolean"}})},
+                 **{"$defs": {"T": {"type": "boolean"}}})
+    items = [json.loads(line.split("%json ")[1]) for line in grammar("qwen3_coder", schema).splitlines()
+             if "%json " in line]
+    assert [sorted(k for k in x if k in ("$defs", *(shapes.KEY + f for f in shapes.FORMATS))) for x in items] == [
+        ["$defs", shapes.KEY + "ipv6"], []]
+    assert items[0]["$defs"] == {"T": {"type": "boolean"}}
 
 
-@pytest.mark.parametrize("mode", ["auto", "guidance"])
-@pytest.mark.parametrize("ref", ["#/$defs/ipv6-format-1", "#/$defs/ipv6%2Dformat-1", "#/%24defs/ipv6-format-1",
-                                 "#/$defs/uri-format-1", "#/$defs/uri-format-2"])
-def test_a_reference_to_no_definition_stays_refused(ref, mode) -> None:
-    """The definitions that a rewritten string brings answer none of the document's own references."""
-    own = {"$defs": {"uri-format-1": True}} if ref.endswith("2") else {}
-    assert "does not exist" in compiled_on_threads(build(mode, obj({"a": IP, "u": URL, "b": {"$ref": ref}}, **own)))
-
-
-def test_a_definition_s_name_is_new_and_short() -> None:
-    """Whatever the document holds: the name stands in every rewritten string, and is found in one pass."""
-    start = time.thread_time()
-    for text in ("ipv6-format-" * 40_000, "ipv6-format" + "'" * 400_000, "ipv6-format-" + "1" * 400_000,
-                 "ipv6-format-12 ipv6-format-3", "".join(f"ipv6-format-{i}" for i in range(1, 30_000))):
-        name = shapes._unused("ipv6-format-", text)
-        assert name not in text and len(name) < 20
-        schema = {**obj({f"p{i}": {**IP, "minLength": 21 + i % 4} for i in range(40)}), "description": text}
-        built = build("auto", schema)
-        assert name in built and len(built) < len(text) + 10_000 and compiled_on_threads(built) == ""
-    assert time.thread_time() - start < 5
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("ref", [f"#/{shapes.KEY}ipv6", f"#/{shapes.KEY.replace('-', '%2D')}ipv6"])
+def test_a_reference_of_the_schema_s_own_does_not_reach_a_format(ref, mode) -> None:
+    schema = obj({"a": obj({"x": IP, "u": URL, "b": {"$ref": ref}})})
+    with pytest.raises((GrammarError, ToolSchemaError), match="\\$ref"):
+        build(mode, schema)
 
 
 def test_an_address_as_the_schema_wants_it() -> None:
@@ -196,7 +218,8 @@ def test_only_a_string_with_a_format_is_tried_on_llguidance_and_once(monkeypatch
     monkeypatch.setattr(llguidance, "LLMatcher", Counted)
     shapes._undecided.cache_clear()
     assert shapes.document({"minimum": -2, "exclusiveMaximum": 1e-60}) == {"minimum": -2, "maximum": 0}
-    assert not tried
+    listed = shapes.document({"$defs": [{**IP, "maxLength": 45 + i} for i in range(1000)]})  # the caps count none
+    assert not tried and all("format" not in x for x in listed["$defs"])
     hosts = obj({f"h{i}": {**IP, "minLength": 21 + i % 10} for i in range(40)})
     grammar("qwen3_coder", obj({f"p{i}": {"$ref": "#/$defs/Hosts", "description": f"site {i}"} for i in range(9)},
                                **{"$defs": {"Hosts": hosts}}))
@@ -337,7 +360,9 @@ def test_what_llguidance_reads_otherwise(node, taken, refused) -> None:
     obj({"format": {"const": "ipv6"}, "minLength": {"type": "integer"}, "maximum": {"type": "number"}}),
     {"type": "string", "default": {"format": "ipv6", "minLength": 24}}, {"items": False}, {},
     {"type": "integer", "format": ["ipv6"], "minLength": 24}, {"type": "integer", "format": {"a": 1}, "pattern": "a"},
-    {"minimum": 0, "exclusiveMinimum": True, "maximum": 1e-100}, {"$defs": 5, "type": "string"}], ids=json.dumps)
+    {"minimum": 0, "exclusiveMinimum": True, "maximum": 1e-100}, {"$defs": 5, "type": "string"},
+    {"$defs": [{"type": "boolean"}, True, {"$id": "http://y/", **IP}, {**IP, "allOf": 5}], "$ref": "#/$defs/0"}],
+    ids=json.dumps)
 def test_any_other_schema_keeps_its_text(schema) -> None:
     assert json.dumps(shapes.document(schema)) == json.dumps(schema)
     assert spec.GrammarSpecs().json_item(schema)[1] == 0
