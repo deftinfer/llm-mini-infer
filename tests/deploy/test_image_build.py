@@ -212,7 +212,7 @@ def apt_pins(stage: str) -> dict[str, str]:
 
 def test_the_bases_are_pinned() -> None:
     text = DOCKERFILE.read_text()
-    assert re.search(r"^ARG CUDA_BASE=nvidia/cuda:13\.0\.2-base-ubuntu24\.04@sha256:[0-9a-f]{64}$", text, re.M)
+    assert re.search(r"^ARG CUDA_BASE=nvidia/cuda:13\.0\.3-base-ubuntu24\.04@sha256:[0-9a-f]{64}$", text, re.M)
     assert re.search(r"^ARG UV_IMAGE=ghcr\.io/astral-sh/uv:[0-9.]+@sha256:[0-9a-f]{64}$", text, re.M)
     # the label's stack: the five's versions in the image, as its freeze records them
     stack, frozen = dict(p.split("==") for p in dockerfile_arg("STACK").split()), freeze()
@@ -281,10 +281,10 @@ def test_the_apt_packages_are_the_recorded_ones() -> None:
     # back for the kernels stage), then the runtime's installed
     (os_run,) = runs("os")
     steps = [s.strip() for s in os_run.split("&&")]
-    i = steps.index("mv /etc/apt/sources.list.d/cuda.list /tmp/cuda.list")
+    i = steps.index("mv /etc/apt/sources.list.d/cuda-ubuntu2404-x86_64.list /tmp/cuda.list")
     assert steps[i + 1:i + 3] == ["apt-get update", "apt-get upgrade -y"]
     assert steps[i + 3].startswith("apt-get install -y --no-install-recommends ")
-    assert steps[i + 4] == "mv /tmp/cuda.list /etc/apt/sources.list.d/cuda.list"
+    assert steps[i + 4] == "mv /tmp/cuda.list /etc/apt/sources.list.d/cuda-ubuntu2404-x86_64.list"
     inv = json.loads(INVENTORY.read_text())
     mapped = {o.removeprefix("apt:") for run in inv["runs"].values() for r in run["roles"].values()
               for o in r["libs"] if o.startswith("apt:")}

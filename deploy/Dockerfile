@@ -19,7 +19,7 @@
 #            change one more
 # uv is mounted into each RUN that calls it, never copied: no layer holds it. The GPU tests' image (never a release)
 # is built on a published one by tests/gpu-image.Dockerfile.
-ARG CUDA_BASE=nvidia/cuda:13.0.2-base-ubuntu24.04@sha256:2ab6381d970b211fb93853796dc6707eb8a72575a375c422b17cf4d8b2641701
+ARG CUDA_BASE=nvidia/cuda:13.0.3-base-ubuntu24.04@sha256:7c7413a56200486f71f181cad9310f6fd31b6bb21816ade15fc9c1e1e927a5c1
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f
 # The GPU-validated stack the image keeps (its label): the five Python packages pyproject pins (torch with its CUDA
 # libraries, FlashInfer, llguidance, tokenizers, Pillow) at the versions the GPU suite and the image's comparison
@@ -28,7 +28,7 @@ ARG STACK="torch==2.16.0+cu132 flashinfer-python==0.7.8 llguidance==1.11.0 token
 # Ubuntu's archive at a fixed time, its security updates included: the os and kernels stages install their Ubuntu
 # packages from it at pinned versions (tests/data/image/apt.txt and toolchain.json); the image's apt source names it,
 # where the notices find the GPL and LGPL packages' sources
-ARG UBUNTU_SNAPSHOT=20261018T000000Z
+ARG UBUNTU_SNAPSHOT=20261221T000000Z
 
 FROM ${UV_IMAGE} AS uv
 
@@ -36,32 +36,32 @@ FROM ${CUDA_BASE} AS os
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG DEBIAN_FRONTEND=noninteractive
 # The Ubuntu snapshot (UBUNTU_SNAPSHOT) alone: the base's own packages are upgraded to their versions there (its tag is
-# not rebuilt, and its digest above holds older packages, OpenSSL 3.0.13-0ubuntu3.6 among them), then the runtime's
-# are installed at the newest there. NVIDIA's CUDA repository (the base's cuda.list) is set aside meanwhile: the base's
-# CUDA packages (its runtime, the driver's forward compatibility) stay the base's, and nothing follows that repository's
-# moving versions; the kernels stage installs from it. The runtime's packages: the interpreter, and the C and Python
-# runtime an llm-mini-infer process mapped (tests/data/image/inventory.json).
+# not rebuilt, and its digest above holds older packages, OpenSSL 3.0.13-0ubuntu3.9 among them), then the runtime's
+# are installed at the newest there. NVIDIA's CUDA repository (the base's cuda-ubuntu2404-x86_64.list) is set aside
+# meanwhile: the base's CUDA packages (its runtime, the driver's forward compatibility) stay the base's, and nothing
+# follows that repository's moving versions; the kernels stage installs from it. The runtime's packages: the
+# interpreter, and the C and Python runtime an llm-mini-infer process mapped (tests/data/image/inventory.json).
 ARG UBUNTU_SNAPSHOT
 RUN printf 'Types: deb\nURIs: https://snapshot.ubuntu.com/ubuntu/%s/\nSuites: noble noble-updates noble-security\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' \
         "$UBUNTU_SNAPSHOT" > /etc/apt/sources.list.d/ubuntu.sources \
- && mv /etc/apt/sources.list.d/cuda.list /tmp/cuda.list \
+ && mv /etc/apt/sources.list.d/cuda-ubuntu2404-x86_64.list /tmp/cuda.list \
  && apt-get update \
  && apt-get upgrade -y \
  && apt-get install -y --no-install-recommends \
         libbz2-1.0=1.0.8-5.1ubuntu0.1 \
-        libc6=2.39-0ubuntu8.9 \
-        libexpat1=2.6.1-2ubuntu0.6 \
+        libc6=2.39-0ubuntu8.13 \
+        libexpat1=2.6.1-2ubuntu0.9 \
         libffi8=3.4.6-1build1 \
-        libgcc-s1=14.2.0-4ubuntu2~24.04.1 \
-        liblzma5=5.6.1+really5.4.5-1ubuntu0.3 \
-        libpython3.12-minimal=3.12.3-1ubuntu0.17 \
-        libpython3.12-stdlib=3.12.3-1ubuntu0.17 \
-        libssl3t64=3.0.13-0ubuntu3.16 \
-        libstdc++6=14.2.0-4ubuntu2~24.04.1 \
-        python3.12=3.12.3-1ubuntu0.17 \
-        python3.12-minimal=3.12.3-1ubuntu0.17 \
-        zlib1g=1:1.3.dfsg-3.1ubuntu2.2 \
- && mv /tmp/cuda.list /etc/apt/sources.list.d/cuda.list \
+        libgcc-s1=14.2.0-4ubuntu2~24.04.2 \
+        liblzma5=5.6.1+really5.4.5-1ubuntu0.4 \
+        libpython3.12-minimal=3.12.3-1ubuntu0.19 \
+        libpython3.12-stdlib=3.12.3-1ubuntu0.19 \
+        libssl3t64=3.0.13-0ubuntu3.18 \
+        libstdc++6=14.2.0-4ubuntu2~24.04.2 \
+        python3.12=3.12.3-1ubuntu0.19 \
+        python3.12-minimal=3.12.3-1ubuntu0.19 \
+        zlib1g=1:1.3.dfsg-3.1ubuntu2.3 \
+ && mv /tmp/cuda.list /etc/apt/sources.list.d/cuda-ubuntu2404-x86_64.list \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 10001 llm-mini-infer \
  && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin llm-mini-infer \
@@ -113,20 +113,20 @@ ARG DEBIAN_FRONTEND=noninteractive
 # kernels' recorded bytes were built with
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-        binutils=2.42-4ubuntu2.10 \
+        binutils=2.42-4ubuntu2.12 \
         cuda-cccl-13-2=13.2.86-1 \
         cuda-crt-13-2=13.2.86-1 \
         cuda-cudart-dev-13-2=13.2.86-1 \
         cuda-nvcc-13-2=13.2.86-1 \
         g++=4:13.2.0-7ubuntu1 \
-        g++-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.1 \
+        g++-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.2 \
         gcc=4:13.2.0-7ubuntu1 \
-        gcc-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.1 \
-        libc6-dev=2.39-0ubuntu8.9 \
-        libgcc-13-dev=13.3.0-6ubuntu2~24.04.1 \
+        gcc-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.2 \
+        libc6-dev=2.39-0ubuntu8.13 \
+        libgcc-13-dev=13.3.0-6ubuntu2~24.04.2 \
         libnvvm-13-2=13.2.86-1 \
-        libstdc++-13-dev=13.3.0-6ubuntu2~24.04.1 \
-        linux-libc-dev=6.8.0-147.147 \
+        libstdc++-13-dev=13.3.0-6ubuntu2~24.04.2 \
+        linux-libc-dev=6.8.0-155.155 \
  && rm -rf /var/lib/apt/lists/*
 # FlashInfer's CUTLASS headers (our GEMMs include them) at the include path the recorded bytes were built with: the
 # device code's line tables record include paths as they do source paths, so the libraries keep their bytes only from
@@ -183,23 +183,23 @@ RUN mkdir /debs \
  && apt-get -o Acquire::Retries=10 -o Dir::Cache::archives=/debs install -y --no-install-recommends --download-only \
         openssh-server \
         rsync \
-        binutils=2.42-4ubuntu2.10 \
+        binutils=2.42-4ubuntu2.12 \
         cuda-cccl-13-2=13.2.86-1 \
         cuda-crt-13-2=13.2.86-1 \
         cuda-cudart-dev-13-2=13.2.86-1 \
         cuda-nvcc-13-2=13.2.86-1 \
         g++=4:13.2.0-7ubuntu1 \
-        g++-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.1 \
+        g++-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.2 \
         gcc=4:13.2.0-7ubuntu1 \
-        gcc-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.1 \
-        libc6-dev=2.39-0ubuntu8.9 \
-        libgcc-13-dev=13.3.0-6ubuntu2~24.04.1 \
+        gcc-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.2 \
+        libc6-dev=2.39-0ubuntu8.13 \
+        libgcc-13-dev=13.3.0-6ubuntu2~24.04.2 \
         libnvptxcompiler-13-2=13.2.86-1 \
         libnvvm-13-2=13.2.86-1 \
-        libpython3.12-dev=3.12.3-1ubuntu0.17 \
-        libstdc++-13-dev=13.3.0-6ubuntu2~24.04.1 \
-        linux-libc-dev=6.8.0-147.147 \
-        python3.12-dev=3.12.3-1ubuntu0.17 \
+        libpython3.12-dev=3.12.3-1ubuntu0.19 \
+        libstdc++-13-dev=13.3.0-6ubuntu2~24.04.2 \
+        linux-libc-dev=6.8.0-155.155 \
+        python3.12-dev=3.12.3-1ubuntu0.19 \
  && rm -rf /debs/partial /debs/lock /var/lib/apt/lists/* \
  && apt-get -s install --no-install-recommends /debs/*.deb >/dev/null
 
