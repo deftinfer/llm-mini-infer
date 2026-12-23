@@ -84,10 +84,10 @@ def test_the_five_and_what_they_constrain_are_the_recorded_stacks() -> None:
     assert parity >= FIVE and len(parity) > 30 and left_out <= parity
     assert {n: (locked[n], frozen.get(n)) for n in parity - left_out if locked[n] != frozen.get(n)} == {}
     assert not left_out & set(frozen) and {locked[n].split("+")[0] for n in left_out} == {locked["flashinfer-python"]}
-    for name, ver in (("torch", "2.14.1+cu130"), ("flashinfer-python", "0.7.7"),
-                      ("flashinfer-jit-cache", "0.7.7+cu130"), ("flashinfer-jit-cache-sm120f", "0.7.7+cu130"),
-                      ("llguidance", "1.9.1"), ("tokenizers", "0.23.3"), ("pillow", "13.0.0"), ("triton", "3.8.0"),
-                      ("nvidia-nccl-cu13", "2.30.7")):
+    for name, ver in (("torch", "2.16.0+cu132"), ("flashinfer-python", "0.7.8"),
+                      ("flashinfer-jit-cache", "0.7.8+cu130"), ("flashinfer-jit-cache-sm120f", "0.7.8+cu130"),
+                      ("llguidance", "1.11.0"), ("tokenizers", "0.23.3"), ("pillow", "13.0.0"), ("triton", "3.9.0"),
+                      ("nvidia-nccl-cu13", "2.32.3")):
         assert locked[name] == ver == frozen[name]
     assert "vllm" not in locked and not DEV_PINNED & (set(locked) | set(frozen))  # never imported by llm_mini_infer
 
@@ -106,7 +106,7 @@ def test_the_cu12_flavour_of_cute_dsl_and_the_aarch64_providers_are_left_out() -
 
 def test_pyproject_pins_them_where_uv_resolves() -> None:
     """The pins are pyproject's [tool.uv] constraints, each at the locked version and the installed ones at the recorded
-    freeze's (without the local `+cu130`, so macOS's CPU wheels match too); NCCL among them, at torch's own pin, and
+    freeze's (without the local `+cu…`, so macOS's CPU wheels match too); NCCL among them, at torch's own pin, and
     the dev group's torchvision."""
     uv = pyproject()["tool"]["uv"]
     pins = {norm(r.name): str(r.specifier) for r in map(Requirement, uv["constraint-dependencies"])}
@@ -121,30 +121,32 @@ def test_one_lock_for_the_mac_and_linux() -> None:
     lk = lock()
     assert set(lk["manifest"]) >= {"constraints", "overrides"}
     sources = {(p["name"], p["version"]): next(iter(p["source"].values())) for p in lk["package"]}
-    assert sources[("torch", "2.14.1+cu130")] == sources[("torchvision", "0.29.1+cu130")] == (
-        "https://download.pytorch.org/whl/cu130")
-    assert sources[("torch", "2.14.1")] == "https://pypi.org/simple"  # the macOS CPU wheel
+    assert sources[("torch", "2.16.0+cu132")] == sources[("torchvision", "0.29.2+cu132")] == (
+        "https://download.pytorch.org/whl/cu132")
+    assert sources[("torch", "2.16.0")] == "https://pypi.org/simple"  # the macOS CPU wheel
     # the jit-cache shim and its providers (the image installs SM120's alone) from FlashInfer's CUDA 13.0 index
     jit = {(n, v): s for (n, v), s in sources.items() if n.startswith("flashinfer-jit-cache")}
     assert {n for n, _ in jit} == {"flashinfer-jit-cache", "flashinfer-jit-cache-sm120f", *LEFT_OUT[1:]}
-    assert set(jit.values()) == {"https://flashinfer.ai/whl/cu130"} and {v for _, v in jit} == {"0.7.7+cu130"}
-    assert sources[("flashinfer-cubin", "0.7.7")] == "https://flashinfer.ai/whl"
+    assert set(jit.values()) == {"https://flashinfer.ai/whl/cu130"} and {v for _, v in jit} == {"0.7.8+cu130"}
+    assert sources[("flashinfer-cubin", "0.7.8")] == "https://flashinfer.ai/whl"
     mac = closure(env={"sys_platform": "darwin", "platform_machine": "arm64", "platform_system": "Darwin",
                        "os_name": "posix", "python_version": "3.12", "python_full_version": "3.12.12",
                        "implementation_name": "cpython", "implementation_version": "3.12.12",
                        "platform_python_implementation": "CPython", "platform_release": "", "platform_version": "",
                        "extra": ""})
-    assert mac["torch"] == "2.14.1" and not {n for n in mac if n.startswith(("nvidia-", "flashinfer"))}
+    assert mac["torch"] == "2.16.0" and not {n for n in mac if n.startswith(("nvidia-", "flashinfer"))}
     for name in ("requirements.txt", "lock.py", "install.py", "build-constraints.txt"):  # no second lock
         assert not (ROOT / "deploy" / "image" / name).exists()
 
 
 def test_pyproject_declares_what_the_inventory_imported() -> None:
-    """Every distribution whose modules a server process imported in the image (Gemma, Qwen, the host check) is in the
-    image's closure of uv.lock."""
+    """Every distribution whose modules a server process imported in the image (Gemma, Qwen, the host check), or whose
+    libraries it mapped, is in the image's closure of uv.lock."""
     inv = json.loads(INVENTORY.read_text())
-    imported = {norm(d) for run in inv["runs"].values() for role in run["roles"].values() for d in role["dists"]}
-    assert imported and imported - set(closure()) == set()
+    roles = [role for run in inv["runs"].values() for role in run["roles"].values()]
+    imported = {norm(d) for role in roles for d in role["dists"]}
+    mapped = {norm(d) for role in roles for d in role["libs"] if not d.startswith("apt:")} - {"driver", "other"}
+    assert imported and mapped and (imported | mapped) - set(closure()) == set()
 
 
 def test_the_lower_bounds_are_the_locked_versions() -> None:
@@ -163,8 +165,8 @@ def test_the_lower_bounds_are_the_locked_versions() -> None:
 def test_hatchling_build_dependencies_are_pinned() -> None:
     pp = pyproject()
     (backend,) = map(Requirement, pp["build-system"]["requires"])
-    assert backend == Requirement("hatchling==1.32.4"), "Check Requires-Dist in the new Hatchling wheel."
-    # Requires-Dist from the 1.32.4 wheel. Its tomli requirement applies only to Python below 3.11.
+    assert backend == Requirement("hatchling==1.33.0"), "Check Requires-Dist in the new Hatchling wheel."
+    # Requires-Dist from the 1.33.0 wheel. Its tomli requirement applies only to Python below 3.11.
     requirements = {r.name: r.specifier for r in map(Requirement, (
         "packaging>=24.2",
         "pathspec>=0.10.1",

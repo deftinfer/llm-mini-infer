@@ -54,8 +54,9 @@ projects' licences, which Pillow's licence file reproduces a section each
 
 apt packages (Ubuntu 24.04, and the base image's CUDA packages)
 
-`dpkg -l` lists them, and each one's copyright file is /usr/share/doc/<package>/copyright; NVIDIA's CUDA packages,
-which have none, are under the CUDA Toolkit's licence and the container licence (above). Their sources, the GPL and
-LGPL packages' among them, are in Ubuntu's archive as https://snapshot.ubuntu.com keeps it: this image's packages at
-the snapshot /etc/apt/sources.list.d/ubuntu.sources names, the base image's own at a snapshot of a time its version
-was current. With that snapshot as a deb-src source: apt-get source <source package>=<version>.
+`dpkg -l` lists them, and each one's copyright file is /usr/share/doc/<package>/copyright. NVIDIA's CUDA packages are
+under the CUDA Toolkit's licence and the container licence (above); cuda-keyring has no copyright file. The sources
+of Ubuntu's packages, the GPL and LGPL ones among them, are in Ubuntu's archive as https://snapshot.ubuntu.com keeps
+it: this image's packages at the snapshot /etc/apt/sources.list.d/ubuntu.sources names, the base image's own at a
+snapshot of a time its version was current. With that snapshot as a deb-src source: apt-get source
+<source package>=<version>.

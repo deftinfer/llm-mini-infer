@@ -40,7 +40,7 @@ A test goes in the folder of the code it exercises. No test module imports anoth
 
 ## Setup
 
-llm-mini-infer uses [uv](https://docs.astral.sh/uv/) and Python 3.12. One lock, `uv.lock`, covers macOS on Apple Silicon (torch's CPU wheels) and Linux x86_64 (torch's CUDA 13.0 wheels).
+llm-mini-infer uses [uv](https://docs.astral.sh/uv/) and Python 3.12. One lock, `uv.lock`, covers macOS on Apple Silicon (torch's CPU wheels) and Linux x86_64 (torch's CUDA 13.2 wheels).
 
 ```bash
 uv sync                                  # the package and the dev dependency group

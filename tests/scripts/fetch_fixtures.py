@@ -69,13 +69,13 @@ REPOS: dict[str, tuple[str, str, dict[str, str]]] = {
         "tokenizer_config.json": "9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633",
     }),
 }
-# The corpora (500 cases, seed 20261002) as transformers 5.20.1 and tokenizers 0.23.3 render them (and 5.20.0, 0.23.2)
+# The corpora (500 cases, seed 20261002) as transformers 5.27.1 and tokenizers 0.23.3 render them
 CORPORA: dict[str, str] = {
     "qwen3.8-27b": "0700396a8901489e282854d0ff13f731d1dce17c2d6307404d6b7b52d7dc6943",
     "qwen3-next-80b": "a774ff4836ca848eb42cd4d0d2efb887b35179a2e8fbd1ea575c24fbad67198f",
     "gemma-4-26b-a4b": "5aa67c0b67c7856f3d48a2cb33f3319e31fe2893ccba63a42908c3f22080ddbc",
     "nemotron-3-nano-4b": "f253a90b1cb6ff3805693fe02f368465fb9366b42b85a6182875eb464877e934",
-    "step-3.5-flash": "d05a0ae8895b666c294ad010ef68d65f40208094901dcc2022dc22bfbf540907",
+    "step-3.5-flash": "37e1146e14dedb3368c1b2718ea39361758b9420f571e26a1a54258352c0a816",
 }
 
 
