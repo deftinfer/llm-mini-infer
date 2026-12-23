@@ -114,17 +114,17 @@ ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
         binutils=2.42-4ubuntu2.10 \
-        cuda-cccl-13-0=13.0.85-1 \
-        cuda-crt-13-0=13.0.88-1 \
-        cuda-cudart-dev-13-0=13.0.96-1 \
-        cuda-nvcc-13-0=13.0.88-1 \
+        cuda-cccl-13-2=13.2.86-1 \
+        cuda-crt-13-2=13.2.86-1 \
+        cuda-cudart-dev-13-2=13.2.86-1 \
+        cuda-nvcc-13-2=13.2.86-1 \
         g++=4:13.2.0-7ubuntu1 \
         g++-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.1 \
         gcc=4:13.2.0-7ubuntu1 \
         gcc-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.1 \
         libc6-dev=2.39-0ubuntu8.9 \
         libgcc-13-dev=13.3.0-6ubuntu2~24.04.1 \
-        libnvvm-13-0=13.0.88-1 \
+        libnvvm-13-2=13.2.86-1 \
         libstdc++-13-dev=13.3.0-6ubuntu2~24.04.1 \
         linux-libc-dev=6.8.0-147.147 \
  && rm -rf /var/lib/apt/lists/*
@@ -184,18 +184,18 @@ RUN mkdir /debs \
         openssh-server \
         rsync \
         binutils=2.42-4ubuntu2.10 \
-        cuda-cccl-13-0=13.0.85-1 \
-        cuda-crt-13-0=13.0.88-1 \
-        cuda-cudart-dev-13-0=13.0.96-1 \
-        cuda-nvcc-13-0=13.0.88-1 \
+        cuda-cccl-13-2=13.2.86-1 \
+        cuda-crt-13-2=13.2.86-1 \
+        cuda-cudart-dev-13-2=13.2.86-1 \
+        cuda-nvcc-13-2=13.2.86-1 \
         g++=4:13.2.0-7ubuntu1 \
         g++-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.1 \
         gcc=4:13.2.0-7ubuntu1 \
         gcc-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.1 \
         libc6-dev=2.39-0ubuntu8.9 \
         libgcc-13-dev=13.3.0-6ubuntu2~24.04.1 \
-        libnvptxcompiler-13-0=13.0.88-1 \
-        libnvvm-13-0=13.0.88-1 \
+        libnvptxcompiler-13-2=13.2.86-1 \
+        libnvvm-13-2=13.2.86-1 \
         libpython3.12-dev=3.12.3-1ubuntu0.17 \
         libstdc++-13-dev=13.3.0-6ubuntu2~24.04.1 \
         linux-libc-dev=6.8.0-147.147 \

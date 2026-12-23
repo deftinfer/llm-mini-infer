@@ -10,7 +10,7 @@ image as its user (`--network none`, tests/data mounted read-only), gives the re
 - **versions:** every installed distribution at uv.lock's version for the image (no dev group, the extras cuda, images
   and image, less what the Dockerfile leaves out: flashinfer-cubin and the jit-cache providers of other GPUs), nothing
   else, llm-mini-infer at pyproject's; every file a RECORD lists present but FlashInfer's cut;
-- **kernels:** both libraries at the Dockerfile's KERNELS_SHA256, with nvcc 13.0.88's version as their build recorded
+- **kernels:** both libraries at the Dockerfile's KERNELS_SHA256, with nvcc 13.2.86's version as their build recorded
   it, and the runtime's own lookup finds them;
 - **FlashInfer:** the AOT modules the inventory recorded, by sha256, and no other; the shim finds SM120's provider
   alone; no cubin, no cubin package;
@@ -46,7 +46,7 @@ REVISION = os.environ.get("LLM_MINI_INFER_IMAGE_REVISION")
 pytestmark = pytest.mark.skipif(not IMAGE,
                                 reason="no image to check: LLM_MINI_INFER_IMAGE=<ref> (the image workflow's)")
 UID = 10001  # deploy/Dockerfile's llm-mini-infer user
-NVCC_RELEASE = "V13.0.88"
+NVCC_RELEASE = "V13.2.86"
 NOTICES = ROOT / "deploy" / "THIRD_PARTY_NOTICES"
 
 

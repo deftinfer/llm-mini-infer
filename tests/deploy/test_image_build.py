@@ -272,10 +272,10 @@ def test_the_apt_packages_are_the_recorded_ones() -> None:
     runtime, build = apt_pins("os"), apt_pins("kernels")
     assert {n: (v, record.get(n)) for n, v in runtime.items() if record.get(n) != v} == {}
     # build: what the kernel build reads; runtime: what a server process mapped (the inventory) and the interpreter.
-    # nvcc 13.0.88 (the kernels' cache key) only in the build, which records its version beside the kernels for the
+    # nvcc 13.2.86 (the kernels' cache key) only in the build, which records its version beside the kernels for the
     # runtime
     toolchain = json.loads((DATA / "toolchain.json").read_text())
-    assert build == toolchain["packages"] and build["cuda-nvcc-13-0"] == "13.0.88-1"
+    assert build == toolchain["packages"] and build["cuda-nvcc-13-2"] == "13.2.86-1"
     assert not set(build) & set(record)
     # the base's Ubuntu packages upgraded from the snapshot alone (NVIDIA's moving repository set aside meanwhile, and
     # back for the kernels stage), then the runtime's installed
@@ -326,7 +326,7 @@ def test_the_runtime_layers_and_behaviour() -> None:
     # the kernels, the configuration and the notices before Python, then llm-mini-infer; no nvcc or ptxas, nor anything
     # else of the CUDA toolkit's bin/ (the kernels' keys read nvcc's version from the build's record)
     assert order == ["/opt/llm-mini-infer/kernels", "config.yaml", "THIRD_PARTY_NOTICES", "--from=project /stage/"]
-    assert not [i for i in layers if "cuda-13.0" in i or "nvcc" in i or "ptxas" in i]
+    assert not [i for i in layers if "/usr/local/cuda-" in i or "nvcc" in i or "ptxas" in i]
     # the version and commit last: nothing after their ARGs but the ENV and LABEL that use them
     last = max(i for i, x in enumerate(ins) if x.startswith(("COPY", "RUN")))
     first = ins.index("ARG VERSION=unknown")
@@ -488,9 +488,9 @@ def test_the_test_image_carries_the_build_toolchain() -> None:
                         "&& apt-get -s install --no-install-recommends /debs/*.deb >/dev/null")
     ours, kernels, os_stage = apt_pins("debs"), apt_pins("kernels"), apt_pins("os")
     assert {k: v for k, v in kernels.items() if k in ours} == kernels  # every kernels-stage package, at its version
-    assert ours["libnvptxcompiler-13-0"] == ours["cuda-nvcc-13-0"] == "13.0.88-1"
+    assert ours["libnvptxcompiler-13-2"] == ours["cuda-nvcc-13-2"] == "13.2.86-1"
     assert ours["python3.12-dev"] == ours["libpython3.12-dev"] == os_stage["python3.12"]
-    assert set(ours) == {*kernels, "libnvptxcompiler-13-0", "python3.12-dev", "libpython3.12-dev"}
+    assert set(ours) == {*kernels, "libnvptxcompiler-13-2", "python3.12-dev", "libpython3.12-dev"}
     assert re.search(r"\sopenssh-server\s+rsync\s", run)
     assert stages()["test-debs"] == ["FROM scratch AS test-debs", "COPY --from=debs /debs /debs"]
     text = re.sub(r"\\\n\s*", " ", TEST_IMAGE.read_text())
@@ -498,7 +498,7 @@ def test_the_test_image_carries_the_build_toolchain() -> None:
     assert toolchain.startswith("RUN --mount=from=debs,source=/debs,target=/debs apt-get install -y "
                                 "--no-install-recommends /debs/*.deb")
     assert "apt-get update" not in text  # offline: the image keeps no apt lists
-    assert "nvcc --version | grep -q 'V13.0.88'" in toolchain
+    assert "nvcc --version | grep -q 'V13.2.86'" in toolchain
     assert "/opt/venv/bin/ninja" in toolchain and "nvvm/bin/cicc" in toolchain
     assert (ROOT / "tests" / "gpu-image.Dockerfile.dockerignore").is_file()
 
