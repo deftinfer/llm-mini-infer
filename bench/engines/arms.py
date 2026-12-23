@@ -44,8 +44,9 @@ SYSTEM_PATH = "/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr
 INHERIT = ("HOME", "LANG", "LC_ALL", "TERM", "LD_LIBRARY_PATH", "NVIDIA_VISIBLE_DEVICES", "NVIDIA_DRIVER_CAPABILITIES",
            "CUDA_VISIBLE_DEVICES")
 # llm-mini-infer's image settings the release itself carries (deploy/Dockerfile): its configuration file, its
-# prebuilt kernels and its build id
-OURS_INHERIT = ("LLM_MINI_INFER_CONFIG", "LLM_MINI_INFER_KERNEL_PREBUILT", "LLM_MINI_INFER_BUILD")
+# prebuilt kernels, its build id and the option that FlashInfer's CuTe DSL kernels compile with
+OURS_INHERIT = ("LLM_MINI_INFER_CONFIG", "LLM_MINI_INFER_KERNEL_PREBUILT", "LLM_MINI_INFER_BUILD",
+                "CUTE_DSL_COMPILER_OPT")
 # The image's configuration file (deploy/Dockerfile's LLM_MINI_INFER_CONFIG), which its entrypoint passes as --config:
 # `llm-mini-infer serve` itself reads no variable, so the arm's command names the file
 OURS_CONFIG = "/etc/llm-mini-infer/config.yaml"

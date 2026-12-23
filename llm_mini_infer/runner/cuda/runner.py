@@ -717,8 +717,9 @@ class CudaRunner(CudaRunnerBase):
             if self.k:
                 self.chain_attn = TorchAttention(self.pools, cfg.head_dim)
         if self.gdn_kind == "flashinfer":
-            from ...kernels.flashinfer import flashinfer_gdn_prefill
+            from ...kernels.flashinfer import flashinfer_gdn_prefill, load
 
+            load()  # the first step would import it: without drafts and images, our attention needs no FlashInfer
             self.gdn = GDN(self.pools, flashinfer_gdn_prefill)  # both paths: FlashInfer's per-sequence route
         else:
             self.gdn = GDN(self.pools, torch_gdn_prefill)

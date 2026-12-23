@@ -758,3 +758,8 @@ def _shutdown(stop: StopBudget, frontends: list[Any], engine: Any, ipc_path: str
             log.warning("engine did not stop; killing it")
             engine.kill()
             engine.join(5)
+    code = engine.exitcode if engine is not None else None
+    if code and code < 0 and code != -signal.SIGTERM:  # (a second one, once Python has dropped the engine's handler)
+        with contextlib.suppress(FileNotFoundError):  # the signal came before that: a crash printed its stacks itself
+            said = Path(ipc.engine_end(ipc_path)).read_text(errors="replace").strip()
+            log.warning("%s: %s as its interpreter ended; it printed\n%s", engine.name, _exit(code), said or "nothing")

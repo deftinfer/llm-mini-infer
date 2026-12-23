@@ -252,6 +252,9 @@ ENV FLASHINFER_DISABLE_JIT=1
 # into CuTe DSL's own cache: from 0.7.5 FlashInfer keeps them in its JIT cache instead, which the switch above refuses
 # to fill (MissingJITCacheError at the first GDN prefill)
 ENV FLASHINFER_CUTE_DSL_DISABLE_CACHE=1
+# These kernels keep today's `%`, CuTe DSL's default, chosen by name: without a choice its compiler prints notices at
+# every start that `%` will change one day. FlashInfer 0.7.8 makes no choice; this one would win over it
+ENV CUTE_DSL_COMPILER_OPT=divmod-semantics=legacy
 # --link: each layer stands alone, so a rebuild neither unpacks the venv under it nor misses on a change above it.
 # No nvcc or ptxas: our kernels' keys take nvcc's version from the build's record beside them (llm_mini_infer/kernels/
 # build.py), and FlashInfer's import, which asks `nvcc --version` where nvcc exists (an SM 12.x GPU visible), then

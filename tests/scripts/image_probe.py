@@ -18,6 +18,7 @@ import os
 import pkgutil
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import traceback
@@ -101,6 +102,23 @@ def aot_providers() -> list[dict]:
 
     return [{"id": p.provider_id, "dist": p.distribution, "version": p.version, "dir": str(p.jit_cache_dir),
              "archs": sorted(p.cuda_architectures)} for p in flashinfer_jit_cache.get_jit_cache_providers()]
+
+
+def loading() -> str:
+    """How a process that loads FlashInfer as the engine does ends, and what it writes to stderr until then."""
+    code = ("import atexit, sys\nfrom llm_mini_infer.engine import process\n"
+            "from llm_mini_infer.kernels import flashinfer\natexit.register(process._stderr_aside, sys.argv[1])\n"
+            "flashinfer.load()\n")
+    with tempfile.TemporaryDirectory() as end:
+        p = subprocess.run([sys.executable, "-I", "-B", "-c", code, end], capture_output=True, text=True, timeout=300)
+    return f"exit code {p.returncode}\n{p.stderr}"
+
+
+def divmod_choices() -> list[str]:
+    """FlashInfer's files that name CuTe DSL's option for `%`."""
+    files = (SITE / "flashinfer").rglob("*.py")
+    named = re.compile("divmod.?semantics|--div", re.I)  # (the compiler's options can be cut short)
+    return sorted(str(p.relative_to(SITE)) for p in files if named.search(p.read_text()))
 
 
 def toolchain() -> dict:
@@ -189,6 +207,8 @@ def main() -> None:
         "cubins": lambda: sorted(str(p.relative_to(SITE)) for p in SITE.rglob("*.cubin"))[:20],
         "cubin_package": lambda: importlib.util.find_spec("flashinfer_cubin") is not None,
         "aot_providers": aot_providers,
+        "loading": loading,
+        "divmod_choices": divmod_choices,
         "toolchain": toolchain,
         "compilers": lambda: {t: shutil.which(t) for t in ("gcc", "g++", "cc", "c++", "cicc", "nvlink", "fatbinary",
                                                            "cudafe++", "nvcc", "ptxas") if shutil.which(t)},

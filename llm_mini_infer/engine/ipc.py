@@ -101,10 +101,15 @@ def tmp_root() -> str:
 
 
 def ipc_dir(base: str | None = None) -> str:
-    """A short private directory (mode 0700) for the `ipc://` socket files, in `tmp_root()` unless `base` names
-    another. The launcher removes its own on every exit it lives through; a killed launcher's stays, a few socket
-    files and no data, until /tmp is cleaned or its container is replaced."""
+    """A short private directory (mode 0700) for the `ipc://` socket files and `engine_end`, in `tmp_root()` unless
+    `base` names another. The launcher removes its own on every exit it lives through; a killed launcher's stays, a few
+    socket files and no data, until /tmp is cleaned or its container is replaced."""
     return tempfile.mkdtemp(prefix=PREFIX, dir=base or tmp_root())
+
+
+def engine_end(path: str) -> str:
+    """The file that takes the engine's stderr as its interpreter ends (`engine.process._stderr_aside`)."""
+    return f"{path}/engine-end.txt"
 
 
 def engine_input_addr(path: str) -> str:

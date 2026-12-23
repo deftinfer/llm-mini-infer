@@ -13,7 +13,7 @@ image as its user (`--network none`, tests/data mounted read-only), gives the re
 - **kernels:** both libraries at the Dockerfile's KERNELS_SHA256, with nvcc 13.2.86's version as their build recorded
   it, and the runtime's own lookup finds them;
 - **FlashInfer:** the AOT modules the inventory recorded, by sha256, and no other; the shim finds SM120's provider
-  alone; no cubin, no cubin package;
+  alone; no cubin, no cubin package; a process that loads it as the engine does writes nothing to stderr, to its end;
 - **no nvcc, no ptxas, no compiler:** none on PATH or under the CUDA toolkit's bin/ (the kernels' keys read the
   build's record; FlashInfer's import takes torch's CUDA version);
 - **notices:** /usr/share/doc/llm-mini-infer/THIRD_PARTY_NOTICES is deploy/THIRD_PARTY_NOTICES, and holds there: every
@@ -133,6 +133,15 @@ def test_flashinfer_finds_sm120s_provider_alone(facts) -> None:
     assert p["id"] == "sm120f" and p["archs"] == ["sm120f"] and p["dist"] == "flashinfer-jit-cache-sm120f"
     assert p["version"] == installed()["flashinfer-jit-cache-sm120f"]
     assert p["dir"].endswith("site-packages/flashinfer_jit_cache/providers/sm120f/jit_cache")
+
+
+def test_loading_flashinfer_writes_nothing_to_stderr(facts) -> None:
+    assert facts["loading"] == "exit code 0\n"
+
+
+def test_flashinfer_leaves_its_kernels_modulo_to_the_image(facts) -> None:
+    """The image's CUTE_DSL_COMPILER_OPT would win over a choice of FlashInfer's own."""
+    assert facts["divmod_choices"] == []
 
 
 def test_no_nvcc_ptxas_or_compiler(facts) -> None:

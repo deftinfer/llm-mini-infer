@@ -94,7 +94,9 @@ multiplied by zeros, which keeps a NaN: flashinfer-ai/flashinfer#9372). A zero-l
 
 from __future__ import annotations
 
+import contextlib
 import os
+import warnings
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -116,6 +118,21 @@ _plan_info_ok = True  # `self_check`: whether the plan info reads as above (its 
 # The self-check's findings, once per process and kind of caller (with decode graphs or without: `self_check`): the
 # result it returns, the plan info's and the length rewrite's (None when they passed)
 _checked: dict[bool, tuple[dict[str, Any], str | None, str | None]] = {}
+
+
+def load() -> Any:
+    """The flashinfer package, for its first import in a process. cutlass-dsl, which it imports, has Python show every
+    use of a name that it deprecates, and FlashInfer 0.7.8's own code has about 20: warnings at each start that only
+    FlashInfer can act on. The filter that cutlass-dsl adds at its import would come before an earlier one of ours, so
+    ours follows it."""
+    os.environ.setdefault("FLASHINFER_DISABLE_VERSION_CHECK", "1")
+    with contextlib.suppress(ImportError):
+        from cutlass import DSLDeprecationWarning
+
+        warnings.filterwarnings("ignore", category=DSLDeprecationWarning, module=r"flashinfer(\.|$)")
+    import flashinfer
+
+    return flashinfer
 
 
 def chunk_counts(ub: np.ndarray, page_size: int, chunk_pages: int, window_left: int = -1,
@@ -185,10 +202,7 @@ class FlashInferAttention:
         decode row's query tokens (1 + k under MTP). `workspace`: the float workspace to share (a runner's FlashInfer
         instances share one: their kernels run one after the other). `upper_bounds`: decode graphs planned for
         uncertain lengths (MTP) whose grids get room for a second chunk per row (`graph_wrapper`)."""
-        os.environ.setdefault("FLASHINFER_DISABLE_VERSION_CHECK", "1")
-        from flashinfer import BatchPrefillWithPagedKVCacheWrapper
-
-        self._cls = BatchPrefillWithPagedKVCacheWrapper
+        self._cls = load().BatchPrefillWithPagedKVCacheWrapper
         self.pools = pools
         self.hq, self.hkv, self.d = num_qo_heads, num_kv_heads, head_dim
         self.dtype = dtype
@@ -507,9 +521,7 @@ class FlashInferVisionAttention:
                  workspace: torch.Tensor | None = None, pad: int | None = None, scale: float | None = None,
                  event: Any = None):
         """`event`: makes the wrappers' events (`torch.cuda.Event`; tests pass stand-ins)."""
-        os.environ.setdefault("FLASHINFER_DISABLE_VERSION_CHECK", "1")
-        from flashinfer import BatchPrefillWithRaggedKVCacheWrapper
-
+        wrapper = load().BatchPrefillWithRaggedKVCacheWrapper
         self.h, self.d, self.dtype = heads, head_dim, dtype
         self.scale = scale if scale is not None else head_dim ** -0.5  # Gemma 4's tower: 1.0
         self.pad = pad if pad is not None else (head_dim if head_dim in self.HEAD_DIMS else
@@ -520,8 +532,7 @@ class FlashInferVisionAttention:
         # plans allocate within the int workspace), and they all plan into the first one's int workspace. FA2 by name:
         # "auto" gives it on SM120 for these plans, but picks other kernels on other GPUs or settings, which the image
         # does not hold and the tower's batch invariance was not proved on
-        self.wrappers = [BatchPrefillWithRaggedKVCacheWrapper(self.workspace, "NHD", backend="fa2")
-                         for _ in range(self.PLANS)]
+        self.wrappers = [wrapper(self.workspace, "NHD", backend="fa2") for _ in range(self.PLANS)]
         self.int_workspace = self.wrappers[0]._int_workspace_buffer
         for w in self.wrappers[1:]:
             w._int_workspace_buffer = self.int_workspace
@@ -794,6 +805,4 @@ def gdn_segments(pf_cu: np.ndarray, rows: np.ndarray, offs: np.ndarray, src: np.
 
 
 def versions() -> dict[str, Any]:
-    import flashinfer
-
-    return {"flashinfer": getattr(flashinfer, "__version__", "?")}
+    return {"flashinfer": getattr(load(), "__version__", "?")}

@@ -342,6 +342,7 @@ def test_the_runtime_layers_and_behaviour() -> None:
         assert kv in env, kv
     assert "ENV FLASHINFER_DISABLE_JIT=1" in ins  # a missing FlashInfer module fails as missing, not in a build
     assert "ENV FLASHINFER_CUTE_DSL_DISABLE_CACHE=1" in ins  # its CuTe DSL kernels compile in the process, as 0.7.2's
+    assert "ENV CUTE_DSL_COMPILER_OPT=divmod-semantics=legacy" in ins  # without its compiler's notices
     assert any("deploy/config.yaml /etc/llm-mini-infer/config.yaml" in i for i in layers)
     # the notices at their fixed path (tests/deploy/test_image_checks.py checks what they say against the image)
     assert "COPY --link deploy/THIRD_PARTY_NOTICES /usr/share/doc/llm-mini-infer/THIRD_PARTY_NOTICES" in layers
