@@ -21,6 +21,7 @@ import pytest
 
 from llm_mini_infer.grammar import GrammarError, spec
 from llm_mini_infer.grammar import compilable as shapes
+from llm_mini_infer.grammar.bounds import BoundError, json_depth
 from llm_mini_infer.grammar.spec import json_schema_grammar
 from llm_mini_infer.grammar.tools import ToolSchemaError, call_grammar
 
@@ -30,7 +31,8 @@ from ..support.paths import MODELS_DIR
 IPV6 = [{"minLength": 21}, {"minLength": 31}, {"minLength": 30, "maxLength": 40}, {"minLength": 24, "pattern": "^20"},
         {"minLength": 15, "maxLength": 39, "pattern": "."}, {"pattern": "^.{21,}$"},
         {"maxLength": 39, "pattern": "[0-9]{4}:[0-9]{4}:[0-9]{4}:[0-9]{4}"},
-        {"minLength": 28, "pattern": "^(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}$"}]
+        {"minLength": 28, "pattern": "^(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}$"},
+        {"minLength": 29, "pattern": "^\\w[^:]+.*(::)?"}]  # (close to the search's end: on 1.9's spelling alone)
 URI = [{"pattern": "\\[::1\\]"}, {"pattern": "\\[::"}, {"pattern": "\\[2001:", "minLength": 3},
        {"pattern": "::1\\]", "minLength": 26}, {"pattern": "^http://\\[", "minLength": 64},
        {"pattern": "^http://\\[[0-9a-fA-F:]+\\]$", "minLength": 40, "maxLength": 255}]
@@ -39,6 +41,8 @@ NUMBERS = [{"maximum": 1e-100}, {"exclusiveMaximum": 1e-300}, {"minimum": 0, "ma
 NODES = [*({"type": "string", "format": "ipv6", **x} for x in IPV6),
          *({"type": "string", "format": "uri", **x} for x in URI), *({"type": "number", **x} for x in NUMBERS),
          {"type": ["string", "null"], "format": "ipv6", "minLength": 24}, {"format": "ipv6", "minLength": 24},
+         {"format": "uri", "pattern": "\\[::1\\]"},
+         {"format": "ipv6", "minLength": 24, "pattern": "^20", "maximum": 1e-100},
          {"type": ["number", "string"], "maximum": 1e-100, "format": "ipv6", "minLength": 24}]
 IP = {"type": "string", "format": "ipv6", "minLength": 24}
 URL = {"type": "string", "format": "uri", "pattern": "\\[::1\\]"}
@@ -96,24 +100,49 @@ HEADS = pytest.mark.parametrize("head", [
     {}, {"$schema": "http://json-schema.org/draft-04/schema#", "id": "http://x/r.json"},
     {"$schema": "http://json-schema.org/draft-07/schema#", "$id": "http://x/r.json"}],
     ids=["no draft", "draft-04", "draft-07"])
-LONG, OTHER = "2001:0db8:1:2:3:4:5:6666", "2001:0db8:1:2:3:4:5:7777"
-BESIDE = {"type": "string", "format": "ipv6", "anyOf": [{"minLength": 24}]}  # the subset refuses it where it reads it
+LONG, OTHER, TAIL = "2001:0db8:1:2:3:4:5:6666", "2001:0db8:1:2:3:4:5:7777", "2001:0db8:85a3::8a2e:192.0.2.1"
+BESIDE = {"type": "string", "format": "ipv6", "anyOf": [{"minLength": 24}]}
+HOST = {"format": "ipv6", "minLength": 24, "pattern": "6$"}
 
 
 @HEADS
 @pytest.mark.parametrize("key", ["$defs", "definitions"])
-def test_a_document_keeps_its_definitions(key, head) -> None:
-    """A rewritten string refers to its format in the document's root: under any draft, beside an `$id` of the root's,
-    and whatever its `$defs` holds. llguidance passes over one that is neither an object nor a list."""
+def test_a_document_keeps_the_rest_of_itself(key, head) -> None:
+    """Whatever its `$defs` holds: llguidance passes over one that is neither an object nor a list."""
     schema = {**head, **obj({"a": IP, "b": {"$ref": f"#/{key}/B"}, "c": {"$ref": f"#/{key}/C"}}),
-              key: {"B": {"type": "boolean"}, "C": IP}}
+              key: {"B": {"type": "boolean"}, "C": IP}, "$comment": "a note"}
     assert takes(schema, f'{{"a":"{LONG}","b":true,"c":"{LONG}"}}')
     assert not takes(schema, f'{{"a":"{LONG}","b":true,"c":true}}') and not takes(schema, '{"a":true')
-    assert shapes.document(schema)[key]["B"] == {"type": "boolean"}
-    mine = {**head, **obj({"a": IP}), f"{shapes.KEY}ipv6": True}  # a client's key of that name
-    assert takes(mine, f'{{"a":"{LONG}"}}') and not takes(mine, f'{{"a":"{"x" * 24}"}}')
+    assert {**shapes.document(schema), "properties": 0, key: 0} == {**schema, "properties": 0, key: 0}
     for none in (5, "x", True, None):
         assert takes({**head, **obj({"a": IP}), key: none}, f'{{"a":"{LONG}"}}')
+
+
+def test_a_document_known_by_a_fragment() -> None:
+    """Under such an `$id` llguidance resolves no `$ref`: a rewritten string holds none."""
+    schema = {"$id": "#x", "$anchor": "x", **obj({"a": IP})}
+    assert takes(schema, f'{{"a":"{LONG}"}}') and not takes(schema, '{"a":"::1"}')
+    itself = {"$id": "#x", "$anchor": "x", "format": "ipv6", "minLength": 24, "pattern": "6$"}
+    assert takes(itself, f'"{LONG}"') and takes(itself, "5") and not takes(itself, f'"{OTHER}"')
+
+
+@HEADS
+@pytest.mark.parametrize("key", ["$defs", "definitions"])
+@pytest.mark.parametrize("kind", [{}, {"type": ["string", "number", "array"]}], ids=json.dumps)
+def test_a_document_that_is_a_string(kind, key, head) -> None:
+    """What it says of itself stays at its root: its draft, its address, its definitions, its options. (Draft-04 has no
+    `const`.)"""
+    for items in ({"items": {"$ref": f"#/{key}/B"}}, {}):
+        schema = {**head, **kind, **HOST, "minimum": 3, **items, key: {"B": {"const": True}},
+                  "x-guidance": {"item_separator": ";"}}
+        for text, ok in ((f'"{LONG}"', True), (f'"{OTHER}"', False), ("3", True), ("2", False), ("[true;true]", True),
+                         ("[true,true]", False), ("[3]", not items or "draft-04" in head.get("$schema", "")),
+                         ("null", not kind)):
+            assert takes(schema, text) is ok, (items, text)
+
+
+def test_a_draft_that_llguidance_does_not_know() -> None:
+    assert "http://x/y" in spec.check(json_schema_grammar({"$schema": "http://x/y", "type": "string", **HOST}))
 
 
 @HEADS
@@ -121,17 +150,56 @@ def test_a_document_keeps_its_definitions(key, head) -> None:
 @pytest.mark.parametrize("member, taken, refused", [
     (IP, [LONG], [True, "::1"]), (URL, ["http://[::1]/"], [True, "http://h/"]), (SMALL, [0, -1], [1, "::1"]),
     ({"type": "boolean"}, [True], [LONG]), (True, [True, LONG, 1], []),
-    ({**IP, "allOf": [{"pattern": "6$"}]}, [LONG], [OTHER, "::6"]), ({**IP, "enum": [LONG, "::1"]}, [LONG], ["::1"]),
+    ({**IP, "allOf": [{"pattern": "6$"}]}, [LONG], [OTHER, "::6"]),
+    ({**IP, "pattern": "^2", "allOf": [{"pattern": "6$"}]}, [LONG], [OTHER, "::6"]),
+    ({**IP, "enum": [LONG, TAIL, "::1"]}, [LONG], [TAIL, "::1"]),
+    ({"allOf": [{"format": "ipv6", "pattern": "^.{40}"}, {"format": "ipv6", "minLength": 24, "enum": [LONG, 5]}]},
+     [5], [LONG]),
+    ({"const": {"format": "ipv6"}}, [{"format": "ipv6"}], []),  # (draft-04 has no `const`)
+    ({"enum": [{"format": "uri"}]}, [{"format": "uri"}], [LONG]),
     (BESIDE, [LONG], ["::1", True]), ({"type": "array", "items": BESIDE}, [[LONG], []], [["::1"], [True]]),
     ({"anyOf": [BESIDE, {"type": "boolean"}]}, [LONG, True], ["::1"]),
     ({"type": "object", "patternProperties": {"^h": BESIDE}, "additionalProperties": False}, [{"h": LONG}, {}],
      [{"h": "::1"}, {"g": LONG}]),
+    *(({"type": "object", "patternProperties": {k: IP}, "additionalProperties": False}, [{k: LONG}, {}],
+       [{k: "::1"}, {"x": LONG}, {k: True}]) for k in ("contentSchema", "const", "enum", "properties")),
+    ({"format": "ipv6", "pattern": "6$", "oneOf": [{"minLength": 24}]}, [LONG, 5, None], [OTHER, "::6"]),
+    ({"format": "ipv6", "pattern": "6$", "anyOf": [{"minLength": 24}]}, [LONG, 5, None], [OTHER, "::6"]),
+    ({"format": "ipv6", "pattern": "6$", "allOf": [{"minLength": 24}]}, [LONG, 5, None], [OTHER, "::6"]),
+    ({"format": "uri", "pattern": ":", "maxLength": 39, "allOf": [{"format": "uri"}]}, ["a:b", 5],
+     ["a", "a:" + "b" * 38]),
+    ({"allOf": [{"format": "uri", "pattern": "."}], "format": "uri", "minLength": 24, "pattern": "db8"},
+     ["http://example.com/db8/12", 5], ["http://h/db8", "http://example.com/123456"]),
     ({"type": "array", "items": [IP], "additionalItems": IP}, [[LONG, LONG], []], [[LONG, "::1"]]),
-    ({"$id": "http://y/", "type": "string", "format": "ipv6"}, ["::1"], [True]),
-    ({"id": "http://y/", "type": "string", "format": "ipv6"}, ["::1"], [True])], ids=json.dumps)
+    *(({"pattern": "db8", k: [{"pattern": ".", "minLength": 21}], "format": "uri"}, ["http://example.com/db8", 5],
+       ["http://h/db8", "http://example.com/123456"]) for k in ("allOf", "anyOf", "oneOf")),
+    ({"exclusiveMinimum": True, **HOST, "minimum": 3}, [LONG, 4], [OTHER, 3]),
+    ({"items": [{"type": "null"}], **HOST, "additionalItems": False}, [LONG, [None]], [OTHER, [1], [None, None]]),
+    ({"patternProperties": {"^a": {"type": "null"}}, **HOST, "additionalProperties": False}, [LONG, {"a": None}],
+     [OTHER, {"a": 1}, {"b": None}]),
+    ({**HOST, "type": ["number", "string"], "maximum": 3}, [LONG, 3], [OTHER, 4, None]),
+    ({**HOST, "type": "integer"}, [1], [LONG]),
+    ({"minItems": -1, "anyOf": [{}], "type": ["string", "number"], **HOST}, [LONG, 5], [OTHER, None]),
+    ({"type": "string", **HOST, "oneOf": [{}], "items": {"$ref": "#/none"}}, [LONG], [OTHER, []]),
+    ({"minLength": 21, "pattern": ".", "allOf": [{"format": "uri", "pattern": "db8", "minLength": 3}],
+      "format": "uri"}, ["http://example.com/db8", 5], ["http://h/db8", "http://example.com/123"]),
+    ({**HOST, "anyOf": [{"pattern": "^2"}], "oneOf": [{"pattern": ":4:"}]}, [LONG, 5],
+     [OTHER, "::6", "3" + LONG[1:], LONG.replace("4", "8")]),
+    ({"format": "uri", "pattern": ".", "anyOf": [{"minLength": 3}],
+      "allOf": [{"format": "uri", "pattern": "^.{21,}$"}]}, ["http://example.com/123", 5], ["http://h/"]),
+    *(({**x, "anyOf": [{"minLength": 3}], "oneOf": [{"maxLength": 39}], **y}, [LONG, 5], [OTHER, "::6", "3" + LONG[1:]])
+      for x, y in ((HOST, {"allOf": [{"pattern": "^2"}]}), ({"allOf": [{"pattern": "^2"}]}, HOST))),
+    *(({"anyOf": [{}], "oneOf": [{}], **x, **HOST, "allOf": [{}], **y}, [LONG, some], [OTHER, none])
+      for x, y, some, none in (
+        ({"minimum": 3}, {"exclusiveMinimum": True}, 3, 2),
+        ({"additionalProperties": False}, {"patternProperties": {"^a": {}}}, {}, {"a": 1}))),
+    ({"required": ["a"], **HOST, "anyOf": [{}], "oneOf": [{}], "allOf": [{"required": ["b"]}]},
+     [LONG, {"a": 1, "b": 1}], [OTHER, {"b": 1, "a": 1}]),
+    ({"$id": "http://y/", **IP}, [LONG], ["::1", True]), ({"id": "http://y/", **IP}, [LONG], ["::1", True]),
+    ({"$ref": "#/properties/a", "pattern": "6$"}, [LONG], [OTHER, "::6"])], ids=json.dumps)
 def test_definitions_in_a_list(member, taken, refused, key, head) -> None:
-    """No draft allows them, yet llguidance finds each by its index. The subset does not check them, so a string there
-    keeps what stands beside its format, and what nothing refers to is not read."""
+    """No draft allows them, yet llguidance finds each by its index. A string there keeps what stands beside its format,
+    and what nothing refers to is not read."""
     unread = {"$ref": "http://x/y"}
     schema = {**head, **obj({"a": IP, "b": {"$ref": f"#/{key}/1"}}), key: [unread, member]}
     for value in taken:
@@ -141,19 +209,186 @@ def test_definitions_in_a_list(member, taken, refused, key, head) -> None:
     assert shapes.document(schema)[key][0] == unread
 
 
+@pytest.mark.parametrize("kind", ["string", ["string", "null"]], ids=json.dumps)
+def test_a_listed_string_s_type_applies_where_its_format_stood(kind) -> None:
+    """Two alternatives that name one recursive object would be intersected without end."""
+    itself = {"type": "object", "properties": {"a": {"$ref": "#/$defs/1"}}}
+    some = [{"$ref": "#/$defs/1"}, {"type": kind}]
+    beside = {"anyOf": some, "oneOf": some, "allOf": [{}]}
+    for member in ({"type": kind, **HOST, **beside}, {**HOST, **beside, "type": kind},
+                   {"minimum": 3, **HOST, "type": kind, **beside}, {**HOST, **beside, "type": kind, "items": {}}):
+        schema = {"$ref": "#/$defs/0", "$defs": [member, itself]}
+        assert takes(schema, f'"{LONG}"') and not takes(schema, f'"{OTHER}"') and not takes(schema, "{}"), member
+        assert takes(schema, "null") is (kind != "string"), member
+
+
+def test_a_keyword_that_llguidance_refuses() -> None:
+    """Beside a string to rewrite, too."""
+    for beside, why in (({"type": {"a": IP}}, "type must be"),
+                        ({"type": "string", "uniqueItems": True}, "uniqueItems")):
+        schema = {**obj({"a": {"$ref": "#/$defs/0"}}), "$defs": [{**HOST, **beside}]}
+        assert why in spec.check(json_schema_grammar(schema))
+
+
+@pytest.mark.parametrize("own", [None, "http://x/r.json", "r.json", "urn:a:b"])
+@pytest.mark.parametrize("draft, key", [
+    ("https://json-schema.org/draft/2020-12/schema", "$id"), ("http://json-schema.org/draft-07/schema#", "$id"),
+    ("http://json-schema.org/draft-04/schema#", "id")])
+def test_a_listed_definition_with_an_id(draft, key, own) -> None:
+    """A `#` below it is not the document."""
+    head = {"$schema": draft, **({} if own is None else {key: own})}
+    for its in ({"$id": "http://y/z"}, {"id": "http://y/z"}):
+        listed = {"$defs": [{**its, **obj({"ip": IP})}]}
+        below = {**head, **obj({"a": {"$ref": "#/$defs/0"}}), **listed}
+        assert takes(below, f'{{"a":{{"ip":"{LONG}"}}}}') and not takes(below, '{"a":{"ip":"::1"}}'), its
+        beside = {**head, "$ref": "#/$defs/0", **listed}
+        assert takes(beside, f'{{"ip":"{LONG}"}}') and not takes(beside, '{"ip":"::1"}'), its
+
+
+@pytest.mark.parametrize("ref", ["#/$defs/1", "#/definitions/H", "#/properties/b"])
+def test_a_listed_definition_with_an_id_refers_to_the_document(ref) -> None:
+    """llguidance reads what it names below that `$id`."""
+    schema = {**obj({"a": {"$ref": "#/$defs/0"}, "b": IP}), "definitions": {"H": IP},
+              "$defs": [{"$id": "http://y/z", "$ref": f"json-schema:///{ref}"}, IP]}
+    assert takes(schema, f'{{"a":"{LONG}","b":"{LONG}"}}') and not takes(schema, '{"a":"::1"')
+
+
+def test_a_listed_definition_refers_to_a_comment() -> None:
+    for note, ref in (({"T": {"type": "boolean"}}, "#/$comment/T"), ({"type": "boolean"}, "#/$comment"),
+                      ([{"type": "boolean"}], "#/$comment/0")):
+        schema = {**obj({"a": IP, "b": {"$ref": "#/$defs/0"}}), "$defs": [{"$ref": ref}], "$comment": note}
+        assert takes(schema, f'{{"a":"{LONG}","b":true}}') and not takes(schema, f'{{"a":"{LONG}","b":5}}')
+
+
+def test_a_listed_definition_refers_beside_a_content_schema() -> None:
+    """What the `$ref` names has to be known here: nothing at all, or no boolean."""
+    beside = {"contentSchema": {"$ref": "http://x/y"}}
+    tree = {"type": "object", "properties": {"t": {"$ref": "#/$defs/1"}}}
+    schema = {**obj({"none": {"$ref": "#/$defs/0"}, "tree": tree}),
+              "$defs": [{"type": "array", "items": {"$ref": "#/definitions/None", **beside}},
+                        {"oneOf": [{"type": "boolean"}, {"$ref": "#/properties/tree", **beside}]}],
+              "definitions": {"None": False}}
+    assert takes(schema, '{"none":[],"tree":{"t":{"t":true}}}')
+    assert not takes(schema, '{"none":[1],"tree":{}}') and not takes(schema, '{"none":[],"tree":{"t":1}}')
+
+
+def test_a_list_in_a_listed_definition_with_an_id() -> None:
+    member = {"$id": "http://y/z", "anyOf": [{"$ref": "json-schema:///#/$defs/0/$defs/0"}], "$defs": [IP]}
+    schema = {**obj({"a": {"$ref": "#/$defs/0"}}), "$defs": [member]}
+    assert takes(schema, f'{{"a":"{LONG}"}}') and not takes(schema, '{"a":"::1"}')
+
+
+@pytest.mark.parametrize("beside", [{"minLength": 24}, {"pattern": "^.{24,}$"}], ids=json.dumps)
+@pytest.mark.parametrize("ref", ["#/properties/c", "#/definitions/H", "#/$defs/1", "#/$defs/2/0", "#/x-types/H",
+                                 "#/examples/0", "#/properties/c/default"])
+def test_a_listed_definition_refers_to_a_string(ref, beside) -> None:
+    """The string alone needs no rewriting: what stands beside the `$ref` leaves llguidance unsure."""
+    plain = {"type": "string", "format": "ipv6"}
+    for member in ({"$ref": ref, **beside}, {"allOf": [{"$ref": ref}, beside]}):
+        schema = {**obj({"a": {"$ref": "#/$defs/0"}, "c": {**plain, "id": "c", "default": plain}}), "examples": [plain],
+                  "$defs": [member, plain, [plain]], "definitions": {"H": plain}, "x-types": {"H": plain}}
+        assert takes(schema, f'{{"a":"{LONG}","c":"::1"}}') and not takes(schema, '{"a":"::1","c":"::1"}')
+
+
+def test_a_listed_string_s_format_beside_a_reference() -> None:
+    """In the schema's order: on another one llguidance's search gives up."""
+    ref, long = {"$ref": "#/$defs/1"}, {"pattern": ".", "minLength": 21}
+    for member, other, taken, refused in (
+            ({"pattern": "db8", **ref, "format": "uri"}, long, "http://example.com/db8", "http://h/db8"),
+            ({**ref, "format": "uri"}, long, "http://example.com/123", "http://h/db8"),
+            ({"format": "ipv6", **ref, "allOf": [{"format": "ipv6"}], "minLength": 24, "pattern": "^2"},
+             {"format": "ipv6", "pattern": ":6666$"}, LONG, OTHER)):
+        schema = {**obj({"a": {"$ref": "#/$defs/0"}}), "$defs": [member, other]}
+        for value, ok in ((5, True), (taken, True), (refused, False)):
+            assert takes(schema, json.dumps({"a": value}, separators=(",", ":"))) is ok, (member, value)
+
+
+BOOL = {"type": "boolean"}
+
+
+@pytest.mark.parametrize("beside, at, some, none", [
+    ({"items": BOOL}, "items", "[true]", "[1]"), ({"prefixItems": [BOOL]}, "prefixItems/0", "[true]", "[1]"),
+    ({"properties": {"a": BOOL}}, "properties/a", '{"a":true}', '{"a":1}'),
+    ({"additionalProperties": BOOL}, "additionalProperties", '{"a":true}', '{"a":1}'),
+    ({"$defs": [BOOL], "minimum": 3}, "$defs/0", "3", "2"),
+    ({"definitions": {"A": BOOL}, "minimum": 3}, "definitions/A", "3", "2")], ids=json.dumps)
+def test_a_reference_to_what_stands_beside_a_listed_string(beside, at, some, none) -> None:
+    schema = {**obj({"a": {"$ref": "#/$defs/0"}, "b": {"$ref": "#/$defs/1"}}),
+              "$defs": [{"format": "ipv6", "pattern": "6$", **beside}, {"$ref": f"#/$defs/0/{at}"}]}
+    assert takes(schema, f'{{"a":"{LONG}","b":true}}') and takes(schema, f'{{"a":{some},"b":false}}')
+    for a, b in ((f'"{OTHER}"', "true"), (none, "true"), (some, "1")):
+        assert not takes(schema, f'{{"a":{a},"b":{b}}}'), (a, b)
+
+
+@pytest.mark.parametrize("head, its", [
+    ({}, {"$anchor": "h"}), ({"$schema": "http://json-schema.org/draft-04/schema#"}, {"id": "#h"})], ids=json.dumps)
+def test_a_reference_to_a_string_by_its_name(head, its) -> None:
+    schema = {**head, **obj({"a": {"$ref": "#/$defs/0"}}), "$defs": [{"$ref": "#h"}],
+              "definitions": {"H": {**its, **HOST, "minimum": 3}}}
+    assert takes(schema, f'{{"a":"{LONG}"}}') and takes(schema, '{"a":3}')
+    assert not takes(schema, f'{{"a":"{OTHER}"}}') and not takes(schema, '{"a":2}')
+
+
+@pytest.mark.parametrize("kind", [{}, {"type": "string"}, {"type": ["string", "array", "object"]}], ids=json.dumps)
+def test_strings_inside_one_another(kind) -> None:
+    """The parser that llguidance reads a schema with takes 127 JSON levels."""
+    node = {**kind, **HOST}
+    for i in range(30):
+        node = {**kind, **HOST, **({"prefixItems": [node]} if i % 2 else {"properties": {"a": node}})}
+    assert takes(node, f'"{LONG}"') and not takes(node, f'"{OTHER}"')
+    if kind.get("type") != "string":
+        assert takes(node, f'[{{"a":"{LONG}"}}]') and not takes(node, f'[{{"a":"{OTHER}"}}]')
+
+
+@pytest.mark.parametrize("nest", ["allOf", "$defs"])
+def test_a_string_at_the_bottom_of_the_deepest_tool(nest) -> None:
+    node: dict = {"type": "array", "items": HOST}
+    for _ in range(60):
+        node = {"allOf": [node]} if nest == "allOf" else {"$defs": {"a": node}, "type": "boolean"}
+    item = {"type": "array", "items": {"$ref": "#/$defs/M"}}
+    params = {"type": "object", "properties": {"p": item}, "$defs": {"M": node}}
+    json_depth(params, "")
+    with pytest.raises(BoundError):
+        json_depth([params], "")
+    assert compiled_on_threads(grammar("qwen3_coder", params)) == ""
+
+
+def test_a_long_list_of_definitions() -> None:
+    """About as many strings of each kind as 1.9 compiled at most."""
+    for node, n in ((URL, 1900), (IP, 3600), ({"format": "uri", "pattern": "\\[::1\\]"}, 1700),
+                    ({"minimum": 3, **HOST, "maxItems": 3}, 2900),
+                    ({"title": "t", **HOST, "type": ["string", "null"]}, 3400), ({**HOST, "items": False}, 700),
+                    ({"minimum": 3, **HOST, "anyOf": [{}], "oneOf": [{}], "allOf": [{}]}, 1700),
+                    ({"format": "ipv6", "minLength": 24}, 3050)):
+        schema = {**grid(lambda i: {"$ref": f"#/$defs/{i}"}, n), "$defs": [node] * n}
+        assert spec.check(json_schema_grammar(schema)) == "", node
+
+
+@pytest.mark.parametrize("root", [{"$ref": "#/$defs/A"}, {"anyOf": [{"$ref": "#/$defs/A"}, {"type": "boolean"}]},
+                                  {"allOf": [{"$ref": "#/$defs/A"}]}], ids=json.dumps)
+def test_a_definition_that_is_an_alternative_of_itself(root) -> None:
+    """It says nothing new, and it compiles as long as every key beside the root's `$ref` is one llguidance knows."""
+    again = {"$ref": "#/$defs/A"}
+    for defs in ({"A": {"anyOf": [IP, again]}},
+                 {"A": {"anyOf": [IP, {"$ref": "#/$defs/B"}]}, "B": {"anyOf": [{"type": "null"}, again]}}):
+        schema = {"$defs": defs, **root}
+        assert takes(schema, f'"{LONG}"') and not takes(schema, '"::1"')
+        assert takes(schema, "null") is ("B" in defs)
+
+
 def test_a_tool_keeps_its_definitions() -> None:
     """Each item of its grammar has the formats that it refers to in its root."""
-    schema = obj({"a": obj({"x": IP, "y": {"$ref": "#/$defs/T"}}), "b": obj({"z": {"type": "boolean"}})},
-                 **{"$defs": {"T": {"type": "boolean"}}})
-    items = [json.loads(line.split("%json ")[1]) for line in grammar("qwen3_coder", schema).splitlines()
-             if "%json " in line]
-    assert [sorted(k for k in x if k in ("$defs", *(shapes.KEY + f for f in shapes.FORMATS))) for x in items] == [
-        ["$defs", shapes.KEY + "ipv6"], []]
-    assert items[0]["$defs"] == {"T": {"type": "boolean"}}
+    schema = obj({"a": obj({"x": IP, "y": {"$ref": "#/$defs/T"}}, **{"$comment": "a note"}),
+                  "b": obj({"z": {"type": "boolean"}})}, **{"$defs": {"T": {"type": "boolean"}}})
+    text = grammar("qwen3_coder", schema)
+    assert compiled_on_threads(text) == ""
+    items = [json.loads(line.split("%json ")[1]) for line in text.splitlines() if "%json " in line]
+    assert [sorted(x.keys() & {"$defs", "$comment"}) for x in items] == [["$comment", "$defs"], []]
+    assert items[0]["$defs"] == {"T": {"type": "boolean"}} and list(items[0]["$comment"]) == ["llm-mini-infer-ipv6"]
 
 
 @pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("ref", [f"#/{shapes.KEY}ipv6", f"#/{shapes.KEY.replace('-', '%2D')}ipv6"])
+@pytest.mark.parametrize("ref", ["#/$comment/llm-mini-infer-ipv6", "#/%24comment/llm%2Dmini-infer-ipv6"])
 def test_a_reference_of_the_schema_s_own_does_not_reach_a_format(ref, mode) -> None:
     schema = obj({"a": obj({"x": IP, "u": URL, "b": {"$ref": ref}})})
     with pytest.raises((GrammarError, ToolSchemaError), match="\\$ref"):
@@ -161,7 +396,7 @@ def test_a_reference_of_the_schema_s_own_does_not_reach_a_format(ref, mode) -> N
 
 
 def test_an_address_as_the_schema_wants_it() -> None:
-    """What Python's `ipaddress` takes, with the length and the pattern the schema asks for and no IPv4 tail."""
+    """What Python's `ipaddress` takes, with the schema's length and pattern and no IPv4 tail, alone and in a `uri`."""
     r = random.Random(7)
     texts = ["::", "2001:db8::192.0.2.1", "2001:0db8:85a3:0000:0000:8a2e:192.0.2.1"]
     for _ in range(600):
@@ -169,15 +404,17 @@ def test_an_address_as_the_schema_wants_it() -> None:
         at = r.randrange(len(groups) + 1)
         texts.append(":".join(groups) if r.random() < 0.4 else ":".join(groups[:at]) + "::" + ":".join(groups[at:]))
     node, starts = {"type": "string", "format": "ipv6", "minLength": 24}, {"pattern": "^2"}
+    url = {"type": "string", "format": "uri", "pattern": "^http://\\[[0-9a-fA-F:.]+\\]$", "minLength": 28}
     taken = 0
     for text in texts:
         try:
-            valid = bool(ipaddress.IPv6Address(text)) and "." not in text and len(text) >= 24
+            valid = bool(ipaddress.IPv6Address(text)) and "." not in text
         except ValueError:
             valid = False
-        assert takes(node, json.dumps(text)) is valid, text
-        assert takes({**node, **starts}, json.dumps(text)) is (valid and text[0] == "2"), text
-        taken += valid
+        assert takes(node, json.dumps(text)) is (valid and len(text) >= 24), text
+        assert takes({**node, **starts}, json.dumps(text)) is (valid and len(text) >= 24 and text[0] == "2"), text
+        assert takes(url, json.dumps(f"http://[{text}]")) is (valid and len(text) >= 19), text
+        taken += valid and len(text) >= 24
     assert 100 < taken < 500
 
 
@@ -191,6 +428,27 @@ def test_a_uri_as_the_schema_wants_it() -> None:
     v = {"type": "string", "format": "uri", "pattern": "^http://\\[", "minLength": 64}
     for host, n, ok in (("[::1]", 51, True), ("[::1]", 50, False), ("h", 60, False), ("[v1.a:b]", 60, True)):
         assert takes(v, json.dumps(f"http://{host}/" + "a" * n)) is ok, (host, n)
+
+
+@pytest.mark.parametrize("mode", ["guidance", "qwen3_coder"])
+@pytest.mark.parametrize("own", [{}, {"pattern": "6$"}], ids=json.dumps)
+@pytest.mark.parametrize("kind", [{}, {"type": ["array", "string", "number"]}, {"type": "string"}], ids=json.dumps)
+def test_what_stands_beside_a_string_s_format(kind, own, mode) -> None:
+    """It says of the other types what it said. (`exclusiveMinimum` is draft-04's: it says how to read `minimum`.)"""
+    node = {"title": "t", "exclusiveMinimum": True, "maxItems": 1, "format": "ipv6", "minLength": 24, **own, **kind,
+            "minimum": 2, "required": ["a"]}
+    schema = obj({"x": node})
+    text, tok = text_of(json.dumps(schema)), spec._check_tokenizer()
+    if mode == "qwen3_coder":  # the one `%json` item of its call grammar
+        text = spec.HEADER + grammar(mode, obj({"p": schema})).split("%json ")[1].splitlines()[0]
+    types = kind.get("type", ["string", "number", "array", "object", "boolean", "null"])
+    for name, value, ok in (("string", LONG, True), ("string", OTHER, not own), ("string", "::6", False),
+                            ("number", 3, True), ("number", 2, False), ("array", [1], True), ("array", [1, 2], False),
+                            ("object", {"a": 1}, True), ("object", {"b": 1}, False), ("boolean", True, True),
+                            ("null", None, True)):
+        m, ids = spec.matcher(tok, text), tok.tokenize_bytes(json.dumps({"x": value}, separators=(",", ":")).encode())
+        assert not m.is_error(), m.get_error()
+        assert (m.try_consume_tokens(ids) == len(ids) and m.is_accepting()) is (ok and name in types), value
 
 
 def test_a_number_as_the_schema_wants_it() -> None:
@@ -218,8 +476,11 @@ def test_only_a_string_with_a_format_is_tried_on_llguidance_and_once(monkeypatch
     monkeypatch.setattr(llguidance, "LLMatcher", Counted)
     shapes._undecided.cache_clear()
     assert shapes.document({"minimum": -2, "exclusiveMaximum": 1e-60}) == {"minimum": -2, "maximum": 0}
-    listed = shapes.document({"$defs": [{**IP, "maxLength": 45 + i} for i in range(1000)]})  # the caps count none
-    assert not tried and all("format" not in x for x in listed["$defs"])
+    shapes.document(obj({"a": {"type": "string", "format": "ipv6"}}))
+    listed = {"$defs": [{**IP, "maxLength": 45 + i} for i in range(5100)]}
+    assert ["format" in x for x in shapes.document(listed)["$defs"]] == [False] * 5000 + [True] * 100
+    assert shapes.document({"items": listed}) == {"items": listed}  # (nothing can refer to these)
+    assert not tried
     hosts = obj({f"h{i}": {**IP, "minLength": 21 + i % 10} for i in range(40)})
     grammar("qwen3_coder", obj({f"p{i}": {"$ref": "#/$defs/Hosts", "description": f"site {i}"} for i in range(9)},
                                **{"$defs": {"Hosts": hosts}}))
@@ -252,7 +513,7 @@ def test_a_call_grammar_s_bound_is_on_the_schemas_as_they_came(monkeypatch) -> N
                                   (small, 2, None), (nested, 1, None), (lists, 1, many),
                                   (one, 1, {**many, "title": "\u00e9"}), (one, 1, obj({"n": SMALL}))):
         with monkeypatch.context() as as_they_came:
-            as_they_came.setattr(shapes, "_unsure", lambda x: False)
+            as_they_came.setattr(shapes, "_unsure", lambda x, left: False)
             as_they_came.setattr(shapes, "_near_zero", lambda x: False)
             size = len(call(params, tools, answer).encode())
             least = bisect.bisect_left(range(2 * size), True, key=lambda n: call(params, tools, answer, n) is not None)
@@ -268,6 +529,7 @@ def test_a_content_schema_fixes_nothing(mode) -> None:
     left in, the first schema would take `7`, and the second would not compile."""
     content = {"$id": "http://x/", "items": {"$id": "json-schema:///", "type": "integer"}}
     schema = obj({"a": {"type": "string", "contentSchema": content}})
+    assert shapes.document(schema)["properties"]["a"] == {"type": "string", "llm-mini-infer-contentSchema": True}
     assert takes(schema, '{"a":"s"}', mode) and not takes(schema, "7", mode) and not takes(schema, '{"a":7}', mode)
     away = {"$id": "urn:a:b", **obj({"a": {"type": "string", "contentSchema": {"$ref": "http://x/y"}}})}
     assert takes(away, '{"a":"s"}', mode) and not takes(away, '{"a":7}', mode)
@@ -294,6 +556,19 @@ def test_a_large_schema_compiles(schema) -> None:
     assert spec.check(text) == ""
     assert "too big" in (own := llguidance.LLMatcher(spec._check_tokenizer(), text, log_level=0).get_error()) or \
         "fuel exhausted" in own
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("node", [
+    {"format": "ipv6", "minLength": 24}, URL, {**URL, "type": ["string", "null", "object"]},
+    {"minimum": 3, "nullable": True, "format": "uri", "pattern": "\\[::1\\]", "maxItems": 3, "required": [],
+     "deprecated": True, "title": "t"}], ids=json.dumps)
+def test_a_rewritten_string_takes_few_steps(node, mode) -> None:
+    """Of the 50,000 that llguidance takes at most for a document. The 4,500 other schemas here take 43,200 of them, 8
+    or 11 each, which leaves 16 for each string: up to 8 as it came, and up to 8 more."""
+    other = [{"minimum": 0, "items": {"type": "boolean"}}] * 2400 + [{"minimum": 0}] * 2100
+    schema = grid(([node] * 400 + other).__getitem__, 4900)
+    assert compiled_on_threads(build(mode, schema if mode in ("auto", "guidance") else obj({"a": schema}))) == ""
 
 
 def masks_along(schema: dict, values: list[str]) -> None:
@@ -354,14 +629,18 @@ def test_what_llguidance_reads_otherwise(node, taken, refused) -> None:
     {"type": "string", "format": "uri", "minLength": 24}, {"type": "string", "minLength": 24},
     {"type": "string", "format": "uri", "pattern": "^https://", "minLength": 1, "maxLength": 2083},
     {"type": "string", "format": "ipv6", "minLength": 24, "enum": ["2001:db8:85a3::8a2e:192.0.2.1"]},
+    {"type": "string", "format": "ipv6", "minLength": 24, "const": "2001:db8:85a3::8a2e:192.0.2.1"},
     {"type": "number", "maximum": 1e-20}, {"type": "number", "exclusiveMinimum": 0, "maximum": 1e-100},
-    {"type": "number", "maximum": 0}, {"enum": [0, 5e-324], "maximum": 5e-324}, {"type": "number", "minimum": 1e-100},
+    {"type": "number", "maximum": 0}, {"type": "number", "exclusiveMaximum": 0}, {"type": "number", "minimum": 1e-100},
+    {"enum": [0, 5e-324], "maximum": 5e-324}, {"type": "integer", "format": "ipv6", "minLength": 24},
     {"const": {"type": "string", "format": "ipv6", "minLength": 24}}, {"enum": [{"type": "number", "maximum": 1e-100}]},
     obj({"format": {"const": "ipv6"}, "minLength": {"type": "integer"}, "maximum": {"type": "number"}}),
     {"type": "string", "default": {"format": "ipv6", "minLength": 24}}, {"items": False}, {},
     {"type": "integer", "format": ["ipv6"], "minLength": 24}, {"type": "integer", "format": {"a": 1}, "pattern": "a"},
     {"minimum": 0, "exclusiveMinimum": True, "maximum": 1e-100}, {"$defs": 5, "type": "string"},
-    {"$defs": [{"type": "boolean"}, True, {"$id": "http://y/", **IP}, {**IP, "allOf": 5}], "$ref": "#/$defs/0"}],
+    {"$defs": [{"type": "boolean"}, True, {**IP, "allOf": 5}], "$ref": "#/$defs/0"},
+    {"$comment": "a note", "type": "string", "format": "ipv6"},
+    {"$id": "http://x/r.json", **obj({"a": {"type": "string", "format": "ipv6"}})}],
     ids=json.dumps)
 def test_any_other_schema_keeps_its_text(schema) -> None:
     assert json.dumps(shapes.document(schema)) == json.dumps(schema)

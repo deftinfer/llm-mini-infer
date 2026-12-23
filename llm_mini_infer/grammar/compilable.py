@@ -3,18 +3,20 @@
 - **An `ipv6` or `uri` string** whose lengths or pattern leave llguidance unsure that any string remains (an `ipv6` with
   a `minLength` of 21, a `uri` with the pattern `\\[::1\\]`). Its search stops after 10,000 steps, which the addresses
   with an IPv4 tail (`2001:db8::192.0.2.1`) use up. Such a string takes the addresses without that tail, as it did under
-  1.9: it refers to its format spelled out (`spelled`). llguidance says which strings these are (`_unsure`).
+  1.9: its format gives way to a pattern (`FORMATS`). llguidance says which strings these are (`_unsure`).
 - **A number whose upper bound lies between 0 and `TINY`**, with 0 in its range: the expression nests a group for each
   zero of the bound, and the regex parser takes 250. Its upper bound becomes 0.
-- **`contentSchema`** is an annotation, yet its `$id`s and `$ref`s are resolved with the schema's. It is left out."""
+- **`contentSchema`** is an annotation, yet its `$id`s and `$ref`s are resolved with the schema's. What it holds is
+  left out."""
 
 from __future__ import annotations
 
 import functools
 import json
+from collections.abc import Iterator
 from typing import Any
 
-from .bounds import DEFS
+from .bounds import ANNOTATIONS, DEFS, FACETS
 
 _H = "[0-9a-fA-F]{1,4}"
 _BYTE = "(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
@@ -29,7 +31,7 @@ def _chars(more: str) -> str:
 # `ipv6` and another in `uri`: the search takes the same steps on them, and gives up on some patterns with the other way
 _IPV6 = "|".join((
     f"(?:{_H}:){{7}}{_H}", f"::(?:{_H}:){{0,5}}{_H}:{_H}",
-    *(f"(?:(?:{_H}:){{0,{n}}}{_H})?::(?:{_H}:){{0,{4 - n}}}{_H}:{_H}" for n in range(5)),
+    *(f"(?:(?:{_H}:){{0,{n}}}{_H})?::(?:{_H}:){{{m}}}{_H}:{_H}" for n, m in enumerate(("0,4", "0,3", "0,2", 1, 0))),
     f"(?:(?:{_H}:){{0,5}}{_H})?::{_H}", f"(?:(?:{_H}:){{0,6}}{_H})?::"))
 _HOST = "|".join((
     f"(?:{_H}:){{7}}{_H}", f"(?:{_H}:){{1,7}}:", f"(?:{_H}:){{1,6}}:{_H}",
@@ -43,61 +45,112 @@ FORMATS = {
            rf"(?::[0-9]*)?{_PATH}|/(?:{_chars(':@')}+{_PATH})?|{_chars(':@')}+{_PATH}|)"
            rf"(?:\?{_chars(':@/?')}*)?(?:#{_chars(':@/?')}*)?$"}
 TINY = 1e-50  # llguidance refuses some upper bounds from 5e-54 down, and all from 1e-81 down
-# A format's key in the schema's root, before its name. To llguidance it is an annotation, so the document's definitions
-# stay as they are. The subset refuses a `$ref` to it (but reads no list of definitions: one in there can name it)
-KEY = "x-llm-mini-infer-"
+MAX_LISTED = 5_000  # strings spelled out in a document with a list of definitions, used or not: 1.9 compiled 3,700
+_FACETS = ("pattern", "minLength", "maxLength")
+_TYPES = ["string", "null", "boolean", "number", "array", "object"]
+_APPLIED = ("const", "enum", "allOf", "anyOf", "oneOf", "$ref")  # llguidance applies what stands between two together
+_NOTES = {*ANNOTATIONS, *DEFS} - {"deprecated", "discriminator"}  # llguidance passes over these
+_PLAIN = {*FACETS, "nullable", "required", "deprecated"}  # these hold no schema
 _MAPS = ("properties", "patternProperties", *DEFS)
-_LISTS = ("anyOf", "oneOf", "allOf", "prefixItems", "items", *DEFS)
+_LISTS = ("anyOf", "oneOf", "allOf", "prefixItems", "items")
+# What stands for a format: its pattern in a `response_format`, or in Qwen's `%json` items, whose grammar copies a
+# definition into every parameter that names it, a `$ref` to the pattern in the item's root (`spelled`). It is in the
+# root's `$comment`, which llguidance passes over, so that the item's definitions stay as they are
+PATTERNS = {fmt: {"type": "string", "pattern": p} for fmt, p in FORMATS.items()}
+REFS = {fmt: {"$ref": f"#/$comment/llm-mini-infer-{fmt}"} for fmt in FORMATS}
 
 
 def spelled(text: str) -> dict[str, dict]:
-    """The formats that a rewritten schema's text refers to, for its root: each once, so that the text stays short
-    wherever a grammar copies a string of the schema."""
-    return {f"{KEY}{fmt}": {"pattern": p} for fmt, p in FORMATS.items() if f'"#/{KEY}{fmt}"' in text}
+    """What the root of a rewritten item with this text has to hold: the patterns that it refers to, each once."""
+    got = {ref["$ref"].rpartition("/")[2]: PATTERNS[fmt] for fmt, ref in REFS.items() if f'{ref["$ref"]}"' in text}
+    return {"$comment": got} if got else {}
 
 
 def document(s: dict) -> dict:
-    """A copy of a `response_format`'s schema with the module's shapes rewritten, and the formats that it refers to."""
-    out = compilable(s)
-    return {**out, **spelled(json.dumps(out))}
+    """A copy of a `response_format`'s schema with the module's shapes rewritten. No draft allows a list of definitions,
+    yet llguidance finds each member by its index, and a member may put a length beside a `$ref` to any string of the
+    document. So there each string's format is spelled out untried, up to `MAX_LISTED` of them, wherever the string
+    stands but in a `const` or an `enum`."""
+    listed = any(isinstance(s.get(k), list) for k in DEFS)
+    return compilable(s, PATTERNS, iter(range(MAX_LISTED)) if listed else None)
 
 
-def compilable(s: Any, listed: bool = False) -> Any:
-    """A copy of schema `s` with the module's shapes rewritten (in schema positions only, not in `const` or `enum`
-    values). `listed`: `s` is in a list of definitions, which no draft allows. llguidance finds its members by their
-    index, and the subset neither checks nor counts them: a string there may have its keywords beside others, or stand
-    among thousands. So each one with such a format is spelled out, and none is tried. Some of these schemas stay
-    refused: with a shape under an `$id` or `id` of a member's own (`#` may not be the document there), with a `$ref`
-    to a string outside the list and a length or a pattern beside it, or with a thousand such strings of no `type`."""
-    if not isinstance(s, dict) or (listed and s.keys() & {"$id", "id"}):
+def compilable(s: Any, forms: dict[str, dict] = REFS, left: Iterator[int] | None = None) -> Any:
+    """A copy of schema `s` with the module's shapes rewritten, in schema positions only. `forms`: what stands for a
+    format. `left`, in a document with a list of definitions (`document`): an item for each string whose format may
+    still be spelled out, and every value but those of `const` and `enum` is such a position."""
+    if isinstance(s, list) and left is not None:
+        return [compilable(x, forms, left) for x in s]
+    if not isinstance(s, dict):
         return s
     out = {}
     for k, v in s.items():
-        if k == "contentSchema":
-            continue
+        if k == "contentSchema":  # 1.9 did not know this key: beside such a key a `$ref` is resolved in place
+            k, v = "llm-mini-infer-contentSchema", True
+        anywhere = left is not None and k not in ("enum", "const")
         if k in _MAPS and isinstance(v, dict):
-            v = {n: compilable(x, listed) for n, x in v.items()}
-        elif k in _LISTS and isinstance(v, list):
-            v = [compilable(x, listed or k in DEFS) for x in v]
-        elif k in ("items", "additionalProperties", "additionalItems"):
-            v = compilable(v, listed)
+            v = {n: compilable(x, forms, left) for n, x in v.items()}
+        elif isinstance(v, list) and k in _LISTS:
+            v = [compilable(x, forms, left) for x in v]
+        elif anywhere or k in ("items", "additionalProperties"):
+            v = compilable(v, forms, left)
         out[k] = v
-    fmt, own = out.get("format"), out.get("allOf", [])  # (both, in a list alone: the subset takes no such pair)
-    if isinstance(fmt, str) and fmt in FORMATS and isinstance(own, list) and (listed or _unsure(out)):
-        del out["format"]
-        out["allOf"] = [*own, {"$ref": f"#/{KEY}{fmt}"}]
     if _near_zero(out):
         out.pop("exclusiveMaximum", None)
         out["maximum"] = 0
+    fmt = out.get("format")
+    if isinstance(fmt, str) and fmt in FORMATS and _unsure(out, left):
+        out = _with(out, forms[fmt])
     return out
 
 
-def _unsure(x: dict) -> bool:
-    """Whether llguidance cannot tell that schema `x`, a string with one of FORMATS, has a value. (Beside an `enum` or a
-    `const` it only tries the values.)"""
-    if not x.keys() & {"pattern", "minLength", "maxLength"} or x.keys() & {"enum", "const"}:
+def _with(x: dict, form: dict) -> dict:
+    """Schema `x` with what stands for its format: a pattern, or, beside a pattern of `x`'s own and for a `$ref`, an
+    `anyOf` of the string, with both, and of its other types. It stands where the format stood. llguidance applies the
+    keywords between two of `_APPLIED` together, and these groups in their order: on another order its search can give
+    up. (Beside all of `anyOf`, `oneOf` and `allOf`, the two are the last member of that `allOf`. The `type` and a
+    `required`, whose order is the keys', then stay where the format stood.)
+
+    llguidance takes 50,000 steps at most for a schema, and intersects type by type. Most strings take 3 to 8 more, as
+    the bounds in the format's group move into the alternative of the other types. A keyword there that holds a schema,
+    or that llguidance does not know, stays beside the two, though that takes more (about 60 without a `type`, and more
+    after an `anyOf` or a `oneOf`): a `$ref` can point into it, and llguidance reads 127 JSON levels at most."""
+    keys = list(x)
+    at = keys.index("format")
+    start = max((i + 1 for i in range(at) if keys[i] in _APPLIED), default=0)
+    end = min((i for i in range(at, len(keys)) if keys[i] in _APPLIED), default=len(keys))
+    before, group, after = ({k: x[k] for k in part if k != "format"}
+                            for part in (keys[:start], keys[start:end], keys[end:]))
+    if "pattern" in form and "pattern" not in x:
+        return {**before, **group, "pattern": form["pattern"], **after}
+    own = {k: group.pop(k) for k in _FACETS if k in group}
+    types = x.get("type", _TYPES)
+    others = [t for t in types if t != "string"] if isinstance(types, list) else []
+    some = [{"type": others}] if others else []
+    some.append({"type": "string", **own, **(form if "$ref" in form else {"allOf": [form]})})
+    key = next((k for k in ("anyOf", "oneOf") if k not in x), "allOf")
+    plain = _PLAIN - {"required"} if key in x else _PLAIN
+    some[0] = {**{k: group.pop(k) for k in list(group) if k in plain}, **some[0]}
+    if key == "allOf":
+        some = [*x.get(key, []), {"anyOf": some}]
+    if key in x:  # in its place: it may stand between two groups
+        return {**before, **group, **({"type": types} if "type" in x else {}), **after, key: some}
+    if {*before, *group, *after} <= {"type", *_APPLIED, *_NOTES}:  # no keyword that is left needs the type
+        group.pop("type", None)
+    return {**before, key: some, **group, **after}
+
+
+def _unsure(x: dict, left: Iterator[int] | None) -> bool:
+    """Whether llguidance cannot tell that schema `x`, a string with one of FORMATS, has a value; with `left`, whether
+    it may be unable to. (Beside an `enum` or a `const` it only tries the values.)"""
+    types = x.get("type", "string")
+    if "string" not in (types if isinstance(types, list) else [types]) or not isinstance(x.get("allOf", []), list):
         return False
-    return _undecided(json.dumps({k: x[k] for k in ("type", "format", "pattern", "minLength", "maxLength") if k in x}))
+    if left is not None:
+        return next(left, None) is not None
+    if x.keys() & {"enum", "const"} or not x.keys() & {*_FACETS}:
+        return False
+    return _undecided(json.dumps({k: x[k] for k in ("format", *_FACETS) if k in x}))
 
 
 @functools.lru_cache(maxsize=1024)
