@@ -11,10 +11,10 @@ skipped without a vLLM checkout):
     scheduler does), wherever verification reads it, on the catalog schema. The rows past a drafted EOS stay skipped:
     under ignore_eos this server verifies the drafts past it, where vLLM cuts them (a documented deviation).
 
-vLLM's code runs on the installed llguidance (1.9.1). The release that `REV` names (tests/support/vllm_ref.py) pins
-it below 1.8 (`>= 1.7.0, < 1.8.0`), whose masks differ from 1.9.1's after the key of a `multipleOf` number and in the
-keys an object takes beside its named properties (grammar/spec.py): none of these schemas has either, so (C) holds
-against both.
+vLLM's code runs on the installed llguidance (1.11.0). The release that `REV` names (tests/support/vllm_ref.py) pins
+it below 1.8 (`>= 1.7.0, < 1.8.0`), whose masks differ from 1.11.0's in the places grammar/spec.py names (bounds that
+admit zero or a decimal, a `multipleOf`, an ipv6 address, the keys beside an object's named ones): (C)'s schema has none
+of them, so it holds against both.
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ VOCAB = 262_144
 EOS = 1  # Gemma's <eos>: the tokenizer's eos_token
 # The first masks on both schemas: '{"' (forced), the first key's token (forced), then '":' or '"' (or its byte
 # token): Gemma has ':-' tokens and the first property is an integer without a minimum, so llguidance cannot force
-# '":' (with "minimum": 0 the third mask is {1083})
+# '":' (with "minimum": 1 the third mask is {1083})
 FIRST = ({14937}, {6725}, {272, 1083, 236775})
 SPECIAL = (50, 106)  # Gemma's other stop ids (generation_config.json): never allowed under a guidance mask
 

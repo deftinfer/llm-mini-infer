@@ -140,7 +140,8 @@ def test_a_keyword_outside_the_subset_is_named_with_its_pointer(backend) -> None
             json_schema_grammar({**obj({"r": {"$ref": ref}}), "$defs": defs}, backend, backend == "guidance")
     with pytest.raises(GrammarError, match=re.escape("the '$id' at #/properties/a is not supported")):
         json_schema_grammar(obj({"a": {"$id": "https://example.com/a", "type": "string"}}), backend)
-    text = json_schema_grammar({"$id": "https://example.com/root", "$schema": "https://json-schema.org/draft/2020-12",
+    text = json_schema_grammar({"$schema": "https://json-schema.org/draft/2020-12/schema",
+                                "$id": "https://example.com/root",
                                 **obj({"a": {"$anchor": "a", "type": "string", "readOnly": True, "x-unit": "cm",
                                              "examples": ["x"], "deprecated": False}})}, backend, backend == "guidance")
     assert compiled_on_threads(text) == ""

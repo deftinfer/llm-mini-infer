@@ -120,6 +120,14 @@ def test_schema_400s_only_where_a_grammar_is_built(server) -> None:
         "a": {"type": "string", "not": {"const": "x"}}}}}}
     code, r = post(server, tools=[odd], tool_choice="required")
     assert code == 400 and r["error"]["param"] == "tools" and "'not'" in r["error"]["message"], r
+    draft = {"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {
+        "a": {"type": "object", "$schema": "draft-07", "properties": {"b": {"type": "string"}}}}}}}
+    code, r = post(server, tools=[draft], tool_choice="required")
+    if server.family == "gemma":  # its grammar writes the values itself: `$schema` is an annotation
+        assert code == 200, r
+    else:  # llguidance compiles Qwen's object values, and refuses a `$schema` that names no draft
+        assert code == 400 and r["error"]["param"] == "tools", r
+        assert "Unknown specification: draft-07" in r["error"]["message"], r
 
 
 def test_a_broken_response_format_is_its_own_400(server) -> None:

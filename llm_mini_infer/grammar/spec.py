@@ -12,17 +12,18 @@
   defaults, and one that is not an object is replaced by them. Compact (`disable_any_whitespace`): no whitespace
   anywhere. tests/structured/test_grammar_parity.py runs vLLM's own code at the release that `REV` names
   (tests/support/vllm_ref.py): the same text, tokenizer and masks, on the same llguidance. (That release pins an
-  llguidance below 1.8, which differs in two places: it does not let the number after a `multipleOf` key start with a
-  minus sign, and it takes an escaped slash and lone surrogates in the keys an object takes beside its named
-  properties.)
+  llguidance below 1.8, which differs: it lets neither the number after a `multipleOf` key nor the zero of a `const`, an
+  `enum` and most bounded ranges start with a minus sign, refuses some decimals just inside a decimal bound and an IPv4
+  tail in an ipv6 address, takes an escaped slash and lone surrogates in the keys an object takes beside its named
+  properties, and reads some unknown `$schema`s as 2020-12.)
 - **auto** (the default) and **xgrammar** (the same here) emulate xgrammar's JSON language with
   `any_whitespace` (any whitespace between JSON tokens, none before the value or after it), which auto picks for these
   schemas. We compile it with llguidance as Lark: `%json` embeds the schema, its `x-guidance` options make whitespace
   flexible, and `%llguidance {"no_forcing": true}` lets the model choose how to tokenize bytes the grammar fixes, as
   xgrammar does. With canonical forcing the masks differ from xgrammar's wherever such bytes have non-canonical splits
   (a key's first letter as a token of its own, before the rest of the key), which xgrammar allows; with `no_forcing`
-  they match xgrammar's bit for bit, and cost less. llguidance allows `-0` after a minus sign, which xgrammar 0.2.7 and
-  0.2.8 do not. Not emulated: auto's fallback from xgrammar to guidance for schemas xgrammar cannot compile, and
+  they match xgrammar's bit for bit, and cost less. llguidance allows `-0` where zero is in range, which xgrammar 0.2.7
+  and 0.2.8 do not. Not emulated: auto's fallback from xgrammar to guidance for schemas xgrammar cannot compile, and
   xgrammar's compact form (", " and ": " separators in vLLM; the same `-0` difference), which the
   configuration refuses.
 
@@ -71,6 +72,10 @@ CACHE_SIZE = 256
 
 BYTE_TOKENS, SPARE_IDS = 257, 16  # `check`'s tokenizer: 256 bytes and an end token, then ids for a grammar's tokens
 MAX_SYMBOLS = (1 << 16) - 12  # llguidance's parser takes fewer symbols than u16::MAX - 10
+# llguidance's limits on a lexer's expressions, in a compile and in one mask. Its own are 1,000,000 and 200,000, which
+# 1.11 reaches with fewer decimal bounds and `ipv6` strings than 1.9 did: up to 2.25 and 1.5 times the expressions. The
+# largest compiles measured at the limit take 1.5 s, a mask about 7 ms
+COMPILE_FUEL, MASK_FUEL = 2_500_000, 300_000
 _SYMBOLS = "panic: assertion failed: grammar.symbols.len() < u16::MAX"
 
 _enc = msgspec.json.Encoder()
@@ -140,12 +145,25 @@ def thought(family: str, case: str, start: int, end: int) -> str:
 
 
 def clean_error(err: str) -> str:
-    """llguidance's message without the Lark position and source lines it adds to a `%json` grammar's errors; its
-    assertion on the parser's size (a panic it catches) in words."""
-    first = _AT.sub("", err.strip().split("\n", 1)[0])
+    """llguidance's message without the Lark position and source lines it adds to a `%json` grammar's errors, and
+    without the pattern it prints between `regex parse error:` and the reason; its assertion on the parser's size (a
+    panic it catches) in words."""
+    first, *rest = err.strip().split("\n")
+    first = _AT.sub("", first)
     if first.startswith(_SYMBOLS):
         return f"the grammar needs more than {MAX_SYMBOLS:,} symbols, llguidance's limit"
+    if first.endswith("regex parse error:"):
+        first += next((x.removeprefix("error:") for x in rest if x.startswith("error: ")), "")
     return first.removeprefix("failed to compile JSON schema: ") or err.strip()
+
+
+def matcher(tokenizer: Any, grammar: str) -> Any:
+    """llguidance's matcher of a grammar text, under this server's limits; in its error state if the text does not
+    compile."""
+    import llguidance
+
+    return llguidance.LLMatcher(tokenizer, grammar, log_level=0, limits=llguidance.LLParserLimits(
+        initial_lexer_fuel=COMPILE_FUEL, step_lexer_fuel=MASK_FUEL))
 
 
 def check(grammar: str, token_ids: Sequence[int] = ()) -> str:
@@ -153,14 +171,12 @@ def check(grammar: str, token_ids: Sequence[int] = ()) -> str:
     (`_check_tokenizer`), at about the cost of `LLMatcher.validate_grammar`, which stops before the parser and so
     misses the parser's size limit the engine's compile meets. `token_ids`: the ids the grammar names (`<[48]>`),
     renamed to the small tokenizer's spare ids."""
-    import llguidance
-
     if token_ids:
         spare = {f"<[{t}]>": f"<[{BYTE_TOKENS + i}]>" for i, t in enumerate(sorted(set(token_ids)))}
         if len(spare) > SPARE_IDS:
             raise ValueError(f"at most {SPARE_IDS} token ids, not {len(spare)}")
         grammar = _TOKEN.sub(lambda m: spare.get(m.group(0), m.group(0)), grammar)
-    m = llguidance.LLMatcher(_check_tokenizer(), grammar, log_level=0)
+    m = matcher(_check_tokenizer(), grammar)
     return clean_error(m.get_error()) if m.is_error() else ""
 
 

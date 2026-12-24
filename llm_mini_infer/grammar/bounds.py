@@ -9,7 +9,8 @@ OpenAI's strict Structured Outputs checks one:
   on that the subset leaves out, are a 400; any other key the subset does not name is an annotation, walked past, as
   llguidance ignores it. An `$id` stands at the root only, and so does draft-04's `id` (not a fragment) in a document
   that names draft-04 (llguidance resolves the `$ref`s under a nested one against it: llguidance#444); a `contentSchema`
-  holds neither (its resolver reads one there, and it can stand for the root: llguidance#442);
+  holds neither (its resolver reads one there, and it can stand for the root: llguidance#442). `$defs` and
+  `definitions` are objects, as every draft says (llguidance takes a list as well);
 - **no merging** (`keep_apart`): `anyOf`, `oneOf`, `$ref` and a one-member `allOf` (read as that member) stand beside
   `ANNOTATIONS`, keys starting `x-` and definitions alone (llguidance merges any other key into them);
 - **the caps:** `MAX_NESTING` levels, counting the definitions `$ref`s reach where they are used (`deepest`); the
@@ -17,12 +18,13 @@ OpenAI's strict Structured Outputs checks one:
   `response_format` is checked against vLLM's `MAX_JSON_NESTING` first (`json_nesting`, with vLLM's text), so
   `JSON_DEPTH` bounds the tools' schemas, which vLLM's cap does not reach here.
 
-At the caps, the costliest shapes measured compile in under 0.3 s and 500 MB, in the frontend's check and the engine's
-compile alike.
+At the caps, the costliest shapes measured compile in 1.5 s and 500 MB, in the frontend's check and the engine's compile
+alike (thousands of tool parameters with a `uri`, or of decimal bounds, up to `spec.COMPILE_FUEL`).
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 from urllib.parse import unquote
@@ -58,7 +60,7 @@ KEYWORDS = ANNOTATIONS | FACETS | frozenset(("type", "nullable", "enum", "const"
                                              "additionalProperties", "items", "prefixItems", "$ref", "anyOf", "oneOf",
                                              "allOf", *DEFS))
 MERGING = ("$ref", "anyOf", "oneOf", "allOf")
-# The keywords of JSON Schema drafts 3 to 2020-12 and OpenAPI's that llguidance 1.9.1 acts on and the subset leaves
+# The keywords of JSON Schema drafts 3 to 2020-12 and OpenAPI's that llguidance 1.11.0 acts on and the subset leaves
 # out: each changes its verdict or its grammar, beside a type or alone, under some draft's `$schema`. Every other
 # name the subset leaves out changes neither (`tests/structured/test_keywords.py` holds the enumeration and checks both)
 REFUSED = frozenset(("not", "if", "then", "else", "dependencies", "dependentRequired", "dependentSchemas", "contains",
@@ -149,9 +151,8 @@ class Caps:
         required ones and that one (`maxProperties` one more), when no other key is allowed (`additionalProperties`
         false, or any schema without a value); with another count, or other keys allowed, it refuses the object
         itself."""
-        lo, hi = x.get("minProperties"), x.get("maxProperties")
-        lo = lo - required if _count(lo) and lo > required else 0
-        hi = max(hi - required, 0) if _count(hi) else None
+        lo, hi = max((count(x.get("minProperties")) or 0) - required, 0), count(x.get("maxProperties"))
+        hi = None if hi is None else max(hi - required, 0)
         if not optional or (lo == 0 and hi is None) or lo > 1 or (hi is not None and hi != 1):
             return  # (another count, or other keys allowed: llguidance refuses the object itself)
         if hi is None and optional > MAX_COUNTED:
@@ -177,8 +178,13 @@ class Caps:
             raise BoundError(f"{self.what} {self.has} {n:,} {name} in all, more than {cap:,}")
 
 
-def _count(x: Any) -> bool:
-    return isinstance(x, int) and not isinstance(x, bool) and x >= 0
+def count(x: Any) -> int | None:
+    """A count (`minItems` and the like) as llguidance reads it: a whole number in any spelling (`2000`, `2000.0`,
+    `2e3`), at least 0; None for any other value, which it refuses. Its JSON parser can read a float as a double next
+    to Python's (`forced._loose`), so a float a few doubles from a whole number is that number."""
+    if isinstance(x, float) and math.isfinite(x) and abs(x - round(x)) <= 4 * math.ulp(x):
+        x = round(x)
+    return x if isinstance(x, int) and not isinstance(x, bool) and x >= 0 else None
 
 
 def _types(x: dict) -> list:
@@ -348,12 +354,12 @@ def definition(root: dict, ref: Any, at: str) -> Any:
 
 
 def _identified(x: Any) -> bool:
-    """Whether an `$id` or an `id` stands anywhere in `x`."""
+    """Whether an `$id` or `id` that names a schema, a string, stands anywhere in `x` (a property's is a schema)."""
     todo = [x]
     while todo:
         y = todo.pop()
         if isinstance(y, dict):
-            if "$id" in y or "id" in y:
+            if isinstance(y.get("$id"), str) or isinstance(y.get("id"), str):
                 return True
             todo += y.values()
         elif isinstance(y, list):
@@ -412,8 +418,8 @@ def check_json_schema(root: Any, what: str = "the JSON schema") -> None:
             if "$id" in x and x is not root:
                 raise BoundError(f"the '$id' at {at} is not supported: only the root's is")
             if "contentSchema" in x and _identified(x["contentSchema"]):  # walked past, but read by its resolver
-                raise BoundError(f"the 'contentSchema' at {at} is not supported: llguidance reads an '$id' inside it, "
-                                 "which can stand for the root")
+                raise BoundError(f"the 'contentSchema' at {at} is not supported: llguidance reads an '$id' or 'id' "
+                                 "inside it, which can stand for the root")
             if isinstance(x.get("id"), str) and not x["id"].startswith("#") and x is not root and nested_id is None:
                 nested_id = at
             draft4 |= isinstance(x.get("$schema"), str) and "draft-04" in x["$schema"]
@@ -428,6 +434,8 @@ def check_json_schema(root: Any, what: str = "the JSON schema") -> None:
                 if isinstance(x.get(k), dict):
                     caps.defined(len(x[k]))
                     starts += [(d, f"{at}/{k}/{_key(n)}", id(d)) for n, d in x[k].items()]
+                elif isinstance(x.get(k), list) and x[k]:  # no draft allows one (an empty one is some clients' {})
+                    raise BoundError(f"{k!r} at {at} must be an object")
             props = x.get("properties")
             if isinstance(props, dict):
                 stack += [(v, f"{at}/properties/{_key(n)}", level + 1) for n, v in props.items()]

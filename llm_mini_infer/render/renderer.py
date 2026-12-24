@@ -5,7 +5,7 @@
 - **Special tokens:** the named ones from `tokenizer_config.json` (`bos_token`, `eos_token`, ...), passed to the
   template like `apply_chat_template` does, with request kwargs taking precedence.
 - **Tokenizer:** `tokenizers.Tokenizer.from_file("tokenizer.json")`, as shipped. Never transformers' class-based
-  loading: it builds a wrong tokenizer for Step-3.5.
+  loading: before 5.27 it built a wrong tokenizer for Step-3.5.
 """
 
 from __future__ import annotations
@@ -135,8 +135,9 @@ class Renderer:
 
     def render(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
                add_generation_prompt: bool = True, **kwargs: Any) -> str:
-        """`tokenizer.apply_chat_template(messages, tools=tools, tokenize=False, ...)`, exactly. Within the budget in
-        force (`jinja_env.operations`), else one of its own (`MAX_OPERATIONS`); past it, a TemplateError."""
+        """`tokenizer.apply_chat_template(messages, tools=tools, tokenize=False, ...)` for messages as `render.messages`
+        makes them (`jinja_env`). Within the budget in force (`jinja_env.operations`), else one of its own
+        (`MAX_OPERATIONS`); past it, a TemplateError."""
         source = select_template(self.templates, has_tools=tools is not None)
         template_kwargs = {**self.special_tokens, **kwargs}
         try:

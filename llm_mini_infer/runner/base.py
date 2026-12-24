@@ -216,7 +216,7 @@ class AttentionCounters(msgspec.Struct, frozen=True, kw_only=True):
     waited: int = 0
     # eager plans made without a split instead (correct, slower): every plan of uncertain lengths when the self-check
     # could not read the plan info; and a plan for which no safe chunk size was found, or whose re-plan reported a
-    # split of another chunk size, a guard that FlashInfer 0.7.2 to 0.7.7 do not reach
+    # split of another chunk size, a guard that FlashInfer 0.7.2 to 0.7.8 do not reach
     # (`FlashInferAttention._plan_safely`)
     unsplit: int = 0
     # the vision tower's plans that waited for their page-locked buffer's last copy (`FlashInferVisionAttention.waits`:

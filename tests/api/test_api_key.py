@@ -11,6 +11,7 @@ import pytest
 from llm_mini_infer.api.app import log_api_key
 from llm_mini_infer.api.auth import ApiKeys
 from tests.support.api_util import Server
+from tests.support.fixtures import require_qwen
 
 KEY = "sk-test-" + "z" * 24
 
@@ -51,6 +52,24 @@ def test_without_a_key_the_startup_line_is_informational_on_loopback(caplog, hos
     log_api_key(ApiKeys({}), host)
     (rec,) = lines(caplog)
     assert rec.levelno == logging.INFO and "every path is open" in rec.getMessage()
+
+
+def test_a_key_that_ends_in_spaces_or_a_line_break_opens_the_server(tmp_path) -> None:
+    """The spaces and tabs at the end of a header's value are no part of it (RFC 9110, 5.5), and uvicorn drops them; a
+    line break is in none, and a secret made with `echo` ends in one. A configured key that ends in some is the key
+    without them, whether the client sends the spaces or not."""
+    srv = Server(require_qwen(), tmp_path, env={"VLLM_API_KEY": KEY + " \t\r\n"}).start()
+    try:
+        for sent, status in ((KEY + " \t", 200), (KEY, 200), (KEY + "x", 401), (" \t", 401)):
+            c = srv.conn()
+            c.request("GET", "/v1/models", headers={"authorization": f"Bearer {sent}"})
+            assert c.getresponse().status == status, repr(sent)
+            c.close()
+    finally:
+        assert srv.stop() == 0, srv.log_path.read_text()[-3000:]
+    for key in (" \t", "\n"):
+        blank = ApiKeys({"VLLM_API_KEY": key})
+        assert blank.enabled and not blank.allows([(b"authorization", b"Bearer")])
 
 
 def test_the_harness_drops_the_key_variables_unless_the_test_sets_them(monkeypatch, tmp_path) -> None:

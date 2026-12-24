@@ -259,8 +259,6 @@ def _decode(decoder: msgspec.json.Decoder, body: bytes) -> Any:
         raise ApiError(400, f"invalid JSON: {exc}") from exc
     except RecursionError as exc:  # deeper than msgspec decodes (module docstring)
         raise ApiError(400, "invalid JSON: nested too deeply") from exc
-    except UnicodeDecodeError as exc:  # a string that is not UTF-8 (outside strings, msgspec raises DecodeError)
-        raise ApiError(400, f"invalid JSON: {exc}") from exc
 
 
 def decode_chat(body: bytes) -> ChatCompletionRequest:

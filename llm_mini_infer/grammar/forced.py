@@ -34,17 +34,17 @@ from decimal import Decimal
 from fractions import Fraction
 from typing import Any
 
-from .bounds import MAX_NESTING, BoundError, components, definition
+from .bounds import MAX_NESTING, BoundError, components, count, definition
 
-MAX_FORCED_RUN = 4_096  # bytes in a row: the first mask after a choice that enters such a run takes under 3 ms
+MAX_FORCED_RUN = 4_800  # bytes in a row: the first mask after a choice that enters such a run takes under 3 ms
 SAT = 1 << 30  # counts saturate here (minItems and counted repetition multiply)
-FORMAT_RUN = 8  # the most a `format` fixes in a row, its quotes included (llguidance 1.9.1's formats fix 1 or 2)
-# llguidance 1.9.1's formats: their strings' fewest characters, and their most where they are bounded (each character
+FORMAT_RUN = 8  # the most a `format` fixes in a row, its quotes included (llguidance 1.11.0's formats fix 1 or 2)
+# llguidance 1.11.0's formats: their strings' fewest characters, and their most where they are bounded (each character
 # of them one byte: ASCII, never escaped)
 SHORTEST = {"date": 10, "time": 9, "date-time": 20, "duration": 3, "email": 3, "hostname": 1, "ipv4": 7, "ipv6": 2,
             "uuid": 36, "uri": 2}
-FIXED_FORMATS = {"date": 10, "uuid": 36, "ipv4": 15, "ipv6": 39}
-NUMBER_RUN = 8  # the most a fraction's bounds or `multipleOf` fix of its digits (measured: 5), but where they fix one
+FIXED_FORMATS = {"date": 10, "uuid": 36, "ipv4": 15, "ipv6": 45}
+NUMBER_RUN = 8  # the most a fraction's short bounds or `multipleOf` fix of its digits (measured: 6), if not all of them
 _I64 = (-(1 << 63), (1 << 63) - 1)  # llguidance's integers
 MAX_GROUPS = 128  # a pattern's groups nested at most (llguidance's own parser refuses about 130)
 
@@ -164,16 +164,16 @@ def lcp(texts: list[bytes]) -> int:
     return n
 
 
-def literals(texts: list[bytes], at: str) -> Run | None:
+def literals(texts: list[bytes], at: str, zero: bool = False) -> Run | None:
     """A choice of fixed texts (enum values), counted exactly: the common prefix, then each value's rest after the
-    first byte that differs."""
+    first byte that differs. `zero`: a value holds the number 0, which `-0` spells too, so its `0` can follow a `-`."""
     texts = sorted(set(texts))
     if not texts:
         return None
     if len(texts) == 1:
         return Run.text(len(texts[0]), at)
     common = lcp(texts)
-    tail = max(len(t) for t in texts) - common - 1
+    tail = max(len(t) for t in texts) - common - 1 + zero
     return Run(common, tail, tail, at)
 
 
@@ -532,7 +532,7 @@ class Runs:
         if any(_inexact(v) for v in values):  # spelled perhaps as llguidance does not: the shortest bounds it
             texts = sorted(set(texts))
             return choice([Run.text(len(x), at, False) for x in texts], at)
-        return literals(texts, at)
+        return literals(texts, at, self.syntax.json and any(map(_zero, values)))
 
     def _typed(self, t: str, s: dict, at: str) -> Run | None:
         syn = self.syntax
@@ -578,8 +578,7 @@ class Runs:
         if value is not None:  # more keys, unless their value can produce nothing
             more = (syn.item_sep + (b'"' if syn.json else b""), b'"' if syn.json else b"", value)
         if syn.json and ("minProperties" in s or "maxProperties" in s):  # a count can force any choice
-            lo = s["minProperties"] if _count(s.get("minProperties")) else 0
-            hi = s["maxProperties"] if _count(s.get("maxProperties")) else None
+            lo, hi = count(s.get("minProperties")) or 0, count(s.get("maxProperties"))
             live = [(k, v, req) for k, v, req in items if v is not None or req]
             need = sum(req for _, _, req in live)
             if (more is None and lo > len(live)) or (hi is not None and hi < need):
@@ -596,8 +595,7 @@ class Runs:
         prefix = s["prefixItems"] if isinstance(s.get("prefixItems"), list) else \
             s["items"] if isinstance(s.get("items"), list) else []
         rest = s.get("additionalItems", True) if isinstance(s.get("items"), list) else s.get("items", True)
-        lo = s["minItems"] if syn.json and _count(s.get("minItems")) else 0
-        hi = s["maxItems"] if syn.json and _count(s.get("maxItems")) else None
+        lo, hi = (count(s.get("minItems")) or 0, count(s.get("maxItems"))) if syn.json else (0, None)
         items = [self.of(x, f"{at}/prefixItems/{i}") for i, x in enumerate(prefix)]
         tail = self.of(rest, f"{at}/items")
         if not any(x is not None and x.maybe for x in [*items, tail]):
@@ -612,8 +610,7 @@ class Runs:
         return either(full, bare, at)
 
     def _string(self, s: dict, at: str) -> Run | None:
-        lo = s["minLength"] if _count(s.get("minLength")) else 0
-        hi = s["maxLength"] if _count(s.get("maxLength")) else None
+        lo, hi = count(s.get("minLength")) or 0, count(s.get("maxLength"))
         if hi is not None and lo > hi:
             return None
         pattern, fmt = s.get("pattern"), s.get("format")
@@ -699,10 +696,6 @@ def _counted(items: list[tuple[bytes, Run | None, bool]], at: str, sep: bytes, m
     return Run(first, end, max(best, end, first), at)
 
 
-def _count(x: Any) -> bool:
-    return isinstance(x, int) and not isinstance(x, bool) and x >= 0
-
-
 def _inexact(v: Any) -> bool:
     """Whether a value holds a number llguidance may spell otherwise (a float, an integer past 2**53)."""
     if isinstance(v, float) or (isinstance(v, int) and not isinstance(v, bool) and abs(v) >= 1 << 53):
@@ -712,6 +705,13 @@ def _inexact(v: Any) -> bool:
     if isinstance(v, dict):
         return any(map(_inexact, v.values()))
     return False
+
+
+def _zero(v: Any) -> bool:
+    """Whether a value holds the number 0 at any depth."""
+    if isinstance(v, list | dict):
+        return any(map(_zero, v.values() if isinstance(v, dict) else v))
+    return isinstance(v, int | float) and not isinstance(v, bool) and v == 0
 
 
 def _key(name: str) -> str:
@@ -728,8 +728,9 @@ def _decimal(x: Fraction) -> str:
 
 def _number(s: dict, integer: bool, at: str) -> Run | None:
     """A number's fixed digits, its bounds read as llguidance reads them (doubles; the larger lower bound and the
-    smaller upper one, an exclusive one on a tie): all of them when they and `multipleOf` leave one value; else an
-    integer's least and greatest values' common prefix (`_int_range`), a fraction's longest bound and 2. Where
+    smaller upper one, an exclusive one on a tie): all of them when they and `multipleOf` leave one value, but for 0,
+    which llguidance takes in any spelling (`-0`, a fraction's `0.00`); else an integer's least and greatest values'
+    common prefix (`_int_range`), a fraction's longest bound and 2. Where
     llguidance's own reading may leave one value the count's does not, fixed throughout at the longest: a float bound
     its parser may read a double off (`_loose`), a few multiples between fractional bounds
     (its digit ranges leave some out), bounds past 10**15 less than 2 apart. None when the bounds leave no value."""
@@ -744,6 +745,7 @@ def _number(s: dict, integer: bool, at: str) -> Run | None:
         return Fraction(repr(v)) if math.isfinite(v) else None
     lo, hi, xlo, xhi, step = (num(k) for k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
                                                 "multipleOf"))
+    step = abs(step) if step else None  # llguidance reads a negative one by its size, and refuses 0 itself
     has_lo, has_hi = lo is not None or xlo is not None, hi is not None or xhi is not None
     loose = any(isinstance(v, float) and _loose(v)
                 for v in (s.get(k) for k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")))
@@ -759,7 +761,7 @@ def _number(s: dict, integer: bool, at: str) -> Run | None:
         widest = max(len(str(a)), len(str(b))) + 1
         if loose and has_lo and has_hi:
             return Run.text(widest, at, False).sure(True)
-        if step is not None and step > 0:
+        if step is not None:
             unit = step.numerator // math.gcd(step.numerator, step.denominator)  # the integers it divides
             m1, m2 = -((-a) // unit) * unit, (b // unit) * unit
             if m1 > m2:  # past 2**53 a double's rounding may be what leaves no multiple
@@ -769,11 +771,15 @@ def _number(s: dict, integer: bool, at: str) -> Run | None:
         if a > b:
             return None
         if a == b:
-            return Run.text(len(lo_t), at)
+            return Run.text(len(lo_t), at) if a else Run(0, 1, 1, at)
         common = lcp([lo_t, hi_t])
         tail = max(len(lo_t), len(hi_t)) - common - 1 if has_lo and has_hi else 0  # -1000 is longer than -999
         if has_lo and not has_hi and a < 0:  # the negatives down to `a`: its digits after `-` (`-1`)
             tail = max(tail, len(lo_t) - 1)
+        if a == 0:  # `-0`: no other negative, so the `0` is fixed
+            tail = max(tail, 1)
+        if step is not None and has_lo != has_hi:  # near one bound, what is left of the last multiple's digits
+            tail = max(tail, len(lo_t if has_lo else hi_t))
         if step is not None:  # a multiple's own digits: `-0` at the start, its zeros at the end (`000` of 1000)
             zeros = len(str(unit)) - len(str(unit).rstrip("0"))
             common, tail = common + 1, tail + 1 + zeros
@@ -782,7 +788,7 @@ def _number(s: dict, integer: bool, at: str) -> Run | None:
     high = min((x, -(x is xhi)) for x in (hi, xhi) if x is not None) if has_hi else None
     if low is not None and high is not None and (low[0] > high[0] or (low[0] == high[0] and (low[1] or high[1]))):
         return None
-    if step is not None and step > 0 and low is not None and high is not None:
+    if step is not None and low is not None and high is not None:
         k1, k2 = math.ceil(low[0] / step), math.floor(high[0] / step)
         k1 += low[1] and k1 * step <= low[0]
         k2 -= bool(high[1]) and k2 * step >= high[0]
@@ -792,16 +798,16 @@ def _number(s: dict, integer: bool, at: str) -> Run | None:
         if k2 - k1 < 3:  # one of a few multiples: perhaps the one llguidance's digit ranges leave
             return Run.text(max(longest, *(len(_decimal(k * step)) + 2 for k in (k1, k2))), at, False)
     if low is not None and high is not None and low[0] == high[0]:
-        sign = low[0] == 0 and math.copysign(1.0, s["minimum"]) < 0  # a minimum of -0.0 writes `-0`
-        return Run.text(len(_decimal(low[0])) + sign + 2 * loose, at, not loose)
+        if low[0] == 0:
+            return Run(0, 1, 1, at)
+        return Run.text(len(_decimal(low[0])) + 2 * loose, at, not loose)
     if not texts:
         return free(at) if step is None else Run(NUMBER_RUN, NUMBER_RUN, NUMBER_RUN, at)
     if low is not None and high is not None and max(abs(low[0]), abs(high[0])) >= 10 ** 15 and \
             high[0] - low[0] < 2:  # digits past a double's: perhaps one value
         return Run.text(longest, at, False)
-    if has_lo and has_hi:
-        return Run(max(longest, NUMBER_RUN), max(longest, NUMBER_RUN), max(longest, NUMBER_RUN), at)
-    return Run(NUMBER_RUN, NUMBER_RUN, NUMBER_RUN, at)  # one bound: llguidance's range fixes a few digits too
+    n = max(longest, NUMBER_RUN)  # one bound fixes digits too: `-0.99999` as a maximum, the nines after `-0`
+    return Run(n, n, n, at)
 
 
 def _loose(v: float) -> bool:
@@ -814,7 +820,7 @@ def _loose(v: float) -> bool:
 
 
 def _int_range(s: dict) -> tuple[int | None, int | None] | None:
-    """An integer's least and greatest values as llguidance 1.9.1 reads its bounds: each a double (so 10**17 + 5 is
+    """An integer's least and greatest values as llguidance 1.11.0 reads its bounds: each a double (so 10**17 + 5 is
     10**17), the larger lower bound and the smaller upper one, an exclusive one moved by 1.0 in doubles (no move past
     2**53) or rounded inward, then cast to 64 bits, saturating (None: no bound). None when its check of the doubles
     finds no value: a lower bound above the upper one, or equal to it with either exclusive."""

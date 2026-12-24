@@ -57,7 +57,7 @@ The author of llm-mini-infer wrote the harness, the engines' settings are not al
 
 ## Quickstart
 
-You need an SM120 GPU with enough memory, such as the RTX PRO 6000 Blackwell (96 GB), an NVIDIA driver for CUDA 13.0 and the NVIDIA Container Toolkit. This command serves Gemma 4 31B in FP8 with its assistant as the drafter. The first start downloads both (about 34 GB) into the cache volume.
+You need an SM120 GPU with enough memory, such as the RTX PRO 6000 Blackwell (96 GB), NVIDIA driver 580 or newer and the NVIDIA Container Toolkit. Driver 580 is [NVIDIA's minimum for CUDA 13](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html). llm-mini-infer is tested on driver 595; a CUDA 12 driver is untested. This command serves Gemma 4 31B in FP8 with its assistant as the drafter. The first start downloads both (about 34 GB) into the cache volume.
 
 ```bash
 export LLM_MINI_INFER_API_KEY=$(openssl rand -hex 16)

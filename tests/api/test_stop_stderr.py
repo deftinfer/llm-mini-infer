@@ -5,6 +5,7 @@ line."""
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import re
@@ -125,6 +126,74 @@ def test_a_clean_stop_logs_to_the_last_line_and_the_engine_logs_nothing_while_it
                   ["engine loop stopped after", "stopped (exit code 0)"]):
         at = [next(i for i, x in enumerate(lines) if text in x) for text in order]
         assert at == sorted(at) and at[-1] == len(lines) - 1, lines[ready:]
+
+
+# A library whose code still prints when the engine's interpreter ends, after every exit function that the process
+# registered itself, and leaves out the last newline, as triton 3.9's report does. Python's own fatal error can then end
+# the process, or a second SIGTERM (Python drops the process's handlers as it ends), or it hangs until the launcher's
+# kill. The engine's start fails where the test says so. sitecustomize loads as Python starts
+LIBRARY = """
+import atexit, ctypes, multiprocessing, os, signal, time
+
+
+@atexit.register
+def end():
+    if multiprocessing.current_process().name == "llm-mini-infer-engine":
+        os.write(2, b"library: leaked 4 instances!\\nSee its documentation")
+        if os.environ["LIBRARY"] == "crashes":
+            ctypes.pythonapi.Py_FatalError(b"a library's defect")
+        if os.environ["LIBRARY"] == "is stopped":
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGTERM)
+        if os.environ["LIBRARY"] == "hangs":
+            time.sleep(60)
+
+
+if os.environ["ENGINE"] == "fails":
+    from llm_mini_infer.engine import process
+
+    def build_runner(*_):
+        raise RuntimeError("no runner")
+
+    process.build_runner = build_runner
+"""
+
+
+@pytest.mark.parametrize("library, engine", [
+    *itertools.product(["reports", "is stopped", "crashes"], ["stops", "fails"]), ("hangs", "stops")])
+def test_the_log_takes_what_a_library_prints_as_the_engine_ends_if_it_crashes_or_hangs(tmp_path, monkeypatch, library,
+                                                                                       engine) -> None:
+    """After a stop and after a failed start. The launcher logs it, with the signal's name; its last line is a line of
+    its own."""
+    (tmp_path / "sitecustomize.py").write_text(LIBRARY)
+    monkeypatch.setenv("LIBRARY", library)
+    monkeypatch.setenv("ENGINE", engine)
+    monkeypatch.setenv("PYTHONPATH", f"{tmp_path}{os.pathsep}{ROOT}")
+    srv = PipedServer(require_qwen(), tmp_path, extra=LOG)
+    ends, fails = {"crashes": "SIGABRT", "hangs": "SIGKILL"}.get(library), engine == "fails"
+    with pytest.raises(RuntimeError, match="server exited") if fails else contextlib.nullcontext():
+        srv.start()
+    code = srv.stop()
+    log = srv.log_path.read_text()
+    assert code == fails and ("engine startup failed: RuntimeError: no runner" in log) is fails, log[-3000:]
+    said = (rf"WARNING \S+ \S+ \[launcher\] llm-mini-infer-engine: {ends} as its interpreter ended; it printed\n"
+            r"library: leaked 4 instances!\nSee its documentation"
+            + (r"[^\n]*Fatal Python error: .*a library's defect" if library == "crashes" else "$"))
+    assert bool(re.search(f"^{said}", log, re.M)) is ("leaked" in log) is bool(ends), log[-3000:]
+    assert log.count("as its interpreter ended") == bool(ends), log[-3000:]
+    assert re.fullmatch(rf"INFO \S+ \S+ \[launcher\] stopped \(exit code {code}\)", log.splitlines()[-1]), log[-3000:]
+
+
+def test_a_stop_signal_ends_an_engine_whose_interpreter_ends(tmp_path) -> None:
+    """Python drops the process's own handlers there. So an engine that hangs, its launcher gone, stops on SIGTERM."""
+    code = ("import atexit, os, signal, sys, types\nfrom llm_mini_infer.engine import process\n\n\n"
+            "class Late:\n    def __del__(self, kill=os.kill, pid=os.getpid(), term=signal.SIGTERM):\n"
+            "        kill(pid, term)\n\n\nsignal.signal(signal.SIGTERM, lambda *_: None)\n"
+            "atexit.register(process._stderr_aside, sys.argv[1])\n"
+            "sys.modules['late'] = types.SimpleNamespace(late=Late())\n")
+    p = subprocess.run([sys.executable, "-c", code, str(tmp_path)], cwd=ROOT, capture_output=True, text=True,
+                       timeout=120)
+    assert p.returncode == -signal.SIGTERM and p.stderr == "", (p.returncode, p.stderr[-3000:])
 
 
 def test_a_port_in_use_fails_the_start_with_its_message(tmp_path) -> None:

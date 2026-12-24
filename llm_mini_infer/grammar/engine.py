@@ -13,7 +13,7 @@
   refuses to start when the model's stop ids miss the grammar's EOS;
 - compiled grammars are cached by their text (`Grammars`), and each request gets a clone (`deep_copy`, far cheaper
   than a compile). The clones share the compile's lexer (llguidance's Python `deep_copy` is a shallow clone), whose
-  error is sticky: once a mask or token needs more lexer states or fuel than the library's limits allow, every clone
+  error is sticky: once a mask or token needs more lexer states or fuel than its limits (`spec.matcher`), every clone
   fails at its next mask or token that needs it. A request that fails so drops its compile from the caches
   (`Grammars.drop`), and the next request with the text compiles it afresh;
 - a compile and a forced prefix run on a thread with a large stack (`grammar.threads`). The engine's builds run beside
@@ -41,7 +41,7 @@ from typing import Any, NamedTuple, Protocol
 import numpy as np
 
 from . import GrammarError
-from .spec import clean_error
+from .spec import clean_error, matcher
 from .threads import CompileThreads
 
 log = logging.getLogger(__name__)
@@ -114,7 +114,7 @@ class LLGuidance:
             if eos_id is None:
                 raise ValueError(f"{tokenizer_json} has no token {eos!r} (the tokenizer's eos_token)")
             eos = (eos_id,)
-        self._llg, self.version = llguidance, llguidance.__version__
+        self.version = llguidance.__version__
         self.tokenizer = llguidance.LLTokenizer(tok.to_str(), n_vocab=vocab_size, eos_token=list(eos))
         self.executor = llguidance.LLExecutor(num_threads=threads)
         self.vocab_size, self.eos, self.threads = vocab_size, tuple(eos), threads
@@ -123,7 +123,7 @@ class LLGuidance:
         self.build_s = time.perf_counter() - t0
 
     def compile(self, text: str) -> Any:
-        m = self._llg.LLMatcher(self.tokenizer, text, log_level=0)
+        m = matcher(self.tokenizer, text)
         if m.is_error():
             raise GrammarError(clean_error(m.get_error()))
         return m
@@ -146,7 +146,7 @@ class LLGuidance:
         buffer kept for it, then its nonzero words, which is cheaper than going through `compute_bitmask`'s bytes.
 
         `own`: a build job's, beside the engine thread's `fill`. The mask goes into the calling thread's buffer through
-        the matcher's own `unsafe_compute_mask_ptr`, not the executor: at 1.9.1 the executor computes a lone matcher's
+        the matcher's own `unsafe_compute_mask_ptr`, not the executor: at 1.11.0 the executor computes a lone matcher's
         mask the same way (no pool), and llguidance documents no concurrent use of it. A matcher's mask releases the
         GIL; clones of one compiled grammar take turns on the lock their caches share."""
         if own:
@@ -368,8 +368,8 @@ class Grammars:
         fast-forward token while the mask allows it alone, one at a time, never an EOS, at most `FORCED_MAX`. Compact
         JSON with a fixed first key forces `{"` and the key's tokens (two for a one-token key). The `":` after the key
         is forced bytes, not a forced token, when the first value can start in a way that merges with it (`":-`,
-        `":"...`); where the value's first byte is fixed (an enum, an integer with a minimum of 0, a boolean, an object)
-        the prefix goes on with the `":`-led token. `no_forcing` grammars (auto, xgrammar) force none."""
+        `":"...`); where none does (an integer with a minimum of 1, an enum of such, an object, on Gemma 4 a
+        boolean) the prefix goes on with the `":`-led token. `no_forcing` grammars (auto, xgrammar) force none."""
         got = self._forced.get(text)
         if got is None:
             compiled = self.compile(text)

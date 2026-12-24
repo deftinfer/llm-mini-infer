@@ -13,9 +13,9 @@ with its last token but not after it. `fill` follows llguidance's draft rule: a 
 each draft the grammar accepts (an EOS included), stopping at the first one it rejects or once the grammar has stopped,
 and the matcher rolled back.
 
-**llguidance's mask cache, as a check.** llguidance (through 1.9.1) keeps the last full mask a matcher computed in a
-cache that `rollback` leaves and `deep_copy` copies, so a matcher that computed masks along drafts and rolled them back
-can serve a later state of another branch the abandoned one's mask (tests/structured/test_masks_after_drafts.py). The
+**llguidance's mask cache, as a check.** llguidance keeps the last full mask a matcher computed in a cache that
+`deep_copy` copies and, before 1.10, `rollback` left, so a matcher that computed masks along drafts and rolled them back
+could serve a later state of another branch the abandoned one's mask (tests/structured/test_masks_after_drafts.py). The
 fake has no cache; instead each matcher remembers the state it computed a mask at for every token count, across
 rollbacks and into its copies, and `words` raises `StaleMask` when it computes a mask at a token count where it earlier
 computed one in another state: where llguidance's cache could serve the wrong mask (the fake's check is stricter, as if
@@ -236,7 +236,7 @@ class FakeMatcher:
         was = self.masked.setdefault(self.n, (self.h, self.term))
         if was != (self.h, self.term):
             raise StaleMask(f"a mask at {self.n} tokens on a branch other than the one its matcher computed a mask at "
-                            f"before: llguidance (through 1.9.1) could serve that branch's mask here")
+                            f"before: llguidance before 1.10 could serve that branch's mask here")
         g = self._g
         bits = np.zeros(g.words * 32, bool)
         bits[:g.vocab_size] = self.allowed()

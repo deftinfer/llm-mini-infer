@@ -575,7 +575,7 @@ def test_the_tower_reads_the_real_checkpoints_names() -> None:
                                                     (2, 7, 72, False), (1, 8, 72, False)])
 def test_the_fused_glue_runs_where_its_sum_is_torchs(monkeypatch, n, h, d, fused) -> None:
     """The tower's fused glue (`vision_qkv`) runs only where its sum of squares takes torch's order, so its output is
-    the torch ops' bit for bit: torch's mean (2.13 to 2.14.1) over a last dimension below 128 reduces each output in
+    the torch ops' bit for bit: torch's mean (2.13 to 2.16.0) over a last dimension below 128 reduces each output in
     one warp from 16 outputs on; with fewer and a head dim past 64, in a 64-lane block that adds element l + 64 before
     l + 32, and the torch ops run (never in Gemma 4's tower: 16 heads). The kernel library is a stand-in here."""
     from llm_mini_infer.models.gemma4 import vision as gv

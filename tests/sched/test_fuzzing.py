@@ -86,6 +86,12 @@ def test_the_cap_reaches_the_campaign_suites_alone(monkeypatch) -> None:
     assert capped == set(SUITES.values())
 
 
+def test_a_campaign_draws_anew_for_each_seed() -> None:
+    """Hypothesis' own profile for CI, the default on Actions, ignores a seed (`derandomize`), and another profile
+    inherits that."""
+    assert not settings.get_profile("long").derandomize
+
+
 def test_the_campaign_orders_runs_by_the_latest_campaign_of_each_suite(tmp_path) -> None:
     def campaign(name: str, examples: int, runs: list[tuple[str, str, float]]) -> None:
         (tmp_path / name).mkdir()

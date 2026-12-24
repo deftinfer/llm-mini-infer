@@ -16,9 +16,11 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import re
 import time
+from collections.abc import Callable
 
 import numpy as np
 import pytest
@@ -27,7 +29,7 @@ from llm_mini_infer.grammar import GrammarError
 from llm_mini_infer.grammar.spec import json_schema_grammar
 from llm_mini_infer.grammar.tools import ToolSchemaError, call_grammar
 
-from ..support.grammar_cases import IDS, MODES, build, obj, tool
+from ..support.grammar_cases import IDS, MODES, build, compiled_on_threads, obj, tool
 from ..support.timing import least_each, under
 
 N = {"type": "null"}
@@ -409,9 +411,7 @@ def test_the_undercounts_are_counted(name) -> None:
 
 NUMBER_CASES = {  # numbers (llguidance forced, against the count before the fix), each in an array
     "bounds that meet beside an exclusive one": ({"type": "number", "minimum": 123456, "maximum": 123456,
-                                                  "exclusiveMinimum": 0}, 600),  # 4,200, 17
-    "-0.0 beside a larger exclusive bound": ({"type": "number", "minimum": -0.0, "maximum": 0.0,
-                                              "exclusiveMaximum": 1}, 2100),  # 6,300, 17
+                                                  "exclusiveMinimum": 0}, 700),  # 4,900, 17
     "a few multiples between fractional bounds": ({"type": "number", "minimum": 1e-05, "maximum": 0.50001,
                                                    "multipleOf": 0.25}, 900),  # 4,500, 19
     "an exclusive fractional bound and a multiple": ({"type": "number", "exclusiveMinimum": 123.456,
@@ -437,14 +437,16 @@ def test_numbers_leaving_one_value_are_counted(name) -> None:
 
 
 def test_a_number_s_edges_are_counted() -> None:
-    """A multiple's own digits at either end of an integer range (`-0` of multiples of 3 from -1, the `000` of 1000)
-    and a negative lower bound's digits after its `-` are in its run; one value past 2**53 whose double is no multiple
-    of `multipleOf` may be llguidance's one value, so it builds."""
+    """A multiple's own digits at either end of an integer range (`-0` of multiples of 3 from -1, the `000` of 1000),
+    the last multiple's below one bound (98760, of 12345 up to 100000) and a negative lower bound's digits after its
+    `-` are in its run; one value past 2**53 whose double is no multiple of `multipleOf` may be llguidance's one value,
+    so it builds."""
     import llguidance
 
     for schema in ({"type": "integer", "minimum": -1, "maximum": 9, "multipleOf": 3},
                    {"type": "integer", "exclusiveMaximum": 1e16, "multipleOf": 7},
                    {"type": "integer", "maximum": 9223372036854775807, "multipleOf": 1000},  # its `000`
+                   {"type": "integer", "maximum": 100000, "multipleOf": 12345},  # `8760`
                    {"type": "integer", "exclusiveMinimum": -1.5, "minimum": -1.5}):  # `-1`'s 1
         text = llguidance.LLMatcher.grammar_from_json_schema(json.dumps(schema),
                                                              defaults={"whitespace_flexible": False})
@@ -452,6 +454,37 @@ def test_a_number_s_edges_are_counted() -> None:
     big = {"type": "number", "minimum": 123456789012345678, "maximum": 123456789012345678, "multipleOf": 3}
     for mode in RESPONSE:
         assert json_schema_grammar(obj({"a": big}), mode, mode == "guidance")
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("kind", ["integer", "number"])
+def test_a_multiple_of_zero_or_below(kind, mode) -> None:
+    """llguidance refuses 0 and reads a negative one by its size. On an integer both failed in the count (a 500). Gemma
+    4's call grammar does not enforce the keyword."""
+    def error(step: float) -> str:
+        return compiled_on_threads(build(mode, obj({"a": {"type": kind, "multipleOf": step}})))
+
+    assert error(0) == error(0.0) == ("" if mode == "gemma4" else "invalid multiple of")
+    assert error(-5) == error(-0.5) == ""
+    for more in ({}, {"minimum": 7, "maximum": 13}, {"minimum": -3}, {"maximum": 100_000}):
+        assert count({"type": kind, "multipleOf": -10, **more}) == count({"type": kind, "multipleOf": 10, **more})
+
+
+@pytest.mark.parametrize("bound, start", [({"maximum": -0.99999999999999}, "-0"), ({"minimum": 0.99999999999999}, "0"),
+                                          ({"exclusiveMaximum": -0.9999999999}, "-0")], ids=json.dumps)
+def test_one_long_bound_s_digits_are_counted(bound, start) -> None:
+    """After `-0`, a maximum of -0.99999999999999 forces the point and its 14 nines."""
+    import llguidance
+
+    from llm_mini_infer.grammar import spec
+
+    schema = {"type": "number", **bound}
+    text = llguidance.LLMatcher.grammar_from_json_schema(json.dumps(schema))
+    tok = spec._check_tokenizer()
+    m = llguidance.LLMatcher(tok, text, log_level=0)
+    assert m.consume_tokens(tok.tokenize_bytes(start.encode()))
+    fixed = len(m.compute_ff_bytes())
+    assert 8 < fixed <= count(schema)
 
 
 @pytest.mark.parametrize("pattern", ["\\s*", "[ ]*", "[ ]?", "[\\n ]*", "[ \\t\\n]{0,4}"])
@@ -579,7 +612,7 @@ def test_the_count_bounds_llguidance_on_random_tools(monkeypatch) -> None:
 ])
 def test_the_count_equals_llguidance_s_on_plain_shapes(schema, run) -> None:
     """The DAG of `null`s counts 123 bytes at depth 3 and 1,075 at 6, and each of these the run llguidance forces
-    (measured with `compute_ff_bytes` on llguidance 1.9.1)."""
+    (measured with `compute_ff_bytes` on llguidance 1.11.0)."""
     import llguidance
 
     assert count(schema) == run
@@ -609,7 +642,7 @@ def test_scaled_repeated_classes_floats_and_integers_are_refused() -> None:
     fixes text between tokens, and an integer outside the supported integer range, refused before it is built."""
     for schema, match in (
             (obj({"a": {"type": "string", "pattern": "^([aa]b){3000}$"}}), "bytes of output in a row"),
-            (obj({"a": {"const": [1e300] * 14}}), "bytes of output in a row"),
+            (obj({"a": {"const": [1e300] * 16}}), "bytes of output in a row"),
             (obj({"a": N}) | {"x-guidance": {"whitespace_pattern": "\\n{5000}"}}, "whitespace_pattern fixes text"),
             (obj({"a": {"const": -(1 << 63) + 1}}), "an integer outside the supported integer range"),
             (obj({"a": {"enum": [[-(1 << 63)]]}}), "an integer outside the supported integer range")):
@@ -686,7 +719,7 @@ def test_a_tool_s_call_counts_its_syntax(fam) -> None:
         built(params)
     for params in (obj({"a": {"const": "x" * n}}),
                    obj({"a": {"const": "x" * (n // 2)}, "b": {"const": "y" * (n // 2)}}),
-                   obj({"a": obj({k: N for k in ("p" * 400, "q" * 400, "r" * 400)} | {"s" * 3000: N},
+                   obj({"a": obj({k: N for k in ("p" * 400, "q" * 400, "r" * 400)} | {"s" * 3600: N},
                                  additionalProperties=False)})):
         with pytest.raises(ToolSchemaError, match=r"'f''s call fixes .* bytes of output in a row"):
             built(params)
@@ -721,11 +754,11 @@ SHAPES = {  # costly shapes under canonical forcing (guidance-ai/llguidance#440)
     "(x{100}){100}": obj({"a": {"type": "string", "pattern": "^(x{100}){100}$"}}),
     "(x+){5000}": obj({"a": {"type": "string", "pattern": "^(x+){5000}$"}}),
     "a length leaving one string": obj({"a": {"type": "string", "pattern": "^(x|yy){5000}$", "maxLength": 5000}}),
-    "long separators": obj({k: N for k in "abcdefgh"}) | {"x-guidance": {"item_separator": "," * 600}},
+    "long separators": obj({k: N for k in "abcdefgh"}) | {"x-guidance": {"item_separator": "," * 700}},
     "a definition's end into the next key": {
         "$defs": {"E": obj({"e": {"const": "x" * 3000}}, additionalProperties=False)},
         **obj({"d": {"$ref": "#/$defs/E"}, "z" * 3000: N}, additionalProperties=False)},
-    "numbers of 301 digits": obj({f"n{i}": {"type": "number", "minimum": 1e300, "maximum": 1e300} for i in range(14)},
+    "numbers of 301 digits": obj({f"n{i}": {"type": "number", "minimum": 1e300, "maximum": 1e300} for i in range(16)},
                                  additionalProperties=False),
 }
 RAW = {"pattern_probe rep 100000", "(x{100}){100}", "(x+){5000}", "a length leaving one string"}  # Qwen: raw text
@@ -751,7 +784,7 @@ def test_the_forced_run_shapes_are_refused_at_once(name, mode) -> None:
 
 # -- patterns ---------------------------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("pattern, run, llg", [  # the count, and the run llguidance 1.9.1 forces
+@pytest.mark.parametrize("pattern, run, llg", [  # the count, and the run llguidance 1.11.0 forces
     ("^x{100}$", 102, 102), ("^x{50,100}$", 51, 51), ("^[a-z]{100}$", 1, 1), ("^.{100}$", 6, 1), ("x{100}", 2, 1),
     ("^y{10}x+x{5}$", 18, 17), ("^(x+){50}$", 51, 51), ("^y{10}(x|xx)x{5}$", 18, 17), ("^[x]{20}$", 22, 22),
     ("^[x&&x]{20}$", 122, 22), ("(?i)^abc$", 5, 1), ('^"{5}$', 12, 12), ("^x{20}$|^y{20}$", 21, 20),
@@ -778,12 +811,13 @@ def test_a_pattern_the_count_cannot_read_is_refused(pattern) -> None:
         json_schema_grammar(obj({"a": {"type": "string", "pattern": pattern}}), "guidance", True)
 
 
-FORMATTED = [  # a pattern beside a format, and the run llguidance 1.9.1 forces: the format rules out its choices
+FORMATTED = [  # a pattern beside a format, and the run llguidance 1.11.0 forces: the format rules out its choices
     ("email", '^[x"]{60}@a\\.com$', 68), ("email", '^([x"]{100}@c\\.com)?$', 108), ("uuid", "^(a|-)*$", 38),
     ("date-time", "^(1|-|T|:|Z)*$", 20), ("email", "^(x{100})*@a\\.com$", 101), ("hostname", "^(a|\\.)*$", 2),
     ("date", "^(1999-01-01)?$", 12), ("email", "^x*@a\\.com$", 6), ("uri", "^https:", 7),
     ("uri", "^(wss?|wss?\\+unix)://", 7), ("ipv4", "^(1|\\.)*$", 2), ("time", "^(1|:|Z)*$", 11),
-    ("duration", "^P(1|D)*$", 3), ("ipv6", "^(a|:)*$", 1)]
+    ("duration", "^P(1|D)*$", 3), ("ipv6", "^(a|:)*$", 1),
+    ("ipv6", "^1111:2222:3333:4444:5555:6666:255\\.255\\.255\\.255$", 47)]
 
 
 @pytest.mark.parametrize("fmt, pattern, llg", FORMATTED)
@@ -801,11 +835,15 @@ def test_a_pattern_beside_a_format_counts_what_their_intersection_can_fix(fmt, p
 
 
 def test_a_pattern_beside_a_format_builds_and_its_run_is_capped() -> None:
-    """Real cases build (`^https:` beside `uri`); 50 copies of a 108-byte intersection are past the cap."""
+    """Real cases build (`^https:` beside `uri`), and so do 97 `ipv6` addresses in a row, each counted at the format's
+    longest; 50 copies of a 108-byte intersection are past the cap."""
     for fmt, pattern in (("uri", "^https:"), ("uri", "^(wss?|wss?\\+unix)://"), ("email", "^[^@]+@[^@]+$")):
         schema = obj({"a": {"type": "string", "format": fmt, "pattern": pattern}})
         for mode in RESPONSE:
             assert json_schema_grammar(schema, mode, mode == "guidance")
+    address = {"type": "string", "format": "ipv6", "pattern": "^([0-9a-f]{4}:){7}[0-9a-f]{4}$"}
+    for mode in RESPONSE:
+        assert json_schema_grammar({"type": "array", "items": address, "minItems": 97}, mode, mode == "guidance")
     long = {"type": "string", "format": "email", "pattern": '^([x"]{100}@c\\.com)?$'}
     for mode in RESPONSE:
         refused(mode, {"type": "array", "items": long, "minItems": 50})
@@ -822,7 +860,7 @@ BIG = [  # integer ranges of 16 to 19 digits: llguidance reads each bound as a d
 @pytest.mark.parametrize("kind", ["integer", "number"])
 @pytest.mark.parametrize("lo, hi, llg", BIG)
 def test_a_number_s_bounds_are_read_as_llguidance_reads_them(lo, hi, llg, kind) -> None:
-    """Its bounds as doubles (an integer's moved inward and cast to 64 bits) as llguidance 1.9.1 does:
+    """Its bounds as doubles (an integer's moved inward and cast to 64 bits) as llguidance 1.11.0 does:
     10**17..10**17 + 5 is one value, fixed throughout (once counted 17, forced 18), an integer's or a number's.
     The count is what llguidance forces, or above it; in an array of 20, the run joins the items."""
     import llguidance
@@ -853,19 +891,22 @@ def test_integers_of_one_double_are_refused() -> None:
     assert count(draft4) == 4
 
 
-def test_a_minimum_of_negative_zero_writes_its_sign() -> None:
-    """llguidance writes `-0` for a number whose minimum is -0.0 and whose bounds meet (once counted 1); an
-    array of 1,400 of them fixes 4,201 bytes, past the cap."""
+@pytest.mark.parametrize("schema", [
+    {"type": "number", "minimum": -0.0, "maximum": -0.0}, {"type": "number", "minimum": 0, "maximum": 0},
+    {"type": "integer", "minimum": 0, "maximum": 0}, {"type": "integer", "minimum": 0}, {"enum": [0, 1]},
+    {"type": "integer", "minimum": -3, "multipleOf": 10},
+])
+def test_zero_is_a_choice_of_its_spellings(schema) -> None:
+    """llguidance takes the number 0 as `0` or `-0` (a fraction as `0.00` too): bounds that leave it alone fix no text
+    but the digit after a `-`, so an array of thousands of them builds."""
     import llguidance
 
-    neg = {"type": "number", "minimum": -0.0, "maximum": -0.0}
-    for schema, n in ((neg, 2), ({"type": "number", "minimum": -0.0, "maximum": 0.0}, 2),
-                      ({"type": "number", "minimum": 0.0, "maximum": -0.0}, 1)):
-        text = llguidance.LLMatcher.grammar_from_json_schema(json.dumps(schema),
-                                                             defaults={"whitespace_flexible": False})
-        assert count(schema) == max(longest_forced(text, w) for w in range(4)) == n
+    for s in (schema, {"type": "array", "items": schema, "minItems": 3, "maxItems": 3}):
+        text = llguidance.LLMatcher.grammar_from_json_schema(json.dumps(s), defaults={"whitespace_flexible": False})
+        assert 1 <= max(longest_forced(text, w) for w in range(12)) <= count(s) < 8
+    many = {"type": "array", "items": schema, "minItems": 5000, "maxItems": 5000}
     for mode in RESPONSE:
-        refused(mode, {"type": "array", "items": neg, "minItems": 1400, "maxItems": 1400})
+        assert json_schema_grammar(many, mode, mode == "guidance")
 
 
 # -- a count of properties --------------------------------------------------------------------------------------------
@@ -903,6 +944,73 @@ def test_a_count_of_properties_bounds_the_runs_it_can_force() -> None:
         assert max(longest_forced(text, w, 4000) for w in range(4)) <= count(schema)
     one = obj({"a": {"const": "x" * 100}, "b": N}, False, additionalProperties=False, minProperties=2)
     assert count(one) == count(obj({"a": {"const": "x" * 100}, "b": N}, additionalProperties=False))  # both written
+
+
+# -- a count's spelling -----------------------------------------------------------------------------------------------
+
+def past_a_cap(key: str) -> tuple[Callable[[float], dict], int]:
+    """A schema by the value of its count `key`, and the value that a cap refuses."""
+    from llm_mini_infer.grammar.bounds import MAX_COUNTED
+
+    n = cap()
+    many = {f"p{i}": N for i in range(MAX_COUNTED + 1)}
+    return {
+        "minLength": (lambda c: {"type": "string", "pattern": "^x*$", "minLength": c}, n - 1),
+        "maxLength": (lambda c: {"type": "string", "pattern": f"^x{{{n - 1},}}$", "maxLength": c}, n - 1),
+        "minItems": (lambda c: {"type": "array", "items": N, "minItems": c}, n // 5 + 1),
+        "maxItems": (lambda c: {"type": "array", "items": {"const": "x" * (n - 3)}, "minItems": 1, "maxItems": c}, 1),
+        "minProperties": (lambda c: obj(many, False, additionalProperties=False, minProperties=c), 1),
+        "maxProperties": (lambda c: obj({"a": {"const": "x" * (n - 7)}, "b": N}, False, additionalProperties=False,
+                                        maxProperties=c) | {"required": ["a"]}, 1),
+    }[key]
+
+
+COUNTS = ("minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties")
+
+
+@pytest.mark.parametrize("key", COUNTS)
+def test_a_cap_reads_a_count_in_every_spelling(key) -> None:
+    """llguidance takes a count written as a decimal (`2000.0`, `2e3`) and reads a float next to a whole number as that
+    number: the cap that refuses the integer refuses each of them, with the same words."""
+    make, n = past_a_cap(key)
+
+    def refusal(c: float) -> str:
+        with pytest.raises(GrammarError) as err:
+            json_schema_grammar(make(c), "guidance", True)
+        return str(err.value)
+
+    want = refusal(n)
+    assert "more than" in want
+    for c in (float(n), math.nextafter(n, 0), math.nextafter(n, math.inf)):
+        assert refusal(c) == want
+
+
+@pytest.mark.parametrize("key", COUNTS)
+def test_a_decimal_count_builds_the_integer_s_grammar(key) -> None:
+    """Below the caps a count written as a decimal is served as the integer: the same texts end, in both spellings; one
+    that is no whole number is llguidance's 400."""
+    import llguidance
+
+    from llm_mini_infer.grammar import spec
+
+    schema, n, takes, not_ = {
+        "minLength": ({"type": "string"}, 2, '"abc"', '"a"'),
+        "maxLength": ({"type": "string"}, 2, '"ab"', '"abc"'),
+        "minItems": ({"type": "array", "items": N}, 2, "[null,null]", "[null]"),
+        "maxItems": ({"type": "array", "items": N}, 2, "[null]", "[null,null,null]"),
+        "minProperties": (obj({"a": N, "b": N}, False, additionalProperties=False), 1, '{"b":null}', "{}"),
+        "maxProperties": (obj({"a": N, "b": N, "c": N}, False, additionalProperties=False) | {"required": ["a"]}, 2,
+                          '{"a":null,"c":null}', '{"a":null,"b":null,"c":null}'),
+    }[key]
+    b2id = _byte_ids()[0]
+    for c in (n, float(n)):
+        text = json_schema_grammar({**schema, key: c}, "guidance", True)
+        assert spec.check(text) == ""
+        for doc, ends in ((takes, True), (not_, False)):
+            m = llguidance.LLMatcher(spec._check_tokenizer(), text, log_level=0)
+            took = m.try_consume_tokens([b2id[b] for b in doc.encode()])
+            assert (took == len(doc) and m.is_accepting()) == ends, (c, doc)
+    assert "Expected positive integer" in spec.check(json_schema_grammar({**schema, key: n + 0.5}, "guidance", True))
 
 
 # -- anchors ----------------------------------------------------------------------------------------------------------

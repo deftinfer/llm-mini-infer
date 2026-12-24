@@ -84,10 +84,10 @@ def test_the_five_and_what_they_constrain_are_the_recorded_stacks() -> None:
     assert parity >= FIVE and len(parity) > 30 and left_out <= parity
     assert {n: (locked[n], frozen.get(n)) for n in parity - left_out if locked[n] != frozen.get(n)} == {}
     assert not left_out & set(frozen) and {locked[n].split("+")[0] for n in left_out} == {locked["flashinfer-python"]}
-    for name, ver in (("torch", "2.14.1+cu130"), ("flashinfer-python", "0.7.7"),
-                      ("flashinfer-jit-cache", "0.7.7+cu130"), ("flashinfer-jit-cache-sm120f", "0.7.7+cu130"),
-                      ("llguidance", "1.9.1"), ("tokenizers", "0.23.3"), ("pillow", "13.0.0"), ("triton", "3.8.0"),
-                      ("nvidia-nccl-cu13", "2.30.7")):
+    for name, ver in (("torch", "2.16.0+cu132"), ("flashinfer-python", "0.7.8"),
+                      ("flashinfer-jit-cache", "0.7.8+cu130"), ("flashinfer-jit-cache-sm120f", "0.7.8+cu130"),
+                      ("llguidance", "1.11.0"), ("tokenizers", "0.23.3"), ("pillow", "13.0.0"), ("triton", "3.9.0"),
+                      ("nvidia-nccl-cu13", "2.32.3")):
         assert locked[name] == ver == frozen[name]
     assert "vllm" not in locked and not DEV_PINNED & (set(locked) | set(frozen))  # never imported by llm_mini_infer
 
@@ -106,7 +106,7 @@ def test_the_cu12_flavour_of_cute_dsl_and_the_aarch64_providers_are_left_out() -
 
 def test_pyproject_pins_them_where_uv_resolves() -> None:
     """The pins are pyproject's [tool.uv] constraints, each at the locked version and the installed ones at the recorded
-    freeze's (without the local `+cu130`, so macOS's CPU wheels match too); NCCL among them, at torch's own pin, and
+    freeze's (without the local `+cu…`, so macOS's CPU wheels match too); NCCL among them, at torch's own pin, and
     the dev group's torchvision."""
     uv = pyproject()["tool"]["uv"]
     pins = {norm(r.name): str(r.specifier) for r in map(Requirement, uv["constraint-dependencies"])}
@@ -121,30 +121,32 @@ def test_one_lock_for_the_mac_and_linux() -> None:
     lk = lock()
     assert set(lk["manifest"]) >= {"constraints", "overrides"}
     sources = {(p["name"], p["version"]): next(iter(p["source"].values())) for p in lk["package"]}
-    assert sources[("torch", "2.14.1+cu130")] == sources[("torchvision", "0.29.1+cu130")] == (
-        "https://download.pytorch.org/whl/cu130")
-    assert sources[("torch", "2.14.1")] == "https://pypi.org/simple"  # the macOS CPU wheel
+    assert sources[("torch", "2.16.0+cu132")] == sources[("torchvision", "0.29.2+cu132")] == (
+        "https://download.pytorch.org/whl/cu132")
+    assert sources[("torch", "2.16.0")] == "https://pypi.org/simple"  # the macOS CPU wheel
     # the jit-cache shim and its providers (the image installs SM120's alone) from FlashInfer's CUDA 13.0 index
     jit = {(n, v): s for (n, v), s in sources.items() if n.startswith("flashinfer-jit-cache")}
     assert {n for n, _ in jit} == {"flashinfer-jit-cache", "flashinfer-jit-cache-sm120f", *LEFT_OUT[1:]}
-    assert set(jit.values()) == {"https://flashinfer.ai/whl/cu130"} and {v for _, v in jit} == {"0.7.7+cu130"}
-    assert sources[("flashinfer-cubin", "0.7.7")] == "https://flashinfer.ai/whl"
+    assert set(jit.values()) == {"https://flashinfer.ai/whl/cu130"} and {v for _, v in jit} == {"0.7.8+cu130"}
+    assert sources[("flashinfer-cubin", "0.7.8")] == "https://flashinfer.ai/whl"
     mac = closure(env={"sys_platform": "darwin", "platform_machine": "arm64", "platform_system": "Darwin",
                        "os_name": "posix", "python_version": "3.12", "python_full_version": "3.12.12",
                        "implementation_name": "cpython", "implementation_version": "3.12.12",
                        "platform_python_implementation": "CPython", "platform_release": "", "platform_version": "",
                        "extra": ""})
-    assert mac["torch"] == "2.14.1" and not {n for n in mac if n.startswith(("nvidia-", "flashinfer"))}
+    assert mac["torch"] == "2.16.0" and not {n for n in mac if n.startswith(("nvidia-", "flashinfer"))}
     for name in ("requirements.txt", "lock.py", "install.py", "build-constraints.txt"):  # no second lock
         assert not (ROOT / "deploy" / "image" / name).exists()
 
 
 def test_pyproject_declares_what_the_inventory_imported() -> None:
-    """Every distribution whose modules a server process imported in the image (Gemma, Qwen, the host check) is in the
-    image's closure of uv.lock."""
+    """Every distribution whose modules a server process imported in the image (Gemma, Qwen, the host check), or whose
+    libraries it mapped, is in the image's closure of uv.lock."""
     inv = json.loads(INVENTORY.read_text())
-    imported = {norm(d) for run in inv["runs"].values() for role in run["roles"].values() for d in role["dists"]}
-    assert imported and imported - set(closure()) == set()
+    roles = [role for run in inv["runs"].values() for role in run["roles"].values()]
+    imported = {norm(d) for role in roles for d in role["dists"]}
+    mapped = {norm(d) for role in roles for d in role["libs"] if not d.startswith("apt:")} - {"driver", "other"}
+    assert imported and mapped and (imported | mapped) - set(closure()) == set()
 
 
 def test_the_lower_bounds_are_the_locked_versions() -> None:
@@ -163,8 +165,8 @@ def test_the_lower_bounds_are_the_locked_versions() -> None:
 def test_hatchling_build_dependencies_are_pinned() -> None:
     pp = pyproject()
     (backend,) = map(Requirement, pp["build-system"]["requires"])
-    assert backend == Requirement("hatchling==1.32.4"), "Check Requires-Dist in the new Hatchling wheel."
-    # Requires-Dist from the 1.32.4 wheel. Its tomli requirement applies only to Python below 3.11.
+    assert backend == Requirement("hatchling==1.33.0"), "Check Requires-Dist in the new Hatchling wheel."
+    # Requires-Dist from the 1.33.0 wheel. Its tomli requirement applies only to Python below 3.11.
     requirements = {r.name: r.specifier for r in map(Requirement, (
         "packaging>=24.2",
         "pathspec>=0.10.1",
@@ -210,7 +212,7 @@ def apt_pins(stage: str) -> dict[str, str]:
 
 def test_the_bases_are_pinned() -> None:
     text = DOCKERFILE.read_text()
-    assert re.search(r"^ARG CUDA_BASE=nvidia/cuda:13\.0\.2-base-ubuntu24\.04@sha256:[0-9a-f]{64}$", text, re.M)
+    assert re.search(r"^ARG CUDA_BASE=nvidia/cuda:13\.0\.3-base-ubuntu24\.04@sha256:[0-9a-f]{64}$", text, re.M)
     assert re.search(r"^ARG UV_IMAGE=ghcr\.io/astral-sh/uv:[0-9.]+@sha256:[0-9a-f]{64}$", text, re.M)
     # the label's stack: the five's versions in the image, as its freeze records them
     stack, frozen = dict(p.split("==") for p in dockerfile_arg("STACK").split()), freeze()
@@ -270,19 +272,19 @@ def test_the_apt_packages_are_the_recorded_ones() -> None:
     runtime, build = apt_pins("os"), apt_pins("kernels")
     assert {n: (v, record.get(n)) for n, v in runtime.items() if record.get(n) != v} == {}
     # build: what the kernel build reads; runtime: what a server process mapped (the inventory) and the interpreter.
-    # nvcc 13.0.88 (the kernels' cache key) only in the build, which records its version beside the kernels for the
+    # nvcc 13.2.86 (the kernels' cache key) only in the build, which records its version beside the kernels for the
     # runtime
     toolchain = json.loads((DATA / "toolchain.json").read_text())
-    assert build == toolchain["packages"] and build["cuda-nvcc-13-0"] == "13.0.88-1"
+    assert build == toolchain["packages"] and build["cuda-nvcc-13-2"] == "13.2.86-1"
     assert not set(build) & set(record)
     # the base's Ubuntu packages upgraded from the snapshot alone (NVIDIA's moving repository set aside meanwhile, and
     # back for the kernels stage), then the runtime's installed
     (os_run,) = runs("os")
     steps = [s.strip() for s in os_run.split("&&")]
-    i = steps.index("mv /etc/apt/sources.list.d/cuda.list /tmp/cuda.list")
+    i = steps.index("mv /etc/apt/sources.list.d/cuda-ubuntu2404-x86_64.list /tmp/cuda.list")
     assert steps[i + 1:i + 3] == ["apt-get update", "apt-get upgrade -y"]
     assert steps[i + 3].startswith("apt-get install -y --no-install-recommends ")
-    assert steps[i + 4] == "mv /tmp/cuda.list /etc/apt/sources.list.d/cuda.list"
+    assert steps[i + 4] == "mv /tmp/cuda.list /etc/apt/sources.list.d/cuda-ubuntu2404-x86_64.list"
     inv = json.loads(INVENTORY.read_text())
     mapped = {o.removeprefix("apt:") for run in inv["runs"].values() for r in run["roles"].values()
               for o in r["libs"] if o.startswith("apt:")}
@@ -324,7 +326,7 @@ def test_the_runtime_layers_and_behaviour() -> None:
     # the kernels, the configuration and the notices before Python, then llm-mini-infer; no nvcc or ptxas, nor anything
     # else of the CUDA toolkit's bin/ (the kernels' keys read nvcc's version from the build's record)
     assert order == ["/opt/llm-mini-infer/kernels", "config.yaml", "THIRD_PARTY_NOTICES", "--from=project /stage/"]
-    assert not [i for i in layers if "cuda-13.0" in i or "nvcc" in i or "ptxas" in i]
+    assert not [i for i in layers if "/usr/local/cuda-" in i or "nvcc" in i or "ptxas" in i]
     # the version and commit last: nothing after their ARGs but the ENV and LABEL that use them
     last = max(i for i, x in enumerate(ins) if x.startswith(("COPY", "RUN")))
     first = ins.index("ARG VERSION=unknown")
@@ -340,6 +342,7 @@ def test_the_runtime_layers_and_behaviour() -> None:
         assert kv in env, kv
     assert "ENV FLASHINFER_DISABLE_JIT=1" in ins  # a missing FlashInfer module fails as missing, not in a build
     assert "ENV FLASHINFER_CUTE_DSL_DISABLE_CACHE=1" in ins  # its CuTe DSL kernels compile in the process, as 0.7.2's
+    assert "ENV CUTE_DSL_COMPILER_OPT=divmod-semantics=legacy" in ins  # without its compiler's notices
     assert any("deploy/config.yaml /etc/llm-mini-infer/config.yaml" in i for i in layers)
     # the notices at their fixed path (tests/deploy/test_image_checks.py checks what they say against the image)
     assert "COPY --link deploy/THIRD_PARTY_NOTICES /usr/share/doc/llm-mini-infer/THIRD_PARTY_NOTICES" in layers
@@ -486,9 +489,9 @@ def test_the_test_image_carries_the_build_toolchain() -> None:
                         "&& apt-get -s install --no-install-recommends /debs/*.deb >/dev/null")
     ours, kernels, os_stage = apt_pins("debs"), apt_pins("kernels"), apt_pins("os")
     assert {k: v for k, v in kernels.items() if k in ours} == kernels  # every kernels-stage package, at its version
-    assert ours["libnvptxcompiler-13-0"] == ours["cuda-nvcc-13-0"] == "13.0.88-1"
+    assert ours["libnvptxcompiler-13-2"] == ours["cuda-nvcc-13-2"] == "13.2.86-1"
     assert ours["python3.12-dev"] == ours["libpython3.12-dev"] == os_stage["python3.12"]
-    assert set(ours) == {*kernels, "libnvptxcompiler-13-0", "python3.12-dev", "libpython3.12-dev"}
+    assert set(ours) == {*kernels, "libnvptxcompiler-13-2", "python3.12-dev", "libpython3.12-dev"}
     assert re.search(r"\sopenssh-server\s+rsync\s", run)
     assert stages()["test-debs"] == ["FROM scratch AS test-debs", "COPY --from=debs /debs /debs"]
     text = re.sub(r"\\\n\s*", " ", TEST_IMAGE.read_text())
@@ -496,7 +499,7 @@ def test_the_test_image_carries_the_build_toolchain() -> None:
     assert toolchain.startswith("RUN --mount=from=debs,source=/debs,target=/debs apt-get install -y "
                                 "--no-install-recommends /debs/*.deb")
     assert "apt-get update" not in text  # offline: the image keeps no apt lists
-    assert "nvcc --version | grep -q 'V13.0.88'" in toolchain
+    assert "nvcc --version | grep -q 'V13.2.86'" in toolchain
     assert "/opt/venv/bin/ninja" in toolchain and "nvvm/bin/cicc" in toolchain
     assert (ROOT / "tests" / "gpu-image.Dockerfile.dockerignore").is_file()
 

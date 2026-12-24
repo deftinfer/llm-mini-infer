@@ -32,13 +32,13 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 USER root
 ARG DEBIAN_FRONTEND=noninteractive
 # The packages, from the debs stage's /debs alone (the image keeps no apt lists: nothing else can be fetched), then
-# the compiler's checks: CUDA 13.0's nvcc at the release's 13.0.88 (ptxas with it, cicc in libnvvm, and the runtime's,
+# the compiler's checks: CUDA 13.2's nvcc at the release's 13.2.86 (ptxas with it, cicc in libnvvm, and the runtime's,
 # CCCL's and crt's headers FlashInfer's JIT includes), gcc and g++, and Python 3.12's headers (Triton's launcher). The
 # release has no nvcc or ptxas of its own; ninja is the venv's (FlashInfer's dependency).
 RUN --mount=from=debs,source=/debs,target=/debs \
     apt-get install -y --no-install-recommends /debs/*.deb \
  && dpkg-query -W openssh-server rsync >/dev/null \
- && /usr/local/cuda/bin/nvcc --version | grep -q 'V13.0.88' \
+ && /usr/local/cuda/bin/nvcc --version | grep -q 'V13.2.86' \
  && test -x /usr/local/cuda/nvvm/bin/cicc -a -x /usr/bin/gcc -a -x /usr/bin/g++ -a -x /opt/venv/bin/ninja \
  && test -f /usr/include/python3.12/Python.h
 # The release turns FlashInfer's JIT off; the suite needs it, so an empty value (not "0") turns it on again

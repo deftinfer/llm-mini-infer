@@ -139,7 +139,7 @@ SCHEMAS = [
 
 
 def test_build_jobs_prefixes_beside_the_step_loops_masks() -> None:
-    """llguidance 1.9.1 documents no concurrent use of an executor, and `only` on the engine thread writes one shared
+    """llguidance 1.11.0 documents no concurrent use of an executor, and `only` on the engine thread writes one shared
     buffer: a build job's prefix (`only`'s `own`) masks into its thread's buffer through the matcher's own call. Two
     threads computing prefixes 200 times each on different grammars, while a third fills masks of clones of the same
     grammars through the executor, get the single-thread prefixes."""

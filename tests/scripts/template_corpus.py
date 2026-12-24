@@ -142,7 +142,7 @@ def main() -> None:
 
     tok = AutoTokenizer.from_pretrained(str(args.model_dir))
     # Reference token ids come from tokenizer.json as shipped (the generic fast backend). transformers'
-    # class-based loading can rebuild the pipeline from a wrong hub tokenizer_class (Step-3.5 in 5.18:
+    # class-based loading can rebuild the pipeline from a wrong hub tokenizer_class (Step-3.5 before 5.27:
     # Llama/Metaspace instead of the shipped byte-level BPE).
     generic = TokenizersBackend.from_pretrained(str(args.model_dir))
     rng = random.Random(args.seed)

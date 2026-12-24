@@ -83,7 +83,8 @@ st = _Strategies()
 
 settings.register_profile("long", max_examples=int(os.environ.get("FUZZ_EXAMPLES", "20000")),
                           phases=(Phase.explicit, Phase.reuse, Phase.generate), database=None, deadline=None,
-                          print_blob=True)
+                          print_blob=True,
+                          derandomize=False)  # hypothesis's own CI profile, the default on Actions, ignores the seed
 if LONG:
     settings.load_profile("long")
 

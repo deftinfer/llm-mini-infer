@@ -141,9 +141,9 @@ CUTLASS_FLAGS = ["-O3", "-std=c++17", "-Xcompiler", "-fPIC", "--expt-relaxed-con
 MAX_JOBS = 8
 GiB = 1 << 30
 # A library's budget a job: its largest source's resident peak, nvcc and its children (cicc, ptxas, the host
-# compiler) summed, measured with nvcc 13.0 for sm_120 (gdn_mtp.cu, fp8_gemm_sm120_c3.cu, each built alone in the GPU
+# compiler) summed, measured with nvcc 13.2 for sm_120 (gdn_mtp.cu, fp8_gemm_sm120_c3.cu, each built alone in the GPU
 # tests' image), plus 15%, rounded up to 1/4 GiB
-JOB_BUDGET = {LIB_NAME: 0.25 * GiB, CUTLASS_LIB_NAME: 5.25 * GiB}
+JOB_BUDGET = {LIB_NAME: 0.25 * GiB, CUTLASS_LIB_NAME: 5.0 * GiB}
 CGROUP = Path("/sys/fs/cgroup")
 MEMINFO = Path("/proc/meminfo")
 

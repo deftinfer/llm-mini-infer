@@ -28,7 +28,7 @@ def graph_plan(qo: Any, pages: Any, bound: int, sms: int, fixed: int = 0, *, win
                hkv: int = HKV, ps: int = PS) -> GraphPlan:
     """FlashInfer's plan of a CUDA-graph paged prefill wrapper at head dim 256 on a GPU of `sms` SMs: rows of `qo`
     queries over `pages` KV pages, chunked by FlashInfer's own search or by `fixed` pages (`fixed_split_size`). Read
-    from the 0.6.18 wheel, the same lines in 0.7.7's (scheduler.cuh differs only by `fixed_uniform_q_len`, which the
+    from the 0.6.18 wheel, the same lines in 0.7.8's (scheduler.cuh differs only by `fixed_uniform_q_len`, which the
     paged wrapper passes False): `PrefillPlanImpl`, `PrefillSplitQOKVIndptr` and
     `PrefillBinarySearchKVChunkSize` in include/flashinfer/attention/scheduler.cuh, `FA2DetermineCtaTileQ` in
     include/flashinfer/utils.cuh, and the paged wrapper's plan() in prefill.py, which passes its row bound

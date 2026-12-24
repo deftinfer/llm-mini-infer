@@ -465,7 +465,7 @@ def test_the_chunk_count_rule_matches_the_kernel(qo, window) -> None:
                 else:
                     assert err < 4e-2, (c, r, int(true[r]), int(ub[r]), bool(dropped[r]), err)
                     seen["kept"] += 1
-    # FlashInfer (measured on 0.7.2; the planner is the same to 0.7.7) reserves ceil(padded batch * query tile / group
+    # FlashInfer (measured on 0.7.2; the planner is the same to 0.7.8) reserves ceil(padded batch * query tile / group
     # size) partial rows per plan and refuses a plan that needs more ("Buffer overflow"). Measured: this happens at
     # chunks of 1 page with 64-query tiles (qo = 12), in some draws only. Chunks of 2 pages and more fit every draw, so
     # the sweep cannot skip them without failing here.
@@ -476,7 +476,7 @@ def test_the_chunk_count_rule_matches_the_kernel(qo, window) -> None:
         assert seen["dropped"] >= 3 and seen["dropped wrong"] >= 0.9 * seen["dropped"], seen
 
 
-# PrefillPlanInfo::ToVector()'s, as `fl._PLAN_*` (0.6.18 to 0.7.7; read for split plans, which have both)
+# PrefillPlanInfo::ToVector()'s, as `fl._PLAN_*` (0.6.18 to 0.7.8; read for split plans, which have both)
 _PLAN_MERGE_INDPTR_OFFSET, _PLAN_VALID_MASK_OFFSET = 7, 12
 
 

@@ -67,9 +67,10 @@ take, startup fails. `check_buffers` reads the double buffering's fields (`_pin_
 passed as alpha = exp(g), fp32 beta, int64 `cu_seqlens`; q and k are L2-normalised by the caller
 (`use_qk_l2norm_in_kernel=False`). It takes more value heads than q/k heads (16 and 48). The states stay in the layer's
 view of the state pool `[S, H_v, V, K]` (fp32, strided across the layers): `state_indices` names each sequence's slot,
-which the kernel reads at the start and writes at the end, in place. The kernel launch reads no device memory on the
-host. The native kernels by name (`backend="flashinfer"`): "auto" takes them for these calls too, and could take
-another route in a later version.
+which the kernel reads at the start and writes at the end, in place. A call reads no device memory on the host, but for
+a process's first on a GPU: FlashInfer 0.7.8 probes `%nsmid` there to size its workspace (normally in the start's
+memory profile). The native kernels by name (`backend="flashinfer"`): "auto" takes them for these calls too, and could
+take another route in a later version.
 
 **The per-sequence route at every step** (`use_cp` off). FlashInfer's own choice takes its context-parallel route on
 SM120 for few sequences (a call of one sequence on a 188-SM card). That route computes otherwise, as close to the fp32
@@ -93,7 +94,9 @@ multiplied by zeros, which keeps a NaN: flashinfer-ai/flashinfer#9372). A zero-l
 
 from __future__ import annotations
 
+import contextlib
 import os
+import warnings
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -104,7 +107,7 @@ if TYPE_CHECKING:
 
 # 394 MiB: FlashInfer's plans need at most 80 MiB at 64 decode rows and 320 at 256, the most of the supported models
 # (Gemma 4's sliding layers' decode graphs at k = 7, the largest k), measured with workspace_size() on SM120 with 0.7.2;
-# 0.7.7's planner sizes the partials the same way (scheduler.cuh's PrefillPlanImpl)
+# 0.7.8's planner sizes the partials the same way (scheduler.cuh's PrefillPlanImpl)
 WORKSPACE_BYTES = 394 << 20
 INT_WORKSPACE_BYTES = 8 << 20  # FlashInfer's own
 
@@ -115,6 +118,21 @@ _plan_info_ok = True  # `self_check`: whether the plan info reads as above (its 
 # The self-check's findings, once per process and kind of caller (with decode graphs or without: `self_check`): the
 # result it returns, the plan info's and the length rewrite's (None when they passed)
 _checked: dict[bool, tuple[dict[str, Any], str | None, str | None]] = {}
+
+
+def load() -> Any:
+    """The flashinfer package, for its first import in a process. cutlass-dsl, which it imports, has Python show every
+    use of a name that it deprecates, and FlashInfer 0.7.8's own code has about 20: warnings at each start that only
+    FlashInfer can act on. The filter that cutlass-dsl adds at its import would come before an earlier one of ours, so
+    ours follows it."""
+    os.environ.setdefault("FLASHINFER_DISABLE_VERSION_CHECK", "1")
+    with contextlib.suppress(ImportError):
+        from cutlass import DSLDeprecationWarning
+
+        warnings.filterwarnings("ignore", category=DSLDeprecationWarning, module=r"flashinfer(\.|$)")
+    import flashinfer
+
+    return flashinfer
 
 
 def chunk_counts(ub: np.ndarray, page_size: int, chunk_pages: int, window_left: int = -1,
@@ -184,10 +202,7 @@ class FlashInferAttention:
         decode row's query tokens (1 + k under MTP). `workspace`: the float workspace to share (a runner's FlashInfer
         instances share one: their kernels run one after the other). `upper_bounds`: decode graphs planned for
         uncertain lengths (MTP) whose grids get room for a second chunk per row (`graph_wrapper`)."""
-        os.environ.setdefault("FLASHINFER_DISABLE_VERSION_CHECK", "1")
-        from flashinfer import BatchPrefillWithPagedKVCacheWrapper
-
-        self._cls = BatchPrefillWithPagedKVCacheWrapper
+        self._cls = load().BatchPrefillWithPagedKVCacheWrapper
         self.pools = pools
         self.hq, self.hkv, self.d = num_qo_heads, num_kv_heads, head_dim
         self.dtype = dtype
@@ -241,7 +256,7 @@ class FlashInferAttention:
         is safe, or the plan made again does not come out as asked (a split of another chunk size; for a graph, also
         no split), an eager plan is made without a split (`unsplit`); a graph's first plan stays for rows of one query
         (`kept_exact`), and for rows of several queries this raises `UnfitPlan` (module docstring, "When no chunk size
-        fits"). The comparison with the chunk size asked for is a guard for another FlashInfer: 0.7.2 to 0.7.7 take a
+        fits"). The comparison with the chunk size asked for is a guard for another FlashInfer: 0.7.2 to 0.7.8 take a
         `fixed_split_size` exactly (`PrefillSplitQOKVIndptr`), so there it always holds; and an eager plan always has
         a safe chunk size, one chunk per row, so with them only the self-check's fallback counts in `unsplit`."""
         if lb is None or not bool((lb < ub).any()):
@@ -273,7 +288,7 @@ class FlashInferAttention:
             split = int(w._plan_info[_PLAN_SPLIT_KV])
             if not graph and not split:  # one chunk a row
                 return
-            # FlashInfer 0.7.2 to 0.7.7 take a fixed split size exactly, so this holds there: a guard for another
+            # FlashInfer 0.7.2 to 0.7.8 take a fixed split size exactly, so this holds there: a guard for another
             # version
             if split and self._planned_chunk(w) == c:
                 return
@@ -506,9 +521,7 @@ class FlashInferVisionAttention:
                  workspace: torch.Tensor | None = None, pad: int | None = None, scale: float | None = None,
                  event: Any = None):
         """`event`: makes the wrappers' events (`torch.cuda.Event`; tests pass stand-ins)."""
-        os.environ.setdefault("FLASHINFER_DISABLE_VERSION_CHECK", "1")
-        from flashinfer import BatchPrefillWithRaggedKVCacheWrapper
-
+        wrapper = load().BatchPrefillWithRaggedKVCacheWrapper
         self.h, self.d, self.dtype = heads, head_dim, dtype
         self.scale = scale if scale is not None else head_dim ** -0.5  # Gemma 4's tower: 1.0
         self.pad = pad if pad is not None else (head_dim if head_dim in self.HEAD_DIMS else
@@ -519,8 +532,7 @@ class FlashInferVisionAttention:
         # plans allocate within the int workspace), and they all plan into the first one's int workspace. FA2 by name:
         # "auto" gives it on SM120 for these plans, but picks other kernels on other GPUs or settings, which the image
         # does not hold and the tower's batch invariance was not proved on
-        self.wrappers = [BatchPrefillWithRaggedKVCacheWrapper(self.workspace, "NHD", backend="fa2")
-                         for _ in range(self.PLANS)]
+        self.wrappers = [wrapper(self.workspace, "NHD", backend="fa2") for _ in range(self.PLANS)]
         self.int_workspace = self.wrappers[0]._int_workspace_buffer
         for w in self.wrappers[1:]:
             w._int_workspace_buffer = self.int_workspace
@@ -568,7 +580,7 @@ def check_buffers(w: Any) -> None:
             and bufs[0].data_ptr() != bufs[1].data_ptr()):
         raise RuntimeError(f"FlashInfer {versions()['flashinfer']}: the attention wrappers do not double-buffer their "
                            f"plans (flashinfer-ai/flashinfer#7157, in 0.7.6 and later), which plans made ahead of the "
-                           f"step in flight need; use flashinfer-python 0.7.7")
+                           f"step in flight need; use flashinfer-python 0.7.8")
 
 
 def check_plan_info(attn: FlashInferAttention) -> str | None:
@@ -695,10 +707,10 @@ def self_check(attn: FlashInferAttention, kv_dtype: torch.dtype) -> dict[str, An
     ver = result["flashinfer"]
     if lengths is not None:
         raise RuntimeError(f"FlashInfer {ver}: upper-bound attention planning (MTP) does not work with this version "
-                           f"({lengths}); use flashinfer-python 0.7.7 or speculative.num_speculative_tokens=0")
+                           f"({lengths}); use flashinfer-python 0.7.8 or speculative.num_speculative_tokens=0")
     if info is not None and attn.max_rows:
-        raise RuntimeError(f"FlashInfer {ver}: the plan info does not read as in 0.7.7 ({info}), and decode graphs "
-                           f"need it to keep their KV split safe; use flashinfer-python 0.7.7 or "
+        raise RuntimeError(f"FlashInfer {ver}: the plan info does not read as in 0.7.8 ({info}), and decode graphs "
+                           f"need it to keep their KV split safe; use flashinfer-python 0.7.8 or "
                            f"dev.runner.cuda.graphs=false")
     if first:
         import logging
@@ -707,7 +719,7 @@ def self_check(attn: FlashInferAttention, kv_dtype: torch.dtype) -> dict[str, An
         if info is None:
             log.info("FlashInfer %s: the upper-bound planning self-check passed (plan info, length rewrite)", ver)
         else:
-            log.warning("FlashInfer %s: the plan info does not read as in 0.7.7 (%s); plans with uncertain KV "
+            log.warning("FlashInfer %s: the plan info does not read as in 0.7.8 (%s); plans with uncertain KV "
                         "lengths disable the KV split instead (MTP stays correct, long-context attention gets slower)",
                         ver, info)
     return dict(result)
@@ -793,6 +805,4 @@ def gdn_segments(pf_cu: np.ndarray, rows: np.ndarray, offs: np.ndarray, src: np.
 
 
 def versions() -> dict[str, Any]:
-    import flashinfer
-
-    return {"flashinfer": getattr(flashinfer, "__version__", "?")}
+    return {"flashinfer": getattr(load(), "__version__", "?")}

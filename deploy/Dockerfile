@@ -19,16 +19,16 @@
 #            change one more
 # uv is mounted into each RUN that calls it, never copied: no layer holds it. The GPU tests' image (never a release)
 # is built on a published one by tests/gpu-image.Dockerfile.
-ARG CUDA_BASE=nvidia/cuda:13.0.2-base-ubuntu24.04@sha256:2ab6381d970b211fb93853796dc6707eb8a72575a375c422b17cf4d8b2641701
-ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.5@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff
+ARG CUDA_BASE=nvidia/cuda:13.0.3-base-ubuntu24.04@sha256:7c7413a56200486f71f181cad9310f6fd31b6bb21816ade15fc9c1e1e927a5c1
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f
 # The GPU-validated stack the image keeps (its label): the five Python packages pyproject pins (torch with its CUDA
 # libraries, FlashInfer, llguidance, tokenizers, Pillow) at the versions the GPU suite and the image's comparison
 # runs; tests/data/image/ records the image's freeze, apt list and inventory on it
-ARG STACK="torch==2.14.1+cu130 flashinfer-python==0.7.7 llguidance==1.9.1 tokenizers==0.23.3 pillow==13.0.0"
+ARG STACK="torch==2.16.0+cu132 flashinfer-python==0.7.8 llguidance==1.11.0 tokenizers==0.23.3 pillow==13.0.0"
 # Ubuntu's archive at a fixed time, its security updates included: the os and kernels stages install their Ubuntu
 # packages from it at pinned versions (tests/data/image/apt.txt and toolchain.json); the image's apt source names it,
 # where the notices find the GPL and LGPL packages' sources
-ARG UBUNTU_SNAPSHOT=20261018T000000Z
+ARG UBUNTU_SNAPSHOT=20261221T000000Z
 
 FROM ${UV_IMAGE} AS uv
 
@@ -36,32 +36,32 @@ FROM ${CUDA_BASE} AS os
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG DEBIAN_FRONTEND=noninteractive
 # The Ubuntu snapshot (UBUNTU_SNAPSHOT) alone: the base's own packages are upgraded to their versions there (its tag is
-# not rebuilt, and its digest above holds older packages, OpenSSL 3.0.13-0ubuntu3.6 among them), then the runtime's
-# are installed at the newest there. NVIDIA's CUDA repository (the base's cuda.list) is set aside meanwhile: the base's
-# CUDA packages (its runtime, the driver's forward compatibility) stay the base's, and nothing follows that repository's
-# moving versions; the kernels stage installs from it. The runtime's packages: the interpreter, and the C and Python
-# runtime an llm-mini-infer process mapped (tests/data/image/inventory.json).
+# not rebuilt, and its digest above holds older packages, OpenSSL 3.0.13-0ubuntu3.9 among them), then the runtime's
+# are installed at the newest there. NVIDIA's CUDA repository (the base's cuda-ubuntu2404-x86_64.list) is set aside
+# meanwhile: the base's CUDA packages (its runtime, the driver's forward compatibility) stay the base's, and nothing
+# follows that repository's moving versions; the kernels stage installs from it. The runtime's packages: the
+# interpreter, and the C and Python runtime an llm-mini-infer process mapped (tests/data/image/inventory.json).
 ARG UBUNTU_SNAPSHOT
 RUN printf 'Types: deb\nURIs: https://snapshot.ubuntu.com/ubuntu/%s/\nSuites: noble noble-updates noble-security\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' \
         "$UBUNTU_SNAPSHOT" > /etc/apt/sources.list.d/ubuntu.sources \
- && mv /etc/apt/sources.list.d/cuda.list /tmp/cuda.list \
+ && mv /etc/apt/sources.list.d/cuda-ubuntu2404-x86_64.list /tmp/cuda.list \
  && apt-get update \
  && apt-get upgrade -y \
  && apt-get install -y --no-install-recommends \
         libbz2-1.0=1.0.8-5.1ubuntu0.1 \
-        libc6=2.39-0ubuntu8.9 \
-        libexpat1=2.6.1-2ubuntu0.6 \
+        libc6=2.39-0ubuntu8.13 \
+        libexpat1=2.6.1-2ubuntu0.9 \
         libffi8=3.4.6-1build1 \
-        libgcc-s1=14.2.0-4ubuntu2~24.04.1 \
-        liblzma5=5.6.1+really5.4.5-1ubuntu0.3 \
-        libpython3.12-minimal=3.12.3-1ubuntu0.17 \
-        libpython3.12-stdlib=3.12.3-1ubuntu0.17 \
-        libssl3t64=3.0.13-0ubuntu3.16 \
-        libstdc++6=14.2.0-4ubuntu2~24.04.1 \
-        python3.12=3.12.3-1ubuntu0.17 \
-        python3.12-minimal=3.12.3-1ubuntu0.17 \
-        zlib1g=1:1.3.dfsg-3.1ubuntu2.2 \
- && mv /tmp/cuda.list /etc/apt/sources.list.d/cuda.list \
+        libgcc-s1=14.2.0-4ubuntu2~24.04.2 \
+        liblzma5=5.6.1+really5.4.5-1ubuntu0.4 \
+        libpython3.12-minimal=3.12.3-1ubuntu0.19 \
+        libpython3.12-stdlib=3.12.3-1ubuntu0.19 \
+        libssl3t64=3.0.13-0ubuntu3.18 \
+        libstdc++6=14.2.0-4ubuntu2~24.04.2 \
+        python3.12=3.12.3-1ubuntu0.19 \
+        python3.12-minimal=3.12.3-1ubuntu0.19 \
+        zlib1g=1:1.3.dfsg-3.1ubuntu2.3 \
+ && mv /tmp/cuda.list /etc/apt/sources.list.d/cuda-ubuntu2404-x86_64.list \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 10001 llm-mini-infer \
  && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin llm-mini-infer \
@@ -113,20 +113,20 @@ ARG DEBIAN_FRONTEND=noninteractive
 # kernels' recorded bytes were built with
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-        binutils=2.42-4ubuntu2.10 \
-        cuda-cccl-13-0=13.0.85-1 \
-        cuda-crt-13-0=13.0.88-1 \
-        cuda-cudart-dev-13-0=13.0.96-1 \
-        cuda-nvcc-13-0=13.0.88-1 \
+        binutils=2.42-4ubuntu2.12 \
+        cuda-cccl-13-2=13.2.86-1 \
+        cuda-crt-13-2=13.2.86-1 \
+        cuda-cudart-dev-13-2=13.2.86-1 \
+        cuda-nvcc-13-2=13.2.86-1 \
         g++=4:13.2.0-7ubuntu1 \
-        g++-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.1 \
+        g++-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.2 \
         gcc=4:13.2.0-7ubuntu1 \
-        gcc-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.1 \
-        libc6-dev=2.39-0ubuntu8.9 \
-        libgcc-13-dev=13.3.0-6ubuntu2~24.04.1 \
-        libnvvm-13-0=13.0.88-1 \
-        libstdc++-13-dev=13.3.0-6ubuntu2~24.04.1 \
-        linux-libc-dev=6.8.0-147.147 \
+        gcc-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.2 \
+        libc6-dev=2.39-0ubuntu8.13 \
+        libgcc-13-dev=13.3.0-6ubuntu2~24.04.2 \
+        libnvvm-13-2=13.2.86-1 \
+        libstdc++-13-dev=13.3.0-6ubuntu2~24.04.2 \
+        linux-libc-dev=6.8.0-155.155 \
  && rm -rf /var/lib/apt/lists/*
 # FlashInfer's CUTLASS headers (our GEMMs include them) at the include path the recorded bytes were built with: the
 # device code's line tables record include paths as they do source paths, so the libraries keep their bytes only from
@@ -158,8 +158,8 @@ RUN find /opt/llm-mini-infer/src "$CUTLASS_HOME" -type f -exec touch -d @0 {} + 
 # /opt/llm-mini-infer/kernels, whose directory is the cache key (sources, `nvcc --version`, flags). The build fails on
 # any other bytes or key, so a kernel change updates these (docs/development.md, "The kernels' recorded bytes").
 ARG KERNELS_SHA256="\
-e2720e2981d6b969696bc575645f6ab90a5579dde615b36b50a30f021b7e7843:120-a7c107719ef1f15b/libllm_mini_infer_kernels.so \
-f3e7d12493d607e2d8887fd995c753278e450a5d47a450757d958cc7280d8d98:cutlass-120a-da5aebbd96ce381f/libllm_mini_infer_cutlass.so"
+56ef387e14ed48f204bbaf5a9e551bf9b1f32c20e1def1282537b3d28119ee9c:120-c6d15987ad5991f0/libllm_mini_infer_kernels.so \
+605ac4faba23dfa4220f4d776e1ad6abe8bd5ff034a086dd30d290bbb2c6033e:cutlass-120a-9a4a1879e83396a1/libllm_mini_infer_cutlass.so"
 RUN if [ "$ARCHS" = 120 ]; then \
         cd /opt/llm-mini-infer/kernels && for e in $KERNELS_SHA256; do echo "${e%%:*}  ${e#*:}"; done \
             | sha256sum --check --strict; \
@@ -183,23 +183,23 @@ RUN mkdir /debs \
  && apt-get -o Acquire::Retries=10 -o Dir::Cache::archives=/debs install -y --no-install-recommends --download-only \
         openssh-server \
         rsync \
-        binutils=2.42-4ubuntu2.10 \
-        cuda-cccl-13-0=13.0.85-1 \
-        cuda-crt-13-0=13.0.88-1 \
-        cuda-cudart-dev-13-0=13.0.96-1 \
-        cuda-nvcc-13-0=13.0.88-1 \
+        binutils=2.42-4ubuntu2.12 \
+        cuda-cccl-13-2=13.2.86-1 \
+        cuda-crt-13-2=13.2.86-1 \
+        cuda-cudart-dev-13-2=13.2.86-1 \
+        cuda-nvcc-13-2=13.2.86-1 \
         g++=4:13.2.0-7ubuntu1 \
-        g++-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.1 \
+        g++-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.2 \
         gcc=4:13.2.0-7ubuntu1 \
-        gcc-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.1 \
-        libc6-dev=2.39-0ubuntu8.9 \
-        libgcc-13-dev=13.3.0-6ubuntu2~24.04.1 \
-        libnvptxcompiler-13-0=13.0.88-1 \
-        libnvvm-13-0=13.0.88-1 \
-        libpython3.12-dev=3.12.3-1ubuntu0.17 \
-        libstdc++-13-dev=13.3.0-6ubuntu2~24.04.1 \
-        linux-libc-dev=6.8.0-147.147 \
-        python3.12-dev=3.12.3-1ubuntu0.17 \
+        gcc-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.2 \
+        libc6-dev=2.39-0ubuntu8.13 \
+        libgcc-13-dev=13.3.0-6ubuntu2~24.04.2 \
+        libnvptxcompiler-13-2=13.2.86-1 \
+        libnvvm-13-2=13.2.86-1 \
+        libpython3.12-dev=3.12.3-1ubuntu0.19 \
+        libstdc++-13-dev=13.3.0-6ubuntu2~24.04.2 \
+        linux-libc-dev=6.8.0-155.155 \
+        python3.12-dev=3.12.3-1ubuntu0.19 \
  && rm -rf /debs/partial /debs/lock /var/lib/apt/lists/* \
  && apt-get -s install --no-install-recommends /debs/*.deb >/dev/null
 
@@ -252,6 +252,9 @@ ENV FLASHINFER_DISABLE_JIT=1
 # into CuTe DSL's own cache: from 0.7.5 FlashInfer keeps them in its JIT cache instead, which the switch above refuses
 # to fill (MissingJITCacheError at the first GDN prefill)
 ENV FLASHINFER_CUTE_DSL_DISABLE_CACHE=1
+# These kernels keep today's `%`, CuTe DSL's default, chosen by name: without a choice its compiler prints notices at
+# every start that `%` will change one day. FlashInfer 0.7.8 makes no choice; this one would win over it
+ENV CUTE_DSL_COMPILER_OPT=divmod-semantics=legacy
 # --link: each layer stands alone, so a rebuild neither unpacks the venv under it nor misses on a change above it.
 # No nvcc or ptxas: our kernels' keys take nvcc's version from the build's record beside them (llm_mini_infer/kernels/
 # build.py), and FlashInfer's import, which asks `nvcc --version` where nvcc exists (an SM 12.x GPU visible), then

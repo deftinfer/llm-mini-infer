@@ -141,11 +141,12 @@ def test_the_list_is_llguidance_s() -> None:
 
 
 def test_a_content_schema_holding_an_id_is_refused() -> None:
-    """llguidance's resolver reads the schemas inside `contentSchema` as resources: one whose `$id` is the root's
-    stands for the root, and the grammar becomes its: an integer in place of an object, with no error
-    (guidance-ai/llguidance#442). The subset walks past it, so one that holds an `$id` or an `id` is refused; without,
-    it is an annotation."""
-    swap = {"contentSchema": {"$id": "json-schema:///", "type": "integer"}, **obj({"a": S})}
+    """llguidance's resolver reads the schemas inside `contentSchema` as resources: one below another `$id` there, whose
+    own is the root's, stands for the root, and the grammar becomes its: an integer in place of an object, with no error
+    (guidance-ai/llguidance#442; before 1.10.0 one at the top did too). The subset walks past it, so one that holds an
+    `$id` or an `id` is refused; without, it is an annotation."""
+    inner = {"$id": "https://example.com/a", "properties": {"q": {"$id": "json-schema:///", "type": "integer"}}}
+    swap = {"contentSchema": inner, **obj({"a": S})}
     got = child(LOG.split("S = {")[0] + f"""
 a, b = compiled({json.dumps(swap)!r} and json.loads({json.dumps(swap)!r})), compiled({json.dumps(obj({"a": S}))!r} and
 json.loads({json.dumps(obj({"a": S}))!r}))
@@ -155,8 +156,48 @@ print(a != b)
     for schema in (swap, {"contentSchema": {"type": "object", "properties": {"x": {"id": "a.json"}}}, **obj({"a": S})}):
         with pytest.raises(GrammarError, match="the 'contentSchema' at # is not supported"):
             json_schema_grammar(schema, "guidance", True)
-    plain = {"contentMediaType": "application/json", "contentSchema": obj({"foo": S}), **obj({"a": S})}
+    plain = {"contentMediaType": "application/json", "contentSchema": obj({"foo": S, "id": S}), **obj({"a": S})}
     assert compiled_on_threads(json_schema_grammar(plain, "guidance", True)) == ""
+
+
+@pytest.mark.parametrize("k", ["$defs", "definitions"])
+def test_definitions_are_no_list(k) -> None:
+    """No draft allows a list there, and a tool's is refused, though llguidance takes one. An empty one, some clients'
+    empty object, is served."""
+    for schema in ({**obj({"a": {"$ref": f"#/{k}/0"}}), k: [S]}, obj({"a": {**obj({"b": S}), k: [S]}})):
+        with pytest.raises(GrammarError, match=rf"'{re.escape(k)}' at #\S* must be an object"):
+            json_schema_grammar(schema)
+    assert compiled_on_threads(json_schema_grammar({**obj({"a": S}), k: []})) == ""
+
+
+KNOWN = [f"{scheme}://json-schema.org/{name}{end}" for scheme in ("http", "https") for end in ("", "#")
+         for name in ("draft-04/schema", "draft-06/schema", "draft-07/schema", "draft/2019-09/schema",
+                      "draft/2020-12/schema", "schema")]
+
+
+@pytest.mark.parametrize("backend", ["auto", "guidance"])
+def test_schema_names_a_known_draft(backend) -> None:
+    """`$schema` names a draft from 4 on, or the newest (`/schema`), at the root and nested. Any other value is
+    llguidance's error, which names it; before its 1.10.0 it read some of them as 2020-12 (draft-03, `draft/next`, none
+    at all, the short form without `/schema`). A tool's grammar passes a parameter's `$schema` on in Qwen's `%json`
+    items alone, and never the root's."""
+    def docs(uri: str) -> tuple[dict, dict]:
+        return {"$schema": uri, **obj({"a": S})}, obj({"a": {"$schema": uri, **obj({"b": S})}})
+
+    for uri in KNOWN:
+        for doc in docs(uri):
+            assert compiled_on_threads(json_schema_grammar(doc, backend, backend == "guidance")) == "", uri
+            assert compiled_on_threads(grammar("qwen3_coder", doc)) == "", uri
+    for uri in ("https://json-schema.org/draft/2020-12", "http://json-schema.org/draft-03/schema#", "draft-07",
+                "https://json-schema.org/draft/next/schema", "", "https://example.com/mine.json"):
+        root, nested = docs(uri)
+        error = f"Unknown specification: {uri}".rstrip()
+        for doc in (root, nested):
+            text = json_schema_grammar(doc, backend, backend == "guidance")
+            assert error in compiled_on_threads(text)
+            assert compiled_on_threads(grammar("gemma4", doc)) == ""
+        assert compiled_on_threads(grammar("qwen3_coder", root)) == ""
+        assert error in compiled_on_threads(grammar("qwen3_coder", nested))
 
 
 @pytest.mark.parametrize("backend", ["auto", "guidance"])

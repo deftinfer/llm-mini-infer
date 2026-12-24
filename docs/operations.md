@@ -18,7 +18,7 @@ Before the server starts, `serve` checks the configuration, the model (a mounted
 
 ### The image's model limit
 
-The image's FlashInfer modules cover only the attention of Gemma 4 31B and Qwen3.8 27B (`FLASHINFER_AOT` in `deploy/Dockerfile`). The image has no nvcc, so it cannot build other modules, or its kernels for another GPU: on a GPU other than SM120, it fails at startup. A missing FlashInfer module fails with `MissingJITCacheError` (the image sets `FLASHINFER_DISABLE_JIT=1`, and `FLASHINFER_CUTE_DSL_DISABLE_CACHE=1` so that FlashInfer's CuTe DSL kernels, Qwen3.8's GDN prefill, compile in the process at startup). Another model family needs a new image ([development.md](development.md#building-the-image)).
+The image's FlashInfer modules cover only the attention of Gemma 4 31B and Qwen3.8 27B (`FLASHINFER_AOT` in `deploy/Dockerfile`). The image has no nvcc, so it cannot build other modules, or its kernels for another GPU: on a GPU other than SM120, it fails at startup. A missing FlashInfer module fails with `MissingJITCacheError` (the image sets `FLASHINFER_DISABLE_JIT=1`, and `FLASHINFER_CUTE_DSL_DISABLE_CACHE=1` so that FlashInfer's CuTe DSL kernels, Qwen3.8's GDN prefill, compile in the process at startup; `CUTE_DSL_COMPILER_OPT` keeps their compiler's notices out of the log). Another model family needs a new image ([development.md](development.md#building-the-image)).
 
 ### docker run
 
@@ -289,6 +289,7 @@ The report and the server logs go to `/cache/hostcheck/`. The exit status is 0 w
 | `the FP8 GEMM library is unavailable: no SM 12.x GPU ...` | an FP8 checkpoint on a GPU other than SM 12.x |
 | `SIGTERM while starting (waiting for ...)` | a stop before the server was ready, often a startup probe |
 | `the engine loop made no progress for N s (engine.watchdog_s)` | a hung GPU call; the stacks are in the log |
+| `llm-mini-infer-engine: SIG... as its interpreter ended; it printed ...` | a library crashed after the engine had ended its work, or hung there until the launcher killed it (SIGKILL, or SIGABRT after `the engine loop made no progress ...`). This itself loses no request. If the engine failed first, the lines above say so |
 | `the frontend is M outputs behind: pausing admissions` | a starved frontend core |
 | `the KV arena holds about N requests ...`, `the KV pool holds N requests ...` | too little GPU memory for `max_num_seqs` or `max_model_len` |
 | `llm-mini-infer-pool-N exited unexpectedly ...`, `... past the job deadline ...` | an image pool worker died or hung on an image, which fails with a 400 |

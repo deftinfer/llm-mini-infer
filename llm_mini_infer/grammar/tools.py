@@ -1,5 +1,5 @@
 """Tool-call grammars in each model's own call syntax, generated from the tools' schemas (architecture.md, "Tool
-calls"): llguidance's Lark (llguidance 1.9.1), compiled by the engine as any grammar text.
+calls"): llguidance's Lark (llguidance 1.11.0), compiled by the engine as any grammar text.
 
 **The shapes** (the syntax the chat templates write, and the models wrote):
 - Gemma 4: `<|tool_call>call:NAME{key:value,...}<tool_call|>`, calls back to back, then `<|tool_response>`, the token

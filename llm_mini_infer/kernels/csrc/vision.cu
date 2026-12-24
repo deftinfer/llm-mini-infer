@@ -50,7 +50,7 @@ LMK_API int lmk_vision_qkv_rope(const void* qkv, int64_t qkv_stride, const void*
 //
 // One warp handles one (patch, head, q | k | v). Lane l holds the head's elements l, l + 32 and l + 64 (d <= 96),
 // squares them, sums them in that order, then sums across the warp (`warp_sum`'s xor tree). This is the order of
-// torch's (2.14.1, the pinned version) CUDA mean over a last dimension below 128 with at least 16 outputs: one warp per
+// torch's (2.16.0, the pinned version) CUDA mean over a last dimension below 128 with at least 16 outputs: one warp per
 // output, each lane accumulating its strided elements, then shuffles at 16, 8, 4, 2, 1. With fewer outputs, torch
 // widens its block to 64 lanes and adds l + 64 before l + 32 when d > 64, and the caller runs the torch ops instead. So
 // the norm is torch's bit for bit. Then come × `factor` (torch's mean: output count over element count, in fp32), + eps

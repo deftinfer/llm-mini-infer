@@ -45,6 +45,7 @@ def test_json_schema_grammar_and_errors() -> None:
     own = json_schema_grammar({"type": "object", "x-guidance": {"whitespace_flexible": False}})
     assert json.loads(own.split("%json ", 1)[1])["x-guidance"] == {"whitespace_flexible": False}
     for bad, msg in (({"type": "strin"}, "Invalid type: strin"), ({"$ref": "#/$defs/x"}, "does not exist"),
+                     ({"type": "string", "pattern": "a(b"}, "regex parse error: unclosed group"),
                      ({"type": "array", "minItems": 3, "maxItems": 1}, "Unsatisfiable")):
         err = check(json_schema_grammar(bad))
         assert msg in err and "\n" not in err and "%llguidance" not in err, err
@@ -240,7 +241,7 @@ def test_fake_grammar_states_and_draft_rule() -> None:
     m2.rollback(1)
     assert m2.n == 0 and not could_end(m2, toks[:1]) and could_end(m2, toks)  # toks reach hi = 4: only EOS after
     assert m2.n == 0
-    # llguidance's EOS rule (1.9.1, as 1.7.6): taken while accepting (recorded), or in the call that stops the grammar
+    # llguidance's EOS rule (1.11.0, as 1.7.6): taken while accepting (recorded), or in the call that stops the grammar
     # (not recorded by the fake, where llguidance records it), and never after the end: a later call errs, a try takes
     # nothing
     end = g.instance(c)

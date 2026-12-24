@@ -262,7 +262,7 @@ class Metrics:
                                                "Eager attention plans made without a KV split (correct, slower): the "
                                                "startup self-check could not read FlashInfer's plan info, or no safe "
                                                "KV chunk size was found for a plan, or the plan made again reported "
-                                               "another chunk size (a guard: not reached with FlashInfer 0.7.7).", base)
+                                               "another chunk size (a guard: not reached with FlashInfer 0.7.8).", base)
         self.vision_plan_waits = Counter("llm_mini_infer:vision_plan_waits_total",
                                          "Vision-tower attention plans that waited on the host for their page-locked "
                                          "buffer's last copy to run: more encoder calls in flight than the tower's "
