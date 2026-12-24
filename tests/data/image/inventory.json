@@ -3,8 +3,8 @@
  "runs": {
   "gemma": {
    "ready_s": [
-    154.0,
-    22.0
+    128.1,
+    44.0
    ],
    "caches": {
     "start0": {
@@ -25,7 +25,7 @@
    "roles": {
     "launcher": {
      "processes": 2,
-     "modules": 694,
+     "modules": 716,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -71,7 +71,7 @@
       "hf-xet": 1,
       "llguidance": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "pybase64": 1,
       "pyzmq": 3,
       "tokenizers": 1,
@@ -84,7 +84,7 @@
     },
     "llm-mini-infer-engine": {
      "processes": 2,
-     "modules": 3384,
+     "modules": 3100,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -93,7 +93,6 @@
       "certifi",
       "charset-normalizer",
       "cuda-bindings",
-      "cuda-tile",
       "dill",
       "filelock",
       "flashinfer-jit-cache",
@@ -115,7 +114,6 @@
       "safetensors",
       "setuptools",
       "sympy",
-      "tabulate",
       "tokenizers",
       "torch",
       "tqdm",
@@ -134,19 +132,18 @@
       "apt:libgcc-s1": 1,
       "apt:liblzma5": 1,
       "apt:libpython3.12-minimal": 2,
-      "apt:libpython3.12-stdlib": 20,
+      "apt:libpython3.12-stdlib": 12,
       "apt:libssl3t64": 2,
       "apt:libstdc++6": 1,
       "apt:zlib1g": 1,
       "charset-normalizer": 2,
       "cuda-bindings": 11,
-      "cuda-tile": 1,
-      "driver": 2,
+      "driver": 5,
       "flashinfer-jit-cache-sm120f": 3,
       "llguidance": 1,
       "ml_dtypes": 1,
       "msgspec": 1,
-      "numpy": 15,
+      "numpy": 12,
       "nvidia-cublas": 2,
       "nvidia-cuda-cupti": 1,
       "nvidia-cuda-nvrtc": 2,
@@ -183,7 +180,7 @@
     },
     "llm-mini-infer-frontend-0": {
      "processes": 2,
-     "modules": 589,
+     "modules": 591,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -225,7 +222,7 @@
       "httptools": 2,
       "llguidance": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "pybase64": 1,
       "pyzmq": 3,
       "tokenizers": 1,
@@ -240,7 +237,7 @@
     },
     "llm-mini-infer-pool-0": {
      "processes": 2,
-     "modules": 1305,
+     "modules": 1326,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -271,7 +268,7 @@
       "cuda-bindings": 8,
       "driver": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "nvidia-cublas": 2,
       "nvidia-cuda-cupti": 1,
       "nvidia-cuda-nvrtc": 2,
@@ -298,7 +295,7 @@
     },
     "llm-mini-infer-pool-1": {
      "processes": 2,
-     "modules": 1305,
+     "modules": 1326,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -329,7 +326,7 @@
       "cuda-bindings": 8,
       "driver": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "nvidia-cublas": 2,
       "nvidia-cuda-cupti": 1,
       "nvidia-cuda-nvrtc": 2,
@@ -356,7 +353,7 @@
     },
     "llm-mini-infer-pool-2": {
      "processes": 2,
-     "modules": 1305,
+     "modules": 1326,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -387,7 +384,7 @@
       "cuda-bindings": 8,
       "driver": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "nvidia-cublas": 2,
       "nvidia-cuda-cupti": 1,
       "nvidia-cuda-nvrtc": 2,
@@ -414,7 +411,7 @@
     },
     "llm-mini-infer-pool-3": {
      "processes": 2,
-     "modules": 1305,
+     "modules": 1326,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -445,7 +442,7 @@
       "cuda-bindings": 8,
       "driver": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "nvidia-cublas": 2,
       "nvidia-cuda-cupti": 1,
       "nvidia-cuda-nvrtc": 2,
@@ -472,7 +469,7 @@
     },
     "llm-mini-infer-pool-4": {
      "processes": 2,
-     "modules": 1305,
+     "modules": 1326,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -503,7 +500,7 @@
       "cuda-bindings": 8,
       "driver": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "nvidia-cublas": 2,
       "nvidia-cuda-cupti": 1,
       "nvidia-cuda-nvrtc": 2,
@@ -530,7 +527,7 @@
     },
     "llm-mini-infer-pool-5": {
      "processes": 2,
-     "modules": 1305,
+     "modules": 1326,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -561,7 +558,7 @@
       "cuda-bindings": 8,
       "driver": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "nvidia-cublas": 2,
       "nvidia-cuda-cupti": 1,
       "nvidia-cuda-nvrtc": 2,
@@ -588,7 +585,7 @@
     },
     "llm-mini-infer-pool-6": {
      "processes": 2,
-     "modules": 1305,
+     "modules": 1326,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -619,7 +616,7 @@
       "cuda-bindings": 8,
       "driver": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "nvidia-cublas": 2,
       "nvidia-cuda-cupti": 1,
       "nvidia-cuda-nvrtc": 2,
@@ -646,7 +643,7 @@
     },
     "llm-mini-infer-pool-7": {
      "processes": 2,
-     "modules": 1305,
+     "modules": 1326,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -677,7 +674,7 @@
       "cuda-bindings": 8,
       "driver": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "nvidia-cublas": 2,
       "nvidia-cuda-cupti": 1,
       "nvidia-cuda-nvrtc": 2,
@@ -757,7 +754,7 @@
    "roles": {
     "cpubench": {
      "processes": 3,
-     "modules": 2413,
+     "modules": 2450,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -765,7 +762,6 @@
       "certifi",
       "charset-normalizer",
       "cuda-bindings",
-      "cuda-tile",
       "dill",
       "filelock",
       "flashinfer-jit-cache",
@@ -797,7 +793,7 @@
     },
     "hostcheck": {
      "processes": 1,
-     "modules": 1529,
+     "modules": 1571,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -840,7 +836,7 @@
     },
     "launcher": {
      "processes": 2,
-     "modules": 691,
+     "modules": 713,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -875,7 +871,7 @@
     },
     "llm-mini-infer-engine": {
      "processes": 2,
-     "modules": 3384,
+     "modules": 3100,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -884,7 +880,6 @@
       "certifi",
       "charset-normalizer",
       "cuda-bindings",
-      "cuda-tile",
       "dill",
       "filelock",
       "flashinfer-jit-cache",
@@ -906,7 +901,6 @@
       "safetensors",
       "setuptools",
       "sympy",
-      "tabulate",
       "tokenizers",
       "torch",
       "tqdm",
@@ -925,7 +919,7 @@
     },
     "llm-mini-infer-frontend-0": {
      "processes": 2,
-     "modules": 590,
+     "modules": 592,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -957,7 +951,7 @@
     },
     "llm-mini-infer-pool-0": {
      "processes": 2,
-     "modules": 1329,
+     "modules": 1350,
      "dists": [
       "PyYAML",
       "cuda-bindings",
@@ -984,7 +978,7 @@
     },
     "llm-mini-infer-pool-1": {
      "processes": 2,
-     "modules": 1329,
+     "modules": 1350,
      "dists": [
       "PyYAML",
       "cuda-bindings",
@@ -1011,7 +1005,7 @@
     },
     "llm-mini-infer-pool-2": {
      "processes": 2,
-     "modules": 1329,
+     "modules": 1350,
      "dists": [
       "PyYAML",
       "cuda-bindings",
@@ -1038,7 +1032,7 @@
     },
     "llm-mini-infer-pool-3": {
      "processes": 2,
-     "modules": 1329,
+     "modules": 1350,
      "dists": [
       "PyYAML",
       "cuda-bindings",
@@ -1065,7 +1059,7 @@
     },
     "llm-mini-infer-pool-4": {
      "processes": 2,
-     "modules": 1329,
+     "modules": 1350,
      "dists": [
       "PyYAML",
       "cuda-bindings",
@@ -1092,7 +1086,7 @@
     },
     "llm-mini-infer-pool-5": {
      "processes": 2,
-     "modules": 1329,
+     "modules": 1350,
      "dists": [
       "PyYAML",
       "cuda-bindings",
@@ -1119,7 +1113,7 @@
     },
     "llm-mini-infer-pool-6": {
      "processes": 2,
-     "modules": 1329,
+     "modules": 1350,
      "dists": [
       "PyYAML",
       "cuda-bindings",
@@ -1146,7 +1140,7 @@
     },
     "llm-mini-infer-pool-7": {
      "processes": 2,
-     "modules": 1329,
+     "modules": 1350,
      "dists": [
       "PyYAML",
       "cuda-bindings",
@@ -1189,21 +1183,31 @@
   },
   "qwen": {
    "ready_s": [
-    160.1
+    132.1,
+    60.1
    ],
    "caches": {
     "start0": {
-     "files": 41,
-     "bytes": 128824,
+     "files": 44,
+     "bytes": 139828,
      "dirs": [
-      ".cache"
+      ".cache",
+      "nv"
+     ]
+    },
+    "start1": {
+     "files": 44,
+     "bytes": 139828,
+     "dirs": [
+      ".cache",
+      "nv"
      ]
     }
    },
    "roles": {
     "launcher": {
-     "processes": 1,
-     "modules": 694,
+     "processes": 2,
+     "modules": 716,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -1249,7 +1253,7 @@
       "hf-xet": 1,
       "llguidance": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "pybase64": 1,
       "pyzmq": 3,
       "tokenizers": 1,
@@ -1261,8 +1265,8 @@
      "compiles": []
     },
     "llm-mini-infer-engine": {
-     "processes": 1,
-     "modules": 3390,
+     "processes": 2,
+     "modules": 3106,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -1271,7 +1275,6 @@
       "certifi",
       "charset-normalizer",
       "cuda-bindings",
-      "cuda-tile",
       "dill",
       "filelock",
       "flashinfer-jit-cache",
@@ -1293,7 +1296,6 @@
       "safetensors",
       "setuptools",
       "sympy",
-      "tabulate",
       "tokenizers",
       "torch",
       "tqdm",
@@ -1312,19 +1314,18 @@
       "apt:libgcc-s1": 1,
       "apt:liblzma5": 1,
       "apt:libpython3.12-minimal": 2,
-      "apt:libpython3.12-stdlib": 20,
+      "apt:libpython3.12-stdlib": 12,
       "apt:libssl3t64": 2,
       "apt:libstdc++6": 1,
       "apt:zlib1g": 1,
       "charset-normalizer": 2,
       "cuda-bindings": 11,
-      "cuda-tile": 1,
-      "driver": 2,
+      "driver": 5,
       "flashinfer-jit-cache-sm120f": 2,
       "llguidance": 1,
       "ml_dtypes": 1,
       "msgspec": 1,
-      "numpy": 15,
+      "numpy": 12,
       "nvidia-cublas": 2,
       "nvidia-cuda-cupti": 1,
       "nvidia-cuda-nvrtc": 2,
@@ -1359,8 +1360,8 @@
      "compiles": []
     },
     "llm-mini-infer-frontend-0": {
-     "processes": 1,
-     "modules": 589,
+     "processes": 2,
+     "modules": 591,
      "dists": [
       "Jinja2",
       "MarkupSafe",
@@ -1402,7 +1403,7 @@
       "httptools": 2,
       "llguidance": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "pybase64": 1,
       "pyzmq": 3,
       "tokenizers": 1,
@@ -1416,8 +1417,8 @@
      "compiles": []
     },
     "llm-mini-infer-pool-0": {
-     "processes": 1,
-     "modules": 1305,
+     "processes": 2,
+     "modules": 1326,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -1448,7 +1449,7 @@
       "cuda-bindings": 8,
       "driver": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "nvidia-cublas": 2,
       "nvidia-cuda-cupti": 1,
       "nvidia-cuda-nvrtc": 2,
@@ -1474,8 +1475,8 @@
      "compiles": []
     },
     "llm-mini-infer-pool-1": {
-     "processes": 1,
-     "modules": 1305,
+     "processes": 2,
+     "modules": 1326,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -1506,7 +1507,7 @@
       "cuda-bindings": 8,
       "driver": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "nvidia-cublas": 2,
       "nvidia-cuda-cupti": 1,
       "nvidia-cuda-nvrtc": 2,
@@ -1532,8 +1533,8 @@
      "compiles": []
     },
     "llm-mini-infer-pool-2": {
-     "processes": 1,
-     "modules": 1305,
+     "processes": 2,
+     "modules": 1326,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -1564,7 +1565,7 @@
       "cuda-bindings": 8,
       "driver": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "nvidia-cublas": 2,
       "nvidia-cuda-cupti": 1,
       "nvidia-cuda-nvrtc": 2,
@@ -1590,8 +1591,8 @@
      "compiles": []
     },
     "llm-mini-infer-pool-3": {
-     "processes": 1,
-     "modules": 1305,
+     "processes": 2,
+     "modules": 1326,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -1622,7 +1623,7 @@
       "cuda-bindings": 8,
       "driver": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "nvidia-cublas": 2,
       "nvidia-cuda-cupti": 1,
       "nvidia-cuda-nvrtc": 2,
@@ -1648,8 +1649,8 @@
      "compiles": []
     },
     "llm-mini-infer-pool-4": {
-     "processes": 1,
-     "modules": 1305,
+     "processes": 2,
+     "modules": 1326,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -1680,7 +1681,7 @@
       "cuda-bindings": 8,
       "driver": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "nvidia-cublas": 2,
       "nvidia-cuda-cupti": 1,
       "nvidia-cuda-nvrtc": 2,
@@ -1706,8 +1707,8 @@
      "compiles": []
     },
     "llm-mini-infer-pool-5": {
-     "processes": 1,
-     "modules": 1305,
+     "processes": 2,
+     "modules": 1326,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -1738,7 +1739,7 @@
       "cuda-bindings": 8,
       "driver": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "nvidia-cublas": 2,
       "nvidia-cuda-cupti": 1,
       "nvidia-cuda-nvrtc": 2,
@@ -1764,8 +1765,8 @@
      "compiles": []
     },
     "llm-mini-infer-pool-6": {
-     "processes": 1,
-     "modules": 1305,
+     "processes": 2,
+     "modules": 1326,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -1796,7 +1797,7 @@
       "cuda-bindings": 8,
       "driver": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "nvidia-cublas": 2,
       "nvidia-cuda-cupti": 1,
       "nvidia-cuda-nvrtc": 2,
@@ -1822,8 +1823,8 @@
      "compiles": []
     },
     "llm-mini-infer-pool-7": {
-     "processes": 1,
-     "modules": 1305,
+     "processes": 2,
+     "modules": 1326,
      "dists": [
       "cuda-bindings",
       "dill",
@@ -1854,7 +1855,7 @@
       "cuda-bindings": 8,
       "driver": 1,
       "msgspec": 1,
-      "numpy": 5,
+      "numpy": 3,
       "nvidia-cublas": 2,
       "nvidia-cuda-cupti": 1,
       "nvidia-cuda-nvrtc": 2,
@@ -1880,7 +1881,7 @@
      "compiles": []
     },
     "resource_tracker": {
-     "processes": 1,
+     "processes": 2,
      "modules": 110,
      "dists": [
       "nvidia-cutlass-dsl-libs-base",
