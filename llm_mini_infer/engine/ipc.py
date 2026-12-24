@@ -102,8 +102,8 @@ def tmp_root() -> str:
 
 def ipc_dir(base: str | None = None) -> str:
     """A short private directory (mode 0700) for the `ipc://` socket files and `engine_end`, in `tmp_root()` unless
-    `base` names another. The launcher removes its own on every exit it lives through; a killed launcher's stays, a few
-    socket files and no data, until /tmp is cleaned or its container is replaced."""
+    `base` names another. The launcher removes its own on every exit it lives through; a killed launcher's stays, with
+    no request's data, until /tmp is cleaned or its container is replaced."""
     return tempfile.mkdtemp(prefix=PREFIX, dir=base or tmp_root())
 
 

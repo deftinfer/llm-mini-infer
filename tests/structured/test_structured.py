@@ -45,6 +45,7 @@ def test_json_schema_grammar_and_errors() -> None:
     own = json_schema_grammar({"type": "object", "x-guidance": {"whitespace_flexible": False}})
     assert json.loads(own.split("%json ", 1)[1])["x-guidance"] == {"whitespace_flexible": False}
     for bad, msg in (({"type": "strin"}, "Invalid type: strin"), ({"$ref": "#/$defs/x"}, "does not exist"),
+                     ({"type": "string", "pattern": "a(b"}, "regex parse error: unclosed group"),
                      ({"type": "array", "minItems": 3, "maxItems": 1}, "Unsatisfiable")):
         err = check(json_schema_grammar(bad))
         assert msg in err and "\n" not in err and "%llguidance" not in err, err

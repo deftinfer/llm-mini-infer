@@ -140,37 +140,34 @@ def test_the_list_is_llguidance_s() -> None:
     assert {k for k, n in changed.items() if n} == {k for k in names if verdict(k) == "refused"}, changed
 
 
-CONTENT = LOG.split("S = {")[0] + r'''
-IDS = ("json-schema:///", "https://example.com/r.json", "https://example.com/r.json#", "other.json", "#")
-differ = []
-for key, head in (("$id", {}), ("id", {"$schema": "http://json-schema.org/draft-04/schema#"})):
-    for own in (None, *IDS[:2]):
-        root = {**head, **({key: own} if own else {}), "type": "object", "$defs": {"A": {"enum": ["x", "yy"]}},
-                "properties": {"a": {"$ref": "#/$defs/A"}, "b": {"type": "boolean"}, "c": {"$ref": "#"}}}
-        plain = compiled(root)
-        assert plain[1] and not plain[0], plain
-        for i in IDS:
-            inner = {"contentSchema": {key: i, "type": "integer", "$defs": {"A": {"type": "integer"}}}}
-            for doc in ({**inner, **root}, {**root, "$defs": {"A": {"enum": ["x", "yy"], **inner}}},
-                        {**root, "properties": {**root["properties"], "b": {"type": "boolean", **inner}}}):
-                if compiled(doc) != plain:
-                    differ.append([key, own, i, compiled(doc)[0]])
-print(json.dumps(differ))
-'''
+def test_a_content_schema_holding_an_id_is_refused() -> None:
+    """llguidance's resolver reads the schemas inside `contentSchema` as resources: one below another `$id` there, whose
+    own is the root's, stands for the root, and the grammar becomes its: an integer in place of an object, with no error
+    (guidance-ai/llguidance#442; before 1.10.0 one at the top did too). The subset walks past it, so one that holds an
+    `$id` or an `id` is refused; without, it is an annotation."""
+    inner = {"$id": "https://example.com/a", "properties": {"q": {"$id": "json-schema:///", "type": "integer"}}}
+    swap = {"contentSchema": inner, **obj({"a": S})}
+    got = child(LOG.split("S = {")[0] + f"""
+a, b = compiled({json.dumps(swap)!r} and json.loads({json.dumps(swap)!r})), compiled({json.dumps(obj({"a": S}))!r} and
+json.loads({json.dumps(obj({"a": S}))!r}))
+print(a != b)
+""", 60)
+    assert got.returncode == 0 and got.stdout.strip() == "True", got.stderr[-1000:]
+    for schema in (swap, {"contentSchema": {"type": "object", "properties": {"x": {"id": "a.json"}}}, **obj({"a": S})}):
+        with pytest.raises(GrammarError, match="the 'contentSchema' at # is not supported"):
+            json_schema_grammar(schema, "guidance", True)
+    plain = {"contentMediaType": "application/json", "contentSchema": obj({"foo": S, "id": S}), **obj({"a": S})}
+    assert compiled_on_threads(json_schema_grammar(plain, "guidance", True)) == ""
 
 
-def test_llguidance_ignores_a_content_schema_with_an_id_at_its_top() -> None:
-    """In a child: llguidance's verdict and compiled grammar are the same with a `contentSchema` that holds an `$id`
-    (draft-04: an `id`) at its top and without, at the root, in a property and in a definition, whether that id is the
-    root's, the default root URI's or another's. Before llguidance 1.10.0 the root's made that schema stand for the
-    root, with no error (guidance-ai/llguidance#442). One nested deeper still does, so `grammar.compilable` leaves
-    `contentSchema` out (test_compilable.py)."""
-    got = child(CONTENT, 60)
-    assert got.returncode == 0, got.stderr[-2000:]
-    assert json.loads(got.stdout) == []
-    for schema in ({"$id": "json-schema:///", "type": "integer"}, obj({"x": {"id": "a.json"}}), obj({"foo": S})):
-        doc = {"contentMediaType": "application/json", "contentSchema": schema, **obj({"a": S})}
-        assert compiled_on_threads(json_schema_grammar(doc, "guidance", True)) == ""
+@pytest.mark.parametrize("k", ["$defs", "definitions"])
+def test_definitions_are_no_list(k) -> None:
+    """No draft allows a list there, and a tool's is refused, though llguidance takes one. An empty one, some clients'
+    empty object, is served."""
+    for schema in ({**obj({"a": {"$ref": f"#/{k}/0"}}), k: [S]}, obj({"a": {**obj({"b": S}), k: [S]}})):
+        with pytest.raises(GrammarError, match=rf"'{re.escape(k)}' at #\S* must be an object"):
+            json_schema_grammar(schema)
+    assert compiled_on_threads(json_schema_grammar({**obj({"a": S}), k: []})) == ""
 
 
 KNOWN = [f"{scheme}://json-schema.org/{name}{end}" for scheme in ("http", "https") for end in ("", "#")

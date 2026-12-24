@@ -8,7 +8,9 @@ OpenAI's strict Structured Outputs checks one:
 - **keywords** (a `response_format`; the tools' list is `grammar.tools.KNOWN`): `REFUSED`, the keywords llguidance acts
   on that the subset leaves out, are a 400; any other key the subset does not name is an annotation, walked past, as
   llguidance ignores it. An `$id` stands at the root only, and so does draft-04's `id` (not a fragment) in a document
-  that names draft-04 (llguidance resolves the `$ref`s under a nested one against it: llguidance#444);
+  that names draft-04 (llguidance resolves the `$ref`s under a nested one against it: llguidance#444); a `contentSchema`
+  holds neither (its resolver reads one there, and it can stand for the root: llguidance#442). `$defs` and
+  `definitions` are objects, as every draft says (llguidance takes a list as well);
 - **no merging** (`keep_apart`): `anyOf`, `oneOf`, `$ref` and a one-member `allOf` (read as that member) stand beside
   `ANNOTATIONS`, keys starting `x-` and definitions alone (llguidance merges any other key into them);
 - **the caps:** `MAX_NESTING` levels, counting the definitions `$ref`s reach where they are used (`deepest`); the
@@ -351,6 +353,20 @@ def definition(root: dict, ref: Any, at: str) -> Any:
     return defs.get(got[1]) if isinstance(defs, dict) else None
 
 
+def _identified(x: Any) -> bool:
+    """Whether an `$id` or `id` that names a schema, a string, stands anywhere in `x` (a property's is a schema)."""
+    todo = [x]
+    while todo:
+        y = todo.pop()
+        if isinstance(y, dict):
+            if isinstance(y.get("$id"), str) or isinstance(y.get("id"), str):
+                return True
+            todo += y.values()
+        elif isinstance(y, list):
+            todo += y
+    return False
+
+
 def json_depth(root: Any, what: str) -> None:
     """A `BoundError` when the document nests deeper than `JSON_DEPTH` JSON levels (the root is the first)."""
     todo = [(root, 1)]
@@ -401,6 +417,9 @@ def check_json_schema(root: Any, what: str = "the JSON schema") -> None:
                     raise BoundError(f"the keyword {k!r} at {at} is not supported")
             if "$id" in x and x is not root:
                 raise BoundError(f"the '$id' at {at} is not supported: only the root's is")
+            if "contentSchema" in x and _identified(x["contentSchema"]):  # walked past, but read by its resolver
+                raise BoundError(f"the 'contentSchema' at {at} is not supported: llguidance reads an '$id' or 'id' "
+                                 "inside it, which can stand for the root")
             if isinstance(x.get("id"), str) and not x["id"].startswith("#") and x is not root and nested_id is None:
                 nested_id = at
             draft4 |= isinstance(x.get("$schema"), str) and "draft-04" in x["$schema"]
@@ -415,6 +434,8 @@ def check_json_schema(root: Any, what: str = "the JSON schema") -> None:
                 if isinstance(x.get(k), dict):
                     caps.defined(len(x[k]))
                     starts += [(d, f"{at}/{k}/{_key(n)}", id(d)) for n, d in x[k].items()]
+                elif isinstance(x.get(k), list) and x[k]:  # no draft allows one (an empty one is some clients' {})
+                    raise BoundError(f"{k!r} at {at} must be an object")
             props = x.get("properties")
             if isinstance(props, dict):
                 stack += [(v, f"{at}/properties/{_key(n)}", level + 1) for n, v in props.items()]

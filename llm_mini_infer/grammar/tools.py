@@ -41,7 +41,6 @@ from typing import Any
 
 from . import forced
 from .bounds import DEFS, MAX_NESTING, BoundError, Caps, deepest, def_key, json_depth, keep_apart
-from .compilable import compilable, spelled
 
 log = logging.getLogger(__name__)
 
@@ -151,8 +150,7 @@ class _Rules:
         self.refs: dict[tuple[int, str], str] = {}
         self.loose: set[str] = set()  # keywords accepted and not enforced
         self.max_bytes = max_bytes
-        self.size = 0  # the rules' text so far, in characters (at most its bytes), without `uncounted`
-        self.uncounted = 0  # the bytes `compilable` added to them: the bound is on the schemas as they came
+        self.size = 0  # the rules' text so far, in characters (at most its bytes)
 
     def grow(self, n: int) -> None:
         self.size += n
@@ -164,18 +162,12 @@ class _Rules:
         """The text the rules may still take (None: no bound)."""
         return None if self.max_bytes is None else self.max_bytes - self.size
 
-    def add(self, body: str, prefix: str = "r", attrs: str = "", came: str | None = None) -> str:
-        """The name of the rule with this body. `came`: the body before `compilable`, which tells the rules apart and is
-        what the bound counts."""
-        counted = body if came is None else came
-        key = attrs + "|" + counted
+    def add(self, body: str, prefix: str = "r", attrs: str = "") -> str:
+        key = attrs + "|" + body
         name = self.bodies.get(key)
         if name is None:
             name = f"{prefix}_{len(self.order)}"
-            self.grow(len(name) + len(attrs) + len(counted) + 3)
-            if came is not None:
-                self.uncounted += (len(body.encode("utf-8", "surrogatepass"))
-                                   - len(came.encode("utf-8", "surrogatepass")))
+            self.grow(len(name) + len(attrs) + len(body) + 3)
             self.bodies[key] = name
             self.order.append((name + attrs, body))
         return name
@@ -207,7 +199,6 @@ class _Schema:
         caps.defined(len(self.defs))
         self.place = {k: i for i, k in enumerate(self.defs)}  # declaration order
         self._text: dict[str, str] = {}  # a definition as Qwen's `%json` items carry it
-        self._compilable: dict[str, str] = {}  # the same, as llguidance gets it
         self._refs: dict[str, list[str]] = {}  # the definitions a definition's `$ref`s name
         self._chains: dict[str, tuple] = {}  # `alias_chain`'s, by its first definition
         self._open_chains: dict[str, tuple] = {}  # the same, the chains that end (another may join one)
@@ -359,14 +350,6 @@ class _Schema:
         got = self._text.get(key)
         if got is None:
             got = self._text[key] = json.dumps(_map_refs(self.defs[key], _to_defs, close=True), ensure_ascii=False)
-        return got
-
-    def compilable_text(self, key: str) -> str:
-        """`def_text`, in the form llguidance can compile (`grammar.compilable`), made once."""
-        got = self._compilable.get(key)
-        if got is None:
-            s = compilable(_map_refs(self.defs[key], _to_defs, close=True))
-            got = self._compilable[key] = json.dumps(s, ensure_ascii=False)
         return got
 
     def def_refs(self, key: str) -> list[str]:
@@ -731,16 +714,15 @@ def _content(s: dict, memo: dict[int, tuple[Any, str]]) -> tuple:
 class _Qwen:
     def __init__(self, rules: _Rules):
         self.rules = rules
-        self._items: dict[str, tuple[str, str]] = {}  # a sub-schema's own JSON -> `_json`'s result
+        self._items: dict[str, str] = {}  # a sub-schema's own JSON -> its `%json` item
         self._values: dict[tuple, tuple[bool, list[str], str | None]] = {}  # `_shape(schema)` -> `_value`'s result
         self._dumped: dict[int, tuple[Any, str]] = {}  # `_content`'s
 
-    def _json(self, w: _Schema, s: dict) -> tuple[str, str]:
+    def _json(self, w: _Schema, s: dict) -> str:
         """A `%json` item: the sub-schema with the definitions it reaches (`definitions` refs as `$defs` ones), its
         objects with `properties` closed as the module docstring says. Each definition's text is made once
         (`_Schema.def_text`); the item's size is estimated against the grammar's bound before it is copied
-        (`_dumped_size`), and counted before it is joined. Given in the form llguidance can compile
-        (`grammar.compilable`), then as it came."""
+        (`_dumped_size`), and counted before it is joined."""
         room = self.rules.room()
         if room is not None and _dumped_size({k: v for k, v in s.items() if k != "$defs"}, {}) > room:
             raise ToolSchemaError(f"the tools' call grammar passes {self.rules.max_bytes} bytes, the most this server "
@@ -753,32 +735,25 @@ class _Qwen:
         if room is not None and isinstance(sub.get("$defs"), dict):  # replaced by the reached definitions, if any
             room += len(json.dumps(sub["$defs"], ensure_ascii=False))
         keys = w.reachable(s, None if room is None else room - len(own))
-        came = self._item(sub, {k: w.def_text(k) for k in keys})
-        sub, defs = compilable(sub), {k: w.compilable_text(k) for k in keys}
-        text = self._item(sub, defs)
-        if formats := spelled(text):
-            text = self._item({**sub, **formats}, defs)
-        got = self._items[own] = (text, came)
-        return got
-
-    @staticmethod
-    def _item(sub: dict, defs: dict[str, str]) -> str:
-        """The `%json` item of a sub-schema, with the definitions of these names and texts, if any, as its `$defs`."""
-        all_defs = "{" + ", ".join(f"{json.dumps(k, ensure_ascii=False)}: {v}" for k, v in defs.items()) + "}"
         parts = []  # json.dumps's text of the sub-schema with its `$defs`, then its `x-guidance`, set
         for k, v in sub.items():
-            if k == "$defs" and defs:
-                text = all_defs
+            if k == "$defs" and keys:
+                text = self._defs(w, keys)
             elif k == "x-guidance":
                 text = json.dumps({**(v or {}), "whitespace_flexible": True}, ensure_ascii=False)
             else:
                 text = json.dumps(v, ensure_ascii=False)
             parts.append(f"{json.dumps(k, ensure_ascii=False)}: {text}")
-        if defs and "$defs" not in sub:
-            parts.append(f'"$defs": {all_defs}')
+        if keys and "$defs" not in sub:
+            parts.append('"$defs": ' + self._defs(w, keys))
         if "x-guidance" not in sub:
             parts.append('"x-guidance": {"whitespace_flexible": true}')
-        return "%json {" + ", ".join(parts) + "}"
+        got = self._items[own] = "%json {" + ", ".join(parts) + "}"
+        return got
+
+    @staticmethod
+    def _defs(w: _Schema, keys: list[str]) -> str:
+        return "{" + ", ".join(f"{json.dumps(k, ensure_ascii=False)}: {w.def_text(k)}" for k in keys) + "}"
 
     def value_rule(self, w: _Schema, k: str, s: Any, where: str) -> str:
         """A `<parameter=K>` block: a raw text body for a string, enum or const strings, JSON for the rest; the
@@ -797,8 +772,7 @@ class _Qwen:
             alts.append(r.add(f"{head} ({' | '.join(_lit(t) for t in texts)}) {tail}", "qenum"))
         if body is not None:  # a rule of its own: parameters with the same schema share it
             if json_rule is None:
-                item, came = self._json(w, body)
-                json_rule = got[3] = r.add(item, "json", came=came)
+                json_rule = got[3] = r.add(self._json(w, body), "json")
             alts.append(r.add(f"{head} {json_rule} {tail}", "qjson"))
         return r.add(" | ".join(alts), "qparam")
 
@@ -903,27 +877,25 @@ class _Qwen:
 # -- the grammar ----------------------------------------------------------------------------------------------------
 
 def call_grammar(family: str, tools: list[dict], choice: str, name: str | None = None, parallel: bool = True,
-                 forcing: bool = True, response_format: tuple[str, int] | None = None, triggered: bool = False,
+                 forcing: bool = True, response_format: str | None = None, triggered: bool = False,
                  ids: dict[str, int] | None = None, max_bytes: int | None = None,
                  thought: str | None = None) -> tuple[str, list[str]]:
     """The grammar text, and the keywords it accepts without enforcing. `tools`: their template form (`api.tools`);
-    `choice`: "required" or "named" (with `name`), or "auto" with `response_format` (`GrammarSpecs.json_item`'s result:
-    the schema's branch) or `triggered` (Qwen: free text, then calls). `forcing`: llguidance's canonical forcing (the
-    guidance backend; off for auto and xgrammar, as xgrammar's). `ids`: the format's token ids
-    (`output.tool_calls.Family`). `max_bytes`: the most grammar text these tools may build
-    (`api.app.App.tool_grammar`'s bound), counted as the rules are made, so a schema past it is refused before its
-    grammar is; without what `grammar.compilable` adds to the schemas. `thought`: a thinking-on output's thought
+    `choice`: "required" or "named" (with `name`), or "auto" with `response_format` (a `%json` item: the schema's
+    branch) or `triggered` (Qwen: free text, then calls). `forcing`: llguidance's canonical forcing (the guidance
+    backend; off for auto and xgrammar, as xgrammar's). `ids`: the format's token ids (`output.tool_calls.Family`).
+    `max_bytes`: the most grammar text these tools may build (`api.app.App.tool_grammar`'s bound), counted as the rules
+    are made, so a schema past it is refused before its grammar is. `thought`: a thinking-on output's thought
     (`grammar.spec.thought`), in front of the calls (and the schema's branch); not with `triggered`, whose free text
     takes the thought."""
-    item, longer = response_format or (None, 0)
     try:
-        text, loose, uncounted = _call_grammar(family, tools, choice, name, parallel, forcing, item, triggered,
-                                               ids or {}, max_bytes, thought)
+        text, loose = _call_grammar(family, tools, choice, name, parallel, forcing, response_format, triggered,
+                                    ids or {}, max_bytes, thought)
     except BoundError as exc:
         raise ToolSchemaError(str(exc)) from None
     except RecursionError as exc:  # a deep enum or const value
         raise ToolSchemaError("the tools' schemas are nested too deeply") from exc
-    size = len(text.encode()) - uncounted - longer
+    size = len(text.encode())
     if max_bytes is not None and size > max_bytes:
         raise ToolSchemaError(f"the tools' call grammar is {size} bytes, more than this server builds for their "
                               f"schemas: {max_bytes}")
@@ -934,7 +906,7 @@ def call_grammar(family: str, tools: list[dict], choice: str, name: str | None =
 
 def _call_grammar(family: str, tools: list[dict], choice: str, name: str | None, parallel: bool, forcing: bool,
                   response_format: str | None, triggered: bool, ids: dict[str, int],
-                  max_bytes: int | None, thought: str | None = None) -> tuple[str, list[str], int]:
+                  max_bytes: int | None, thought: str | None = None) -> tuple[str, list[str]]:
     rules = _Rules(max_bytes)
     caps = Caps("the tools' schemas", "have", family != "gemma4")  # Gemma's grammar writes values as its own text
     calls: list[str] = []
@@ -987,4 +959,4 @@ def _call_grammar(family: str, tools: list[dict], choice: str, name: str | None,
         if thought is not None:
             start = f"{thought} ({start})"
     header = "%llguidance {}\n" if forcing else '%llguidance {"no_forcing": true}\n'
-    return header + f"start: {start}\n" + rules.text(), sorted(rules.loose), rules.uncounted
+    return header + f"start: {start}\n" + rules.text(), sorted(rules.loose)

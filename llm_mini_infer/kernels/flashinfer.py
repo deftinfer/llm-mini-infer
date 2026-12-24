@@ -68,8 +68,8 @@ passed as alpha = exp(g), fp32 beta, int64 `cu_seqlens`; q and k are L2-normalis
 (`use_qk_l2norm_in_kernel=False`). It takes more value heads than q/k heads (16 and 48). The states stay in the layer's
 view of the state pool `[S, H_v, V, K]` (fp32, strided across the layers): `state_indices` names each sequence's slot,
 which the kernel reads at the start and writes at the end, in place. A call reads no device memory on the host, but for
-a process's first on a GPU: FlashInfer 0.7.8 probes `%nsmid` there to size its workspace (a call of the start's, before
-any request). The native kernels by name (`backend="flashinfer"`): "auto" takes them for these calls too, and could
+a process's first on a GPU: FlashInfer 0.7.8 probes `%nsmid` there to size its workspace (normally in the start's
+memory profile). The native kernels by name (`backend="flashinfer"`): "auto" takes them for these calls too, and could
 take another route in a later version.
 
 **The per-sequence route at every step** (`use_cp` off). FlashInfer's own choice takes its context-parallel route on

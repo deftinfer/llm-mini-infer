@@ -26,13 +26,16 @@ from collections.abc import Mapping
 
 ENV_VARS = ("LLM_MINI_INFER_API_KEY", "VLLM_API_KEY")
 OPEN_PATHS = frozenset(("/health", "/ready", "/live", "/metrics"))
+END = " \t\r\n"  # no part of a key at its end: no header's value ends in one (RFC 9110, 5.5), a secret's file may
 
 
 def client_headers(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """The Authorization header for a client of this server started in the same environment (the host check's): the
     first key `ENV_VARS` set, as Bearer; none without one."""
     env = os.environ if environ is None else environ
-    key = next((env[v] for v in ENV_VARS if env.get(v)), "")
+    key = next((env[v] for v in ENV_VARS if env.get(v)), "").rstrip(END)
+    if "\n" in key or "\r" in key:  # no request can carry it, and http.client's error would hold it
+        raise ValueError("the API key holds a line break, which no header can carry")
     return {"authorization": f"Bearer {key}"} if key else {}
 
 
@@ -40,9 +43,7 @@ class ApiKeys:
     def __init__(self, environ: Mapping[str, str] | None = None):
         env = os.environ if environ is None else environ
         self.sources = [v for v in ENV_VARS if env.get(v)]
-        # the spaces and tabs at its end are no part of a header's value (RFC 9110, 5.5): uvicorn drops the client's, so
-        # the key's go too, but for a key of nothing else, which then matches no request
-        keys = [env[v].rstrip(" \t") or env[v] for v in self.sources]
+        keys = [env[v].rstrip(END) or env[v] for v in self.sources]  # one of nothing else stays: it matches no request
         self._digests = list(dict.fromkeys(hashlib.sha256(k.encode()).digest() for k in keys))
 
     @property

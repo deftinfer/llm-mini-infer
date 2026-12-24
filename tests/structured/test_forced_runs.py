@@ -29,7 +29,7 @@ from llm_mini_infer.grammar import GrammarError
 from llm_mini_infer.grammar.spec import json_schema_grammar
 from llm_mini_infer.grammar.tools import ToolSchemaError, call_grammar
 
-from ..support.grammar_cases import IDS, MODES, build, obj, tool
+from ..support.grammar_cases import IDS, MODES, build, compiled_on_threads, obj, tool
 from ..support.timing import least_each, under
 
 N = {"type": "null"}
@@ -454,6 +454,20 @@ def test_a_number_s_edges_are_counted() -> None:
     big = {"type": "number", "minimum": 123456789012345678, "maximum": 123456789012345678, "multipleOf": 3}
     for mode in RESPONSE:
         assert json_schema_grammar(obj({"a": big}), mode, mode == "guidance")
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("kind", ["integer", "number"])
+def test_a_multiple_of_zero_or_below(kind, mode) -> None:
+    """llguidance refuses 0 and reads a negative one by its size. On an integer both failed in the count (a 500). Gemma
+    4's call grammar does not enforce the keyword."""
+    def error(step: float) -> str:
+        return compiled_on_threads(build(mode, obj({"a": {"type": kind, "multipleOf": step}})))
+
+    assert error(0) == error(0.0) == ("" if mode == "gemma4" else "invalid multiple of")
+    assert error(-5) == error(-0.5) == ""
+    for more in ({}, {"minimum": 7, "maximum": 13}, {"minimum": -3}, {"maximum": 100_000}):
+        assert count({"type": kind, "multipleOf": -10, **more}) == count({"type": kind, "multipleOf": 10, **more})
 
 
 @pytest.mark.parametrize("bound, start", [({"maximum": -0.99999999999999}, "-0"), ({"minimum": 0.99999999999999}, "0"),

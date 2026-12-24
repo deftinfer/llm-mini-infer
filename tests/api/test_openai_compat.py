@@ -213,6 +213,10 @@ def test_a_client_of_the_server_sends_the_first_key_set() -> None:
     assert client_headers({"VLLM_API_KEY": "b-key"}) == {"authorization": "Bearer b-key"}
     assert client_headers({"LLM_MINI_INFER_API_KEY": "", "VLLM_API_KEY": "b-key"}) == {"authorization": "Bearer b-key"}
     assert client_headers({}) == {} and client_headers({"VLLM_API_KEY": ""}) == {}
+    # http.client refuses a header with a line break in an error that holds the key, which the host check would log
+    assert client_headers({"VLLM_API_KEY": "b-key \r\n"}) == {"authorization": "Bearer b-key"}
+    with pytest.raises(ValueError, match=r"^the API key holds a line break, which no header can carry$"):
+        client_headers({"VLLM_API_KEY": "b-key\nc-key"})
 
 
 # -- the engine marker ---------------------------------------------------------------------------------------------

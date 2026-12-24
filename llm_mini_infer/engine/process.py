@@ -512,10 +512,10 @@ def _grammars(cfg: Config, caps: Any) -> Any:
 
 
 def _stderr_aside(ipc_path: str) -> None:
-    """The last of this process's exit functions, as `engine_main` registers it first. After it only the interpreter
-    ends, where a library's C++ code may still print: triton 3.9, which FlashInfer imports, lists what Python did not
-    free, 27 lines at every stop, and leaves out the last newline, so the launcher's last line would continue it. From
-    here stderr is a file, which the launcher logs if a crash or its own kill ends this process
+    """The last of the exit functions registered from `engine_main` on, as it registers this one first. After it the
+    interpreter ends, where a library's C++ code may still print: triton 3.9, which FlashInfer imports, lists what
+    Python did not free, 27 lines at every stop, and leaves out the last newline, so the launcher's last line would
+    continue it. From here stderr is a file, which the launcher logs if a crash or its own kill ends this process
     (`launcher._shutdown`)."""
     os.dup2(os.open(ipc.engine_end(ipc_path), os.O_WRONLY | os.O_CREAT, 0o600), 2)
 

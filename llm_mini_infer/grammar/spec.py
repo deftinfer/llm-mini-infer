@@ -62,7 +62,6 @@ import msgspec
 
 from . import GrammarError, forced
 from .bounds import BoundError, check_json_schema, json_nesting
-from .compilable import document
 from .threads import CompileThreads
 
 BACKENDS = ("auto", "guidance", "xgrammar")
@@ -74,8 +73,8 @@ CACHE_SIZE = 256
 BYTE_TOKENS, SPARE_IDS = 257, 16  # `check`'s tokenizer: 256 bytes and an end token, then ids for a grammar's tokens
 MAX_SYMBOLS = (1 << 16) - 12  # llguidance's parser takes fewer symbols than u16::MAX - 10
 # llguidance's limits on a lexer's expressions, in a compile and in one mask. Its own are 1,000,000 and 200,000, which
-# 1.11 reaches with fewer decimal bounds and `ipv6` strings than 1.9 did: up to 2.25 and 1.5 times the expressions. A
-# compile at the limit takes up to 1.5 s, a mask about 7 ms
+# 1.11 reaches with fewer decimal bounds and `ipv6` strings than 1.9 did: up to 2.25 and 1.5 times the expressions. The
+# largest compiles measured at the limit take 1.5 s, a mask about 7 ms
 COMPILE_FUEL, MASK_FUEL = 2_500_000, 300_000
 _SYMBOLS = "panic: assertion failed: grammar.symbols.len() < u16::MAX"
 
@@ -89,7 +88,7 @@ def json_schema_grammar(schema: dict[str, Any], backend: str = "auto", disable_a
     options win over ours, as with llguidance's `grammar_from_json_schema(defaults=...)`."""
     if not isinstance(schema, dict):
         raise GrammarError("the JSON schema must be an object")
-    schema = _bounded(schema)
+    _bounded(schema)
     if _guidance(backend, disable_any_whitespace):
         return _guidance_text(json.dumps(schema), disable_any_whitespace)
     own = schema.get("x-guidance")
@@ -105,14 +104,12 @@ def json_object_grammar(backend: str = "auto", disable_any_whitespace: bool = Fa
     return json_schema_grammar({"type": "object"})
 
 
-def _bounded(schema: dict) -> dict:
-    """A `response_format` schema's checks: vLLM's JSON nesting cap first (a `NestingError`), then the subset's; the
-    schema to compile (`grammar.compilable`)."""
+def _bounded(schema: dict) -> None:
+    """A `response_format` schema's checks: vLLM's JSON nesting cap first (a `NestingError`), then the subset's."""
     json_nesting(schema)
     try:
         check_json_schema(schema)
         forced.check_json_schema(schema)
-        return document(schema)
     except BoundError as exc:
         raise GrammarError(str(exc)) from exc
     except RecursionError:  # a schema nested past what the walks take (the subset refuses any it can reach)
@@ -148,11 +145,15 @@ def thought(family: str, case: str, start: int, end: int) -> str:
 
 
 def clean_error(err: str) -> str:
-    """llguidance's message without the Lark position and source lines it adds to a `%json` grammar's errors; its
-    assertion on the parser's size (a panic it catches) in words."""
-    first = _AT.sub("", err.strip().split("\n", 1)[0])
+    """llguidance's message without the Lark position and source lines it adds to a `%json` grammar's errors, and
+    without the pattern it prints between `regex parse error:` and the reason; its assertion on the parser's size (a
+    panic it catches) in words."""
+    first, *rest = err.strip().split("\n")
+    first = _AT.sub("", first)
     if first.startswith(_SYMBOLS):
         return f"the grammar needs more than {MAX_SYMBOLS:,} symbols, llguidance's limit"
+    if first.endswith("regex parse error:"):
+        first += next((x.removeprefix("error:") for x in rest if x.startswith("error: ")), "")
     return first.removeprefix("failed to compile JSON schema: ") or err.strip()
 
 
@@ -241,14 +242,13 @@ class GrammarSpecs:
         text = b"o" if schema is None else b"s" + (schema if isinstance(schema, bytes | msgspec.Raw)
                                                     else _enc.encode(schema))
         return self._get(b"r" + key + b"\0" + text,
-                         lambda: f"{self.header()}start: {prefix} {self.json_item(schema)[0]}\n", token_ids)
+                         lambda: f"{self.header()}start: {prefix} {self.json_item(schema)}\n", token_ids)
 
-    def json_item(self, schema: Any) -> tuple[str, int]:
+    def json_item(self, schema: Any) -> str:
         """`response_format`'s schema as a Lark `%json` item (the branch of a tool-call grammar), with the server's
         whitespace: compact under guidance's `disable_any_whitespace`, else any. A schema's own `x-guidance` options
         win. One that is not an object is ignored under guidance, as llguidance's JSON form ignores it
-        (`json_schema_grammar`). Under auto and xgrammar it is refused. Also given: how many bytes the form llguidance
-        can compile (`grammar.compilable`) added."""
+        (`json_schema_grammar`). Under auto and xgrammar it is refused."""
         if schema is None:
             schema = {"type": "object"}
         elif isinstance(schema, bytes | msgspec.Raw):
@@ -260,10 +260,10 @@ class GrammarSpecs:
             if self.backend != "guidance":
                 raise GrammarError("'x-guidance' must be an object")
             own = None
+        _bounded(schema)
         flexible = not (self.backend == "guidance" and self.disable_any_whitespace)
         opts = {"whitespace_flexible": flexible, **(own or {})}
-        item, sent = (_enc.encode({**s, "x-guidance": opts}) for s in (_bounded(schema), schema))
-        return "%json " + item.decode(), len(item) - len(sent)
+        return "%json " + _enc.encode({**schema, "x-guidance": opts}).decode()
 
     def tool_calls(self, key: bytes, build: Any, token_ids: Sequence[int] = ()) -> str:
         """A tool-call grammar (`grammar.tools`), checked and cached by `key`: the request's tools and choice, as it

@@ -745,6 +745,7 @@ def _number(s: dict, integer: bool, at: str) -> Run | None:
         return Fraction(repr(v)) if math.isfinite(v) else None
     lo, hi, xlo, xhi, step = (num(k) for k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
                                                 "multipleOf"))
+    step = abs(step) if step else None  # llguidance reads a negative one by its size, and refuses 0 itself
     has_lo, has_hi = lo is not None or xlo is not None, hi is not None or xhi is not None
     loose = any(isinstance(v, float) and _loose(v)
                 for v in (s.get(k) for k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")))
@@ -760,7 +761,7 @@ def _number(s: dict, integer: bool, at: str) -> Run | None:
         widest = max(len(str(a)), len(str(b))) + 1
         if loose and has_lo and has_hi:
             return Run.text(widest, at, False).sure(True)
-        if step is not None and step > 0:
+        if step is not None:
             unit = step.numerator // math.gcd(step.numerator, step.denominator)  # the integers it divides
             m1, m2 = -((-a) // unit) * unit, (b // unit) * unit
             if m1 > m2:  # past 2**53 a double's rounding may be what leaves no multiple
@@ -787,7 +788,7 @@ def _number(s: dict, integer: bool, at: str) -> Run | None:
     high = min((x, -(x is xhi)) for x in (hi, xhi) if x is not None) if has_hi else None
     if low is not None and high is not None and (low[0] > high[0] or (low[0] == high[0] and (low[1] or high[1]))):
         return None
-    if step is not None and step > 0 and low is not None and high is not None:
+    if step is not None and low is not None and high is not None:
         k1, k2 = math.ceil(low[0] / step), math.floor(high[0] / step)
         k1 += low[1] and k1 * step <= low[0]
         k2 -= bool(high[1]) and k2 * step >= high[0]
