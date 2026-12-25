@@ -36,15 +36,15 @@ def pytest_configure(config) -> None:
 def _own_cpus(config) -> None:
     """CPUs of its own for each xdist worker, where every worker can have two. A server that a test starts pins its
     frontend and its engine to the last two CPUs it may use (`llm_mini_infer.config`), so the servers of all workers
-    would share the same two."""
+    would share the same two. The CPUs are dealt out in turn: where neighbours are the two threads of one core, as on a
+    CI runner, each worker still has a thread of every core."""
     worker = getattr(config, "workerinput", None)  # None outside a worker
     if worker is None or not hasattr(os, "sched_getaffinity"):
         return
     cpus, n = sorted(os.sched_getaffinity(0)), worker["workercount"]
-    k = len(cpus) // n
-    if k >= 2:
+    if len(cpus) >= 2 * n:
         i = int(worker["workerid"].removeprefix("gw")) % n  # a worker that replaces a crashed one counts on
-        os.sched_setaffinity(0, cpus[i * k:(i + 1) * k])
+        os.sched_setaffinity(0, cpus[i::n])
 
 
 def _servers_root() -> None:

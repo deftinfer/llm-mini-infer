@@ -356,10 +356,11 @@ def test_a_killed_sessions_root_goes_at_the_next_start(tmp_path) -> None:
 # -- the workers' CPUs ------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize(("cpus", "worker", "own"), [
-    ({4, 1, 9, 6}, ("gw0", 2), [1, 4]),
-    ({4, 1, 9, 6}, ("gw1", 2), [6, 9]),
-    ({4, 1, 9, 6}, ("gw3", 2), [6, 9]),  # a worker in the place of a crashed one
-    (set(range(7)), ("gw2", 3), [4, 5]),
+    ({4, 1, 9, 6}, ("gw0", 2), [1, 6]),  # in turn: neighbours can be the two threads of one core
+    ({4, 1, 9, 6}, ("gw1", 2), [4, 9]),
+    ({4, 1, 9, 6}, ("gw3", 2), [4, 9]),  # a worker in the place of a crashed one
+    (set(range(7)), ("gw0", 3), [0, 3, 6]),
+    (set(range(7)), ("gw2", 3), [2, 5]),
     ({1, 4, 6}, ("gw0", 2), None),  # fewer than two each
     ({4, 1, 9, 6}, None, None),  # no worker
     (None, ("gw0", 2), None),  # no affinity on this system
