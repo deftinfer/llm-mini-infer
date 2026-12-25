@@ -28,11 +28,10 @@ import pstats
 import re
 import subprocess
 import sys
-import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from ..support.paths import RESULTS, ROOT
+from ..support.paths import ROOT, new_results
 from .fuzz_campaign import SUITES
 
 _CALL = re.compile(r"([\d.]+)s call ")
@@ -104,8 +103,7 @@ def main() -> int:
     ap.add_argument("--jobs", type=int, default=0, help="parallel suites (default: half the CPU count)")
     ap.add_argument("--no-profile", dest="profile", action="store_false", help="the plain timing only")
     args = ap.parse_args()
-    out = RESULTS / "fuzz-profile" / time.strftime("%Y%m%d-%H%M%S")
-    out.mkdir(parents=True)
+    out = new_results("fuzz-profile")
     jobs = args.jobs or max(1, (os.cpu_count() or 2) // 2)
     with ThreadPoolExecutor(jobs) as pool:
         results = list(pool.map(lambda s: run_one(s, args.seed, args.examples, out, args.profile), args.suites))

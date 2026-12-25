@@ -32,14 +32,15 @@ def test_the_startup_line(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(c, "memory_reserved", lambda d=None: 10 * GiB)
     monkeypatch.setattr(c, "memory_allocated", lambda d=None: 9 * GiB)
     monkeypatch.setattr(c, "mem_get_info", lambda d=None: (2 * GiB, 96 * GiB))
-    stats = {"allocated_bytes.current": GiB, "reserved_bytes.current": 2 * GiB, "allocations.current": 3}
+    stats = {"allocations.current": 3, "allocated_bytes.current": 2 * GiB, "allocated_bytes.peak": 3 * GiB,
+             "active_requests.current": 1, "active_bytes.current": GiB, "active_bytes.peak": 2 * GiB}
     monkeypatch.setattr(c, "host_memory_stats", lambda: stats)
     monkeypatch.setattr(memory_report, "cgroup_memory", lambda: {"shmem": 5 * GiB})
     line = memory_report.startup_line(torch.device("cuda"), released=GiB // 2)
     assert line == ("memory at the end of startup: device: 10.00 GiB reserved, 9.00 GiB allocated, 2.00 of 96.00 GiB "
                     "free; after the memory profile's release 0.500 GiB reserved but not allocated; pinned host memory "
-                    "(torch's allocator): allocated.current 1.000 GiB, reserved.current 2.000 GiB; cgroup memory: "
-                    "shmem 5.00 GiB")
+                    "(torch's allocator): allocated.current 2.000 GiB, allocated.peak 3.000 GiB, active.current "
+                    "1.000 GiB, active.peak 2.000 GiB; cgroup memory: shmem 5.00 GiB")
     monkeypatch.delattr(c, "host_memory_stats")  # a torch without it
     monkeypatch.setattr(memory_report, "cgroup_memory", dict)
     assert memory_report.startup_line(torch.device("cuda"), None) == \
