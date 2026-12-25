@@ -46,7 +46,7 @@ The block checks addresses, not what an address serves. It does not stop a reque
 
 Each request has caps. A request over a cap gets a 400 before the server does the work, except the download total:
 - the images: their number, their bytes, their pixels, and the total a request decodes; the total a request downloads stops the fetch once it is spent, with a 422 as in vLLM;
-- the schema: `structured_output.max_schema_bytes`, and the structured-output caps on nesting, properties, alternatives, pattern text and fixed output.
+- the schema: `structured_output.max_schema_bytes`, and the structured-output caps on nesting, properties, alternatives, pattern text, `multipleOf` steps and fixed output.
 
 A schema over a structured-output cap is a 400 before the grammar compiler runs. [Structured output](docs/vllm-compatibility.md#structured-output) lists the caps.
 
