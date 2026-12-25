@@ -41,6 +41,7 @@ from typing import Any
 
 from . import forced
 from .bounds import DEFS, MAX_NESTING, BoundError, Caps, deepest, def_key, json_depth, keep_apart
+from .steps import Steps
 
 log = logging.getLogger(__name__)
 
@@ -899,9 +900,26 @@ def call_grammar(family: str, tools: list[dict], choice: str, name: str | None =
     if max_bytes is not None and size > max_bytes:
         raise ToolSchemaError(f"the tools' call grammar is {size} bytes, more than this server builds for their "
                               f"schemas: {max_bytes}")
+    if family != "gemma4":  # (Gemma's grammar does not enforce `multipleOf`)
+        _check_steps([t["function"] for t in tools if choice != "named" or t["function"]["name"] == name])
     if loose:
         log.info("a tool-call grammar accepts %s without enforcing them", ", ".join(loose))
     return text, loose
+
+
+def _check_steps(functions: list[dict]) -> None:
+    """The `multipleOf`s that Qwen's `%json` items enforce (`grammar.steps`), over all of a grammar's tools, once every
+    other check has passed."""
+    steps = Steps("the tools' schemas", "have")
+    for fn in functions:
+        params = fn.get("parameters")
+        if isinstance(params, dict):
+            defs = {**(params.get("definitions") or {}), **(params.get("$defs") or {})}
+            steps.add(params, lambda ref, defs=defs: defs.get(def_key(ref, defs)), f"tool {fn['name']!r}: ")
+    try:
+        steps.check()
+    except BoundError as exc:
+        raise ToolSchemaError(str(exc)) from None
 
 
 def _call_grammar(family: str, tools: list[dict], choice: str, name: str | None, parallel: bool, forcing: bool,

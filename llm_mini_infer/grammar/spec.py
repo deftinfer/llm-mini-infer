@@ -60,7 +60,7 @@ from typing import Any
 
 import msgspec
 
-from . import GrammarError, forced
+from . import GrammarError, forced, steps
 from .bounds import BoundError, check_json_schema, json_nesting
 from .threads import CompileThreads
 
@@ -74,8 +74,9 @@ BYTE_TOKENS, SPARE_IDS = 257, 16  # `check`'s tokenizer: 256 bytes and an end to
 MAX_SYMBOLS = (1 << 16) - 12  # llguidance's parser takes fewer symbols than u16::MAX - 10
 # llguidance's limits on a lexer's expressions, in a compile and in one mask. Its own are 1,000,000 and 200,000, which
 # 1.11 reaches with fewer decimal bounds and `ipv6` strings than 1.9 did: up to 2.25 and 1.5 times the expressions. The
-# largest compiles measured at the limit take 1.5 s, a mask about 7 ms
-COMPILE_FUEL, MASK_FUEL = 2_500_000, 300_000
+# largest compiles measured at the limit take 1.5 s. A mask's is larger still, so that more numbers with bounds and a
+# `multipleOf` up to `steps.MAX_VALUE_STEPS` get their masks: the slowest measured take about 20 ms
+COMPILE_FUEL, MASK_FUEL = 2_500_000, 600_000
 _SYMBOLS = "panic: assertion failed: grammar.symbols.len() < u16::MAX"
 
 _enc = msgspec.json.Encoder()
@@ -110,6 +111,7 @@ def _bounded(schema: dict) -> None:
     try:
         check_json_schema(schema)
         forced.check_json_schema(schema)
+        steps.check_json_schema(schema)  # last: the caps above keep its walk short
     except BoundError as exc:
         raise GrammarError(str(exc)) from exc
     except RecursionError:  # a schema nested past what the walks take (the subset refuses any it can reach)

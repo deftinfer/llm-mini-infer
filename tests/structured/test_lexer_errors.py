@@ -17,15 +17,18 @@ failed compile leaves the caches by identity (`Grammars.drop`), builds of its pr
   a fresh compile. Requests on other texts, and those whose document finished first, are untouched; a request after
   the failure compiles again and completes.
 - On llguidance with Gemma 4's tokenizer: a schema whose integer `multipleOf` has a large range runs out of the lexer's
-  fuel at the mask after its first digit 1 (`{"s":1`), at the server's limits; the scheduler's own calls are driven as
-  a step drives them (as in `test_masks_after_drafts.py`), with the failure at a row's first mask and inside a walk.
+  fuel at the mask after its first digit 1 (`{"s":1`), at the server's limits (its text is built without the server's
+  checks, which refuse it); the scheduler's own calls are driven as a step drives them (as in
+  `test_masks_after_drafts.py`), with the failure at a row's first mask and inside a walk.
 - The library's behaviour itself (`test_llguidance_shares_a_lexer_and_keeps_its_error`), so that the eviction is
   revisited when a release gives each copy a lexer of its own.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import random
 from typing import Any
 
 import numpy as np
@@ -33,7 +36,7 @@ import pytest
 
 from llm_mini_infer.engine.messages import AddRequest, FinishReason
 from llm_mini_infer.grammar.engine import Grammars, words
-from llm_mini_infer.grammar.spec import json_schema_grammar
+from llm_mini_infer.grammar.spec import _guidance_text, json_schema_grammar
 from llm_mini_infer.runner.fake import unpack_mask
 from llm_mini_infer.sched import scheduler as sched_mod
 from llm_mini_infer.sched.scheduler import Inflight, Req, Scheduler, eos_only
@@ -607,7 +610,8 @@ def test_an_old_request_failing_after_a_fresh_compile_leaves_it_cached() -> None
 
 GEMMA = MODELS_DIR / "gemma-4-31b-it"
 # An integer whose multipleOf has a large range: at the server's limits (`grammar.spec.MASK_FUEL`) the mask after its
-# first digit 1 runs out of the lexer's fuel; the only multiple in range that starts with 1 is 129600
+# first digit 1 runs out of the lexer's fuel; the only multiple in range that starts with 1 is 129600. The server
+# refuses this step (`grammar.steps`), so `Rig` builds the grammar's text without its checks
 SCHEMA = {"type": "object", "required": ["s"], "additionalProperties": False,
           "properties": {"s": {"type": "integer", "multipleOf": 129600, "minimum": 0, "maximum": 1000000}}}
 FUEL = "lexer error: too many expressions constructed"
@@ -629,7 +633,7 @@ class Rig:
 
     def __init__(self, g: Grammars, k: int = 0, schema: dict | None = None, text: str = ""):
         self.g, self.k = g, k
-        self.text = text or json_schema_grammar(schema or SCHEMA, "guidance", True)
+        self.text = text or _guidance_text(json.dumps(schema or SCHEMA), True)
         g._cache.pop(self.text, None)  # a compile of its own: another test's may have failed
         self.eos = min(g.eos)
         self.vocab = g.backend.vocab_size
@@ -699,6 +703,24 @@ class Rig:
 
     def allowed(self, row: np.ndarray) -> list[int]:
         return np.flatnonzero(unpack_mask(row, self.vocab)).tolist()
+
+
+@pytest.mark.parametrize("step", [3_600, 7_200, 10_000, 12_000])
+def test_llguidance_fills_every_mask_of_a_round_step(gemma: Grammars, step: int) -> None:
+    """A round `multipleOf` up to the server's cap (`grammar.steps.MAX_VALUE_STEPS`) beside the bounds a schema gives
+    it: the server's fuel fills each mask on the way through its numbers."""
+    r = random.Random(step)
+    for top in (step * 7, step * 100, 10 ** 9):
+        for lo in ({"minimum": 0}, {"minimum": step}, {}, {"minimum": -top}):
+            v = {"type": "number", "multipleOf": step, "maximum": top, **lo}
+            c = gemma.backend.compile(json_schema_grammar({"type": "array", "items": v}, "guidance", True))
+            m, one = c.deep_copy(), np.zeros((1, words(gemma.backend.vocab_size)), np.int32)
+            sign = [1, -1] if lo == {"minimum": -top} else [1]
+            n = [step * r.choice(sign) * r.randint(1, top // step) for _ in range(4)]
+            for t in gemma.backend.tokenizer.tokenize_bytes(json.dumps(n, separators=(",", ":")).encode()):
+                gemma.backend.fill([(m, 0)], [], one)
+                assert not m.is_error(), (v, n, m.get_error())
+                assert m.consume_tokens([t]), (v, n)
 
 
 def test_llguidance_shares_a_lexer_and_keeps_its_error(gemma: Grammars) -> None:

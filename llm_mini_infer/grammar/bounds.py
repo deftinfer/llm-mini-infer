@@ -1,5 +1,6 @@
-"""The JSON Schema subset a grammar is built from, and its caps (architecture.md, "Structured output"; operations.md,
-"Settings", gives the numbers).
+"""The JSON Schema subset a grammar is built from, and its caps (architecture.md, "Structured output";
+vllm-compatibility.md, "Structured output", gives the numbers). Two caps have modules of their own: the output a schema
+fixes in a row (`grammar.forced`) and the steps of its `multipleOf`s (`grammar.steps`).
 
 llguidance's compile cost follows a schema's shape: keywords merged with each other (an `anyOf` beside `properties`, a
 `$ref` beside an `anyOf`) multiply its work level by level, and `patternProperties` grows as a power of its keys
@@ -7,10 +8,11 @@ llguidance's compile cost follows a schema's shape: keywords merged with each ot
 OpenAI's strict Structured Outputs checks one:
 - **keywords** (a `response_format`; the tools' list is `grammar.tools.KNOWN`): `REFUSED`, the keywords llguidance acts
   on that the subset leaves out, are a 400; any other key the subset does not name is an annotation, walked past, as
-  llguidance ignores it. An `$id` stands at the root only, and so does draft-04's `id` (not a fragment) in a document
-  that names draft-04 (llguidance resolves the `$ref`s under a nested one against it: llguidance#444); a `contentSchema`
-  holds neither (its resolver reads one there, and it can stand for the root: llguidance#442). `$defs` and
-  `definitions` are objects, as every draft says (llguidance takes a list as well);
+  llguidance ignores it. An `$id` stands at the root only, without a fragment (llguidance starts from the part that one
+  names), and so does draft-04's `id` (not a fragment) in a document that names draft-04 (llguidance resolves the
+  `$ref`s under a nested one against it: llguidance#444); a `contentSchema` holds neither (its resolver reads one there,
+  and it can stand for the root: llguidance#442). `$defs` and `definitions` are objects, as every draft says (llguidance
+  takes a list as well);
 - **no merging** (`keep_apart`): `anyOf`, `oneOf`, `$ref` and a one-member `allOf` (read as that member) stand beside
   `ANNOTATIONS`, keys starting `x-` and definitions alone (llguidance merges any other key into them);
 - **the caps:** `MAX_NESTING` levels, counting the definitions `$ref`s reach where they are used (`deepest`); the
@@ -417,6 +419,8 @@ def check_json_schema(root: Any, what: str = "the JSON schema") -> None:
                     raise BoundError(f"the keyword {k!r} at {at} is not supported")
             if "$id" in x and x is not root:
                 raise BoundError(f"the '$id' at {at} is not supported: only the root's is")
+            if isinstance(x.get("$id"), str) and x["$id"].partition("#")[2]:
+                raise BoundError(f"the '$id' {x['$id'][:80]!r} at {at} is not supported: it names a part of a schema")
             if "contentSchema" in x and _identified(x["contentSchema"]):  # walked past, but read by its resolver
                 raise BoundError(f"the 'contentSchema' at {at} is not supported: llguidance reads an '$id' or 'id' "
                                  "inside it, which can stand for the root")
