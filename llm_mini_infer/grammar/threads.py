@@ -76,9 +76,9 @@ class CompileThreads:
             if job is None:
                 return
             fn, fut = job
-            if not fut.set_running_or_notify_cancel():
-                continue
-            try:
-                fut.set_result(fn())
-            except BaseException as exc:  # handed to the waiter, which raises it
-                fut.set_exception(exc)
+            if fut.set_running_or_notify_cancel():
+                try:
+                    fut.set_result(fn())
+                except BaseException as exc:  # handed to the waiter, which raises it
+                    fut.set_exception(exc)
+            del job, fn, fut  # an idle thread keeps no grammar alive

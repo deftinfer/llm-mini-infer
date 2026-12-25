@@ -160,7 +160,7 @@ class StructuredOutputConfig(_Group):
     backend: Literal["auto", "guidance", "xgrammar"] = "auto"
     disable_any_whitespace: bool = False  # compact JSON (backend guidance only)
     # The bytes of `response_format.json_schema.schema` as received, at most: more is a 400 before the schema is decoded
-    # (the grammar caches keep their texts whole, and each request clones its compiled grammar)
+    # (the grammar caches keep their texts, up to a number of bytes, and each request clones its compiled grammar)
     max_schema_bytes: int = 1 << 20
 
 
