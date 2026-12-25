@@ -50,9 +50,7 @@ def cap() -> int:
 def count(schema: dict) -> int | None:
     """The count of a `response_format` schema in the subset (None: it produces nothing)."""
     f = forced()
-    runs = f.Runs(schema, f.json_syntax(schema))
-    runs.definitions(schema, "#", None)
-    got = runs.of(schema, "#")
+    got = f.Runs(schema, f.json_syntax(schema)).bound(schema)
     return None if got is None else got.inner
 
 
@@ -208,8 +206,15 @@ def test_the_count_is_never_below_llguidance_s_forced_bytes() -> None:
 # -- the differential ---------------------------------------------------------------------------------------------
 
 ATOMS = ["x", "y", "ab", "[x]", "[xy]", "[a-z]", ".", "\\d", "é", "[éè]", "\\.", '"', "[\\x01\\x02]", "\\u0041",
-         "(?:xy)", "[^x]", "\\w", "[x&&x]", "[aa]", "\\p{L}"]
+         "(?:xy)", "[^x]", "\\w", "[x&&x]", "[aa]", "\\p{L}", "\\D", "\\W", "\\S", "[^\\D1-9]", "[^\\Wa-zA-Z0-9]",
+         "[^\\S \\t]", "[^\\D0-9]", "[x&&y]", "\\p{Zl}", "[\\p{Zp}]", "\\p{gc=Line_Separator}", "\\P{L}", "[^\\p{L}]",
+         "(?i:[^\\D1-9])", "(?i:k)", "[^\\p{Cc}]", "[^\\p{L}\\p{N}\\p{P}]", "\\p{Greek}", "[\\p{Latin} ]",
+         "[^\\p{Han}\\p{Latin}]", "[^\\P{Nd}1-9]", "(?i:[^\\p{Lu}])", "\\P{Thai}", "[^\\p{wb=CR}]", "[+--]", "[x--y]",
+         "[[]]|x&&|]", "[[^]]|x&&|]", "[\"x]", "[\\tx]", "[^\\x00-\\x08!-\\x{10FFFF}]"]
 FORMATS = ["date", "time", "date-time", "uuid", "email", "ipv4", "ipv6", "uri", "hostname", "duration"]
+TYPES = ["string", "integer", "number", "array", "object", "null", "boolean"]
+DRAFTS = [f"http://json-schema.org/draft-{n}/schema#" for n in ("04", "06", "07")] + [
+    f"https://json-schema.org/draft/{n}/schema" for n in ("2019-09", "2020-12")]
 
 
 def regex(r: random.Random, depth: int = 3) -> str:
@@ -217,8 +222,11 @@ def regex(r: random.Random, depth: int = 3) -> str:
     if depth <= 0 or r.random() < 0.3:
         a = r.choice(ATOMS)
     else:
-        k = r.randrange(4)
-        a = ("".join(regex(r, depth - 1) for _ in range(r.randint(2, 3))) if k == 0 else
+        k = r.randrange(5)
+        stem = regex(r, depth - 1) if k == 4 else ""  # an alternative that goes on where another ends
+        a = (f"({stem}|{stem}{regex(r, depth - 1)})" if k == 4 and r.random() < 0.5 else
+             f"({stem}|({stem}){{{r.randint(2, 40)}}})" if k == 4 else
+             "".join(regex(r, depth - 1) for _ in range(r.randint(2, 3))) if k == 0 else
              "(" + "|".join(regex(r, depth - 1) for _ in range(r.randint(2, 3))) + ")" if k == 1 else
              "(" + regex(r, depth - 1) + ")")
     q = r.random()
@@ -231,10 +239,65 @@ class Gen:
     """Random schemas in the subset, objects with required, optional and counted
     keys sharing prefixes, arrays with counts and tuples, values with escapes, numbers of 16 to 19 digits and -0.0,
     random patterns anchored on their alternatives and beside formats, lengths that may leave no string, `$ref` DAGs
-    and recursion, separators; long fixed texts, so that runs reach hundreds of bytes."""
+    and recursion, separators, drafts; values beside a type or a facet, counts that cross and other shapes that leave
+    no value, beside a fixed text; long fixed texts, so that runs reach hundreds of bytes."""
 
     def __init__(self, seed: int):
         self.r, self.defs = random.Random(seed), {}
+
+    def beside(self) -> dict:
+        """Values beside a type or a keyword that may rule some of them out."""
+        r = self.r
+        pool = [self.word(), "y" * r.randint(5, 300), 7, 1.0, 2.5, True, None, [1, "a"], [], {"b": 1}, {}]
+        s = {"enum": r.sample(pool, r.randint(1, 4))} if r.random() < 0.6 else {"const": r.choice(pool)}
+        if r.random() < 0.5:
+            s["type"] = r.choice([*TYPES, ["string", "null"], ["integer", "string"], ["number", "object"]])
+        for _ in range(r.randint(0, 2)):
+            s |= r.choice([
+                {"minLength": 6}, {"maxLength": 25}, {"pattern": "^y"}, {"format": "date"}, {"minimum": 3},
+                {"exclusiveMaximum": 7}, {"multipleOf": 2}, {"minItems": 1}, {"maxItems": 0},
+                {"items": {"type": "string"}}, {"prefixItems": [{"type": "string"}]}, {"required": ["b"]},
+                {"minProperties": 1}, {"maxProperties": 0}, {"properties": {"b": {"type": "string"}}},
+                {"additionalProperties": False}])
+        return s
+
+    def rare(self) -> dict:
+        """A shape that may leave no value, or that llguidance reads by its own rules."""
+        r = self.r
+        k = r.randrange(9)
+        if k <= 3:
+            return self.beside()
+        if k == 4:  # counts that cross
+            lo = r.randint(0, 3)
+            if r.random() < 0.5:
+                return {"type": "array", "items": self.leaf(), "minItems": lo, "maxItems": r.randint(0, 3)}
+            return {"type": "object", "minProperties": lo, "maxProperties": r.randint(0, 3),
+                    "properties": {w: self.leaf() for w in ("a", "b")[:r.randint(0, 2)]},
+                    "additionalProperties": r.random() < 0.5}
+        if k == 5:  # a required name perhaps not allowed
+            return {"type": "object", "properties": {"a": self.leaf()}, "required": ["a", "b"][r.randint(0, 1):],
+                    "additionalProperties": r.random() < 0.5}
+        if k == 6:  # tuples as each draft has them
+            s = {"type": "array", "items": r.choice([[self.leaf()], self.leaf(), False]), "minItems": r.randint(0, 2)}
+            if r.random() < 0.7:
+                s["prefixItems"] = [self.leaf() for _ in range(r.randint(1, 2))]
+            if r.random() < 0.5:
+                s["$schema"] = r.choice(DRAFTS)
+            return s
+        if k == 7:  # one bound, or two that nearly meet, with a type or without
+            v = r.choice([0, 7, -30, 0.5, -0.99999, 1e30, 123456789012, 0.1 + 0.2, 4503599627370497.5])
+            s = {r.choice(["minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum"]): v}
+            q = r.random()
+            if q < 0.3:
+                s = {"minimum": v, "maximum": v * (1 + r.choice([0, 1, 2, 5]) * 2.0 ** -52)}
+            elif q < 0.6:  # a few multiples of a fraction, or none
+                step, n = r.choice([0.1, 0.7, 0.01, 0.25, 1.5, 7]), r.randint(1, 60)
+                s = {"minimum": round(n * step, 2), "maximum": round((n + r.choice([0, 0, 1, 2])) * step, 2),
+                     "multipleOf": step}
+            if r.random() < 0.3:
+                s[r.choice(["exclusiveMinimum", "exclusiveMaximum"])] = r.choice([True, True, False])
+            return s | r.choice([{}, {"type": "number"}, {"type": "number"}, {"type": "integer"}, {"type": []}])
+        return {"pattern": self.pattern(), **r.choice([{}, {"minLength": 2}, {"items": self.leaf()}])}
 
     def word(self) -> str:
         r = self.r
@@ -286,6 +349,12 @@ class Gen:
 
     def schema(self, depth: int) -> dict:
         r = self.r
+        if r.random() < 0.12:
+            s = self.rare()
+            if r.random() < 0.6:  # beside a fixed text, in a row
+                s = {"type": "array", "minItems": r.randint(1, 4), "items": {
+                    "anyOf": [s, {"const": "x" * r.randint(1, 60)}]}}
+            return s
         if depth <= 0 or r.random() < 0.3:
             return self.leaf()
         k = r.randrange(10)
@@ -342,9 +411,18 @@ class Gen:
         if self.defs:
             s = {"allOf": [s], "$defs": self.defs} if any(k in s for k in ("$ref", "anyOf", "allOf")) else \
                 {**s, "$defs": self.defs}
+        if self.r.random() < 0.15:
+            s["x-guidance"] = {"item_separator": self.r.choice([",", ", ", "\\s{0,2},\\s{0,2}", ", {40}", ", ?", ";;",
+                                                                ",x{40}", "\\u002c(?:x|y)", " |,"]),
+                               "key_separator": self.r.choice([":", ": ", " ?: ?", ": {5}[ ]{15}", ":(?:x{5}){4}"])}
+            if self.r.random() < 0.5 and "x" not in str(s["x-guidance"]):
+                s["x-guidance"]["whitespace_pattern"] = self.r.choice([" *", "[ ]{0,2}", "(?: {8})?", "\\s*", " |\\n"])
+            if self.r.random() < 0.2:
+                s["x-guidance"]["lenient"] = True
+            if self.r.random() < 0.4:
+                s["x-guidance"]["json_allowed_escapes"] = self.r.choice(['nrbtf\\"', '\\"', "n", "u", 'n"'])
         if self.r.random() < 0.1:
-            s["x-guidance"] = {"item_separator": self.r.choice([",", ", ", ";;"]),
-                               "key_separator": self.r.choice([":", ": "])}
+            s["$schema"] = self.r.choice(DRAFTS)
         return s
 
 
@@ -407,6 +485,199 @@ def test_the_undercounts_are_counted(name) -> None:
     schema = FOUND[name]
     text = llguidance.LLMatcher.grammar_from_json_schema(json.dumps(schema), defaults={"whitespace_flexible": False})
     assert max(longest_forced(text, w, 4000) for w in range(8)) <= count(schema)
+
+
+def test_a_json_string_is_its_characters() -> None:
+    from llm_mini_infer.grammar import forced
+
+    text = "".join(map(chr, (*range(0x180), 0x2028, 0xD83D, 0xDE00, 0xFFFF, 0x1F600)))
+    assert forced.json_string(text) == b'"' + b"".join(map(forced.char_bytes, text)) + b'"'
+
+
+def _beside(u: dict) -> dict:
+    """Three items, each `u` or a text of 30 characters: 100 bytes fixed in a row when `u` leaves no value."""
+    return {"type": "array", "items": {"anyOf": [u, {"const": "x" * 30}]}, "minItems": 3, "maxItems": 3}
+
+
+_FOUR = {k: N for k in "abcd"}
+NO_VALUE = {  # shapes that llguidance leaves out of a union
+    "a value of another type": {"const": 1, "type": "string"},
+    "values of another type": {"enum": [1, None], "type": ["string", "boolean"]},
+    "a const that its enum lacks": {"const": "a", "enum": ["b", 1]},
+    "a short value": {"const": "abc", "minLength": 5},
+    "a long value": {"const": "abc", "maxLength": 2},
+    "a value beside a pattern": {"const": "abc", "pattern": "^x"},
+    "a value beside a format": {"const": "abc", "format": "date"},
+    "a number below its bound": {"const": 5, "minimum": 7},
+    "a number that is no multiple": {"const": 5, "multipleOf": 2},
+    "an array of too few": {"const": [1, 2], "minItems": 3},
+    "an array of too many": {"const": [1, 2], "maxItems": 1},
+    "an array beside items": {"const": [1, 2], "items": {"type": "string"}},
+    "an array beside a tuple": {"const": [1, 2], "prefixItems": [{"type": "string"}]},
+    "an object without a required key": {"const": {"a": 1}, "required": ["b"]},
+    "an object of too few": {"const": {"a": 1}, "minProperties": 2},
+    "an object of too many": {"const": {"a": 1}, "maxProperties": 0},
+    "an object beside properties": {"const": {"a": 1}, "properties": {"a": {"type": "string"}}},
+    "a closed object": {"const": {"a": 1}, "additionalProperties": False},
+    "minItems above maxItems": {"type": "array", "minItems": 3, "maxItems": 1},
+    "minProperties above maxProperties": {"type": "object", "minProperties": 3, "maxProperties": 1},
+    "the same with properties": {"type": "object", "properties": _FOUR, "minProperties": 3, "maxProperties": 1},
+    "a required key a closed object lacks": obj({"a": {}}, False, additionalProperties=False) | {"required": ["b"]},
+    "a class of no character": {"type": "string", "pattern": "^[^\\s\\S]$"},
+    "a class of no digit": {"type": "string", "pattern": "^a[^\\D0-9]$"},
+    "sets with nothing in common": {"type": "string", "pattern": "[x&&y]"},
+    "a multiple that doubles miss": {"type": "number", "minimum": 0.3, "maximum": 0.3, "multipleOf": 0.1},
+    "a whole multiple that doubles miss": {"type": "integer", "minimum": 21, "maximum": 21, "multipleOf": 0.7},
+    "a large multiple that doubles miss": {"type": "integer", "minimum": -10 ** 16 - 2, "multipleOf": 100,
+                                           "exclusiveMaximum": -10 ** 16 - 1},
+    "draft-04's exclusive bound": {"type": "number", "minimum": 5, "maximum": 5, "exclusiveMaximum": True},
+    "one number in two spellings": {"type": "number", "minimum": 9007199254740991, "maximum": 9007199254740991.0},
+    "no type at all": {"type": []},
+    "a length that leaves no alternative": {"type": "string", "pattern": "^(?:[^\\s\\S]|a)$", "maxLength": 0},
+    "an item without a value": {"type": "array", "items": {"const": 1, "type": "string"}, "minItems": 1},
+    "a property without a value": obj({"a": {"const": 1, "type": "string"}}),
+    "alternatives without a value": {"anyOf": [{"const": 1, "type": "string"}, {"enum": ["a"], "type": "null"}]},
+}
+REACHES = {  # shapes, and what the count must reach
+    **{name: (_beside(u), 100) for name, u in NO_VALUE.items()},
+    "a digit left of a class": ({"type": "string", "pattern": "^[^\\D1-9]{40}$"}, 42),
+    "a sign left of a class": ({"type": "string", "pattern": "^[^\\Wa-zA-Z0-9]{40}$"}, 42),
+    "the line separator": ({"type": "string", "pattern": "^\\p{Zl}{40}$"}, 122),
+    "the line separator's long name": (
+        {"type": "string", "pattern": "^\\p{General_Category=Line_Separator}{40}$"}, 122),
+    "the paragraph separator in a class": ({"type": "string", "pattern": "^[\\p{gc=Zp}]{40}$"}, 122),
+    "an alternative that matches nothing": ({"type": "string", "pattern": "^(?:[x&&y]|z{40})$"}, 42),
+    "one value left by maxLength": ({"enum": ["x" * 40, "y" * 41], "maxLength": 40}, 42),
+    "one value left by maxItems": ({"enum": [[1, 2, 3], ["x" * 40]], "maxItems": 1}, 44),
+    "one value left by required": ({"enum": [{"a": 1}, {"b": "x" * 40}], "required": ["b"]}, 48),
+    "a member between two that may have no value": (obj({  # `":"x…","c":"x…"}`
+        "a": {"type": "string", "format": "hostname", "pattern": "^x{40}$"},
+        "b": {"type": "string", "format": "date", "maxLength": 5}, "c": {"const": "x" * 40}}, False,
+        additionalProperties=False) | {"required": ["c"]}, 92),
+    "an optional multiple that doubles miss": ({  # `[{"b":"x…"},"x…"]`
+        "type": "array", "minItems": 2, "maxItems": 2, "prefixItems": [
+            obj({"b": {"const": "x" * 40}, "a": {"type": "number", "minimum": 0.3, "maximum": 0.3, "multipleOf": 0.1}},
+                False, additionalProperties=False) | {"required": ["b"]}, {"const": "x" * 40}]}, 93),
+    "a tuple under an old draft": ({"type": "array", "prefixItems": [{"type": "string"}], "minItems": 1, "maxItems": 1,
+                                    "items": {"const": "x" * 40}, "$schema": DRAFTS[2]}, 44),
+    "an old draft inside": (obj({"a": {"type": "array", "prefixItems": [{"type": "string"}], "minItems": 1,
+                                       "maxItems": 1, "items": {"const": "x" * 40}, "$schema": DRAFTS[3]}}), 49),
+    "a tuple under items": ({"type": "array", "prefixItems": [{"type": "string"}], "items": [{"const": "x" * 40}],
+                             "minItems": 1, "maxItems": 1}, 44),
+    "a key separator with a repetition": (obj(_FOUR, additionalProperties=False) | {
+        "x-guidance": {"key_separator": ":x{20}"}}, 117),
+    "an item separator with a repetition": (obj(_FOUR, additionalProperties=False) | {
+        "x-guidance": {"item_separator": ",(?:x{5}){4}"}}, 97),
+    "an item separator with escapes": ({"const": [1, 2, 3], "x-guidance": {"item_separator": "\\u002c\\x20{20}"}}, 47),
+    "separators inside a value of any type": ({
+        "type": "array", "minItems": 30, "x-guidance": {"key_separator": ":x{40}"}}, 41),
+    "the text before a number without a value": ({"type": "array", "minItems": 2, "prefixItems": [
+        {"const": "x" * 40}, {"type": "integer", "minimum": 1, "maximum": 6, "multipleOf": 0.7}]}, 43),
+    "a count of properties when lenient": (_beside(obj({"a": N, "b": N}, False, additionalProperties=False) | {
+        "minProperties": 2}) | {"x-guidance": {"lenient": True}}, 100),
+    "no properties when lenient": (obj({"abc": N}, False, additionalProperties=False) | {
+        "maxProperties": 0, "x-guidance": {"lenient": True}}, 5),
+    "no more properties when lenient": (obj({"a": {"enum": ["a" + "z" * 59, "b" + "z" * 59]}}, False) | {
+        "maxProperties": 0, "x-guidance": {"lenient": True}}, 61),
+    "whitespace of eight or none": ({"type": "array", "minItems": 1, "maxItems": 1, "items": {"const": 5},
+                                     "x-guidance": {"whitespace_pattern": "(?: {8})?"}}, 8),
+    "whitespace before a number without a value": ({
+        "type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 1, "maximum": 6, "multipleOf": 0.7},
+        "x-guidance": {"whitespace_pattern": " {0,900}"}}, 901),
+    "a class that loses a quote": ({"type": "string", "pattern": "^[\"x]{40}$",
+                                    "x-guidance": {"json_allowed_escapes": "n"}}, 42),
+    "a class that loses a control character": ({"type": "string", "pattern": "^[\\x01x]{40}$",
+                                                "x-guidance": {"json_allowed_escapes": 'nrbtf\\"'}}, 42),
+    "values that lose a line end": ({"type": "array", "minItems": 9, "maxItems": 9, "items": {
+        "enum": ["\n", "x" * 20]}, "x-guidance": {"json_allowed_escapes": '\\"'}}, 208),
+    "an alternative that goes on where another ends": ({"type": "string", "pattern": "^(a|a{40})$"}, 39),
+    "alternatives that share a start": ({"type": "string", "pattern": "^a$|^abcdefghijklmnop$"}, 15),
+    "a pattern of the empty string": ({"type": "array", "minItems": 20, "maxItems": 20, "items": {
+        "type": "string", "pattern": "^([ab]+){0}$"}}, 61),
+    "a pattern of empty copies": ({"type": "array", "minItems": 20, "maxItems": 20, "items": {
+        "type": "string", "pattern": "^([ab]{0})+$|^([ab]{2}){0}$"}}, 61),
+    "a character without an escape of its own": ({"type": "string", "pattern": "^[a\\x01\\x11]{90}$", "x-guidance": {
+        "json_allowed_escapes": "u"}}, 3),
+    "a set less a set": ({"type": "string", "pattern": "^[+--]{40}$"}, 42),
+    "a bracket first in a nested class": ({"type": "string", "pattern": "^([[]]|x&&|]){40}$"}, 42),
+    "a bracket first in a negated nested class": ({"type": "string", "pattern": "^([[^]]|x&&|]){40}$"}, 42),
+    "an open repetition beside hostname": ({
+        "type": "string", "format": "hostname", "pattern": "^(?:a-{60}|b\\.c{60})*$"}, 122),
+    "bounds a few doubles apart": ({"type": "array", "minItems": 10, "maxItems": 10, "items": {
+        "type": "number", "minimum": 3.93933344, "maximum": 3.9393334400000004}}, 111),
+    "an open repetition beside ipv6": ({"type": "array", "minItems": 3, "maxItems": 3, "items": {
+        "type": "string", "format": "ipv6", "pattern": "^(?:abcd:)*[0.]*\\.0$"}}, 60),
+    "numbers without a type": ({"minimum": 10 ** 40, "maximum": 10 ** 40}, 40),
+}
+
+
+@pytest.mark.parametrize("name", REACHES)
+def test_the_count_reaches_what_is_fixed(name) -> None:
+    """Shapes of which llguidance leaves out a part, or that it reads by rules of its own: their fixed output is
+    counted whole."""
+    import llguidance
+
+    schema, reach = REACHES[name]
+    text = llguidance.LLMatcher.grammar_from_json_schema(json.dumps(schema), defaults={"whitespace_flexible": False})
+    fixed = max(longest_forced(text, w, 4000) for w in range(8))
+    assert reach <= fixed <= count(schema)
+
+
+def test_the_recursion_s_shortcut_is_never_below_all_its_rounds(monkeypatch) -> None:
+    """A recursive document's count, carried on from a few rounds, against all 33: a longer text hides the growth of
+    another run in the first rounds, one that llguidance leaves out too."""
+    f = forced()
+    hidden = {"$ref": "#/$defs/n", "$defs": {"n": {"anyOf": [{"type": "boolean"}, {
+        "type": "array", "minItems": 6, "maxItems": 6, "prefixItems": [
+            {"$ref": "#/$defs/n"}, {"const": "m" * 30}, {"type": "boolean"}, {"const": "q" * 34}, {"type": "boolean"},
+            {"$ref": "#/$defs/n"}]}]}}}
+    left_out = {"$ref": "#/$defs/W", "$defs": {  # a const that its pattern rules out hides what `B` adds a level
+        "W": {"anyOf": [{"const": "x" * 60, "pattern": "^y"}, obj({
+            "u": {"type": "string", "pattern": "^a?b?$", "maxLength": 1}, "b": {"$ref": "#/$defs/B"}},
+            additionalProperties=False)]},
+        "B": {"anyOf": [N, obj({"c": {"type": "boolean"}, "e": {
+            "type": "array", "items": {"$ref": "#/$defs/W"}, "maxItems": 0}, "n": {"$ref": "#/$defs/B"},
+            "z": {"const": "q" * 9}}, additionalProperties=False)]}}}
+    docs, r = [hidden, left_out], random.Random(5)
+    while len(docs) < 400:
+        texts = [{"const": "m" * r.randint(1, 60)}, {"type": "boolean"}, N, {"const": "q" * r.randint(1, 60)}]
+        if len(docs) % 2:  # pieces that perhaps produce nothing
+            texts += [{"const": "x" * r.randint(1, 60), "pattern": "^y"}, {"type": "string", "pattern": "^(a|bcd)$",
+                                                                           "maxLength": 2}]
+        names = ["a", "b"][:r.randint(1, 2)]
+        defs = {k: {"anyOf": [r.choice([N, {"type": "boolean"}]), {
+            "type": "array", "minItems": (n := r.randint(2, 6)), "maxItems": n, "prefixItems": [
+                r.choice([*texts, *({"$ref": f"#/$defs/{x}"} for x in names)]) for _ in range(n)]}]} for k in names}
+        docs.append({"$ref": "#/$defs/a", "$defs": defs})
+    short = [count(d) for d in docs]
+    monkeypatch.setattr(f, "_delta", lambda a, b: None)
+    full = [count(d) for d in docs]
+    assert all(a >= b for a, b in zip(short, full, strict=True)) and max(full) > 200
+    assert sum(a > b + 100 for a, b in zip(short, full, strict=True)) < 40
+
+
+_URL = {"type": "string", "format": "uri", "pattern": "^https://([a-z0-9-]+\\.)+[a-z]{2,}(/.*)?$"}
+ORDINARY = {  # shapes with a choice at every character, or whose values all meet the keywords beside them
+    **{f"characters of {p}": {"type": "string", "pattern": p, "maxLength": 8000} for p in (
+        "^[^\\p{Cc}]*$", "^[^\\p{C}<>]+$", "^[\\p{Latin}\\p{N} ]+$", "^\\p{Script=Greek}+$",
+        "^[^\\p{Cyrillic}\\p{Emoji}]+$", "^[^\\p{L}\\p{N}]+$", "(?i)^[^\\p{Lu}<>]+$", "^[^\\P{L}aeiou]+$",
+        "^\\P{Han}+$")},
+    "URLs beside a pattern": {"type": "array", "minItems": 20, "maxItems": 20, "items": _URL},
+    "a short text or a longer one": {"type": "array", "minItems": 400, "items": {
+        "type": "string", "pattern": "^(item|item number)$"}},
+    "options beside a length": obj({f"q{i}": {"enum": ["x" * 40, "y" * 60], "minLength": 1, "maxLength": 60}
+                                    for i in range(100)}),
+    "options beside a range": obj({f"q{i}": {"enum": [1, 10 ** 15], "minimum": 1, "exclusiveMaximum": 1e16}
+                                   for i in range(400)}),
+}
+
+
+@pytest.mark.parametrize("name", ORDINARY)
+def test_a_choice_that_is_sure_to_stay_ends_a_run(name) -> None:
+    """A Unicode class of two characters or more, a negated one that keeps two, a repetition beside a format and values
+    that plainly meet a length or a bound are choices: their schemas are taken."""
+    for mode in RESPONSE:
+        build(mode, ORDINARY[name])
 
 
 NUMBER_CASES = {  # numbers (llguidance forced, against the count before the fix), each in an array
@@ -499,6 +770,61 @@ def test_a_whitespace_pattern_that_only_chooses_builds(pattern) -> None:
                             "guidance", True)
 
 
+@pytest.mark.parametrize("own, why", [
+    *(({"item_separator": x}, "item_separator is not supported: it may be ','") for x in (
+        "", "0", ",1{0,9}", ",?", "[,0]", "\\d", ".", ",true", "x|", " " * 400 + "0", "(?:" * 200 + "0")),
+    *(({"key_separator": x}, "key_separator is not supported: it may be ':'") for x in ("", ":\"{0,9}", ":-", "x*")),
+    *(({"whitespace_pattern": x}, "whitespace_pattern is not supported") for x in ("5?", "(?:5,)*", "[^x]?", "[ *]?")),
+    *(({"whitespace_pattern": " ?", "item_separator": x}, "is not supported beside a whitespace_pattern") for x in (
+        " ,", "\\s{1,2},", ";", ", ?,")),
+    ({"json_allowed_escapes": "\\"}, "a property's name at # holds a character")], ids=json.dumps)
+def test_x_guidance_text_that_a_value_can_run_into_is_refused(own, why) -> None:
+    """A separator that a value beside it can go on into or that may be empty, and whitespace that is more than that."""
+    for mode in RESPONSE:
+        with pytest.raises(GrammarError, match=re.escape(why)):
+            json_schema_grammar(obj({'a"': N}) | {"x-guidance": own}, mode, mode == "guidance")
+
+
+_MISS = {"type": "integer", "minimum": 1, "maximum": 6, "multipleOf": 0.7}  # its one multiple is lost in doubles
+_QUOTE = {"const": '"'}
+
+
+@pytest.mark.parametrize("schema, own", [
+    ({"type": "array", "minItems": 1, "items": _MISS}, {"whitespace_pattern": " *"}),
+    ({"type": "array", "minItems": 1, "items": _QUOTE}, {"whitespace_pattern": " *", "json_allowed_escapes": "n"}),
+    (obj({"a": _MISS}, False), {"whitespace_pattern": "\\t{0,5000}"}),
+    (obj({"a": {"type": "string", "pattern": "^a\\tb$"}}, False), {"whitespace_pattern": " *",
+                                                                    "json_allowed_escapes": '\\"'}),
+    (obj({"a": _MISS}), {"key_separator": ": *"}),
+    ({"type": "array", "prefixItems": [N, _QUOTE]}, {"item_separator": ", *", "json_allowed_escapes": "n"}),
+    ({"$ref": "#/$defs/D", "$defs": {"D": obj({"a": _MISS}, False)}}, {"whitespace_pattern": " *"}),
+    (obj({"a": {"enum": [10 ** 17], "multipleOf": 3}}, False), {"whitespace_pattern": " *"}),
+    ({"type": "array", "prefixItems": [N, {"const": [10 ** 17], "items": {"multipleOf": 3}}]},
+     {"item_separator": ", *"}),
+], ids=json.dumps)
+def test_one_blank_over_and_over_before_a_value_that_no_text_fits_is_refused(schema, own) -> None:
+    """llguidance keeps some values that no text fits. Then only whitespace can follow, and all of it is fixed when it
+    is one character. Whitespace of several characters is a choice, and so is any before a value that has a text."""
+    for mode in RESPONSE:
+        refused(mode, schema | {"x-guidance": own})
+        build(mode, schema | {"x-guidance": {k: x.replace(" *", "[ \\n]*").replace("\\t{0,5000}", "\\s*")
+                                             for k, x in own.items()}})
+        fits = json.loads(json.dumps(schema).replace("0.7", "2").replace('"const": "\\""', '"const": "a"')
+                          .replace("a\\\\tb", "ab").replace(str(10 ** 17), '"x"'))
+        build(mode, fits | {"x-guidance": own})
+
+
+@pytest.mark.parametrize("own", [
+    {"item_separator": "\\s{0,2},\\s{0,2}", "key_separator": "\\s{0,2}:\\s{0,2}", "whitespace_flexible": False},
+    {"item_separator": " ?, ?", "key_separator": "[ \\t]*:\\x20", "whitespace_pattern": "[\\x20\\x0A\\x0D\\x09]{1,8}|"},
+    {"item_separator": ",\n", "key_separator": " : "}, {"item_separator": ";;", "key_separator": " => ?"},
+    {"json_allowed_escapes": 'nrbtf\\"'}], ids=json.dumps)
+def test_other_x_guidance_text_is_taken(own) -> None:
+    """The separators and the whitespace that llguidance's documentation shows, and the like."""
+    for mode in RESPONSE:
+        build(mode, obj({'a"': {"type": "string"}, "b": {"enum": ["x", 'y"']}}) | {"x-guidance": own})
+
+
 @pytest.mark.parametrize("pattern, why", [("^[a-", "an unclosed class"), ("^a{²}", "a counted repetition"),
                                           ("^(?=a)b", "a lookaround"), ("^(?<!a)b", "a lookaround")])
 def test_a_malformed_pattern_is_a_400_that_says_why(pattern, why) -> None:
@@ -545,42 +871,139 @@ def tool_schema(x):
     return [tool_schema(v) for v in x] if isinstance(x, list) else x
 
 
-def test_the_count_bounds_llguidance_on_random_tools(monkeypatch) -> None:
-    """Random tools of both families, each choice (`required` with and without parallel calls, a named tool), their call
-    grammars walked over the check tokenizer: llguidance forces at most the count of each call's syntax and values
-   . Names that start one another, values holding the block's end."""
-    from llm_mini_infer.grammar import tools as T
-
-    seen: list[int] = []
+@pytest.fixture
+def seen(monkeypatch) -> list[int]:
+    """The count of each tool's call, as the cap reads it."""
+    got: list[int] = []
     real = forced().cap
-    monkeypatch.setattr(forced(), "cap", lambda run, what: (seen.append(run.inner), real(run, what))[1])
+    monkeypatch.setattr(forced(), "cap", lambda run, what: (got.append(run.inner), real(run, what))[1])
+    return got
+
+
+_AB = ["a" + "z" * 59, "b" + "z" * 59]
+CALLS = {  # a tool's parameters, a family, and what its call's count must reach
+    "a key that goes on past another object's text": (  # `{a:1` and `{a:1:2`
+        obj({k: {"enum": [{"a": 1}, {"a:1": 2}]} for k in "ab"}), "gemma4", 45),
+    "the same as schemas": (obj({k: {"anyOf": [obj({"a": {"const": 1}}), obj({"a:1": {"const": 2}})]} for k in "ab"}),
+                            "gemma4", 45),
+    "the same as an optional key": (
+        obj({k: obj({"a": {"const": 1}, "a:1": {"const": 2}}, False) | {"required": ["a:1"]} for k in "abc"}),
+        "gemma4", 55),
+    "a key that goes on past two members": (  # `{a:1,b:` and `{a:1,zz…:`
+        obj({"p": {"anyOf": [obj({"a": {"const": 1}, "b": {"type": "string"}}),
+                             obj({"a:1," + "z" * 60: {"type": "string"}})]}}), "gemma4", 87),
+    "a key that starts with a bracket": (
+        obj({f"p{i}": {"enum": [{}, {"}x" + "y" * 20: 1}]} for i in range(12)}), "gemma4", 98),
+    "a key that starts with its object's end": (  # `{},b:` goes on where the empty object's text ends
+        obj({"a" * 30: obj({"},b": {"const": "x" * 40}}, False), "b": {"type": "string"}}), "gemma4", 111),
+    "an object without a type": (  # any value, in the tools' grammar: `true` ends in more fixed text than `{}`
+        obj({"a": {"required": ["x"]}, "b" * 50: {"type": "string"}}), "gemma4", 61),
+    "the comma after an additional key": (
+        obj({"b": {"type": "string"}}, additionalProperties={"enum": _AB}), "gemma4", 66),
+    "a text that goes on past a number": (obj({k: {"enum": [1, "1\n"]} for k in "ab"}), "qwen3_coder", 98),
+    "a text that goes on past null": (obj({f"p{i}": {"enum": [None, "null\n"]} for i in range(12)}),
+                                      "qwen3_coder", 447),
+}
+
+
+@pytest.mark.parametrize("name", CALLS)
+def test_a_call_s_count_reaches_what_is_fixed(name, seen) -> None:
+    """llguidance's lexer takes the longest match: a text that goes on where another value ends hides that value."""
+    params, fam, reach = CALLS[name]
+    text, _ = call_grammar(fam, [tool(params)], "required", parallel=False, ids=TOOL_IDS[fam])
+    assert reach <= max(longest_forced(text, w, 3000) for w in range(16)) <= seen[0]
+
+
+@pytest.mark.parametrize("params", [
+    {"title": "t"}, {"additionalProperties": False}, {"additionalProperties": {"const": "x" * 40}},
+    {"type": [], "additionalProperties": {"const": "x" * 40}},
+    {"type": None, "additionalProperties": {"const": "x" * 40}},
+    {"nullable": True, "properties": {"a": {"const": "x" * 40}}, "required": ["a"]}], ids=json.dumps)
+def test_a_tool_s_parameters_without_a_type_count_as_the_object_they_are(params, seen) -> None:
+    """The grammar writes an object there, so its `{` is fixed after the tool's name."""
+    tools = [{"type": "function", "function": {"name": "f" * 60, "parameters": params}}]
+    text, _ = call_grammar("gemma4", tools, "required", parallel=False, ids=TOOL_IDS["gemma4"])
+    assert 72 <= max(longest_forced(text, w, 3000) for w in range(8)) == seen[0]
+
+
+F = {"$ref": "#/$defs/F"}
+
+
+@pytest.mark.parametrize("f", [
+    obj({"op": {"const": "and"}, "left": {"anyOf": [F, {"type": "null"}]}, "right": {"anyOf": [F, {"type": "null"}]}}),
+    {"anyOf": [obj({"op": {"const": "all"}}), obj({"op": {"const": "and"}, "left": F, "right": F})]},
+], ids=["or null", "two objects"])
+@pytest.mark.parametrize("more", [{}, {"meta": {"type": "object"}}, {"any": {}}], ids=json.dumps)
+def test_a_key_with_a_colon_beside_a_recursive_definition_is_taken(more, f) -> None:
+    """`dc:title` starts with no other key, also beside a dict's free keys, so no key can hide a choice."""
+    params = obj({"where": F, "dc:title": {"type": "string"}, **more}, False) | {"$defs": {"F": f}}
+    assert call_grammar("gemma4", [tool(params)], "required", ids=IDS["gemma4"])
+
+
+def test_a_qwen_tool_s_400_names_the_place_in_its_parameters() -> None:
+    for item, why in (({"type": "string", "pattern": "^(?!x)"}, "the pattern at #/properties/q/items is not supported"),
+                      ({"const": "x" * 5000}, "fixes 5,003 bytes of output in a row at #/properties/q")):
+        params = obj({"a": {"type": "string"}, "b": N, "q": {"type": "array", "items": item}}, False)
+        with pytest.raises(ToolSchemaError, match=re.escape(why)):
+            call_grammar("qwen3_coder", [tool(params)], "required", ids=IDS["qwen3_coder"])
+
+
+def test_a_definition_without_a_value_is_refused_where_qwen_writes_json() -> None:
+    """llguidance keeps a definition that needs itself, and fixes its text: a 400 wherever a `%json` item reaches it, as
+    for a `response_format`. Gemma's grammar does not enforce `minItems`, so there it has a value."""
+    node = obj({"k": {"const": "x" * 300}, "n": {"type": "array", "items": {"$ref": "#/$defs/D"}, "minItems": 1}})
+    for use in ({"$ref": "#/$defs/D"}, {"anyOf": [{"type": "integer"}, {"$ref": "#/$defs/D"}]},
+                {"type": "array", "items": {"$ref": "#/$defs/D"}}):
+        params = obj({"a": use, "b": N}, False) | {"$defs": {"D": node}}
+        with pytest.raises(ToolSchemaError, match="tool 'f''s call can produce no value at #/\\$defs/D"):
+            call_grammar("qwen3_coder", [tool(params)], "required", ids=IDS["qwen3_coder"])
+        assert call_grammar("gemma4", [tool(params)], "required", ids=IDS["gemma4"])
+    params = obj({"b": N}, False) | {"$defs": {"D": node}}
+    assert call_grammar("qwen3_coder", [tool(params)], "required", ids=IDS["qwen3_coder"])  # it is not reached
+
+
+def random_tools(seed: int) -> list[dict]:
+    """One to three tools: parameters of `Gen`'s schemas; names that start one another or hold the syntax's characters,
+    values that hold the block's end or start one another, `nullable` without a type, more keys with fixed values."""
+    r = random.Random(seed)
+    tools = []
+    for t in range(r.randint(1, 3)):
+        g = Gen(seed * 10 + t)
+        props, req = {}, []
+        for _ in range(r.randint(0, 5)):
+            name = r.choice([g.word(), "a", "a:b", "a:t", "k>\nz", "k", "kk", "a,b"])
+            props[name] = tool_schema(g.schema(r.randint(0, 3))) if r.random() < 0.7 else r.choice([
+                {"const": r.choice(["x" * r.randint(1, 200), 3, True, None, {"b": "y" * 10}])},
+                {"enum": r.sample(["z" * 20, "z" * 20 + "\n", "z" * 20 + "a", "zz", "true", "1"], r.randint(2, 4))},
+                {"enum": ["v\n</parameter>\n<parameter=" + name + ">\nw", "v"]}, {"type": "boolean"}, N,
+                {"enum": r.sample([1, "1\n", None, "null\n", "1\n</para", 12], 3)}, {"nullable": True},
+                {"enum": r.sample([{"a": 1}, {"a:1": 2}, {}, {"}x": 1}, [1], {"a": {"b,c": None}}], 3)},
+                {"nullable": True, "properties": {"a": {"const": 1}, "a:1": {"const": 2}}, "required": ["a:1"]}])
+            if r.random() < 0.6:
+                req.append(name)
+        params = {"type": "object", "properties": props, "required": list(dict.fromkeys(req))}
+        if r.random() < 0.2:
+            params["additionalProperties"] = r.choice([True, {"const": "w" * 30}, {"enum": _AB}, {}])
+        if g.defs:
+            params["$defs"] = tool_schema(g.defs)
+        tools.append({"type": "function", "function": {"name": r.choice(["f", "get_x", "f" * 30]) + str(t),
+                                                       "parameters": params}})
+    return json.loads(json.dumps(tools))
+
+
+def test_the_count_bounds_llguidance_on_random_tools(seen) -> None:
+    """Random tools of both families, each choice (`required` with and without parallel calls, a named tool), their call
+    grammars walked over the check tokenizer: llguidance forces at most the count of each call's syntax and values."""
     checked = 0
     for seed in range(60):
-        r = random.Random(seed)
-        tools = []
-        for t in range(r.randint(1, 3)):
-            g = Gen(seed * 10 + t)
-            props, req = {}, []
-            for _ in range(r.randint(0, 5)):
-                name = r.choice([g.word(), "a", "a:b", "a:t", "k>\nz", "k", "kk", "a,b"])
-                props[name] = tool_schema(g.schema(r.randint(0, 3))) if r.random() < 0.7 else r.choice([
-                    {"const": r.choice(["x" * r.randint(1, 200), 3, True, None, {"b": "y" * 10}])},
-                    {"enum": r.sample(["z" * 20, "z" * 20 + "\n", "z" * 20 + "a", "zz", "true", "1"], r.randint(2, 4))},
-                    {"enum": ["v\n</parameter>\n<parameter=" + name + ">\nw", "v"]}, {"type": "boolean"}, N])
-                if r.random() < 0.6:
-                    req.append(name)
-            params = {"type": "object", "properties": props, "required": list(dict.fromkeys(req))}
-            if g.defs:
-                params["$defs"] = tool_schema(g.defs)
-            tools.append({"type": "function", "function": {"name": r.choice(["f", "get_x", "f" * 30]) + str(t),
-                                                           "parameters": params}})
+        tools = random_tools(seed)
         for fam in ("gemma4", "qwen3_coder"):
             for choice, parallel in (("required", True), ("required", False), ("named", True)):
                 seen.clear()
                 try:
-                    text, _ = T.call_grammar(fam, json.loads(json.dumps(tools)), choice, tools[0]["function"]["name"],
-                                             parallel, True, ids=TOOL_IDS[fam])
-                except T.ToolSchemaError:
+                    text, _ = call_grammar(fam, tools, choice, tools[0]["function"]["name"], parallel, True,
+                                           ids=TOOL_IDS[fam])
+                except ToolSchemaError:
                     continue
                 try:
                     got = max(longest_forced(text, seed * 100 + w, 3000) for w in range(2))

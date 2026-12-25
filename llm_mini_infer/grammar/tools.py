@@ -18,18 +18,19 @@ calls"): llguidance's Lark (llguidance 1.11.0), compiled by the engine as any gr
   calls), the free text taking `<think>` and `</think>` too.
 
 **Schemas.** Every tool's schema is enforced, `strict` or not, and checked at every level the same way for both families
-(`_Schema.walk`). Enforced: `type` (a list too, and `nullable`), `enum`, `const`, `properties`, `required`, `items`,
-`additionalProperties`, `anyOf` and `oneOf` (both as `anyOf`), `$ref` into `$defs` (or `definitions`), the root's too
-(`parameters` itself must be an object schema). An object without `properties` and `additionalProperties` takes any keys
-with any values (a dict); with `properties`, an absent `additionalProperties` takes no other key, and true or a schema
-takes more keys at any position among the named ones. Ignored: the annotations (`IGNORED`); an `allOf` of one schema
-reads as that schema. Accepted and not enforced (logged once per grammar): `NOT_ENFORCED`. Any other keyword, an empty
-`enum`, `anyOf` or `oneOf`, a type JSON does not have, a value of the wrong JSON type where a keyword takes one, a
-`$ref` that does not resolve, a `$ref` cycle that can produce no value, and a schema outside the subset's merging rule
-and caps (`grammar.bounds`, counted over all of a grammar's tools) are a `ToolSchemaError` (the API's 400). So is a
-grammar above `max_bytes`, counted as it is built. The checks take time linear in the schemas. Names and keys are
-JSON-escaped literals, so a tool's name cannot inject grammar. Special tokens (Gemma's) and Qwen's added tokens are
-written by id in rules (`<[48]>`), never in terminals.
+(`_Schema.walk`). Enforced: `type` (a list too, and `nullable` beside one: Qwen's at a parameter's top level), `enum`,
+`const`, `properties`, `required`, `items`, `additionalProperties`, `anyOf` and `oneOf` (both as `anyOf`), `$ref` into
+`$defs` (or `definitions`), the root's too (`parameters` itself must be an object schema). An object without
+`properties` and `additionalProperties` takes any keys with any values (a dict); with `properties`, an absent
+`additionalProperties` takes no other key, and true or a schema takes more keys at any position among the named ones.
+Ignored: the annotations (`IGNORED`); an `allOf` of one schema reads as that schema. Accepted and not enforced (logged
+once per grammar): `NOT_ENFORCED`. Any other keyword, an empty `enum`, `anyOf` or `oneOf`, a type JSON does not have, a
+value of the wrong JSON type where a keyword takes one, a `$ref` that does not resolve, a `$ref` cycle that can produce
+no value, and a schema outside the subset's merging rule and caps (`grammar.bounds`, and the `multipleOf`s of a Qwen
+tool by `grammar.steps`: both counted over all of a grammar's tools; `grammar.forced`: each tool alone) are a
+`ToolSchemaError` (the API's 400). So is a grammar above `max_bytes`, counted as it is built. The checks take time
+linear in the schemas. Names and keys are JSON-escaped literals, so a tool's name cannot inject grammar. Special tokens
+(Gemma's) and Qwen's added tokens are written by id in rules (`<[48]>`), never in terminals.
 """
 
 from __future__ import annotations
@@ -529,11 +530,15 @@ def _fixed_run(family: str, w: _Schema, root: dict | None, params: Any, q: _Qwen
     """A tool's call, as `grammar.forced` counts its fixed output (`last`: the end token follows the call)."""
     resolve = functools.partial(_target, w)
     if family == "gemma4":
-        runs = None
-        if root is not None:
-            runs = forced.Runs(params, forced.Syntax(quote=b"\xff" + f"[{ids['quote']}]".encode()), resolve)
-            runs.definitions(params, "#", None)
-        return forced.gemma_call(runs, root, w.name, ids, last)
+        quote = b"\xff" + f"[{ids['quote']}]".encode()
+        for greedy in (False, True):  # again when its keys can collide (`forced.Syntax`)
+            runs = forced.Runs(params, forced.Syntax(quote, greedy=greedy), resolve)
+            if root is not None:
+                runs.definitions(params, "#", None)
+            run = forced.gemma_call(runs, root, w.name, ids, last)
+            if not forced.collide(runs.syntax.keys):
+                break
+        return run
     items = q.runs(w, root, params, resolve) if root is not None and q is not None else []
     more = root is not None and (_open(root) or root.get("additionalProperties", False) is not False)
     return forced.qwen_call(items, more, w.name, ids)
@@ -542,7 +547,7 @@ def _fixed_run(family: str, w: _Schema, root: dict | None, params: Any, q: _Qwen
 def _types(s: dict) -> list[str]:
     t = s.get("type")
     types = [t] if isinstance(t, str) else list(t) if isinstance(t, list) else []
-    if s.get("nullable") is True and "null" not in types:
+    if s.get("nullable") is True and types and "null" not in types:
         types.append("null")
     return types
 
@@ -844,19 +849,16 @@ class _Qwen:
         objects closed, as `_json` writes them."""
         props = s.get("properties") or {}
         required = set(s.get("required") or ())
-        by_syntax: dict[tuple, forced.Runs] = {}
+        # the `%json` items have one syntax: a tool's schema takes no `x-guidance`
+        runs = forced.Runs(params, forced.Syntax(closed=True), resolve)
+        bodies = {k: body for k, v in props.items() if (body := self._values[_shape(v)][2]) is not None}
+        if bodies:
+            runs.definitions({"type": "object", "properties": bodies}, "#", f"tool {w.name!r}'s call")
         out = []
         for k, v in props.items():
             raw, texts, body, _ = self._values[_shape(v)]
             at = f"#/properties/{k}"
-            json_run = None
-            if body is not None:
-                syn = forced.json_syntax(body, closed=True)
-                runs = by_syntax.get((syn.key_sep, syn.item_sep))
-                if runs is None:
-                    runs = by_syntax[(syn.key_sep, syn.item_sep)] = forced.Runs(params, syn, resolve)
-                    runs.definitions(params, "#", None)
-                json_run = runs.of(body, at)
+            json_run = None if body is None else runs.of(body, at)
             head = f"<parameter={k}>\n".encode("utf-8", "surrogatepass")
             out.append((head, forced.qwen_value(raw, texts, json_run, at), k in required))
         return out
