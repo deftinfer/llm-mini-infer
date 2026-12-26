@@ -8,7 +8,9 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,8 +18,9 @@ from typing import Any
 import numpy as np
 import pytest
 
+from ..scripts import fuzz_campaign, fuzz_profile, numerics_forced
 from ..scripts import plandiff as pd
-from ..support import fuzzing
+from ..support import fuzzing, paths
 from ..support.paths import DATA
 
 BOUND = "self.soft = min(self.soft, max(grid, row_tokens // n))"
@@ -335,6 +338,41 @@ def test_new_failures_fail_the_gate_even_where_changes_are_expected() -> None:
         assert "new failures" in (Path(tmp) / "report.md").read_text()
         empty = {"suite": "s", "compare": {**pd.compare({}, {}), "unserializable": 5}, "details": []}
         assert pd._report([empty], args, {"base": "b", "new": "n"}, Path(tmp), 1.0) == 2  # nothing compared
+
+
+class Started(Exception):
+    """A tool's first run began."""
+
+
+def _plandiff(monkeypatch) -> None:
+    assert pd.main(["--base", "no-such-revision-xyz"]) == 2
+
+
+def _fuzz(tool: Any, monkeypatch) -> None:
+    def run_one(*args: Any) -> None:
+        raise Started
+
+    monkeypatch.setattr(tool, "run_one", run_one)
+    monkeypatch.setattr(tool, "ROOT", paths.RESULTS)
+    monkeypatch.setattr(sys, "argv", ["tool", "--suites", "radix", "--jobs", "1"])
+    with pytest.raises(Started):
+        tool.main()
+
+
+@pytest.mark.parametrize(("folder", "start"), [
+    ("plandiff", _plandiff),
+    ("fuzz", lambda m: _fuzz(fuzz_campaign, m)),
+    ("fuzz-profile", lambda m: _fuzz(fuzz_profile, m)),
+    ("numerics/kernels", lambda m: numerics_forced.results_dir("kernels").mkdir(parents=True, exist_ok=True)),
+], ids=["plandiff", "fuzz_campaign", "fuzz_profile", "numerics"])
+def test_two_runs_in_one_second_get_a_folder_each(folder, start, tmp_path, monkeypatch) -> None:
+    for module in (paths, fuzz_campaign, fuzz_profile, numerics_forced):
+        monkeypatch.setattr(module, "RESULTS", tmp_path, raising=False)
+    monkeypatch.setattr(time, "strftime", lambda *a: "20260102-030405-")
+    for _ in range(2):
+        start(monkeypatch)
+    found = list((tmp_path / folder).iterdir())
+    assert len(found) == 2 and all(f.name.startswith("20260102-030405-") for f in found)
 
 
 def test_a_broken_run_exits_2(tmp_path) -> None:

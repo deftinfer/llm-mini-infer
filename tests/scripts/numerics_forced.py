@@ -175,7 +175,7 @@ from typing import Any
 import numpy as np
 
 from ..support.forced import Forced, ForcedMatcher
-from ..support.paths import RESULTS, ROOT
+from ..support.paths import ROOT, new_results
 
 MAX_LEN = 8184  # model.max_model_len: the engine benchmark's context (bench/engines/arms.py CONTEXT)
 SOFT_TOKENS = 280  # Gemma 4's images.max_soft_tokens: the checkpoint's own budget
@@ -199,9 +199,8 @@ log = logging.getLogger("numerics_forced")
 
 
 def results_dir(tool: str) -> Path:
-    """A numerics tool's default results folder, results/numerics/<tool>/<UTC time> (git-ignored), stamped as
-    the repo's other tools stamp theirs."""
-    return RESULTS / "numerics" / tool / time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    """A numerics tool's default results folder (git-ignored), a new one: results/numerics/<tool>/<UTC time>-..."""
+    return new_results("numerics", tool)
 
 
 def parse_ids(text: str) -> list[int]:

@@ -27,12 +27,13 @@
   xgrammar's compact form (", " and ": " separators in vLLM; the same `-0` difference), which the
   configuration refuses.
 
-**Checks.** A schema outside the subset and its caps (`grammar.bounds`) is refused before llguidance sees it. `check`
-compiles the grammar over a small byte tokenizer (unknown or unsatisfiable keywords, bad `$ref`s and regexes are caught
-here, and a grammar past llguidance's 65,524 symbols, so the client gets a 400 with llguidance's message). What needs
-the model's tokenizer is checked by the engine's compile, which can still reject a request (an error finish) but almost
-never does. Results are cached by the schema text, as the request carried it. A grammar with a thought is cached by
-the family and the case too. Building one costs far more than a lookup, and a hit decodes nothing.
+**Checks.** A schema outside the subset and its caps (`grammar.bounds`, `forced`, `steps`) is refused before llguidance
+sees it. `check` compiles the grammar over a small byte tokenizer (unknown or unsatisfiable keywords, bad `$ref`s and
+regexes are caught here, and a grammar past llguidance's 65,524 symbols, so the client gets a 400 with llguidance's
+message). What needs the model's tokenizer is checked by the engine's compile, which can still reject a request (an
+error finish) but almost never does. Results are cached by a digest of the schema text, as the request carried it, and
+for a grammar with a thought of the family and the case too. Building one costs far more than a lookup, and a hit
+decodes nothing.
 
 **Thinking.** Where the output may start with a thought (`output.reasoning`'s cases b and c), the grammar takes the
 thought in front (`thought`). In case b it is Gemma's optional `<|channel>thought\n...<channel|>`. In case c it is the
@@ -52,30 +53,32 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import hashlib
 import json
 import re
-from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 import msgspec
 
-from . import GrammarError, forced
+from . import GrammarError, forced, steps
 from .bounds import BoundError, check_json_schema, json_nesting
+from .lru import Lru, held
 from .threads import CompileThreads
 
 BACKENDS = ("auto", "guidance", "xgrammar")
 HEADER = '%llguidance {"no_forcing": true}\nstart: %json '  # auto/xgrammar: Lark, no forcing (module docstring)
 WHITESPACE = {"whitespace_flexible": True}  # auto/xgrammar: any whitespace, as xgrammar's any_whitespace
 OBJECT = '{"type": "object"}'  # json_object: the schema text guidance compiles
-CACHE_SIZE = 256
+CACHE_SIZE, CACHE_BYTES = 256, 64 << 20
 
 BYTE_TOKENS, SPARE_IDS = 257, 16  # `check`'s tokenizer: 256 bytes and an end token, then ids for a grammar's tokens
 MAX_SYMBOLS = (1 << 16) - 12  # llguidance's parser takes fewer symbols than u16::MAX - 10
 # llguidance's limits on a lexer's expressions, in a compile and in one mask. Its own are 1,000,000 and 200,000, which
 # 1.11 reaches with fewer decimal bounds and `ipv6` strings than 1.9 did: up to 2.25 and 1.5 times the expressions. The
-# largest compiles measured at the limit take 1.5 s, a mask about 7 ms
-COMPILE_FUEL, MASK_FUEL = 2_500_000, 300_000
+# largest compiles measured at the limit take 1.5 s. A mask's is larger still, so that more numbers with bounds and a
+# `multipleOf` up to `steps.MAX_VALUE_STEPS` get their masks: the slowest measured take about 20 ms
+COMPILE_FUEL, MASK_FUEL = 2_500_000, 600_000
 _SYMBOLS = "panic: assertion failed: grammar.symbols.len() < u16::MAX"
 
 _enc = msgspec.json.Encoder()
@@ -110,6 +113,7 @@ def _bounded(schema: dict) -> None:
     try:
         check_json_schema(schema)
         forced.check_json_schema(schema)
+        steps.check_json_schema(schema)  # last: the caps above keep its walk short
     except BoundError as exc:
         raise GrammarError(str(exc)) from exc
     except RecursionError:  # a schema nested past what the walks take (the subset refuses any it can reach)
@@ -194,6 +198,14 @@ def _check_tokenizer() -> Any:
     return llguidance.LLTokenizer(tok.to_str(), n_vocab=BYTE_TOKENS + SPARE_IDS, eos_token=BYTE_TOKENS - 1)
 
 
+def _digest(*parts: Any) -> bytes:
+    """The cache key of a grammar's parts (`GrammarSpecs`)."""
+    h = hashlib.blake2b(digest_size=32)
+    for part in parts:
+        h.update(part)
+    return h.digest()
+
+
 class Pending(Exception):
     """A grammar not in the cache yet: `GrammarSpecs.resolve` builds it (module docstring, "Where")."""
 
@@ -203,17 +215,18 @@ class Pending(Exception):
 
 
 class GrammarSpecs:
-    """Per frontend: the grammar text of each `response_format` seen lately, checked once (LRU). The backend and its
-    whitespace are the server's, the same for every request. `threads`: where misses are built (module docstring);
-    without, a miss is built at once, on the caller's thread."""
+    """Per frontend: the grammar text of each `response_format` and each request's tools seen lately, checked once
+    (LRU: at most `size` entries, whose texts and error messages hold at most `cache_bytes`). A key is a digest, since
+    what it stands for (a tool's description too) can be far longer than the grammar. The backend and its whitespace are
+    the server's, the same for every request. `threads`: where misses are built (module docstring); without, a miss is
+    built at once, on the caller's thread."""
 
     def __init__(self, size: int = CACHE_SIZE, backend: str = "auto", disable_any_whitespace: bool = False,
-                 threads: CompileThreads | None = None):
+                 threads: CompileThreads | None = None, cache_bytes: int = CACHE_BYTES):
         _guidance(backend, disable_any_whitespace)  # refused here, not on a request
-        self.size = size
         self.backend, self.disable_any_whitespace = backend, disable_any_whitespace
         self.threads = threads
-        self._cache: OrderedDict[bytes, str | GrammarError] = OrderedDict()
+        self._cache = Lru(size, cache_bytes)  # str | GrammarError, by `_digest`
         self._building: dict[bytes, asyncio.Future] = {}  # a key's build in flight, which its requests share
         self._done: dict[bytes, str | GrammarError] = {}  # what a request's builds gave it (`using`)
         self.hits = self.misses = 0
@@ -222,11 +235,11 @@ class GrammarSpecs:
         """`schema`: its JSON text (`msgspec.Raw` or bytes: the frontend's, as received), decoded only on a miss, or
         the schema itself."""
         text = schema if isinstance(schema, bytes | msgspec.Raw) else _enc.encode(schema)
-        return self._get(b"s" + text, lambda: json_schema_grammar(msgspec.json.decode(text), self.backend,
-                                                                   self.disable_any_whitespace))
+        return self._get(_digest(b"s", text), lambda: json_schema_grammar(msgspec.json.decode(text), self.backend,
+                                                                          self.disable_any_whitespace))
 
     def json_object(self) -> str:
-        return self._get(b"o", lambda: json_object_grammar(self.backend, self.disable_any_whitespace))
+        return self._get(_digest(b"o"), lambda: json_object_grammar(self.backend, self.disable_any_whitespace))
 
     def header(self) -> str:
         """A Lark grammar's first line under the server's backend: canonical forcing under guidance, none under auto
@@ -239,9 +252,9 @@ class GrammarSpecs:
         `json_item` gives it, so the language after the thought is the thinking-off grammar's. `schema` None:
         `json_object`. Cached by `key` (the family and the case) and the schema text; `token_ids`: the markers' ids
         (`check`)."""
-        text = b"o" if schema is None else b"s" + (schema if isinstance(schema, bytes | msgspec.Raw)
-                                                    else _enc.encode(schema))
-        return self._get(b"r" + key + b"\0" + text,
+        text = (b"o",) if schema is None else (b"s", schema if isinstance(schema, bytes | msgspec.Raw)
+                                               else _enc.encode(schema))
+        return self._get(_digest(b"r", key, b"\0", *text),
                          lambda: f"{self.header()}start: {prefix} {self.json_item(schema)}\n", token_ids)
 
     def json_item(self, schema: Any) -> str:
@@ -268,7 +281,7 @@ class GrammarSpecs:
     def tool_calls(self, key: bytes, build: Any, token_ids: Sequence[int] = ()) -> str:
         """A tool-call grammar (`grammar.tools`), checked and cached by `key`: the request's tools and choice, as it
         carried them (`App.grammar`). `token_ids`: the ids its rules name (`check`)."""
-        return self._get(b"t" + key, build, token_ids)
+        return self._get(_digest(b"t", key), build, token_ids)
 
     def _get(self, key: bytes, build: Any, token_ids: Sequence[int] = ()) -> str:
         got = self._done.get(key) if self._done else None  # filled only inside `using`
@@ -276,7 +289,7 @@ class GrammarSpecs:
             got = self._cache.get(key)
             if got is not None:
                 self.hits += 1
-                self._cache.move_to_end(key)
+                self._cache.renew(key)
             else:
                 self.misses += 1
                 if self.threads is not None:
@@ -298,10 +311,7 @@ class GrammarSpecs:
             return (type(exc) if isinstance(exc, GrammarError) else GrammarError)(str(exc))
 
     def _store(self, key: bytes, got: str | GrammarError) -> str | GrammarError:
-        self._cache[key] = got
-        self._cache.move_to_end(key)
-        if len(self._cache) > self.size:
-            self._cache.popitem(last=False)
+        self._cache.put(key, got, held(str(got)))
         return got
 
     async def resolve(self, p: Pending) -> str | GrammarError:

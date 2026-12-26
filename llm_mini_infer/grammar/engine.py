@@ -32,7 +32,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import CancelledError, Future
 from pathlib import Path
@@ -41,11 +41,16 @@ from typing import Any, NamedTuple, Protocol
 import numpy as np
 
 from . import GrammarError
+from .lru import Lru, held
 from .spec import clean_error, matcher
 from .threads import CompileThreads
 
 log = logging.getLogger(__name__)
-CACHE_SIZE = 128
+CACHE_SIZE, CACHE_BYTES = 128, 512 << 20
+# llguidance gives no size for a compiled grammar. What one holds follows its text (the schema, its rules) and the
+# work of its compile (the lexer's expressions and states): measured, up to 8 bytes a byte of text, and 150 MB a second
+# of the compile's CPU time
+BYTES_PER_TEXT_BYTE, BYTES_PER_CPU_SECOND = 8, 150_000_000
 FORCED_MAX = 16  # the most tokens a grammar's forced prefix takes (`Grammars.forced_prefix`)
 
 
@@ -164,17 +169,21 @@ class LLGuidance:
 class Built(NamedTuple):
     """What a build job (`Grammars.submit`) returns from its thread: the compiled grammar or its `GrammarError` (a
     value, as `Grammars._compile` returns it), the forced prefix (None: not wanted, or the compile failed), and the
-    compile's ns (None: the grammar was cached, the job computed its prefix only)."""
+    compile's ns (None: the grammar was cached, the job computed its prefix only) and CPU ns."""
 
     got: Any
     forced: tuple[int, ...] | None
     ns: int | None
+    cpu_ns: int
 
 
 class Grammars:
     """The engine's grammars: a backend, compiled grammars cached by their text (LRU, errors included), and the
     counters behind the compile, mask and error metrics (`llm_mini_infer:grammar_*`, EngineStats). `threads`: where a
     compile and a forced prefix run (the engine's: `engine.process`); without, on the calling thread.
+
+    The cache keeps at most `cache_size` entries and `cache_bytes` bytes. A grammar counts what it takes when it is
+    compiled, by an estimate (`BYTES_PER_TEXT_BYTE`, `BYTES_PER_CPU_SECOND`); its masks can add to that later.
 
     **Builds beside the step loop** (`submit`, `settle`; architecture.md, "Structured output"). With `threads`, a
     grammar the caches miss is built by a job on them: its compile, then its forced prefix when wanted. One build runs
@@ -186,14 +195,13 @@ class Grammars:
     """
 
     def __init__(self, backend: Backend, cache_size: int = CACHE_SIZE, threads: CompileThreads | None = None,
-                 wake: Callable[[], None] | None = None):
+                 wake: Callable[[], None] | None = None, cache_bytes: int = CACHE_BYTES):
         self.backend = backend
         self.threads = threads
         self.wake = wake  # called on a job's thread when its build is done (the engine loop's wake-up)
         self.eos = frozenset(backend.eos)
-        self.cache_size = cache_size
-        self._cache: OrderedDict[str, Any] = OrderedDict()
-        self._forced: OrderedDict[str, tuple[int, ...]] = OrderedDict()  # `forced_prefix`, by grammar text
+        self._cache = Lru(cache_size, cache_bytes)  # a compiled grammar or its `GrammarError`, by grammar text
+        self._forced: dict[str, tuple[int, ...]] = {}  # `forced_prefix`, by grammar text, as long as its compile stays
         # The builds in flight, by (text, prefix): the build's future; and the builds whose jobs are done, for `settle`:
         # (key, the build's future, the job's)
         self._inflight: dict[tuple[str, bool], Future] = {}
@@ -213,25 +221,27 @@ class Grammars:
         got = self._cache.get(text)
         if got is None:
             t0 = time.perf_counter_ns()
-            got = self._on_thread(lambda: self._compile(text))
-            self._store(text, got, time.perf_counter_ns() - t0)
+            got, cpu_ns = self._on_thread(lambda: self._compile(text))
+            self._store(text, got, time.perf_counter_ns() - t0, cpu_ns)
         else:
-            self._cache.move_to_end(text)
+            self._cache.renew(text)
         if isinstance(got, GrammarError):
             raise GrammarError(*got.args)
         return got
 
-    def _store(self, text: str, got: Any, ns: int) -> None:
-        """A compile's outcome cached and counted (`compile`, `settle`)."""
+    def _store(self, text: str, got: Any, ns: int, cpu_ns: int) -> None:
+        """A compile's outcome cached and counted (`compile`, `settle`). `cpu_ns`: the compile's own CPU time."""
         if isinstance(got, GrammarError):
             self.compile_errors += 1
         self.last_compile_ns = ns
         self.compile_ns += ns
         self.compiles += 1
-        self._cache[text] = got
-        self._cache.move_to_end(text)  # a second build of the text (another `prefix`) renews it
-        if len(self._cache) > self.cache_size:
-            self._cache.popitem(last=False)
+        if isinstance(got, GrammarError):
+            size = held(text) + held(str(got))
+        else:
+            size = BYTES_PER_TEXT_BYTE * held(text) + BYTES_PER_CPU_SECOND * cpu_ns // 10 ** 9
+        for old in self._cache.put(text, got, size):  # (a second build of the text, another `prefix`, renews it)
+            self._forced.pop(old, None)
         if not isinstance(got, GrammarError):
             log.info("compiled a grammar of %d characters in %.2f ms", len(text), ns / 1e6)
 
@@ -257,8 +267,9 @@ class Grammars:
         if fut is not None:
             return fut
         got = self._cache.get(text)
+        if got is not None:
+            self._cache.renew(text)
         if got is not None and (isinstance(got, GrammarError) or not prefix or text in self._forced):
-            self._cache.move_to_end(text)
             fut = Future()
             fut.set_result(GrammarError(*got.args) if isinstance(got, GrammarError) else (got, None))
             return fut
@@ -271,14 +282,14 @@ class Grammars:
 
     def _build(self, text: str, compiled: Any, prefix: bool) -> Built:
         """A build job, on a compile thread: `compiled` None compiles `text` first; the prefix when wanted."""
-        ns = None
+        ns, cpu_ns = None, 0
         if compiled is None:
             t0 = time.perf_counter_ns()
-            compiled = self._compile(text)
+            compiled, cpu_ns = self._compile(text)
             ns = time.perf_counter_ns() - t0
             if isinstance(compiled, GrammarError):
-                return Built(compiled, None, ns)
-        return Built(compiled, self._prefix(compiled, own=True) if prefix else None, ns)
+                return Built(compiled, None, ns, cpu_ns)
+        return Built(compiled, self._prefix(compiled, own=True) if prefix else None, ns, cpu_ns)
 
     def _done(self, key: tuple[str, bool], fut: Future, job: Future) -> None:
         """A job's done-callback, on its thread (or on the caller's, if done before it was added)."""
@@ -306,18 +317,15 @@ class Grammars:
             if exc is not None:
                 fut.set_exception(exc)
                 continue
-            got, forced, ns = job.result()
+            got, forced, ns, cpu_ns = job.result()
             text = key[0]
             if ns is not None:
-                self._store(text, got, ns)
+                self._store(text, got, ns, cpu_ns)
             if isinstance(got, GrammarError):
                 fut.set_result(GrammarError(*got.args))
                 continue
             if forced is not None and self._cache.get(text) is got:  # never a prefix walked on a dropped grammar
                 self._forced[text] = forced
-                self._forced.move_to_end(text)
-                if len(self._forced) > self.cache_size:
-                    self._forced.popitem(last=False)
             fut.set_result((got, forced))
         return n
 
@@ -348,11 +356,14 @@ class Grammars:
         """The futures of the builds in flight (`building`)."""
         return [*self._inflight.values(), *self._detached]
 
-    def _compile(self, text: str) -> Any:
+    def _compile(self, text: str) -> tuple[Any, int]:
+        """The compiled grammar or its error, and the CPU time that took, in ns."""
+        t0 = time.thread_time_ns()
         try:
-            return self.backend.compile(text)
+            got = self.backend.compile(text)
         except GrammarError as exc:
-            return GrammarError(*exc.args)  # its message alone, no traceback
+            got = GrammarError(*exc.args)  # its message alone, no traceback
+        return got, time.thread_time_ns() - t0
 
     def _on_thread(self, fn: Any) -> Any:
         return fn() if self.threads is None else self.threads.run(fn)
@@ -374,10 +385,8 @@ class Grammars:
         if got is None:
             compiled = self.compile(text)
             got = self._forced[text] = self._on_thread(lambda: self._prefix(compiled))
-            if len(self._forced) > self.cache_size:
-                self._forced.popitem(last=False)
         else:
-            self._forced.move_to_end(text)
+            self._cache.renew(text)
         return got
 
     def _prefix(self, compiled: Any, own: bool = False) -> tuple[int, ...]:

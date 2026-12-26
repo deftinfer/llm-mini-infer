@@ -608,10 +608,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, help="results directory (default: results/plandiff/<time>)")
     ap.add_argument("--keep", action="store_true", help="keep the unpacked trees")
     args = ap.parse_args(argv)
-    from tests.support.paths import RESULTS  # here, not at the top: a worker imports nothing of tests
+    from tests.support.paths import new_results  # here, not at the top: a worker imports nothing of tests
 
     # absolute: the workers run in their trees' directories
-    out = (args.out or RESULTS / "plandiff" / time.strftime("%Y%m%d-%H%M%S")).resolve()
+    out = (args.out or new_results("plandiff")).resolve()
     out.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix="plandiff-"))
     t0 = time.perf_counter()

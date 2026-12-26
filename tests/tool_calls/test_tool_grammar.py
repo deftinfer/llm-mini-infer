@@ -400,6 +400,17 @@ def chain(n: int, wide: int = 0, link: str = "required") -> dict:
     return tool("chain", obj(props, **{"$defs": defs}))
 
 
+def stepped(n: int, wide: int, ring: bool = False, step: int = 1) -> dict:
+    """`n` definitions, each a number with a `multipleOf` of `step` or one of the next two (the last: the first ones,
+    in a `ring`), and `wide` parameters that each take one of them or a number of their own."""
+    ref = [{"$ref": f"#/$defs/D{i}"} for i in range(n)]
+    number = [{"type": "integer", "multipleOf": step, "minimum": i} for i in range(max(n, wide))]
+    after = [[ref[j % n] for j in (i + 1, i + 2) if ring or j < n] for i in range(n)]
+    defs = {f"D{i}": {"anyOf": [number[i], *after[i]]} for i in range(n)}
+    props = {f"p{j}": {"anyOf": [ref[j % n], number[j]]} for j in range(wide)}
+    return tool("stepped", obj(props, **{"$defs": defs}))
+
+
 def nested(depth: int, ref: bool) -> dict:
     """A two-way `anyOf` nested `depth` deep: an object whose `a` holds the next level, or null; the innermost value a
     `$ref` to an integer (`ref`), or an integer."""
@@ -441,7 +452,9 @@ def test_the_schema_analysis_is_linear(setup) -> None:
     definitions beside 960 more (the definitions' cap) takes about 4 times one of 3 beside 240 (the chain sets how far
     that flows); 35 parameters of two alternatives a level, 14 levels deep (the deepest the nesting cap takes, and
     the alternatives' cap), take about 5 times 3 levels, and llguidance compiles them; a chain past the nesting cap is
-    refused in time linear in it. Each bound is twice the measured ratio, with no slack added."""
+    refused in time linear in it. 400 parameters into a chain or a ring of 12 definitions, all numbers with a
+    `multipleOf`, take up to 9.5 times 100 into one of 3 (each parameter reaches four times as many). Each bound is
+    twice the measured ratio, with no slack added."""
     small, big = timed_grammars(setup, chain(3, 240), chain(12, 960))
     assert big < 8 * small and big < 1, (small, big)
     for ref in (True, False):
@@ -450,6 +463,16 @@ def test_the_schema_analysis_is_linear(setup) -> None:
     assert not check(setup.grammar(tools=[nested_many(14, True)]))
     small, big = timed_grammars(setup, chain(200), chain(800), refused="levels deep")
     assert big < 8 * small and big < 1, (small, big)
+    for ring in (False, True):
+        small, big = timed_grammars(setup, stepped(3, 100, ring), stepped(12, 400, ring))
+        assert big < 19 * small and big < 1, (ring, small, big)
+
+
+def test_a_chain_past_the_definitions_cap_is_refused_for_its_definitions(setup) -> None:
+    """The caps on a schema's size come before the count of its steps, which are past their own cap here."""
+    for ring in (False, True):
+        with pytest.raises(ToolSchemaError, match=re.escape("1,100 definitions, more than 1,000")):
+            setup.grammar(tools=[stepped(1100, 4, ring, 1_000)])
 
 
 def ring(m: int) -> dict:
@@ -584,6 +607,18 @@ def test_a_root_ref_is_the_object(setup) -> None:
                  {"$ref": "#/$defs/S", "$defs": {"S": {"type": "string"}}}):
         with pytest.raises(ToolSchemaError, match="object schema"):
             setup.grammar(tools=[tool("f", root)])
+
+
+def test_nullable_adds_null_to_a_type(setup) -> None:
+    """`nullable` beside a `type` takes null too; without a `type` it adds nothing (OpenAPI 3.0): the value stays any
+    value, or the object that `properties` describe, not null alone."""
+    tools = [tool("f", obj({"a": {"nullable": True}, "b": {"type": "integer", "nullable": True},
+                            "o": {"nullable": True, "properties": {"x": {"type": "integer"}}}}, []))]
+    g = setup.grammar(tools=tools)
+    for args in ({"a": "x"}, {"a": 5}, {"a": {"k": [1]}}, {"b": None}, {"b": 5}, {"o": {"x": 1}}):
+        assert setup.accepts(g, setup.rendered_call("f", args, tools)), args
+    for args in ({"b": "x"}, {"o": {"x": "y"}}):
+        assert not setup.accepts(g, setup.rendered_call("f", args, tools)), args
 
 
 def test_keywords_are_checked_at_every_level(setup) -> None:

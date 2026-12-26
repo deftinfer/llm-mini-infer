@@ -190,9 +190,76 @@ def test_the_merging_rule() -> None:
             assert compiled_on_threads(json_schema_grammar(schema, backend, backend == "guidance")) == ""
 
 
+def one(step: float, kind: str = "integer", **more) -> dict:
+    """An object whose `v` is a number with a `multipleOf`."""
+    return obj({"v": {"type": kind, "multipleOf": step, **more}})
+
+
+def refs(step: int, beside: dict, a: str = "A", name: str = "A", defs: str = "$defs", ref: str = "$defs",
+         ring: bool = False) -> dict:
+    """An object whose `v` takes one of two definitions, by `$ref` (with `beside` beside it): an integer with a
+    `multipleOf`, and any number, which names the first again in a `ring`."""
+    number: dict = {"type": "number"}
+    if ring:
+        number = {"anyOf": [number, {"$ref": f"#/{ref}/{name}"}]}
+    first = {"type": "integer", "multipleOf": step}
+    if ring:
+        first = {"anyOf": [first, {"$ref": f"#/{ref}/B"}]}
+    v = {"$ref": f"#/{ref}/{name}"} if ring else {"anyOf": [{"$ref": f"#/{ref}/{name}", **beside},
+                                                            {"$ref": f"#/{ref}/B", **beside}]}
+    return {**obj({"v": v}), defs: {a: first, "B": number}}
+
+
+def past(step: str, at: str = "#/properties/v") -> str:
+    return f"the 'multipleOf' {step} at {at} is too large beside a bound or another number"
+
+
+def inside(digits: int) -> dict:
+    """A list of arrays whose numbers have so many digits in all, beside items with a `multipleOf`."""
+    numbers = [10 ** 249 + i for i in range(digits // 250)] + [10 ** (digits % 250 - 1)] * bool(digits % 250)
+    return obj({"v": {"type": "array", "enum": [numbers[i:i + 8] for i in range(0, len(numbers), 8)],
+                      "items": {"anyOf": [{"type": "number", "multipleOf": 2}, {"type": "integer"}]}}})
+
+
+def two(a: float, b: float) -> dict:
+    return obj({"a": {"type": "integer", "multipleOf": a}, "b": {"type": "number", "multipleOf": b}})
+
+
+# A schema with a `multipleOf` (`grammar.steps`), what it takes at a cap and past it, and the refusal's message
+STEPS = {
+    "steps in all": (lambda s: two(50_000, s), 5e4, 50_001, "'multipleOf' steps that count 100,001 in all, more than "
+                                                            "100,000 ("),
+    "a step alone": (lambda s: one(s, minimum=0), 100_000, 100_001, "the 'multipleOf' 100001 at #/properties/v is too "
+                                                                    "large: a step's digits"),
+    "a step beside a maximum": (lambda s: one(s, maximum=10 ** 6), 12_000, 12_001, past("12001")),
+    "a negative step": (lambda s: one(s, maximum=10 ** 6), -12_000, -12_001, past("12001")),
+    "a step with decimals": (lambda s: one(s, "number", maximum=10 ** 6), 1199.9, 1200.1, past("1200.1")),
+    "nine decimals": (lambda s: one(s, "number"), 2e-8, 2e-9,
+                      "the 'multipleOf' 0.000000002 at #/properties/v has 9 decimals, more than 8"),
+    "a step of two types": (lambda s: one(s, ["integer", "number"]), 6_000, 6_001, past("6001")),
+    "a union's steps": (lambda s: obj({"v": {"anyOf": [{"type": "integer", "multipleOf": s}, {
+        "type": "integer", "multipleOf": 2_000, "minimum": 1}]}}), 3_000, 3_001, past("3001")),
+    "$refs' steps": (lambda s: refs(s, {}), 6_000, 6_001, past("6001")),
+    "$refs' steps beside a key": (lambda s: refs(s, {"deprecated": True}), 6_000, 6_001, past("6001")),
+    "an encoded $ref's step": (lambda s: refs(s, {}, "a b", "a%20b"), 6_000, 6_001, past("6001")),
+    "a ring of $refs' steps": (lambda s: refs(s, {}, ring=True), 6_000, 6_001, past("6001")),
+    "the other key's $refs' steps": (lambda s: refs(s, {}, defs="definitions"), 6_000, 6_001, past("6001")),
+    "an item's $ref's step": (lambda s: {**obj({"v": {"type": "array", "items": {"$ref": "#/$defs/A"}}}), "$defs": {
+        "A": {"type": "integer", "multipleOf": s, "maximum": 10 ** 6}}}, 12_000, 12_001,
+        past("12001", "#/properties/v/items")),
+    "digits beside a step": (lambda n: obj({"v": {"enum": [None, *(10 ** 299 + i for i in range(333)), 10 ** n],
+                                                  "multipleOf": 2}}), 99, 100, "count 100,001 in all"),
+    "digits inside a list": (inside, 99_996, 99_997, "the numbers inside the enum or const at #/properties/v count "
+                                                     "99,997 of it"),
+}
+
+
 def at_cap(kind: str, more: int, mode: str = "gemma4") -> tuple[dict, str]:
     """A schema at the cap `kind` names (`more` 0), or one past it (1), and that refusal's message. JSON nests 64 levels
     in a `response_format` (`mode` auto or guidance; vLLM's cap and text), 124 in a tool."""
+    if kind in STEPS:
+        make, *steps, msg = STEPS[kind]
+        return make(steps[more]), msg
     b = bounds()
     if kind == "object":
         n = b.MAX_OBJECT_PROPERTIES + more
@@ -263,24 +330,89 @@ def at_cap(kind: str, more: int, mode: str = "gemma4") -> tuple[dict, str]:
                           f"used, more than {b.MAX_NESTING}"
 
 
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("kind", ["object", "tuple", "properties", "values", "value-items", "alternatives",
-                                  "definitions", "nesting", "json", "pattern-text", "formats", "counted",
-                                  "counted-members"])
+CAPPED = ["object", "tuple", "properties", "values", "value-items", "alternatives", "definitions", "nesting", "json",
+          "pattern-text", "formats", "counted", "counted-members", *STEPS]
+
+
+# (a response_format's `$ref` names a definition under its own key, so one row there is the tools' alone)
+@pytest.mark.parametrize("kind, mode", [(k, m) for m in MODES for k in CAPPED
+                                        if k != "the other key's $refs' steps" or m not in ("auto", "guidance")])
 def test_each_cap_takes_its_number_and_refuses_one_more(kind, mode) -> None:
     """At each cap the schema builds and llguidance compiles it; one more is a 400 that names the cap and its number.
-    Gemma's grammar never compiles a format (its tools take one without enforcing it): one more builds there."""
+    Gemma's grammar never compiles a format or a `multipleOf` (its tools take one without enforcing it): one more
+    builds there."""
     if kind in ("tuple", "counted", "counted-members") and mode not in ("auto", "guidance"):
         pytest.skip("the tools' keyword list never took prefixItems, minProperties or maxProperties")
     schema, _ = at_cap(kind, 0, mode)
     assert compiled_on_threads(build(mode, schema)) == ""
     schema, msg = at_cap(kind, 1, mode)
-    if kind == "formats" and mode == "gemma4":
+    if (kind == "formats" or kind in STEPS) and mode == "gemma4":
         assert compiled_on_threads(build(mode, schema)) == ""
         return
     with pytest.raises((GrammarError, ToolSchemaError), match=re.escape(msg)) as err:
         build(mode, schema)
     assert isinstance(err.value, NestingError) == (kind == "json" and mode in ("auto", "guidance"))
+
+
+TAKEN = {  # steps that count little, whatever their size: once however many fields have them, or not at all
+    "fields with one step and a minimum each": obj({f"p{i}": {"type": "integer", "multipleOf": 86_400,
+                                                              "minimum": i + 1} for i in range(25)}),
+    "a step or null": obj({"a": {"type": ["integer", "null"], "multipleOf": 86_400},
+                           "b": {"anyOf": [{"type": "integer", "multipleOf": 86_400}, {"type": "null"}]}}),
+    "eight decimals": one(0.00000003, "number"),
+    "a power of ten": one(0.000000001, "number"),
+    "a definition that nothing names": {**obj({"v": S}), "$defs": {"A": {"type": "integer", "multipleOf": 1_000_003}}},
+    "draft-04's true without a maximum": one(99_991, exclusiveMaximum=True),
+}
+REFUSED_STEPS = {  # what a step counts by llguidance's reading of the schema, not by the schema's own
+    "two steps": (two(86_400, 86_399), "steps that count 172,799 in all"),
+    "a long literal": (one(129902764.99999999, "number"), "the 'multipleOf' 129902765 at #/properties/v is too large"),
+    "draft-04's true beside a maximum": (one(99_991, maximum=10 ** 6, exclusiveMaximum=True), past("99991")),
+    "a step of 0 beside another": (obj({"v": {"anyOf": [{"type": "integer", "multipleOf": 0}, {
+        "type": "integer", "multipleOf": 6_001}]}}), past("6001")),
+    "numbers inside an object": (obj({"v": {
+        "type": "object", "enum": [{"k": 10 ** 299 + i, "n": {"k": [10 ** 299]}} for i in range(200)],
+        "properties": {"k": {"type": "number", "multipleOf": 3}}}}), "count 120,000 of it"),
+}
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_step_counts_as_llguidance_reads_it(mode) -> None:
+    """A step counts once for all the fields that have it, whatever their minimums, and only where llguidance meets it;
+    its size is that of the double llguidance reads."""
+    for name, schema in TAKEN.items():
+        assert compiled_on_threads(build(mode, schema)) == "", name
+    for name, (schema, msg) in REFUSED_STEPS.items():
+        if mode == "gemma4":  # its tools do not enforce a `multipleOf`
+            assert compiled_on_threads(build(mode, schema)) == "", name
+            continue
+        with pytest.raises((GrammarError, ToolSchemaError), match=re.escape(msg)):
+            pytest.fail(f"{name} is taken: {len(build(mode, schema))}")
+
+
+@pytest.mark.parametrize("backend", ["auto", "guidance"])
+def test_every_way_in_counts_the_steps(backend) -> None:
+    """A schema past a cap is a 400 beside tools and after a thought too."""
+    specs = GrammarSpecs(backend=backend, disable_any_whitespace=backend == "guidance")
+    for kind in ("steps in all", "a step beside a maximum", "nine decimals"):
+        taken, _ = at_cap(kind, 0)
+        schema, msg = at_cap(kind, 1)
+        for build_ in (specs.json_schema, specs.json_item, lambda s: specs.thinking(s, '"x"', b"k", ())):
+            assert build_(taken)
+            with pytest.raises(GrammarError, match=re.escape(msg)):
+                build_(schema)
+
+
+def test_a_root_id_that_names_a_part_of_the_schema_is_refused() -> None:
+    """llguidance starts from the part that the root's `$id` names, so one with a fragment is a 400; an empty fragment
+    names the root."""
+    schema = {"title": {"type": "integer"}, **obj({"a": S})}
+    for backend in ("auto", "guidance"):
+        for name in ("https://example.com/a", "https://example.com/a#", "#"):
+            assert compiled_on_threads(json_schema_grammar({"$id": name, **schema}, backend)) == "", name
+        for name in ("#/title", "#a", "https://example.com/a#/title"):
+            with pytest.raises(GrammarError, match=re.escape(f"the '$id' {name!r} at # is not supported")):
+                json_schema_grammar({"$id": name, **schema}, backend)
 
 
 @pytest.mark.parametrize("fam", ["gemma4", "qwen3_coder"])
@@ -300,6 +432,15 @@ def test_the_caps_count_every_tool_in_the_grammar(fam) -> None:
     with pytest.raises(ToolSchemaError, match=re.escape("the tools' schemas have 5,001 properties")):
         calls([a, big(2500 - 9, "b")])
     assert calls([a, big(4000, "b")], "named", "a")
+    a, b, c = (tool(one(s, k), k) for s, k in ((50_000, "integer"), (50_000, "number"), (50_001, "number")))
+    assert calls([a, b])
+    if fam == "gemma4":
+        assert calls([a, c])
+        return
+    with pytest.raises(ToolSchemaError, match=re.escape("steps that count 100,001 in all, more than 100,000 (tool "
+                                                        "'number': the 'multipleOf' 50001 at #/properties/v")):
+        calls([a, c])
+    assert calls([a, c], "named", "integer")
 
 
 @pytest.mark.parametrize("fam", ["gemma4", "qwen3_coder"])

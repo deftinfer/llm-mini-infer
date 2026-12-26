@@ -553,6 +553,8 @@ def test_other_error_routes(server) -> None:
 
 
 def test_tokenize_models_health_metrics(server) -> None:
+    # a request of the test's own: some series start with the first one, and one (ttft_overhead) with a stream
+    assert server.stream(chat(max_tokens=4, ignore_eos=True))
     code, r = server.post("/tokenize", {"messages": MSG, "chat_template_kwargs": KW})
     assert code == 200 and r["tokens"] == server.prompt_ids and r["count"] == len(server.prompt_ids)
     assert r["max_model_len"] == 4096 and r["token_strs"] is None
@@ -579,7 +581,8 @@ def test_tokenize_models_health_metrics(server) -> None:
         assert name in text, name
     assert "vllm:spec_decode" not in text  # MTP off: no speculative-decoding metrics
     assert "gpu_cache_usage_perc" not in text  # no alias of kv_cache_usage_perc: vLLM exports none
-    # the engine loop's time by phase (engine.core.PHASES), every phase a series; the steps above planned and waited
+    # the engine loop's time by phase (engine.core.PHASES), every phase a series; the request's steps
+    # planned and waited
     phases = {p: server.metric("llm_mini_infer:engine_phase_seconds_total", phase=p) for p in PHASES}
     assert all(v >= 0 for v in phases.values()) and phases["schedule"] > 0 and phases["wait"] > 0, phases
     assert server.metric("llm_mini_infer:engine_phase_seconds_total", phase="boundary") == \

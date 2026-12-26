@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import psutil
 import pytest
@@ -350,6 +351,30 @@ def test_a_killed_sessions_root_goes_at_the_next_start(tmp_path) -> None:
         assert not os.path.lexists(dead) and os.path.isdir(live) and os.path.isdir(new)
     finally:
         os.close(fd)
+
+
+# -- the workers' CPUs ------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize(("cpus", "worker", "own"), [
+    ({4, 1, 9, 6}, ("gw0", 2), [1, 6]),  # in turn: neighbours can be the two threads of one core
+    ({4, 1, 9, 6}, ("gw1", 2), [4, 9]),
+    ({4, 1, 9, 6}, ("gw3", 2), [4, 9]),  # a worker in the place of a crashed one
+    (set(range(7)), ("gw0", 3), [0, 3, 6]),
+    (set(range(7)), ("gw2", 3), [2, 5]),
+    ({1, 4, 6}, ("gw0", 2), None),  # fewer than two each
+    ({4, 1, 9, 6}, None, None),  # no worker
+    (None, ("gw0", 2), None),  # no affinity on this system
+])
+def test_each_worker_gets_cpus_of_its_own(cpus, worker, own, monkeypatch) -> None:
+    got: list[list[int]] = []
+    if cpus is None:
+        monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    else:
+        monkeypatch.setattr(os, "sched_getaffinity", lambda pid: cpus, raising=False)
+    monkeypatch.setattr(os, "sched_setaffinity", lambda pid, mask: got.append(list(mask)), raising=False)
+    config = SimpleNamespace(**({"workerinput": {"workerid": worker[0], "workercount": worker[1]}} if worker else {}))
+    conftest._own_cpus(config)
+    assert got == ([] if own is None else [own])
 
 
 # -- the wait for a log line ----------------------------------------------------------------------------------------

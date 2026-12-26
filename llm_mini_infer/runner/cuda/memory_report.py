@@ -43,14 +43,14 @@ def cgroup_memory(root: Path = Path("/sys/fs/cgroup")) -> dict[str, int]:
 
 
 def host_memory() -> dict[str, int]:
-    """torch's pinned host allocator: its allocated and reserved bytes now and at their peak ({} if this torch has no
-    `host_memory_stats`)."""
+    """torch's pinned host allocator: the bytes it holds (allocated) and those in use (active), now and at their peak
+    ({} if this torch has no `host_memory_stats`)."""
     stats = getattr(torch.cuda, "host_memory_stats", None)
     if stats is None:
         return {}
     s = stats()
-    return {k: int(s[k]) for k in ("allocated_bytes.current", "allocated_bytes.peak", "reserved_bytes.current",
-                                   "reserved_bytes.peak") if k in s}
+    return {k: int(s[k]) for k in ("allocated_bytes.current", "allocated_bytes.peak", "active_bytes.current",
+                                   "active_bytes.peak") if k in s}
 
 
 def startup_line(device: torch.device, released: int | None) -> str:
