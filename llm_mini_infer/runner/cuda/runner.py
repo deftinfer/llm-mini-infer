@@ -140,6 +140,8 @@ from .step import (
     _Staging,
     _Static,
     check_free_memory,
+    copies_overlap,
+    copy_rows,
     default_decode_buckets,
     default_token_buckets,
     exact_kv_lens,
@@ -228,9 +230,9 @@ class _Mirror:
 
 
 class _Effects:
-    __slots__ = ("explicit", "fold", "n_admit", "n_free", "n_kvc", "n_pages", "n_sc", "n_zero", "o_adm", "o_admseq",
-                 "o_f", "o_free", "o_kvc", "o_maxlen", "o_pid", "o_pidx", "o_pslot", "o_ropeoff", "o_sc", "o_seed",
-                 "o_ss", "o_stop", "o_topk", "o_zero", "terms")
+    __slots__ = ("explicit", "fold", "kvc_whole", "n_admit", "n_free", "n_kvc", "n_pages", "n_sc", "n_zero", "o_adm",
+                 "o_admseq", "o_f", "o_free", "o_kvc", "o_maxlen", "o_pid", "o_pidx", "o_pslot", "o_ropeoff", "o_sc",
+                 "o_seed", "o_ss", "o_stop", "o_topk", "o_zero", "sc_whole", "terms")
 
 
 class _Layout:
@@ -1261,11 +1263,14 @@ class CudaRunner(CudaRunnerBase):
         """Copy whole state slots (conv and recurrent state of every GDN layer, and the drafter's hidden vector): the
         live slots of `src_slots` (request slots, looked up on the device) into checkpoint slots `dst`."""
         src = self.tables.state_slot.index_select(0, src_slots)
+        self._copy_slots(src, dst)
+
+    def _copy_slots(self, src: torch.Tensor, dst: torch.Tensor, *, whole: bool = False) -> None:
+        """Copy state slots `src` onto `dst`, every part of them (`copy_rows`, `whole` as there)."""
         p = self.pools
-        p.conv.index_copy_(0, dst, p.conv.index_select(0, src))
-        p.rec.index_copy_(0, dst, p.rec.index_select(0, src))
-        if p.hid is not None:
-            p.hid.index_copy_(0, dst, p.hid.index_select(0, src))
+        for t in (p.conv, p.rec, p.hid):
+            if t is not None:
+                copy_rows(t, 0, src, dst, whole=whole)
 
     def _fold(self, req: torch.Tensor, dst: torch.Tensor | None, n: torch.Tensor) -> None:
         """Apply the first n window records of request slots `req` to their live states (in place, `dst` None) or to
@@ -1392,7 +1397,7 @@ class CudaRunner(CudaRunnerBase):
         if fx.n_kvc:
             kv = np.concatenate([plan.kv_copy_src, plan.kv_copy_dst]).astype(np.int64)
             check_kv_copy(plan.step_id, kv, self.pc.num_pages)
-            fx.o_kvc = st.put(kv)
+            fx.o_kvc, fx.kvc_whole = st.put(kv), copies_overlap(kv)
         if fx.n_sc:
             sc = np.concatenate([plan.state_copy_src, plan.state_copy_dst]).astype(np.int64)
             dst = sc[fx.n_sc:]
@@ -1401,7 +1406,7 @@ class CudaRunner(CudaRunnerBase):
             now = m.state_slot[adm] if fx.n_admit else np.zeros(0, np.int64)
             if (np.isin(dst, m.state_slot[m.admitted]) & ~np.isin(dst, now)).any():
                 raise PlanError(f"step {plan.step_id}: STATE_COPY into the live state of a running request")
-            fx.o_sc = st.put(sc)
+            fx.o_sc, fx.sc_whole = st.put(sc), copies_overlap(sc)
         fx.explicit = stage_explicit(plan, m, st, self.cfg.vocab_size) if self.penalties else None
         return fx
 
@@ -1448,14 +1453,11 @@ class CudaRunner(CudaRunnerBase):
         if fx.n_kvc:  # copy-on-write of a shared page, every attention layer (gather, then scatter)
             n = fx.n_kvc
             src, dst = st.i(fx.o_kvc, n), st.i(fx.o_kvc + n, n)
-            p.kv.index_copy_(1, dst, p.kv.index_select(1, src))
+            copy_rows(p.kv, 1, src, dst, whole=fx.kvc_whole)
         if fx.n_sc:  # cached checkpoints into live slots: conv and recurrent state of every GDN layer, hidden vector
             n = fx.n_sc
             src, dst = st.i(fx.o_sc, n), st.i(fx.o_sc + n, n)
-            p.conv.index_copy_(0, dst, p.conv.index_select(0, src))
-            p.rec.index_copy_(0, dst, p.rec.index_select(0, src))
-            if p.hid is not None:
-                p.hid.index_copy_(0, dst, p.hid.index_select(0, src))
+            self._copy_slots(src, dst, whole=fx.sc_whole)
         if fx.n_zero:  # STATE_ZERO rows start from zero conv and recurrent state: zero their live slots
             z = st.i(fx.o_zero, fx.n_zero)
             p.conv.index_fill_(0, z, 0)

@@ -11,6 +11,7 @@ import torch
 from llm_mini_infer.engine.core import EngineCore
 from llm_mini_infer.engine.messages import AddRequest
 from llm_mini_infer.runner.base import PoolConfig
+from llm_mini_infer.runner.cuda import step
 from llm_mini_infer.runner.fake import PlanError
 from llm_mini_infer.sched.plan import CKPT_END_OF_STEP, SAMPLE, PlanBuilder
 from llm_mini_infer.sched.scheduler import Scheduler
@@ -115,6 +116,25 @@ def test_state_copy_kv_copy_and_end_of_step_checkpoints_are_exact(runner) -> Non
     src, dst = d.pages[1][16], d.alloc_pages(1)[0]  # positions 64-67: not written by the step that copies them
     d.run([Step(rows=[Row(1, None, 71)], kv_copy=[(src, dst)])])
     assert torch.equal(p.kv[:, dst], p.kv[:, src])
+
+
+def test_copies_in_parts_equal_one_copy(runner, monkeypatch) -> None:
+    """A step's STATE_COPYs and KV_COPYs, one row at a time (`step.COPY_PART_BYTES`): every slot and page, its own
+    source's bits, also where one copy's source is another's destination (every source is read first)."""
+    s = seq(70, 3)
+    pc = configure(runner)
+    d = Driver(runner, pc, capture=False)
+    d.run([Step(rows=[Row(1, s, 0)], admit=[(1, 1, PARAMS)], ckpt=[(0, 64, 9), (0, 70, 10)])])
+    p = runner.pools
+    states = [t.clone() for t in (p.conv, p.rec)]
+    pages, new = d.pages[1][:3], d.alloc_pages(3)
+    kv = p.kv.clone()
+    monkeypatch.setattr(step, "COPY_PART_BYTES", 1)
+    d.run([Step(rows=[Row(1, None, 70)], state_copy=[(9, 11), (10, 9)],
+                kv_copy=[(pages[0], new[0]), (pages[1], new[1]), (new[0], new[2])])])
+    for t, was in zip((p.conv, p.rec), states):
+        assert torch.equal(t[11], was[9]) and torch.equal(t[9], was[10])
+    assert torch.equal(p.kv[:, new[:2]], kv[:, pages[:2]]) and torch.equal(p.kv[:, new[2]], kv[:, new[0]])
 
 
 def test_off_page_hit_with_kv_copy_equals_cold(runner) -> None:
