@@ -1,7 +1,10 @@
-"""The tiny Qwen with its MTP layer, its engine driver, and the split graphs' runs' requests
+"""The tiny Qwen with its MTP layer, its engine driver, the check of its drafts on several slots
+(tests/runner/test_cuda_mtp.py, tests/runner/test_qwen_mtp_gpu.py), and the split graphs' runs' requests
 (tests/runner/test_cuda_mtp.py, tests/structured/test_qwen_split_steps_gpu.py)."""
 
 from __future__ import annotations
+
+from collections.abc import Callable
 
 import numpy as np
 import pytest
@@ -13,7 +16,7 @@ from llm_mini_infer.sched.scheduler import Scheduler
 
 from .fake_grammar import spec
 from .harness import need_kw
-from .mtp_common import EOS, seq
+from .mtp_common import EOS, Slots, SlotState, check_records, seq
 from .tiny_qwen import cpu_runner, make_tiny_model, pools
 
 
@@ -54,6 +57,7 @@ class Run:
         self.finish: dict[int, int] = {}
         self.cached: dict[int, int] = {}
         self.prompts: dict[int, list[int]] = {}
+        self.after_step = None  # called after every engine turn (tests read the tables)
 
     def add(self, rid: int, prompt: list[int], max_tokens: int = 12, temperature: float = 0.0, seed: int = 0,
             stop: list[int] = (), ignore_eos: bool = True, top_p: float = 1.0, top_k: int = 0,
@@ -74,6 +78,8 @@ class Run:
             n += 1
             if oracle is not None:
                 self._oracle(oracle, rng)
+            if self.after_step is not None:
+                self.after_step()
             if rep is None:
                 continue
             if (out := rep.outputs) is not None:
@@ -103,6 +109,57 @@ class Run:
                 p = at + 1 + j
                 tb.drafts[slot, j] = full[p] if j < good and p < len(full) else (full[p] + 1) % 500 \
                     if p < len(full) else 7
+
+
+def lone_logits(lone: Run) -> Callable[[list[int], list[int]], torch.Tensor]:
+    """The reference logits of a request's drafts, from one slot alone. transformers ignores Qwen's MTP weights, so the
+    reference is our own runner, `lone`: one slot, the eager body, the drafter's whole head. Returns a function of a
+    committed sequence and the 1 + k tokens under test after it (the pending token and the drafts). It prefills the
+    sequence cold, as one request's whole prompt, and writes each token under test over the runner's own sample, so
+    each draft follows the tokens under test before it. It returns the logits [1 + k, V] at those tokens' positions."""
+    r = lone.r
+    sample = r._sample
+    after: list[int] = []
+    logits: list[torch.Tensor] = []
+
+    def spy(hidden, qpos, slots, out, *a, draft=False, **kw):
+        sample(hidden, qpos, slots, out, *a, draft=draft, **kw)
+        assert len(out) == 1 and draft == bool(logits)  # the target's sample first, then the drafts
+        out[0] = after[len(logits)]
+        logits.append((r.draft_head if draft else r.model).logits(hidden)[0].clone())
+
+    r._sample = spy
+
+    def run(committed: list[int], tokens: list[int]) -> torch.Tensor:
+        after[:] = tokens
+        logits.clear()
+        lone.add(0, committed, max_tokens=1)
+        lone.run()
+        assert len(logits) == len(tokens) == 1 + lone.k and lone.out[0] == tokens[:1]  # one step: the prefill
+        return torch.stack(logits).cpu()
+
+    return run
+
+
+def check_slots(rec: Slots, lone: Run, near: float, near_target: float | None = None,
+                oracle: bool = False) -> dict[str, int]:
+    """`check_records` against `lone_logits`. The pending token and each draft are the reference's top tokens at their
+    positions, or near ties, because the run and the reference round differently: within `near` of its top logit
+    (`near_target` for the pending token, which the target samples). One step must leave a chain on three slots' verify
+    rows, and one step a chain on an explicit row and on a verify row."""
+    reference = lone_logits(lone)
+    bounds = [near if near_target is None else near_target] + [near] * lone.k
+
+    def chain(s: SlotState, full: list[int]) -> int:
+        tokens = [s.pending, *s.drafts]
+        logits = reference(full[:s.at], tokens)
+        gaps = (logits.max(-1).values - logits.gather(1, torch.tensor(tokens)[:, None])[:, 0]).tolist()
+        assert all(g < b for g, b in zip(gaps, bounds, strict=True)), (s, logits.argmax(-1).tolist(), gaps)
+        return len(s.drafts)
+
+    cover = check_records(rec, chain, oracle=oracle)
+    assert cover["verify"] >= 3 and cover["mixed"] >= 1, cover
+    return cover
 
 
 BUDGET = 64  # the first prompt (150 tokens) in three chunks: the first two steps without sample rows
