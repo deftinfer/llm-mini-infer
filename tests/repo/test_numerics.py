@@ -83,26 +83,51 @@ def test_padding_layout_and_rows() -> None:
 
 
 def test_gdn_fp32_is_torch_gdn_prefill() -> None:
-    """The fp32 reference, every row at once, gives `torch_gdn_prefill`'s outputs (in BF16), final states and every-64
-    states (its checkpoint workspace)."""
-    from llm_mini_infer.models.qwen3_5.backend import CkptMeta, torch_gdn_prefill
+    """The fp32 reference, every row at once, gives `torch_gdn_prefill`'s outputs (in BF16), final states and
+    checkpoints, each in the slot asked for and no other slot written."""
+    from llm_mini_infer.models.qwen3_5.backend import CkptMeta, ckpt_positions, torch_gdn_prefill
 
     lens = [150, 70, 5]
     rows = _gdn_rows(lens, 1)
     got = nk.gdn_fp32(rows, {0: [64, 128], 1: [64]})
     cu = np.concatenate([[0], np.cumsum(lens)])
-    starts = np.concatenate([[0], np.cumsum(np.asarray(lens) // 64)])
-    ws = torch.zeros(int(starts[-1]), 6, 8, 8)
-    meta = SimpleNamespace(pf_cu_host=cu, ckpt=CkptMeta(every=64, cu_starts_host=starts, workspace=ws,
-                                                         src=None, dst=None, conv=None))
-    final = torch.stack([r["s"] for r in rows])  # the pool, each row in its own slot
-    o = torch_gdn_prefill(*(torch.cat([r[x] for r in rows]) for x in nk.KEYS), final, torch.arange(len(rows)), meta)
+    pool = torch.full((8, 6, 8, 8), float("nan"))  # the rows in slots 0-2, their checkpoints in 6, 3 and 5
+    pool[:3] = torch.stack([r["s"] for r in rows])
+    dst = {(0, 64): 6, (0, 128): 3, (1, 64): 5}
+    every, starts, into = ckpt_positions(cu, *np.asarray([(r, o, d) for (r, o), d in dst.items()]).T)
+    meta = SimpleNamespace(pf_cu_host=cu, ckpt=CkptMeta(every=every, starts=torch.as_tensor(starts),
+                                                         into=torch.as_tensor(into)))
+    o = torch_gdn_prefill(*(torch.cat([r[x] for r in rows]) for x in nk.KEYS), pool, torch.arange(len(rows)), meta)
     for i, (oi, fi, snaps) in enumerate(got):
         assert torch.equal(oi.to(torch.bfloat16), o[cu[i]:cu[i + 1]]), i
-        torch.testing.assert_close(fi, final[i], rtol=1e-6, atol=1e-7)
+        torch.testing.assert_close(fi, pool[i], rtol=1e-6, atol=1e-7)
         for off, state in snaps.items():
-            torch.testing.assert_close(state, ws[starts[i] + off // 64 - 1], rtol=1e-6, atol=1e-7)
+            torch.testing.assert_close(state, pool[dst[i, off]], rtol=1e-6, atol=1e-7)
     assert sorted(got[0][2]) == [64, 128] and sorted(got[1][2]) == [64] and got[2][2] == {}
+    assert pool[[4, 7]].isnan().all()
+
+
+def test_ckpt_positions() -> None:
+    """A step's checkpoint positions as the kernel counts them: row r's state after o tokens is entry
+    starts[r] + o / every - 1, o every multiple of `every` within the row, its exact end too, so `into` has an entry
+    for each. They lie as far apart as the checkpoints allow; without checkpoints no row has one, and `into` still has
+    an entry."""
+    from llm_mini_infer.models.qwen3_5.backend import ckpt_positions
+
+    rng = np.random.default_rng(0)
+    for t in range(200):
+        lens = rng.integers(1, int(rng.choice([70, 400, 2100])), size=int(rng.integers(1, 9)))
+        cu = np.concatenate([[0], np.cumsum(lens)])
+        at = [(r, o) for r, n in enumerate(lens) for o in range(64, n, 64) if rng.random() < (0.9 if t % 2 else 0.05)]
+        want = np.asarray([(r, o, 7 + i) for i, (r, o) in enumerate(at)], np.int64).reshape(-1, 3)
+        every, starts, into = ckpt_positions(cu, *want.T)
+        assert every % 64 == 0 and into.dtype == starts.dtype == np.int64 and len(into) >= 1
+        read = {(r, o): into[starts[r] + o // every - 1] for r, n in enumerate(lens)
+                for o in range(every, n + 1, every)}
+        assert {k: d for k, d in read.items() if d >= 0} == {(r, o): d for r, o, d in want.tolist()}
+        assert len(read) == starts[-1] and (len(into) == starts[-1] or (starts[-1] == 0 and into.tolist() == [-1]))
+        assert at or (every > lens.max() and not read)
+        assert not at or not any((want[:, 1] % (m * every) == 0).all() for m in (2, 3, 5))
 
 
 def test_padding_rows_leave_the_recurrence_where_it_is() -> None:

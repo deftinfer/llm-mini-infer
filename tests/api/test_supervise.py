@@ -154,6 +154,25 @@ def test_an_engine_that_dies_while_a_frontend_starts_ends_the_start() -> None:
     assert len(turns) == 3 and time.monotonic() - t0 < 5
 
 
+def test_the_last_message_of_a_process_that_ended_is_read() -> None:
+    """An engine whose start fails sends its error and ends at once, both after the launcher looked at the pipe and
+    before it looks at the process: the launcher still reads the message."""
+    engine = Proc("llm-mini-infer-engine")
+
+    class Late:
+        polls = 0
+
+        def poll(self, timeout: float = 0.0) -> bool:
+            self.polls += 1
+            engine.exitcode = 1  # it ends right after the first look, which saw nothing
+            return self.polls > 1
+
+        def recv(self) -> str:
+            return "its error"
+
+    assert launcher._recv(Late(), engine, 5, "the engine", []) == "its error"
+
+
 def test_a_hung_engine_is_stopped_while_the_server_starts_and_a_gap_only_rearms(monkeypatch) -> None:
     """The watchdog armed when the engine reported ready judges it at every turn of the start's waits: a check that
     comes long after the previous one (a slow spawn between two waits) re-arms it instead of judging; one period of

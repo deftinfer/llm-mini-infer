@@ -80,6 +80,9 @@ class FakeChecks:
         rows, offs, dsts = plan.ckpt_sched.tolist(), plan.ckpt_offset.tolist(), plan.ckpt_dst.tolist()
         if len(set(dsts)) != len(dsts):
             self._fail(plan, "two CKPTs into one state slot")
+        inside = [(r, off) for r, off in zip(rows, offs) if off > 0 and 0 <= r < n and off < plan.sched_n_query[r]]
+        if len(set(inside)) != len(inside):
+            self._fail(plan, "two CKPTs at one position inside a row")
         for r, off, d in zip(rows, offs, dsts):
             if not 0 <= r < n:
                 self._fail(plan, f"CKPT for SCHED row {r} of {n}")

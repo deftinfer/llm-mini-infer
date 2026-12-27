@@ -7,7 +7,7 @@ and a request's tokens are the target's masked sampled sequence whatever the dra
 output, greedy and seeded alike, with constrained and unconstrained requests in the same steps; and so do the
 scheduler's grammar switches: the EOS-free finish, whose donations (the live GDN state at a closing token, folded under
 MTP) a next turn resumes from exactly as from any checkpoint, and the forced prefix, whose tokens a final chunk's row
-computes past a checkpoint at the prompt's end inside it (the GDN kernel's every-64 state), the drafter's KV at the
+computes past a checkpoint at the prompt's end inside it (a state on the GDN kernel's grid), the drafter's KV at the
 prompt's last position from the first of them.
 """
 
@@ -176,7 +176,7 @@ def at_the_prompts_end(n: int) -> tuple[dict, dict]:
 @pytest.mark.parametrize("k", [0, 1, 3])
 def test_the_forced_prefix_and_a_checkpoint_at_the_prompts_end(model, k, n) -> None:
     """`at_the_prompts_end` with the prefix cache: the branch checkpoint lies at the writer's prompt's end, 64 tokens
-    into its final row (n = 128: on the kernel's every-64 grid, so its forced tokens follow it and the record is inside
+    into its final row (n = 128: on the kernel's 64-token grid, so its forced tokens follow it and the record is inside
     the row) or 56 (n = 120: off it, so the writer samples them). With the forced prefix on and off, both requests'
     tokens are those they give cold (alone, without the cache, k = 0), the waiting one resumed at the prompt's end."""
     a, b = at_the_prompts_end(n)

@@ -1,6 +1,6 @@
 """Answer reproducibility on the Qwen runner (architecture.md, "Batch invariance"), as
 tests/runner/test_batch_invariance_gpu.py checks it on Gemma 4's: with `batch_invariant` (the GDN prefill on
-FlashInfer's per-sequence kernel, its checkpoints taken by cutting rows; full attention on our kernel, decode rows split
+FlashInfer's per-sequence kernel, its checkpoints in the same call; full attention on our kernel, decode rows split
 at absolute multiples, prefill rows whole; in_proj_ba at any M; both heads on the invariant GEMM; the tower one image a
 call; a prompt's cuts on the 64-token grid) and the FP8 projections on CUTLASS at every M, a request's final hidden
 state and logits at every position it samples at, and its image's encoder rows, have the same bits alone and beside
@@ -32,6 +32,8 @@ attention kernel serves them, and their in_proj_ba is BF16 as the real checkpoin
 CUDA, the kernel library, the CUTLASS library and FlashInfer only."""
 
 from __future__ import annotations
+
+import sys
 
 import numpy as np
 import pytest
@@ -195,6 +197,28 @@ def test_a_requests_bits_do_not_depend_on_the_requests_beside_it(runs, case) -> 
         assert len(alone.images) == 1
     same_bits(alone, beside, len(CASES[case][1][0]))
     assert alone.heads.sparse > 0 and beside.heads.sparse > 0
+
+
+def test_the_start_compiles_the_gdn_kernel_of_every_step(text_model, monkeypatch) -> None:
+    """FlashInfer's GDN prefill kernels in this process, from none: the runner's compile beside the load has made the
+    one kernel when the pools are allocated, and the warm-up and steps with and without checkpoints add no other. The
+    compile leaves the interpreter's switch interval as it was."""
+    from flashinfer.gdn_kernels.delta_rule_dsl import custom_compile_cache
+
+    from llm_mini_infer.runner.cuda.runner import CudaRunner
+
+    monkeypatch.setattr(custom_compile_cache, "_in_mem_compile_cache", {})
+    seen, warmup = [], CudaRunner._warmup
+
+    def watched(self) -> None:
+        seen.append(set(custom_compile_cache._in_mem_compile_cache))
+        warmup(self)
+
+    monkeypatch.setattr(CudaRunner, "_warmup", watched)
+    run(text_model, "text", "beside")
+    assert seen and all(len(x) == 1 for x in seen), seen
+    assert set(custom_compile_cache._in_mem_compile_cache) == seen[0]
+    assert sys.getswitchinterval() == 0.005  # Python's own
 
 
 def test_a_requests_bits_do_not_depend_on_the_requests_beside_it_past_the_split_sizes(runs) -> None:

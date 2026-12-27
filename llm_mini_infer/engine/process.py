@@ -28,6 +28,7 @@ import logging
 import os
 import signal
 import sys
+import threading
 import time
 from multiprocessing.connection import Connection
 from typing import Any
@@ -561,6 +562,11 @@ def engine_main(cfg: Config, ready: Connection, ipc_path: str, heartbeat: Any = 
             try:
                 ready.send(EngineFailed(f"{type(exc).__name__}: {exc}"))
             finally:
+                # Python's exit would wait for a thread still at work (a kernel that compiles beside the weights'
+                # load), longer than the launcher waits for this process
+                if leaving.writer is None and any(not t.daemon for t in threading.enumerate()
+                                                  if t is not threading.main_thread()):
+                    os._exit(1)
                 sys.exit(1)
         try:
             loop.run()

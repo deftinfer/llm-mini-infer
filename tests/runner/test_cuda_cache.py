@@ -4,6 +4,8 @@ engine loop, compared with the cache disabled."""
 
 from __future__ import annotations
 
+from concurrent.futures import Future
+
 import numpy as np
 import pytest
 import torch
@@ -53,7 +55,7 @@ def gdn_layers(runner) -> list:
 
 
 def test_resume_from_a_mid_chunk_checkpoint_equals_cold(runner) -> None:
-    """One 150-token prefill takes checkpoints at 64 and 128 (FlashInfer-style, every 64 tokens of the row); a second
+    """One 150-token prefill takes checkpoints at 64 and 128 (on the GDN kernel's 64-token grid); a second
     slot shares the first 32 pages, restores the 128 checkpoint (STATE_COPY) and prefills only [128, 150): its
     logits and sampled tokens match the cold run."""
     s = seq(150)
@@ -81,6 +83,36 @@ def test_checkpoints_equal_prefills_stopped_there(runner) -> None:
     p = runner.pools
     for mid, stopped in ((9, 11), (10, 8)):
         assert close(p.rec[mid], p.rec[stopped], 1e-5) and close(p.conv[mid], p.conv[stopped], 1e-5)
+
+
+def test_checkpoints_of_several_rows_go_to_their_own_slots(runner) -> None:
+    """One step of a decode row, a 1-token prompt and two longer ones, planned in another order than the runner's, with
+    checkpoints inside both: each slot has the state of a prefill of its own row that stops there."""
+    a, b = seq(130, 5), seq(100, 6)
+    want = {9: (a, 64), 10: (a, 128), 11: (b, 64)}
+    d = Driver(runner, configure(runner), capture=False)
+    d.run([Step(rows=[Row(1, seq(20, 7), 0)], admit=[(1, 1, PARAMS)]),
+           Step(rows=[Row(1, None, 20), Row(3, a, 0), Row(2, seq(1, 8), 0), Row(4, b, 0)],
+                admit=[(2, 2, PARAMS), (3, 3, PARAMS), (4, 4, PARAMS)],
+                ckpt=[(3, 64, 11), (1, 128, 10), (1, 64, 9)])])
+    got = {dst: (runner.pools.rec[dst].clone(), runner.pools.conv[dst].clone()) for dst in want}
+    assert not close(got[9][0], got[11][0], 1e-3) and not close(got[9][0], got[10][0], 1e-3)
+    for dst, (s, n) in want.items():
+        d = Driver(runner, configure(runner), capture=False)
+        d.run([Step(rows=[Row(1, s[:n], 0)], admit=[(1, 1, PARAMS)], ckpt=[(0, n, 9)])])
+        p = runner.pools
+        assert close(got[dst][0], p.rec[9], 1e-5) and close(got[dst][1], p.conv[9], 1e-5), (dst, n)
+
+
+def test_a_failed_compile_fails_the_start(runner) -> None:
+    """What the start's compile of the GDN prefill raised on its thread, `configure` raises."""
+    runner._gdn_compile = Future()
+    runner._gdn_compile.set_exception(RuntimeError("no compiler"))
+    try:
+        with pytest.raises(RuntimeError, match="no compiler"):
+            configure(runner)
+    finally:
+        runner._gdn_compile = None
 
 
 def test_conv_gather_is_exact(runner) -> None:
@@ -154,13 +186,16 @@ def test_off_page_hit_with_kv_copy_equals_cold(runner) -> None:
 def test_checkpoint_violations_raise(runner) -> None:
     pc = configure(runner)
     b = PlanBuilder(pc.max_num_seqs, pc.max_num_batched_tokens, pc.page_size, pc.max_model_len)
-    for ckpt, match in (((0, 50, 9), "offsets"), ((0, 64, 1), "live state"), ((1, 64, 9), "out of range")):
+    for ckpts, match in (([(0, 50, 9)], "offsets"), ([(0, 64, 1)], "live state"), ([(1, 64, 9)], "out of range"),
+                         ([(0, 64, 9), (0, 128, 9)], "repeated"),
+                         ([(0, 64, 9), (0, 64, 8)], "two CKPTs at one position")):
         configure(runner)
         b.begin()
         b.add_admit(1, 1, 0, *GREEDY)
         b.add_pages(1, 0, list(range(1, 40)))
         b.add_explicit_row(1, np.arange(150, dtype=np.int32), 0, SAMPLE | 2)
-        b.add_ckpt(*ckpt)
+        for ckpt in ckpts:
+            b.add_ckpt(*ckpt)
         with pytest.raises(PlanError, match=match):
             runner.launch_forward(b.finish(1))
 

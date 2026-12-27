@@ -58,6 +58,7 @@ import gc
 import logging
 import time
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +76,7 @@ from ...models.qwen3_5.backend import (
     Pools,
     StepMeta,
     TorchAttention,
+    ckpt_positions,
     torch_gdn_prefill,
 )
 from ...models.qwen3_5.model import Qwen35Config, Rotary, build_model
@@ -273,6 +275,7 @@ class _Layout:
         "o_rcu",
         "o_rslot",
         "order",
+        "pf_ck",
         "pf_cu",
         "qo_indptr32",
         "r_kind",
@@ -392,6 +395,15 @@ class CudaRunner(CudaRunnerBase):
         self.fp8 = Fp8Runtime(cfg.quant is not None, cuda=self.cuda, kernels=kernels, dtype=self.dtype,
                               fp8_gemm=fp8_gemm, stats=self.stats)
         t1 = time.perf_counter()
+        # FlashInfer compiles the GDN prefill in the process: beside the weights' load (`_wait_gdn_compile`)
+        self._gdn_compile: Future | None = None
+        if self.gdn_kind == "flashinfer":
+            from ...kernels.flashinfer import compile_gdn_prefill
+
+            thread = ThreadPoolExecutor(1, thread_name_prefix="gdn-compile")
+            self._gdn_compile = thread.submit(compile_gdn_prefill, self.device, self.dtype, cfg.lin_k_heads,
+                                              cfg.lin_v_heads, cfg.lin_k_dim)
+            thread.shutdown(wait=False)
         self.model = build_model(self.model_dir, self.device, self.dtype, mtp=self.k > 0)
         if self.cuda:
             torch.cuda.synchronize()
@@ -530,6 +542,7 @@ class CudaRunner(CudaRunnerBase):
     def _profile(self) -> tuple[int, int, int]:
         """Allocate tiny pools, capture the CUDA graphs and run representative steps; measure (activation peak,
         persistent buffer bytes, CUDA-graph pool bytes) and the step costs (`stats`), then release everything."""
+        self._wait_gdn_compile()  # its call's tensors would count as the weights'
         gc.collect()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
@@ -634,9 +647,18 @@ class CudaRunner(CudaRunnerBase):
         return PlanBuilder(pc.max_num_seqs, pc.max_num_batched_tokens, pc.page_size, pc.max_model_len, self.k,
                            vocab=self.cfg.vocab_size if self.penalties else 0)
 
+    def _wait_gdn_compile(self) -> None:
+        """Until the start's compile of the GDN prefill has ended; raises what it raised."""
+        if self._gdn_compile is not None:
+            t0 = time.perf_counter()
+            self._gdn_compile.result()
+            self._gdn_compile = None
+            self.stats["gdn_compile_wait_s"] = round(time.perf_counter() - t0, 2)
+
     def _allocate(self, pc: PoolConfig) -> None:
         if self._allocated:
             self._release()
+        self._wait_gdn_compile()
         cfg, dev, dt = self.cfg, self.device, self.dtype
         self.pc = pc
         self.ps = pc.page_size
@@ -661,8 +683,7 @@ class CudaRunner(CudaRunnerBase):
         max_page_writes = page_write_capacity(pc.max_num_seqs, pc.max_num_batched_tokens, pc.page_size,
                                               pc.max_model_len, self.reserve)
         cap_i = 4 * tmax + 64 * slots + 3 * max_page_writes + (STOP_W + 4) * slots + 1024
-        if self.gdn_kind == "flashinfer":  # the GDN prefill's cut rows on checkpoint steps (`flashinfer.gdn_segments`)
-            cap_i += tmax + (pc.max_num_batched_tokens // CKPT_GRID + 2) * (4 * slots + 1)
+        cap_i += slots + pc.max_num_batched_tokens // CKPT_GRID + 1  # the GDN prefill's checkpoints (`ckpt_positions`)
         if self.mm:
             cap_i += 2 * self.img.budget + 8 * slots + 64  # ENCODE's rows, the resumes' rows and rope deltas
         if self.logprobs:  # the LOGPROBS samples' indices
@@ -719,10 +740,9 @@ class CudaRunner(CudaRunnerBase):
             if self.k:
                 self.chain_attn = TorchAttention(self.pools, cfg.head_dim)
         if self.gdn_kind == "flashinfer":
-            from ...kernels.flashinfer import flashinfer_gdn_prefill, load
+            from ...kernels.flashinfer import flashinfer_gdn_prefill
 
-            load()  # the first step would import it: without drafts and images, our attention needs no FlashInfer
-            self.gdn = GDN(self.pools, flashinfer_gdn_prefill)  # both paths: FlashInfer's per-sequence route
+            self.gdn = GDN(self.pools, flashinfer_gdn_prefill)
         else:
             self.gdn = GDN(self.pools, torch_gdn_prefill)
         if self.mm:  # the encoder pool and the tower's attention (its graphs: `_capture_all`)
@@ -730,9 +750,6 @@ class CudaRunner(CudaRunnerBase):
             self.img.allocate(cfg.hidden_size, fi, workspace=workspace)
         self._arange_pages = torch.arange(self.max_pages, device=dev)
         self._vocab_ids = torch.arange(cfg.vocab_size, device=dev)
-        # Mid-chunk checkpoints: a workspace laid out every 64 tokens of every prefill row, at most B / 64 per step.
-        self._ckpt_ws = torch.empty((max(1, pc.max_num_batched_tokens // CKPT_GRID), cfg.lin_v_heads, cfg.lin_v_dim,
-                                     cfg.lin_k_dim), dtype=torch.float32, device=dev) if n_gdn else None
         self._bctx = ForwardContext(None, self.attn, self.gdn, self.rotary, self.pools)  # breakable graphs' context
         self._cctx = ForwardContext(None, self.chain_attn, self.gdn, self.rotary, self.pools) if self.k else None
         self._flip = 0
@@ -743,7 +760,7 @@ class CudaRunner(CudaRunnerBase):
         self._graphs = {}
         self._pool = None
         for name in ("pools", "tables", "rotary", "_staging", "attn", "chain_attn", "gdn", "_arange_pages",
-                     "_vocab_ids", "_last_end", "_ckpt_ws", "static", "_bctx", "_cctx"):
+                     "_vocab_ids", "_last_end", "static", "_bctx", "_cctx"):
             self.__dict__.pop(name, None)
         self.lp = None
         self.gs.release()
@@ -768,10 +785,10 @@ class CudaRunner(CudaRunnerBase):
             st.handle = None
 
     def _warmup(self) -> None:
-        """Run the step path once per kernel variant (FlashInfer JIT, the GDN prefill and the checkpointed prefill's
-        cut rows, the copies, every sampler path, the split path and each grammar heads' sampling, and under MTP
-        verification, the drafter and its chain, FOLD and the drafter's KV recompute of a resume), then clear the
-        tables. Sized to fit the configured pools. Eager: graphs are captured afterwards."""
+        """Run the step path once per kernel variant (FlashInfer JIT, the GDN prefill, the copies, every sampler path,
+        the split path and each grammar heads' sampling, and under MTP verification, the drafter and its chain, FOLD and
+        the drafter's KV recompute of a resume), then clear the tables. Sized to fit the configured pools. Eager: graphs
+        are captured afterwards."""
         pc = self.pc
         n = max(1, min(4, pc.max_num_seqs, pc.num_state_slots - 1))
         b = self._builder()
@@ -806,8 +823,8 @@ class CudaRunner(CudaRunnerBase):
             plans.append(lambda: self._synthetic(b, 3, [(i + 1, i + 1, 4) for i in range(many)], pages_from=1,
                                                  free=first, fold=first if self.k else ()))
             admitted = list(range(1, many + 1))
-        # The prefix-cache paths: a checkpointed prefill (its rows cut into calls at the checkpoints), then a resume
-        # from that checkpoint with copies of a page and a state slot.
+        # The prefix-cache paths: a prefill with a checkpoint inside it, then a resume from that checkpoint with copies
+        # of a page and a state slot.
         long = 2 * CKPT_GRID + 3
         spare = pc.num_state_slots - 1  # never slot 1, the live slot used below
         npg = -(-(long + 2 + 2 * self.L) // pc.page_size)
@@ -1300,7 +1317,7 @@ class CudaRunner(CudaRunnerBase):
             req, dst = st.i(lay.eos_mtp[0], lay.eos_mtp[2]), st.i(lay.eos_mtp[1], lay.eos_mtp[2])
             self._fold(req, dst, self.tables.fold_n.index_select(0, req).long())
         if self.k and lay.ck_mid is not None:  # mid-chunk checkpoints hold the hidden vector at their position − 1
-            o_src_tok, o_dst, n = lay.ck_mid[5]
+            o_src_tok, o_dst, n = lay.ck_mid[4]
             self.pools.hid.index_copy_(0, st.i(o_dst, n), self.static.hid_out.index_select(0, st.i(o_src_tok, n)))
 
     def _mtp_resume_kv(self, lay: _Layout, st: _Staging) -> None:
@@ -1474,6 +1491,7 @@ class CudaRunner(CudaRunnerBase):
         n = lay.n = len(slots)
         lay.n_sample = lay.n_stok = lay.n_mtp = 0
         lay.eoc = lay.eos = lay.eos_mtp = lay.ck_mid = lay.splan = lay.dplan = lay.zero_states = lay.resume = None
+        lay.pf_ck = None
         lay.emb = lay.demb = lay.rd = lay.s_mask = lay.splan_sp = lay.dplan_uni = None
         lay.n_masks = 0
         lay.constrained = False
@@ -1638,7 +1656,11 @@ class CudaRunner(CudaRunnerBase):
         lay.r_slot, lay.r_nq, lay.r_kv, lay.starts = r_slot, r_nq, r_kv, starts
         lay.tok_in = tok_in
         if len(plan.ckpt_sched):
-            self._layout_ckpts(plan, st, lay, slots, nq, order, r_nq, n_first, dev)
+            self._layout_ckpts(plan, st, lay, slots, nq, order, n_first, dev)
+        if n_first < n:  # where the GDN prefill leaves the states inside its rows
+            mid = lay.ck_mid[:3] if lay.ck_mid is not None else (np.zeros(0, np.int64),) * 3
+            every, at, into = ckpt_positions(lay.pf_cu, *mid)
+            lay.pf_ck = (every, st.put(at), st.put(into), len(into))
         m.seq_len[slots] = np.where(dev, seq + 1, seq + nq)
         if k:
             m.slack[slots[dev]] += k
@@ -1738,11 +1760,12 @@ class CudaRunner(CudaRunnerBase):
             s = self.static
             s.kv_len[:n] = tb.seq_len.index_select(0, r_slot) + st.i(lay.o_rcu + 1, n) - st.i(lay.o_rcu, n)
             meta.kv_len_dev = s.kv_len[:n]
-        if lay.ck_mid is not None:
-            cu, o_src, o_dst, k, conv = lay.ck_mid[:5]
-            meta.ckpt = CkptMeta(every=CKPT_GRID, cu_starts_host=cu, workspace=self._ckpt_ws, src=st.i(o_src, k),
-                                 dst=st.i(o_dst, k), conv=(st.i(conv[0], n + 1), st.i(conv[1], k), st.i(conv[2], k)),
-                                 segments=lay.ck_mid[6])
+        if lay.pf_ck is not None:
+            every, o_at, o_into, n_into = lay.pf_ck
+            meta.ckpt = CkptMeta(every=every, starts=st.i(o_at, len(lay.pf_cu)), into=st.i(o_into, n_into))
+            if lay.ck_mid is not None:
+                (o_ptr, o_off, o_dst), k = lay.ck_mid[3], len(lay.ck_mid[0])
+                meta.ckpt.conv = (st.i(o_ptr, n + 1), st.i(o_off, k), st.i(o_dst, k))
         uncertain = bool((lay.r_kv_lb < lay.r_kv).any())
         if self.inv and self.attn_kind == "flashinfer":  # our kernel (batch invariance); the chain's FlashInfer below
             if kind == "decode":
@@ -1843,7 +1866,7 @@ class CudaRunner(CudaRunnerBase):
             plan(None, waited=True)
 
     def _layout_ckpts(self, plan: StepPlan, st: _Staging, lay: _Layout, slots: np.ndarray, nq: np.ndarray,
-                      order: np.ndarray, r_nq: np.ndarray, n_first: int, dev: np.ndarray) -> None:
+                      order: np.ndarray, n_first: int, dev: np.ndarray) -> None:
         """CKPT records: validate them and stage the kinds (mid-chunk, end of chunk, end of step; under MTP the end of
         step of a decode row folds a copy)."""
         m, step, n = self.mirror, plan.step_id, len(slots)
@@ -1862,6 +1885,8 @@ class CudaRunner(CudaRunnerBase):
             raise PlanError(f"step {step}: CKPT destinations out of range or repeated: {dst.tolist()}")
         if np.isin(dst, m.state_slot[m.admitted]).any():
             raise PlanError(f"step {step}: CKPT into the live state slot of a running request")
+        if len(set(zip(rows[mid].tolist(), offs[mid].tolist()))) != np.count_nonzero(mid):  # the GDN kernel writes one
+            raise PlanError(f"step {step}: two CKPTs at one position inside a row")
         mtp_row = dev[rows] if self.k else np.zeros(len(rows), bool)
         if self.k and (mtp_row & ~eos).any():
             raise PlanError(f"step {step}: a decode row checkpoints only at the end of the step under MTP")
@@ -1877,10 +1902,6 @@ class CudaRunner(CudaRunnerBase):
             inv = np.empty(n, np.int64)
             inv[order] = np.arange(n)
             r = inv[rows[mid]]  # rows in the runner's order: mid-chunk ones are multi-token, so in the prefill group
-            counts = r_nq[n_first:] // CKPT_GRID
-            cu = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
-            src = cu[r - n_first] + offs[mid] // CKPT_GRID - 1
-            k = int(mid.sum())
             # The conv kernel walks each row's tokens: its checkpoints by row (runner order), then by offset.
             by = np.lexsort((offs[mid], r))
             conv_ptr = np.searchsorted(r[by], np.arange(n + 1))
@@ -1888,11 +1909,6 @@ class CudaRunner(CudaRunnerBase):
             hid = None
             if self.k:  # the hidden vector at the checkpoint's position − 1: the row's token there
                 tok = lay.starts[r] + offs[mid] - 1
-                hid = (st.put(tok), st.put(dst[mid]), k)
-            seg = None
-            if self.gdn_kind == "flashinfer":  # its rows cut there (`kernels.flashinfer._gdn_cut_rows`)
-                from ...kernels.flashinfer import gdn_segments
-
-                seg = gdn_segments(lay.pf_cu, r - n_first, offs[mid], src, lambda a: st.i(st.put(a), len(a)))
-            lay.ck_mid = (cu, st.put(src), st.put(dst[mid]), k, conv, hid, seg)
+                hid = (st.put(tok), st.put(dst[mid]), len(tok))
+            lay.ck_mid = (r - n_first, offs[mid], dst[mid], conv, hid)
 

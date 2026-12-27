@@ -120,7 +120,7 @@ def _recv(conn: Connection, proc: Any, timeout: float, what: str, signals: list[
             except EOFError:  # it closed its end without a word: it is exiting
                 proc.join(5)
                 raise RuntimeError(f"{what} exited during startup (code {proc.exitcode})") from None
-        if not proc.is_alive():
+        if not proc.is_alive() and not conn.poll():  # its last message can come between the two checks
             raise RuntimeError(f"{what} exited during startup (code {proc.exitcode})")
     raise RuntimeError(f"{what} not ready after {timeout:.0f} s")
 
