@@ -72,13 +72,14 @@ The chart's ClusterIP Service listens on port 80.
 
 0.9.0's shipped configuration, its compose file's settings and its chart's defaults start on 0.10.0 as they are. The [changelog](../CHANGELOG.md#0100) lists every change. An operator of a 0.9.0 server checks these:
 
-- **Settings that stop the start** (exit 2, one line that names the setting): `server.num_frontends`, its flag `--frontends`, `server.request_id_header`, and the dev settings `dev.cache.refine_after`, `dev.cache.refine_min`, `dev.cache.refine_chunk_tokens` and `dev.runner.fake.precise_rows` at any value, and `bf16` for `runner.cuda.fp8_cold_prefill`. 0.9.0 starts without them too, so remove them before the upgrade. With one replica a refused value is an outage until the rollback, since the chart stops a pod before its successor starts.
+- **Settings that stop the start** (exit 2, one line that names the setting): `server.num_frontends`, `server.request_id_header`, and the dev settings `dev.cache.refine_after`, `dev.cache.refine_min`, `dev.cache.refine_chunk_tokens` and `dev.runner.fake.precise_rows` at any value, and `bf16` for `runner.cuda.fp8_cold_prefill`. The flag `--frontends` stops it too, with the command line's usage text. 0.9.0 starts without them too, so remove them before the upgrade. With one replica a refused value is an outage until the rollback, since the chart stops a pod before its successor starts.
 - **A setting that only warns:** `runner.cuda.fp8_cold_prefill` at `fp8` or `reuse`. Remove it; 0.11.0 refuses it. A server that set `reuse` can give other answers on shared prefixes.
 - **Metrics that are gone:** `llm_mini_infer:prefix_cache_refines_total`, the three `llm_mini_infer:prefix_cache_precise_*` counters, and the label values `source="refine"` and `cause="precise"`. Look for them in dashboards and alerts. `/debug/engine`'s checkpoint lists changed their order.
 - **`dev.speculative.draft_overrides` is on by default** with Gemma 4's assistant and structured output. Requests without a `cache_salt` share its table, as they share the prefix cache. If clients must not learn of each other's replies, give each its own `cache_salt` or set it to `false`.
 - **Answers.** Gemma 4 31B FP8's text answers at the defaults are 0.9.0's, except where two tokens nearly tie. Answers to images, and Qwen3.8's, can differ.
 - **Schemas.** Of 17,317 public schemas, 0.10.0 refuses 4 that 0.9.0 served, for a `$schema` that names no known draft, and serves 30 that 0.9.0 refused. New caps can refuse a schema with a large `multipleOf`, unusual `x-guidance` options or much fixed output ([structured output](vllm-compatibility.md#structured-output)).
-- **Host memory** rises by about 0.3 GiB on Gemma 4 and 0.4 GiB on Qwen3.8.
+- **Host memory** rises by about 0.35 GiB on both models.
+- **The chart** is version 0.2.1. Its only change is the default image, 0.10.0.
 
 ## Upgrading from 0.8.0
 
