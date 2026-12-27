@@ -1,15 +1,21 @@
-"""Which checkpoint an eviction takes on multi-turn traffic (architecture.md, "Eviction"): the checkpoints a
-conversation has moved past are demoted when one of its requests leaves a deeper checkpoint of its own, and go before
-every live one. The scheduler and the fake runner run over the tiny hybrid model's geometry, built as the multi-turn
-measurement builds them (tests/scripts/multi_turn.py); the tree's side, the demoted tier, is tested in
-tests/sched/test_radix.py."""
+"""Which checkpoint the next turn resumes from and which one an eviction takes (architecture.md, "Checkpoints" and
+"Eviction"). The scheduler and fake runner use the tiny hybrid model and, for stream endings, the sliding-window model
+too. The multi-turn measurement builds both in tests/scripts/multi_turn.py. Tests in tests/sched/test_radix.py cover
+the tree's demoted tier."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
 
-from llm_mini_infer.engine.messages import CHECKPOINT_SOURCES, AddRequest
+from llm_mini_infer.engine.messages import (
+    ABORT_DISCONNECT,
+    ABORT_STOP,
+    CHECKPOINT_SOURCES,
+    Abort,
+    AddRequest,
+    FinishReason,
+)
 from llm_mini_infer.sched.scheduler import RUNNING
 
 from ..scripts.multi_turn import Engine, build
@@ -25,6 +31,15 @@ def mdir(tmp_path_factory):
     return make_tiny_model(tmp_path_factory.mktemp("multiturn") / "hybrid")
 
 
+@pytest.fixture(scope="module", params=["hybrid", "window"])
+def stream_model(request, mdir, tmp_path_factory):
+    if request.param == "hybrid":
+        return mdir
+    from ..support.tiny_gemma import make_tiny_gemma
+
+    return make_tiny_gemma(tmp_path_factory.mktemp("multiturn") / "window", window=32)
+
+
 class Driver:
     """The scheduler and engine core with two rows, driven by hand: each request's output tokens and the cached tokens
     its first admission reported."""
@@ -35,15 +50,20 @@ class Driver:
         self.core, self.sched, self.runner, self.pools = build(eng, mdir, 512)
         self.out: dict[int, list[int]] = {}
         self.cached: dict[int, int] = {}
-        self.done: set[int] = set()
+        self.done: dict[int, FinishReason] = {}
 
     def send(self, rid: int, prompt: list[int], hints: list[int] | None = None, seed: int | None = None,
-             max_tokens: int = REPLY, priority: int = 0) -> None:
+             max_tokens: int = REPLY, priority: int = 0, ignore_eos: bool = True,
+             stop_token_ids: list[int] | None = None, stop_strings: bool = False) -> None:
         """Send a request; `seed` (default: `rid`) sets its sampled tokens, so two requests with the same seed and
         prompt reply alike."""
         self.core.handle(AddRequest(rid=rid, prompt=np.asarray(prompt, np.int32), max_tokens=max_tokens,
                                     temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, seed=rid if seed is None else seed,
-                                    stop_token_ids=[], ignore_eos=True, cache_hints=hints or [], priority=priority))
+                                    stop_token_ids=stop_token_ids or [], ignore_eos=ignore_eos,
+                                    stop_strings=stop_strings, cache_hints=hints or [], priority=priority))
+
+    def abort(self, rid: int, reason: int) -> None:
+        self.core.handle(Abort(rids=[rid], reason=reason))
 
     def step(self) -> None:
         rep = self.core.step()
@@ -54,7 +74,7 @@ class Driver:
                 self.out.setdefault(rid, []).extend(fo.tokens[at:at + n].tolist())
                 at += n
                 if fin:
-                    self.done.add(rid)
+                    self.done[rid] = FinishReason(fin)
 
     def finish(self, *rids: int) -> None:
         for _ in range(10_000):
@@ -95,6 +115,65 @@ def nodes(cache) -> list:
 
 def history(rng: np.random.Generator, n: int) -> list[int]:
     return rng.integers(128, 384, n).tolist()
+
+
+@pytest.mark.parametrize("eos", [True, False], ids=["eos", "stop_token_ids"])
+def test_next_turn_after_a_stop_token(stream_model, eos: bool) -> None:
+    """The step in flight already takes the stop token as input. A prompt that repeats it hits through that token."""
+    e = Driver(stream_model, slots=4)
+    prompt = history(np.random.default_rng(7), PROMPT)
+    stop = e.runner.eos_ids[0] if eos else 4
+    reply = [1, 2, 3, stop]
+    e.runner.scripts[0] = (len(prompt), reply)
+    e.send(0, prompt, ignore_eos=not eos, stop_token_ids=[] if eos else [stop])
+    e.finish(0)
+    assert e.done[0] == FinishReason.STOP and e.out[0] == reply
+    e.send(1, prompt + reply + [5, 6])
+    e.finish(1)
+    assert e.cached[1] == len(prompt) + len(reply)
+
+
+def test_next_turn_after_max_tokens(stream_model) -> None:
+    """The scheduler knows the length limit and schedules no step that takes the final sample as input."""
+    e = Driver(stream_model, slots=4)
+    prompt = history(np.random.default_rng(7), PROMPT)
+    e.send(0, prompt, max_tokens=REPLY)
+    e.finish(0)
+    assert e.done[0] == FinishReason.LENGTH and len(e.out[0]) == REPLY
+    e.send(1, prompt + e.out[0] + [5, 6])
+    e.finish(1)
+    assert e.cached[1] == PROMPT + REPLY - 1
+
+
+def abort_and_resume(mdir, reason: int, visible: int) -> int:
+    """Abort after eight tokens and send the next prompt in the same poll. Both grids put a checkpoint at 64."""
+    e = Driver(mdir, slots=4)
+    prompt = history(np.random.default_rng(7), 75)
+    reply = list(range(1, 9))
+    e.runner.scripts[0] = (len(prompt), reply)
+    e.send(0, prompt, ignore_eos=False, stop_strings=reason == ABORT_STOP)
+    for _ in range(1 + len(reply)):  # launch the prefill, then receive one token per step
+        e.step()
+    assert e.out[0] == reply and 0 not in e.done
+    e.abort(0, reason)
+    assert len(prompt) + len(reply) in e.checkpoints()
+    e.send(1, prompt + reply[:visible] + [9, 10])
+    e.finish(1)
+    return e.cached[1]
+
+
+@pytest.mark.parametrize("include_stop", [False, True])
+def test_next_turn_after_a_stop_string(stream_model, include_stop: bool) -> None:
+    """The frontend finds a one-token stop string in token eight. The step in flight takes it to position 83.
+    Repeating the string hits there. Omitting it leaves only the prefill checkpoint at 64 on the shared path."""
+    assert abort_and_resume(stream_model, ABORT_STOP, 8 if include_stop else 7) == (83 if include_stop else 64)
+
+
+@pytest.mark.parametrize("received", [7, 8])
+def test_next_turn_after_a_disconnect(stream_model, received: int) -> None:
+    """The step in flight computes the eighth token the engine sent. A client that received all eight resumes at 83.
+    If the last token had yet to reach the client, its prompt diverges before 83 and resumes at 64."""
+    assert abort_and_resume(stream_model, ABORT_DISCONNECT, received) == (83 if received == 8 else 64)
 
 
 @pytest.mark.parametrize("demote", [True, False])
