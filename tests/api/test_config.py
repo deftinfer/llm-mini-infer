@@ -496,10 +496,9 @@ def test_a_refusal_names_the_file_only_for_its_own_values(tmp_path, monkeypatch,
     (tmp_path / "scalar.yaml").write_text("server: 8001\n")  # the override cannot go in: the file's and its
     refused_on_both_routes(caplog, monkeypatch, tmp_path / "scalar.yaml", ["--port", "9000"], "server is not a group",
                            f"configuration {tmp_path / 'scalar.yaml'} and the command line: ")
-    retired = "server.num_frontends 4: retired after 0.8.0"
-    for extra in (["--set", "server.num_frontends=4"], ["--frontends", "4"]):
-        refused_on_both_routes(caplog, monkeypatch, good, extra, retired,
-                               "configuration from the command line (server.num_frontends): ")
+    refused_on_both_routes(caplog, monkeypatch, good, ["--set", "runner.cuda.fp8_cold_prefill=bf16"],
+                           'runner.cuda.fp8_cold_prefill "bf16": retired after 0.9.0',
+                           "configuration from the command line (runner.cuda.fp8_cold_prefill): ")
     for extra, key, text in ((["--set", "server.port=x"], "server.port", "Expected `int`, got `str`"),
                              (["--set", "dev.runner.cuda.nope=1"], "dev.runner.cuda.nope", "unknown field `nope`")):
         refused_on_both_routes(caplog, monkeypatch, good, extra, text, f"configuration from the command line ({key}): ")
@@ -520,6 +519,8 @@ DELETED = [  # (group, key, a value it took): every deleted setting, refused wha
     ("speculative", "method", "mtp"),  # one value, mtp, the only method there is
     ("dev.runner.cuda", "fp8_small_m", 0),  # the small-M FP8 GEMM's switch; 0 its last default
     ("dev.runner.cuda", "prefill_split_from", 8192),  # added and removed between two releases: unknown, as any
+    # operator settings past their grace release, 0.9.0
+    ("server", "num_frontends", 1), ("server", "request_id_header", True),
 ]
 
 
@@ -661,8 +662,6 @@ def test_a_retired_operator_setting_loads_at_a_noted_value_with_its_note(tmp_pat
 
 RETIRED_OPERATOR = [  # (dotted name, its release, its old default, another value, the values still accepted, the
     # warning's note)
-    ("server.num_frontends", "0.8.0", 1, 2, "its old default, 1, is", "at its old default"),
-    ("server.request_id_header", "0.8.0", True, False, "its old default, true, is", "at its old default"),
     ("runner.cuda.fp8_cold_prefill", "0.9.0", "reuse", "bf16", 'its old default, "reuse", and "fp8" are',
      "at its old default, reuse, which now runs the FP8 path"),
 ]
@@ -724,17 +723,14 @@ def test_retired_operator_settings_start_at_their_old_default_with_a_warning(tmp
             assert "has no config.json" in p.stderr.split(warned)[1], p.stderr  # past the load: the next check
 
 
-def test_the_frontends_flag_is_retired_with_its_setting(tmp_path, monkeypatch, caplog) -> None:
-    """`--frontends` maps to server.num_frontends for its grace release: 1 starts with the setting's warning, any other
-    count is refused naming the setting."""
-    import yaml
-
+def test_the_frontends_flag_is_gone(tmp_path) -> None:
+    """`--frontends` left with its setting, server.num_frontends: `serve` refuses it as any unknown flag, exit 2, on the
+    cli and the container's entrypoint."""
     path = tmp_path / "config.yaml"
-    path.write_text(yaml.safe_dump({"model": {"path": str(tmp_path / "nothing")}}))
-    refused_on_both_routes(caplog, monkeypatch, path, ["--frontends", "2"], "server.num_frontends 2: retired after")
+    path.write_text("{}\n")
     for route in ("cli", "entrypoint"):
         p = start(route, path, ["--frontends", "1"])
-        assert p.returncode == 2 and "server.num_frontends: retired after 0.8.0" in p.stderr, p.stderr[-3000:]
+        assert p.returncode == 2 and "unrecognized arguments: --frontends 1" in p.stderr, p.stderr[-3000:]
 
 
 def test_the_runner_is_cuda_unless_fake_is_set(tmp_path, monkeypatch) -> None:
