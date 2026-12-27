@@ -15,8 +15,8 @@ import torch
 
 from ..support.gemma_gpu import NEAR, W, agree, gpu_run, reference, run_prompts
 from ..support.gemma_gpu import pair as pair  # the fixture
-from ..support.gemma_mtp import MANY_SLOTS, Run, Slots, check_slots
-from ..support.mtp_common import seq
+from ..support.gemma_mtp import Run, check_slots
+from ..support.mtp_common import MANY_SLOTS, Slots, seq
 from ..support.tiny_gemma import hf_assistant, hf_model
 
 pytestmark = pytest.mark.gpu(reason="needs a CUDA GPU and the kernel library")

@@ -23,9 +23,9 @@ from llm_mini_infer.cache.pools import pages_for_one_request, window_pages_for_o
 from llm_mini_infer.engine.messages import FinishReason
 from llm_mini_infer.sched.plan import reserve_positions
 
-from ..support.gemma_mtp import MANY_SLOTS, PROMPTS, Run, Slots, W, check_slots, counters
+from ..support.gemma_mtp import PROMPTS, Run, W, check_slots, counters
 from ..support.harness import Spec
-from ..support.mtp_common import EOS, draft_positions_spy, seq
+from ..support.mtp_common import EOS, MANY_SLOTS, Slots, draft_positions_spy, seq
 from ..support.sched_cases import shared
 from ..support.tiny_gemma import hf_assistant, hf_model, make_tiny_assistant, make_tiny_gemma
 from ..support.window_mtp import bound

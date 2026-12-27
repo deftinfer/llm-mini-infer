@@ -15,8 +15,8 @@ import torch
 
 from llm_mini_infer.engine.messages import FinishReason
 
-from ..support.gemma_mtp import MANY_SLOTS, PROMPTS, Run, Slots, W, check_slots
-from ..support.mtp_common import EOS, draft_positions_spy, seq
+from ..support.gemma_mtp import PROMPTS, Run, W, check_slots
+from ..support.mtp_common import EOS, MANY_SLOTS, Slots, draft_positions_spy, seq
 from ..support.tiny_gemma import hf_assistant, hf_model, make_tiny_assistant, make_tiny_gemma
 
 
