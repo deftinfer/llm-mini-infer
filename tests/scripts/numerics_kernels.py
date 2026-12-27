@@ -560,7 +560,7 @@ def _gdn_route(route: str, rows: list[dict[str, Any]],
 
 def _race_worker(args: argparse.Namespace, variant: str, buffers: str) -> dict[str, Any]:
     torch = _cuda()
-    from ..support.kernel_cases import _gdn_seq
+    from ..support.kernel_cases import _gdn_seq, _GdnPool
 
     dev = torch.device(DEV, torch.cuda.current_device())  # the device FlashInfer keys its buffers by (q.device)
     if buffers == "grown":
@@ -572,9 +572,19 @@ def _race_worker(args: argparse.Namespace, variant: str, buffers: str) -> dict[s
     cu = np.concatenate([[0], np.cumsum(lens)])
     rows = [_gdn_seq(n, args.seed * 1000 + i) for i, n in enumerate(lens)]
     cuts = {i: cut_points(n) for i, n in enumerate(lens)}
-    route = {"ckpt": "ckpt", "plain": "seq", "cut": "cut"}[variant]
-    first = _gdn_route(route, rows, cuts)
     from flashinfer import utils as fu
+
+    if variant in ("every64", "direct"):  # on one state pool, put back before every call
+        step = _GdnPool(rows, cuts)
+        call = functools.partial(step.call, variant)
+    else:
+        step, call = None, functools.partial(_gdn_route, {"ckpt": "ckpt", "plain": "seq", "cut": "cut"}[variant],
+                                             rows, cuts)
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    first = call()
+    first_call_s = time.perf_counter() - t0  # the kernel's compile, without an on-disk cache
+    strays = Counter(f"{s}/{layer}" for s, layer in step.stray) if step is not None else Counter()
 
     maps = [{"name": key[0], "bytes": int(buf.numel()), "ptr": hex(buf.data_ptr())}
             for key, buf in fu._cache_buf.items() if key[0] in TENSORMAPS]
@@ -584,8 +594,10 @@ def _race_worker(args: argparse.Namespace, variant: str, buffers: str) -> dict[s
     final_heads, ckpt_slots, per_call = Counter(), Counter(), {}
     max_rel = 0.0
     for c in range(1, args.repeats):
-        got = _gdn_route(route, rows, cuts)
+        got = call()
         diff_rows, n_final, n_ckpt = [], 0, 0
+        if step is not None:
+            strays.update(f"{s}/{layer}" for s, layer in step.stray)
         for s, ((o, f, ck), (o0, f0, ck0)) in enumerate(zip(got, first)):
             m = (_bits(o) != _bits(o0)).flatten(1).any(1)
             if bool(m.any()):
@@ -617,20 +629,24 @@ def _race_worker(args: argparse.Namespace, variant: str, buffers: str) -> dict[s
             "ckpt_states": sum(len(ck) for _, _, ck in first), "ckpt_unwritten": unwritten, "tensormaps": maps,
             "calls_differing": dict(calls), "output_rows": dict(kinds), "output_rows_by_seq": [dict(c) for c in by_seq],
             "final_heads": dict(final_heads), "ckpt_slots": dict(ckpt_slots), "max_rel_output": max_rel,
+            "stray_states": dict(strays) if step is not None else None, "first_call_s": first_call_s,
             "per_call": per_call, "peak_gb": torch.cuda.max_memory_allocated() / 2 ** 30, "device": _device()}
 
 
 def cmd_gdn_race(args: argparse.Namespace) -> int:
     """`--repeats` identical calls of FlashInfer's GDN prefill on sequences of mixed lengths (`--lens`, not multiples of
     64: each ends in a partial 64-row chunk) packed in one call, from fixed random inputs
-    (tests/support/kernel_cases.py's `_gdn_seq`), in three variants (`--variants`): `ckpt`, its checkpointing variant
-    (`state_checkpoints` every 64 tokens of every row, `use_cp` off: `_fi_call`); `plain`, the per-sequence route
-    without checkpoints; `cut`, our cut rows (`gdn_segments`: `flashinfer_gdn_prefill` through `_gdn_call`, how our
-    wrapper takes checkpoints), two checkpoints a row (`cut_points`). Per variant: the calls whose outputs, checkpoint
-    states or final states differ from the first call's bits, where the differing output rows lie (`tail`: in their
-    sequence's partial last chunk; `next`: among the rows an earlier sequence's partial last chunk reaches past its end;
-    elsewhere), per sequence, the (sequence:head) final states and (sequence@offset) checkpoints that moved, and the
-    first call's checkpoint states left unwritten (NaN). Each variant runs twice, each time in a fresh process: with
+    (tests/support/kernel_cases.py's `_gdn_seq`), in five variants (`--variants`): `ckpt`, its checkpointing variant
+    on packed states (`state_checkpoints` every 64 tokens of every row, `use_cp` off: `_fi_call`); `every64` and
+    `direct`, that variant on a state pool laid out as the runner's (`_GdnPool`, put back before every call), through a
+    workspace and with the wanted states written straight into their slots (`checkpoint_state_indices`); `plain`, the
+    per-sequence route without checkpoints; `cut`, our cut rows (`gdn_segments`: `flashinfer_gdn_prefill` through
+    `_gdn_call`, how our wrapper takes checkpoints); two checkpoints a row (`cut_points`). Per variant: the calls whose
+    outputs, checkpoint states or final states differ from the first call's bits, where the differing output rows lie
+    (`tail`: in their sequence's partial last chunk; `next`: among the rows an earlier sequence's partial last chunk
+    reaches past its end; elsewhere), per sequence, the (sequence:head) final states and (sequence@offset) checkpoints
+    that moved, the first call's checkpoint states left unwritten (NaN), the pool's other states that a call wrote, and
+    the first call's seconds (its compile). Each variant runs twice, each time in a fresh process: with
     FlashInfer's tensormap buffers as it allocates them (`native`) and with all pre-grown to 1 MiB before the first
     call (`grown`, `flashinfer.utils._get_cache_buf`): a race that `grown` removes points at the buffers' size
     (`smid`). A worker that dies (an illegal address, say) is reported with its log's tail. Up to FlashInfer 0.7.2
@@ -672,16 +688,19 @@ def cmd_gdn_race(args: argparse.Namespace) -> int:
     rows = []
     for r in results:
         if "error" in r:
-            rows.append([r["variant"], r["buffers"], "-", "-", "-", "-", "-", "-", r["error"]])
+            rows.append([r["variant"], r["buffers"], *["-"] * 8, r["error"]])
             continue
         c, k = r["calls_differing"], r["output_rows"]
         ckpts = c.get("ckpts", 0) if r["ckpt_states"] else "-"
         where = f"{k.get('tail', 0)} / {k.get('next', 0)} / {k.get('elsewhere', 0)}"
+        strays = r["stray_states"]
         rows.append([r["variant"], r["buffers"], r["repeats"] - 1, c.get("outputs", 0), ckpts, c.get("finals", 0),
-                     where, _e(r["max_rel_output"] or None), "ok"])
+                     where, _e(r["max_rel_output"] or None), "-" if strays is None else len(strays),
+                     f"{r['first_call_s']:.1f}", "ok"])
     table = md_table(f"Identical GDN prefill calls against the first (sequences {args.lens})",
                      ["variant", "tensormaps", "calls", "outputs differ", "checkpoints differ", "final states differ",
-                      "differing rows: tail / next / elsewhere", "max rel", "status"], rows)
+                      "differing rows: tail / next / elsewhere", "max rel", "other states written", "first call s",
+                      "status"], rows)
     print(table)
     _save(out, "gdn-race", {"lens": parse_ids(args.lens), "repeats": args.repeats, "results": results}, [table])
     return 1 if failed else 0
@@ -1482,8 +1501,8 @@ def _nan_route(route: str, base: list[dict[str, Any]], lens: list[int], args: ar
 # -- timing ---------------------------------------------------------------------------------------------------------
 
 
-def _timed(fn: Callable[[], Any], iters: int, warmup: int) -> dict[str, float]:
-    """CUDA-event time of fn on the current stream: the median, p10 and p90 of `iters` calls after `warmup`."""
+def _event_ms(fn: Callable[[], Any], iters: int, warmup: int) -> np.ndarray:
+    """CUDA-event time of `iters` calls of fn on the current stream after `warmup`, in ms."""
     import torch
 
     for _ in range(warmup):
@@ -1495,31 +1514,177 @@ def _timed(fn: Callable[[], Any], iters: int, warmup: int) -> dict[str, float]:
         fn()
         e.record()
     torch.cuda.synchronize()
-    ms = np.sort([s.elapsed_time(e) for s, e in ev])
+    return np.asarray([s.elapsed_time(e) for s, e in ev])
+
+
+def _queued_ms(fn: Callable[[], Any], iters: int, warmup: int, block: int = 10) -> np.ndarray:
+    """`_event_ms` with the calls queued behind other work, as a layer's are in a step: `block` calls at a time behind
+    matrix products that outlast their launching (more products until they do), so the time is the device's alone and
+    not the host's launching of a call made of many."""
+    import torch
+
+    a = torch.randn((8192, 8192), device=DEV)
+    b, n, out = torch.empty_like(a), 1, []
+    for _ in range(warmup):
+        fn()
+    while sum(map(len, out)) < iters:
+        torch.cuda.synchronize()
+        for _ in range(n):
+            torch.mm(a, a, out=b)
+        ev = [torch.cuda.Event(enable_timing=True)]
+        ev[0].record()
+        for _ in range(block):
+            fn()
+            ev.append(torch.cuda.Event(enable_timing=True))
+            ev[-1].record()
+        behind = not ev[0].query()
+        torch.cuda.synchronize()
+        if behind:
+            out.append([s.elapsed_time(e) for s, e in itertools.pairwise(ev)])
+        elif n >= 64:
+            raise RuntimeError("the calls' launching outlasts the work before them")
+        else:
+            n *= 2
+    return np.concatenate(out)[:iters]
+
+
+def _spread(ms: np.ndarray) -> dict[str, float]:
     return {"median_ms": float(np.median(ms)), "p10_ms": float(np.percentile(ms, 10)),
             "p90_ms": float(np.percentile(ms, 90))}
 
 
+def _timed(fn: Callable[[], Any], iters: int, warmup: int) -> dict[str, float]:
+    """`_event_ms`'s median, p10 and p90."""
+    return _spread(_event_ms(fn, iters, warmup))
+
+
+def _host_ms(fn: Callable[[], Any], iters: int = 50, warmup: int = 5) -> float:
+    """The median host time of a call of fn that starts with the device idle, in ms."""
+    import torch
+
+    ms = []
+    for _ in range(warmup + iters):
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        fn()
+        ms.append(1e3 * (time.perf_counter() - t0))
+    torch.cuda.synchronize()
+    return float(np.median(ms[warmup:]))
+
+
+CKPT_CASES = {"2048 with 2 checkpoints": ([2048], {0: [704, 1408]}),
+              "8 x 128 with 1 each": ([128] * 8, {i: [64] for i in range(8)}),
+              "mix of 6": ([1000, 128, 128, 300, 70, 400], {0: [512], 1: [64], 2: [64], 4: [64], 5: [128, 320]}),
+              "2048 with 1 at the end": ([2048], {0: [1984]})}
+
+
+def _ckpt_timing(case: str, args: argparse.Namespace, seed: int) -> dict[str, Any]:
+    """A checkpoint step of `CKPT_CASES` in each of `--arms` (`_gdn_arm`) on one pool laid out as the runner's, each
+    from the same states, in `--rounds` rounds of the arms in turn: the CUDA-event time of a layer's call (every copy it
+    needs included) on an idle device and queued behind other work (`_queued_ms`), the host time of launching it, the
+    host time of building the step's indices and staging them as the runner does (once a step, for all layers), and
+    whether its outputs and the whole pool after it have `cut`'s bits."""
+    import torch
+
+    from llm_mini_infer.runner.cuda.step import _Staging
+
+    from ..support.kernel_cases import _gdn_seq, _GdnPool
+
+    lens, cuts = CKPT_CASES[case]
+    step = _GdnPool([_gdn_seq(n, seed + i) for i, n in enumerate(lens)], cuts)
+    st = _Staging(torch.device(DEV, torch.cuda.current_device()), 1 << 16, 1, 1, 1, 1)
+
+    def put(a: np.ndarray) -> Any:
+        return st.i(st.put(a), len(a))
+
+    def stage(arm: str) -> Callable[[Any], Any]:
+        st.reset()
+        return step.arm(arm, put)
+
+    arms, view = names(args.arms), step.pool[:, step.layer]
+    ref, res = None, {arm: {"rounds": []} for arm in arms}
+    for arm in dict.fromkeys(["cut", *arms]):  # first of all the bits: `plain` and `none` take no checkpoint
+        got = (step.run(arm).clone(), step.pool.clone())
+        if arm == "cut":
+            ref = got
+        elif arm in res:
+            res[arm]["same_bits"] = _bits(got[0]).equal(_bits(ref[0])) and \
+                (arm in ("plain", "none") or _bits(got[1]).equal(_bits(ref[1])))
+        del got
+    if "cut" in res:
+        res["cut"]["same_bits"] = True
+    ref = None
+    samples: dict[str, list[np.ndarray]] = {arm: [] for arm in arms}
+    queued: dict[str, list[np.ndarray]] = {arm: [] for arm in arms}
+    for _ in range(args.rounds):
+        for arm in arms:
+            fn = stage(arm)
+            st.upload(None)
+            step.pool.copy_(step.saved)
+            samples[arm].append(_event_ms(lambda fn=fn: fn(view), args.iters, args.warmup))
+            res[arm]["rounds"].append(_spread(samples[arm][-1]))
+            step.pool.copy_(step.saved)
+            queued[arm].append(_queued_ms(lambda fn=fn: fn(view), args.iters, args.warmup))
+    for arm in arms:
+        host = []
+        for _ in range(args.warmup + args.iters):
+            t0 = time.perf_counter()
+            fn = stage(arm)
+            host.append(1e3 * (time.perf_counter() - t0))
+        st.upload(None)
+        step.pool.copy_(step.saved)
+        res[arm].update(_spread(np.concatenate(samples[arm])), queued=_spread(np.concatenate(queued[arm])),
+                        index_ms=float(np.median(host[args.warmup:])),
+                        launch_ms=_host_ms(lambda fn=fn: fn(view), args.iters, args.warmup))
+    return res
+
+
 def cmd_timing(args: argparse.Namespace) -> int:
     """CUDA-event timings (`_timed`: median, p10, p90 of `--iters` calls after `--warmup`) of FlashInfer's GDN
-    prefill as our wrapper calls it: checkpoint steps, its checkpointing variant (`_fi`, every 64 tokens) against our
-    cut rows (`flashinfer_gdn_prefill` with `gdn_segments`) and against the per-sequence call without checkpoints (one
-    2,048-token row with checkpoints at 704 and 1,408; eight rows of 128, each with one at 64; a mix of six rows); the
-    same steps and one row of 2,048 on a layer's view of a state pool laid out as the runner's (16 slots of 48 GDN
-    layers), our call (`state_indices`) against the states gathered and scattered around it (`_packed_reference`);
-    one sequence of `--single` tokens, the per-sequence route against the context-parallel one; and the padded call
-    (nan-leak's fix, its copies in and out included) against the unpadded one, on `--padded` mixes."""
+    prefill as our wrapper calls it: checkpoint steps in each way of taking the checkpoints (`--arms`: `_ckpt_timing`;
+    one 2,048-token row with checkpoints at 704 and 1,408; eight rows of 128, each with one at 64; a mix of six rows;
+    a 2,048-token row with one at 1,984), all on one state pool laid out as the runner's; without checkpoints, one row
+    of 2,048 and eight of 128 on a layer's view of such a pool (16 slots of 48 GDN layers), our call (`state_indices`)
+    against the states gathered and scattered around it (`_packed_reference`); one sequence of `--single` tokens, the
+    per-sequence route against the context-parallel one; and the padded call (nan-leak's fix, its copies in and out
+    included) against the unpadded one, on `--padded` mixes. `--parts` picks among them (`checkpoints`; `routes`, the
+    steps without; `padded`). Fails if an arm's bits are not the cut rows'."""
     torch = _cuda()
-    from llm_mini_infer.kernels.flashinfer import flashinfer_gdn_prefill, gdn_segments
-    from llm_mini_infer.models.qwen3_5.backend import CkptMeta
+    from llm_mini_infer.kernels.flashinfer import flashinfer_gdn_prefill
 
     from ..support.kernel_cases import _gdn_seq, _packed_reference
 
     out = _out(args)
     result: dict[str, Any] = {"device": _device(), "iters": args.iters, "warmup": args.warmup, "cases": []}
     rows_t: list[list[Any]] = []
-    states = torch.randn((16, 48, GDN_HV, GDN_D, GDN_D), device=DEV).mul_(0.1)
-    pool = states[:, 7]  # a layer's view: its slots 48 layers apart
+    tables, parts = [], names(args.parts)
+    if "checkpoints" in parts:
+        result["checkpoints"], ck_rows = {}, []
+        for c, case in enumerate(CKPT_CASES):
+            try:
+                res = result["checkpoints"][case] = _ckpt_timing(case, args, args.seed * 1000 + 10 * c)
+            except Exception as exc:
+                result["checkpoints"][case] = _failed(f"timing {case}", exc)
+                ck_rows.append([case, *["-"] * 12, result["checkpoints"][case]["error"]])
+                continue
+            first = res.get("cut", next(iter(res.values())))
+            base, qbase = first["median_ms"], first["queued"]["median_ms"]
+            for arm, t in res.items():
+                ck_rows.append([case, arm, f"{t['median_ms']:.3f}", f"{t['p10_ms']:.3f}", f"{t['p90_ms']:.3f}",
+                                " / ".join(f"{r['median_ms']:.3f}" for r in t["rounds"]),
+                                f"{t['median_ms'] / base:.2f}", f"{t['queued']['median_ms']:.3f}",
+                                f"{t['queued']['p10_ms']:.3f}", f"{t['queued']['p90_ms']:.3f}",
+                                f"{t['queued']['median_ms'] / qbase:.2f}", f"{t['launch_ms']:.3f}",
+                                f"{t['index_ms']:.3f}",
+                                "yes" if t["same_bits"] else "NO"])
+            torch.cuda.empty_cache()
+        tables.append(md_table(
+            f"GDN prefill with mid-chunk checkpoints, a layer (CUDA events, {args.rounds} rounds of {args.iters} calls "
+            f"after {args.warmup})", ["case", "arm", "median ms", "p10", "p90", "rounds", "x cut", "queued ms", "p10",
+                                      "p90", "x cut", "host launch ms",
+                                      "host index ms (a step)", "cut's bits"], ck_rows))
+    states = torch.randn((16, 48, GDN_HV, GDN_D, GDN_D), device=DEV).mul_(0.1) if "routes" in parts else None
+    pool = states[:, 7] if states is not None else None  # a layer's view: its slots 48 layers apart
 
     def packed(lens: list[int], seed: int) -> tuple[dict[str, Any], Any, np.ndarray, Any]:
         rows = [_gdn_seq(n, seed + i) for i, n in enumerate(lens)]
@@ -1550,47 +1715,22 @@ def cmd_timing(args: argparse.Namespace) -> int:
         ids = torch.arange(16 - n, 16, device=DEV)
         return lambda: fn(x["q"], x["k"], x["v"], x["a"], x["b"], pool, ids, meta)
 
-    ckpt_cases = {"2048 with 2 checkpoints": ([2048], {0: [704, 1408]}),
-                  "8 x 128 with 1 each": ([128] * 8, {i: [64] for i in range(8)}),
-                  "mix of 6": ([1000, 128, 128, 300, 70, 400], {0: [512], 1: [64], 2: [64], 4: [64], 5: [128, 320]})}
-    for lens in ([2048], [128] * 8):
+    for lens in ([2048], [128] * 8) if "routes" in parts else ():
         x, _, _, meta = packed(lens, args.seed * 1000 + len(lens))
         record(f"pool, {len(lens)} x {lens[0]}", {"gathered": on_pool(_packed_reference, x, len(lens), meta),
                                                   "state_indices": on_pool(flashinfer_gdn_prefill, x, len(lens), meta)},
                "gathered")
-    for c, (case, (lens, cuts)) in enumerate(ckpt_cases.items()):
-        x, init, cu, meta = packed(lens, args.seed * 1000 + 10 * c)
-        starts = np.concatenate([[0], np.cumsum(np.asarray(lens) // CHUNK)])
-        ws = torch.empty((int(starts[-1]), GDN_HV, GDN_D, GDN_D), device=DEV)
-        want = sorted((r, o) for r, offs in cuts.items() for o in offs)
-        src = np.asarray([starts[r] + o // CHUNK - 1 for r, o in want], np.int64)
-        seg = gdn_segments(cu, np.asarray([r for r, _ in want]), np.asarray([o for _, o in want]), src, _dev64)
-        m_cut = SimpleNamespace(**vars(meta))
-        m_cut.ckpt = CkptMeta(every=CHUNK, cu_starts_host=starts, workspace=ws,
-                              src=None, dst=None, conv=None, segments=seg)
-        starts_dev = _dev64(starts)
-
-        def variant(x: dict[str, Any] = x, init: Any = init, meta: Any = meta, ws: Any = ws,
-                    starts: Any = starts_dev) -> Any:
-            return _fi(x, init.clone(), meta.pf_cu, state_checkpoints=ws, checkpoint_cu_starts=starts,
-                       checkpoint_every_n_tokens=CHUNK, use_cp=False)
-
-        record(case, {"no checkpoints": go(flashinfer_gdn_prefill, x, init, meta),
-                      "checkpointing variant": variant, "cut rows": go(flashinfer_gdn_prefill, x, init, m_cut)},
-               "no checkpoints")
-        record(f"pool, {case}", {"gathered": on_pool(_packed_reference, x, len(lens), m_cut),
-                                 "state_indices": on_pool(flashinfer_gdn_prefill, x, len(lens), m_cut)}, "gathered")
-    for n in parse_ids(args.single):
-        x, init, cu, meta = packed([n], args.seed * 1000 + n)
+    for n in parse_ids(args.single) if "routes" in parts else ():
+        x, init, _, meta = packed([n], args.seed * 1000 + n)
 
         def cp(x: dict[str, Any] = x, init: Any = init, meta: Any = meta) -> Any:
             return _fi(x, init.clone(), meta.pf_cu, use_cp=True)
 
         record(f"1 x {n}", {"per-sequence": go(flashinfer_gdn_prefill, x, init, meta), "context-parallel": cp},
                "per-sequence")
-    for spec in args.padded.split(";"):
+    for spec in args.padded.split(";") if "padded" in parts else ():
         lens = parse_ids(spec)
-        x, init, cu, meta = packed(lens, args.seed * 1000 + len(lens))
+        x, init, _, meta = packed(lens, args.seed * 1000 + len(lens))
         pcu, valid = padded_index(lens)
         vd, t = _dev64(valid), int(pcu[-1])
         buf = {"q": x["q"].new_zeros((t, GDN_HK, GDN_D)), "k": x["k"].new_zeros((t, GDN_HK, GDN_D)),
@@ -1609,11 +1749,14 @@ def cmd_timing(args: argparse.Namespace) -> int:
         record(f"padded {lens}", {"unpadded": go(flashinfer_gdn_prefill, x, init, meta),
                                   "padded (kernel)": go(flashinfer_gdn_prefill, buf, init, pmeta),
                                   "padded (with copies)": padded}, "unpadded")
-    table = md_table(f"GDN prefill timings (CUDA events, {args.iters} calls after {args.warmup})",
-                     ["case", "variant", "median ms", "p10", "p90", "x first"], rows_t)
-    print(table)
-    _save(out, "timing", result, [table])
-    return 1 if any("error" in c for c in result["cases"]) else 0
+    if rows_t:
+        tables.append(md_table(f"GDN prefill timings (CUDA events, {args.iters} calls after {args.warmup})",
+                               ["case", "variant", "median ms", "p10", "p90", "x first"], rows_t))
+    print("\n".join(tables))
+    _save(out, "timing", result, tables)
+    bad = any("error" in c or any(not t["same_bits"] for t in c.values())
+              for c in result.get("checkpoints", {}).values())
+    return 1 if bad or any("error" in c for c in result["cases"]) else 0
 
 
 # -- attn-timing ----------------------------------------------------------------------------------------------------
@@ -2104,8 +2247,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("gdn-race", cmd_gdn_race, "identical GDN prefill calls: which bits move, where")
     p.add_argument("--repeats", type=int, default=300, help="identical calls a variant (the first the reference)")
     p.add_argument("--lens", default="1000,300,2000,70,700", help="the packed sequences' lengths")
-    p.add_argument("--variants", default="ckpt,plain,cut",
-                   help="ckpt (the checkpointing variant), plain (the per-sequence route), cut (our cut rows)")
+    p.add_argument("--variants", default="ckpt,every64,direct,plain,cut",
+                   help="ckpt (the checkpointing variant), every64 and direct (it on a state pool, through a workspace "
+                        "and straight into the slots), plain (the per-sequence route), cut (our cut rows)")
     p.add_argument("--buffers", default="native,grown", help="FlashInfer's tensormap buffers as allocated, pre-grown")
     p.add_argument("--timeout", type=float, default=1800.0, help="seconds a worker process")
     p.add_argument("--worker", help=argparse.SUPPRESS)  # variant:buffers, in a worker process
@@ -2139,6 +2283,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("timing", cmd_timing, "GDN prefill timings: checkpoints, routes, padding")
     p.add_argument("--iters", type=int, default=50, help="timed calls a variant")
     p.add_argument("--warmup", type=int, default=5, help="untimed calls before them")
+    p.add_argument("--parts", default="checkpoints,routes,padded", help="the timings to take")
+    p.add_argument("--rounds", type=int, default=3, help="the checkpoint arms' interleaved rounds")
+    p.add_argument("--arms", default="cut,every64,direct,plain,none",
+                   help="the ways to take checkpoints (`_gdn_arm`): cut (cut rows), slices (cut rows, read in place), "
+                        "every64 and direct (FlashInfer's variant, through a workspace and straight into the slots); "
+                        "plain and none: the step without checkpoints, and direct's kernel asked for none")
     p.add_argument("--single", default=f"512,1024,2048,4096,{BENCH_CONTEXT}",
                    help="single-sequence lengths")
     p.add_argument("--padded", default="1000,300,2000,70,700;100,128,70,300,200",
