@@ -116,6 +116,56 @@ def test_checkpoint_eviction_can_spare_locked_nodes() -> None:
     mdl.check()
 
 
+def test_window_mode_evicts_windows_and_leaves_without_one_by_last_use() -> None:
+    """Window mode's first pass (`RadixCache.evict_unlocked`): the oldest request's checkpoint goes, then its KV, which
+    no hit can use any more, before a younger request's checkpoint. A demoted checkpoint goes before them. What a
+    running request holds stays, and so do a checkpoint of the plan under construction and the leaf that holds it."""
+    mdl = Model(4, 64, 4, hybrid=True)
+    keys = [np.arange(20, dtype=np.int64) + 100 * i for i in range(4)]
+    for i, key in enumerate(keys):
+        assert mdl.request(None, key, 20, [20])
+        if i < 3:
+            mdl.finish(0)  # the fourth runs on
+    c, s = mdl.cache, mdl.step + 1
+
+    def hits() -> list[int]:
+        return [c.match(None, np.append(key, 7), s, 20).hit for key in keys]
+
+    free = mdl.kv.num_free
+    c.evict_unlocked(s, lambda: mdl.kv.num_free >= free + 1)
+    assert hits() == [0, 20, 20, 20] and mdl.kv.num_free == free + 5  # hits() uses them in this order: 1 is the oldest
+    c.demote(c.match(None, np.append(keys[2], 7), s, 20).node)
+    c.evict_unlocked(s, lambda: c.num_ckpts <= 2)
+    assert not c.match(None, np.append(keys[2], 7), s, 20).hit and hits()[1] == 20
+    mdl.check()
+    c.evict_unlocked(mdl.step, lambda: False)  # the plan of the fourth request's step, which wrote its checkpoint
+    assert hits() == [0, 0, 0, 20] and c.num_nodes == 1
+    mdl.finish(0)
+    c.evict_unlocked(mdl.step, lambda: False)  # unlocked, but still that plan's
+    assert hits()[3] == 20
+    c.evict_unlocked(s, lambda: False)
+    assert not c.num_nodes and mdl.kv.num_free == mdl.kv.num_pages - 1
+    mdl.check()
+
+
+def test_a_window_eviction_looks_at_few_leaves(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Where every leaf holds a checkpoint, `RadixCache.evict_unlocked` takes only the oldest ones out of its heap, not
+    all of them for each page it frees. Every leaf stays a candidate."""
+    mdl = Model(4, 1024, 101, hybrid=True)
+    for i in range(100):
+        assert mdl.request(None, np.arange(20, dtype=np.int64) + 100 * i, 20, [20])
+        mdl.finish(0)
+    c, s, pushed = mdl.cache, mdl.step + 1, []
+    push = RadixCache._push_leaf
+    monkeypatch.setattr(RadixCache, "_push_leaf", lambda self, node: (pushed.append(node), push(self, node))[1])
+    free = mdl.kv.num_free
+    c.evict_unlocked(s, lambda: mdl.kv.num_free > free)
+    assert c.num_nodes == c.num_ckpts == 99 and len(pushed) <= 3
+    mdl.check()
+    assert c.evict_pages(1 << 30) == 99 * 5 and not c.num_nodes
+    mdl.check()
+
+
 def test_eviction_takes_unlocked_entries_still_in_flight() -> None:
     """An unlocked entry whose writing step has not completed is evicted like any other (stream order makes the
     reuse safe), and a later rollback of that step skips the dead node."""

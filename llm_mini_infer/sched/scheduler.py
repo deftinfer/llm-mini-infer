@@ -1576,8 +1576,8 @@ class Scheduler:
                 def enough() -> bool:
                     return kv.num_free >= need
 
-                cache.evict_checkpoints(1 << 62, step, spare_locked=True, enough=enough)
-                if kv.num_free < need:
+                cache.evict_unlocked(step, enough)
+                if kv.num_free < need:  # the unlocked leaves whose windows the plan under construction writes
                     cache.evict_pages(need - kv.num_free)
                 self._dedup(need)
                 if kv.num_free < need:  # the last resort before preemption: windows on paths running requests hold
@@ -3760,6 +3760,8 @@ class Scheduler:
             if req.unv >= 0:  # computed from its unverified writes: a readmission that resumes here verifies them
                 req.unv_ckpts.append((node, node.ckpt, node.ckpt_ready))
             self._supersede(req, node)
+            if source == "finish":
+                self._renew_prompt_window(req, node)
             return False
         demoted = self._supersede(req, node)  # first: the donation's eviction takes them before any live one
         if not self.states.donate(req.state_slot) and not (cache.evict_checkpoints(1, self.step_id + 1) and
@@ -3781,6 +3783,15 @@ class Scheduler:
             self.pending_fold.append((slot, 1 if self.dev_inflight[slot] else FOLD_ALL))
         self.ckpts_taken[source] += 1
         return True
+
+    def _renew_prompt_window(self, req: Req, deep: Node) -> None:
+        """Window mode: `req` finished and left a window at `deep`; its end-of-prefill window counts as used now. A chat
+        template can end a prompt with tokens that it leaves out of the history (Gemma 4's empty thought with thinking
+        off): the next turn then resumes at the end of the last prompt, and it comes only after the reply. Only where
+        the two windows share pages, so that keeping both costs little more than the one at `deep`."""
+        for node, slot, step in req.own_ckpts:
+            if self.cache._owns(node, slot, step) and node.ckpt_src == PREFILL and deep.end - node.end < self.window:
+                self.cache.renew(node)
 
     def _supersede(self, req: Req, deep: Node) -> list[Node]:
         """`req` left a checkpoint at `deep` on its path: an end-of-prefill, branch or fork checkpoint as its chunk is

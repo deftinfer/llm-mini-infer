@@ -133,8 +133,35 @@ def test_one_shot_requests_leave_windows_that_serve_nothing() -> None:
     s, c = h.sched, h.sched.cache
     assert {k: v for k, v in s.ckpts_taken.items() if v} == {"prefill": 12, "branch": 1, "finish": 12}
     assert served(h) == {"branch": 10} and [h.results[i].cached for i in range(3)] == [0, 0, 60]
-    assert evicted(h) == {"prefill": [11, 0], "finish": [11, 0]} and c.evicted_window_pages > 0
-    assert c.num_ckpts == 25 - 22 == s.windows.num_windows
+    assert evicted(h) == {"prefill": [8, 0], "finish": [9, 0]} and c.evicted_window_pages > 0
+    assert c.num_ckpts == 25 - 17 == s.windows.num_windows
+    h.check()
+
+
+def test_a_repeat_among_one_shot_requests_finds_its_window() -> None:
+    """Unrelated requests, one at a time, until the arena has turned over; then a prompt from three requests before. Its
+    window is still there: the full pages that older requests left, which no window can use, went before it."""
+    specs = [Spec(rid=i, prompt_len=0, prompt=stem(50 + i, 60), max_tokens=4, seed=900 + i, arrive=20 * i)
+             for i in range(24)]
+    specs.append(Spec(rid=24, prompt_len=0, prompt=specs[21].prompt, max_tokens=4, seed=950, arrive=20 * 24))
+    h = harness(specs, max_tokens=32, max_model_len=128, max_num_seqs=1,
+                num_pages=arena_bound(16, 4, 20, 32, 128) + 24)
+    h.run(check_every_turn=True)
+    assert h.sched.cache.evicted_pages > 0  # the arena turned over
+    assert h.results[24].cached >= 56 and served(h) == {"prefill": 1}
+    h.check()
+
+
+@pytest.mark.parametrize(("reply", "first"), [(6, "finish"), (40, "prefill")])
+def test_a_finish_renews_the_prompts_window_where_the_two_share_pages(reply: int, first: str) -> None:
+    """The window at the end of a prompt outlives the one at the end of its short reply, which shares its pages: a next
+    turn whose history leaves out the prompt's last tokens resumes there. After a reply longer than the window nothing
+    is shared, and the older window goes first."""
+    h = harness([Spec(rid=0, prompt_len=0, prompt=stem(4, 40), max_tokens=reply, seed=31, ignore_eos=True)], window=16)
+    h.run(check_every_turn=True)
+    c, step = h.sched.cache, h.sched.step_id + 1
+    c.evict_unlocked(step, lambda: c.evicted_ckpts > 0)
+    assert evicted(h) == {first: [1, 0]}
     h.check()
 
 

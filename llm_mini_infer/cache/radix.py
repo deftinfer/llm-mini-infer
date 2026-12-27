@@ -48,7 +48,9 @@ their checkpoints are not pinned (a running request never reads a checkpoint aft
 parent left without children becomes a candidate. Checkpoints: the demoted ones first, then the rest, least recently
 used first in each tier, keeping their KV, except the ones the plan under construction writes (stamped S) or reads
 (`pin_checkpoint`: a STATE_COPY's source, or in window mode an admission's hit window; released by
-`unpin_checkpoints`), and on request the locked nodes' (`spare_locked`). Both use lazy heaps. Entries whose writing step
+`unpin_checkpoints`), and on request the locked nodes' (`spare_locked`). Window mode first evicts both in one order of
+last use (`evict_unlocked`): the unlocked nodes' windows, and the unlocked leaves without a window, whose KV no hit can
+use (a hit needs a window at its end). Both use lazy heaps. Entries whose writing step
 is still in flight are evicted like any other: a page or slot reallocated by plan N+1 is written by step N+1, after
 step N on the same stream, and rollback skips dead nodes.
 
@@ -721,6 +723,10 @@ class RadixCache:
             node.demoted = False
             self.num_demoted -= 1
 
+    def renew(self, node: Node) -> None:
+        """Count node's checkpoint as used now (its key rises, so its entry moves when popped)."""
+        node.ckpt_used = next(self._clock)
+
     def attach(self, node: Node, slot: int, step: int, aid: int, source: str) -> None:
         """Make `slot` (an allocated or donated checkpoint slot, or a window) the state at node.end, written by `step`.
         `source`: why it was taken (CHECKPOINT_SOURCES)."""
@@ -780,10 +786,14 @@ class RadixCache:
             freed += self._detach(node)
             self.evicted_nodes += 1
         self.evicted_pages += freed
-        if len(heap) > 4 * self.num_nodes + 1024:
-            self._leaf_heap = [e for e in heap if not e[2].dead]
-            heapq.heapify(self._leaf_heap)
+        self._compact_leaf_heap()
         return freed
+
+    def _compact_leaf_heap(self) -> None:
+        """Drop the heap's entries for dead nodes once they pile up (never inside a pop loop)."""
+        if len(self._leaf_heap) > 4 * self.num_nodes + 1024:
+            self._leaf_heap = [e for e in self._leaf_heap if not e[2].dead]
+            heapq.heapify(self._leaf_heap)
 
     def evict_checkpoints(self, n: int, step: int, *, spare_locked: bool = False,
                           enough: Callable[[], bool] | None = None) -> int:
@@ -812,6 +822,58 @@ class RadixCache:
             self._push_ckpt(node)
         self._compact_ckpt_heap()
         return done
+
+    def evict_unlocked(self, step: int, enough: Callable[[], bool]) -> None:
+        """Window mode's first pass under page pressure: until `enough` holds, evict what no running request holds, the
+        demoted windows first, then the windows and the leaves without one, least recently used first. A leaf without a
+        window serves no hit (module docstring, Match rule): kept past the windows, such leaves would fill the arena
+        and leave no room for a window. It goes by its last use, not at once: until then its KV shows where a prompt
+        leaves it, and a branch checkpoint goes there. The windows that the plan with step id `step` writes or reads
+        stay, and the leaves that hold them."""
+        windows, leaves = self._ckpt_heap, self._leaf_heap
+        spared: list[Node] = []  # windows that stay: written or read by the plan, or on a locked path
+        holding: set[Node] = set()  # leaves out of the heap because they hold a window: candidates once it goes
+        while not enough():
+            while windows:  # the next window: the heap's first entry that is current and may go
+                tier, stamp, _, node = windows[0]
+                if not node.dead and node.ckpt and self._ckpt_key(node) == (tier, stamp):
+                    if node.ckpt_ready < step and node.ckpt not in self._pinned and not node.lock:
+                        break
+                    spared.append(node)
+                elif not node.dead and node.ckpt and self._ckpt_key(node) > (tier, stamp):
+                    self._push_ckpt(node)  # used or made live since: its entry moves up
+                heapq.heappop(windows)
+            # The next leaf without a window, looked for only among those that go before that window: a look at every
+            # leaf would take the whole heap apart where each one holds a window.
+            last = (windows[0][1] if windows[0][0] else 0) if windows else 1 << 62
+            while leaves and leaves[0][0] <= last:
+                stamp, _, node = leaves[0]
+                if node.evictable and stamp == node.last_used and not node.ckpt:
+                    break
+                heapq.heappop(leaves)
+                if node.evictable:
+                    if stamp != node.last_used:
+                        self._push_leaf(node)
+                    else:
+                        holding.add(node)
+            if leaves and leaves[0][0] <= last:
+                self.evicted_pages += self._detach(heapq.heappop(leaves)[2])
+                self.evicted_nodes += 1
+            elif windows:
+                node = heapq.heappop(windows)[3]
+                self._evicting(node)
+                self._drop_ckpt(node)
+                if node in holding:
+                    holding.remove(node)
+                    self._push_leaf(node)
+            else:
+                break
+        for node in spared:
+            self._push_ckpt(node)
+        for node in holding:
+            self._push_leaf(node)
+        self._compact_ckpt_heap()
+        self._compact_leaf_heap()
 
     def _evicting(self, node: Node) -> None:
         """Count the eviction of node's checkpoint (`evicted_ckpts`, `evicted_by`, `evicted_window_pages`), before it
