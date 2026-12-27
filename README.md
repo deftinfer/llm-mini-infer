@@ -41,9 +41,9 @@ What it does differently:
 
 ## Performance
 
-One RTX PRO 6000 Blackwell Server Edition at 600 W serves Gemma 4 31B FP8 with its assistant (5 drafts) at a context of 8,184. The comparison is with vLLM v0.34.0, with the same drafter and draft count. No row compares two hosts.
+One RTX PRO 6000 Blackwell Server Edition at 600 W serves Gemma 4 31B FP8 with its assistant (5 drafts) at a context of 8,184. The comparison is between llm-mini-infer 0.9.0 and vLLM v0.34.0, with the same drafter and draft count ([record](bench/reports/v0.9.0/README.md)). No row compares two hosts. 0.10.0 was measured against 0.9.0 only: see the [changelog](CHANGELOG.md#0100).
 
-| Gemma 4 31B FP8 | llm-mini-infer | vLLM v0.34.0 | Difference |
+| Gemma 4 31B FP8 | llm-mini-infer 0.9.0 | vLLM v0.34.0 | Difference |
 |---|---|---|---|
 | Time per output token at 1 in flight, scene (ms) | 5.74 | 7.01 | 18% less (17.5% to 18.8%) |
 | Time per output token at 1 in flight, chat (ms) | 15.87 | 16.26 | within ±5%: no ranking |
@@ -63,7 +63,7 @@ You need an SM120 GPU with enough memory, such as the RTX PRO 6000 Blackwell (96
 export LLM_MINI_INFER_API_KEY=$(openssl rand -hex 16)
 docker run -d --name llm-mini-infer --gpus all --init -p 8000:8000 \
     -v llm-mini-infer-cache:/cache -e LLM_MINI_INFER_API_KEY \
-    ghcr.io/deftinfer/llm-mini-infer:0.9.0 serve \
+    ghcr.io/deftinfer/llm-mini-infer:0.10.0 serve \
     --set model.path=RedHatAI/gemma-4-31B-it-FP8-block \
     --set speculative.model=google/gemma-4-31B-it-assistant
 docker logs -f llm-mini-infer            # wait for "ready in N s: http://0.0.0.0:8000"

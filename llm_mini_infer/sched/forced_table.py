@@ -19,10 +19,10 @@ the draft chain (`runner.cuda.overrides`). Verification is unchanged: a wrong ov
 - **The device table** holds the live keys in `CAPACITY` slots of (key, token), open addressing over `PROBES`
   consecutive slots from the key's base slot; slot 0 is never used (a gated row probes it, `runner.cuda.overrides`),
   and an empty slot is (0, −1). A live key whose probe slots are all taken is not learned (`full` counts each such
-  refusal; logged once) but remembered with its token (`refused`, as many as dead keys), so a later sighting with
-  another token kills it; it is tried again at its next sighting. Dead keys are remembered up to `MAX_DEAD`, the oldest
-  forgotten first (`forgotten`; refused keys past the same bound are dropped uncounted): a forgotten key can be learned
-  again, which costs acceptance at worst.
+  refusal; logged once, at INFO: it costs some acceptance, no reply) but remembered with its token (`refused`, as many
+  as dead keys), so a later sighting with another token kills it; it is tried again at its next sighting. Dead keys are
+  remembered up to `MAX_DEAD`, the oldest forgotten first (`forgotten`; refused keys past the same bound are dropped
+  uncounted): a forgotten key can be learned again, which costs acceptance at worst.
 - **Ageing.** Each slot keeps the step its key was last seen (learned, or sighted forced with its token; the clock is
   the scheduler's step id). A key that finds its probe slots all taken takes the slot of the stalest of their keys if
   that key has gone unseen for at least `AGE` steps and is not sighted in the same step, while fewer than a step's
@@ -171,9 +171,9 @@ class ForcedTable:
             self._bound_refused()
             return
         if not self.full:
-            log.warning("draft overrides: the forced-token table refused a live key: its probe slots are taken and "
-                        "none could age (keys age after %d steps unseen, 0: never; not while a step's changes wait) "
-                        "(%d slots, %d live keys; logged once)", self.age, m + 1, len(self.live))
+            log.info("draft overrides: the forced-token table refused a live key: its probe slots are taken and none "
+                     "could age (keys age after %d steps unseen, 0: never; not while a step's changes wait) (%d slots, "
+                     "%d live keys; logged once)", self.age, m + 1, len(self.live))
         self.full += 1
         self.refused[k] = t
         self._bound_refused()

@@ -1,6 +1,6 @@
 # Benchmarks
 
-This page summarizes two records of comparisons on one GPU:
+0.10.0 has no record of its own: the [changelog](../CHANGELOG.md#0100) gives its speed against 0.9.0. This page summarizes two records of comparisons on one GPU:
 - [bench/reports/v0.9.0/](../bench/reports/v0.9.0/README.md): llm-mini-infer at the commit whose engine 0.9.0 ships, against vLLM v0.34.0.
 - [bench/reports/v0.8.0/](../bench/reports/v0.8.0/README.md): llm-mini-infer 0.8.0 against vLLM v0.33.0 and SGLang v0.5.23. SGLang and batch invariance under load were not measured again, so [those cells](#the-v080-record) are that record's.
 
@@ -134,4 +134,4 @@ The benchmark's llm-mini-infer ran with the image's configuration file and `--se
 - Not that reproducible answers are llm-mini-infer's alone: vLLM v0.34.0 repeated 199 of 200 answers at 1 in flight, and vLLM v0.33.0 gave 500 of 500 under load on Gemma 4 with DeepGEMM off.
 - Not that invariance is free: in the v0.8.0 record it cost llm-mini-infer 4.2% of chat throughput on Gemma 4 at 64 in flight, on one host. It was not measured again.
 - Not that SGLang v0.5.23's deterministic mode reproduces Gemma 4's answers: in the v0.8.0 record it gave nearly every image one answer.
-- Not that llm-mini-infer's Qwen3.8 answers are always identical: 496 of 500 were under load in the v0.8.0 record, and [batch invariance](architecture.md#batch-invariance) lists a rare difference on a resume from the cache.
+- Not that llm-mini-infer's Qwen3.8 answers are always identical: 496 of 500 were under load in the v0.8.0 record, and [batch invariance](architecture.md#batch-invariance) lists the cases where a resume from the cache can still differ.

@@ -15,6 +15,8 @@ stalest key's slot to a new key)."""
 
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 import pytest
 import torch
@@ -353,7 +355,7 @@ def test_the_hash_is_horners_sum_with_int64_wraparound() -> None:
     assert ((h >> ft.SHIFT) & (ft.CAPACITY - 1)).tolist() == ft.base_slot(h.numpy()).tolist()
 
 
-def test_the_table_learns_kills_coalesces_and_forgets() -> None:
+def test_the_table_learns_kills_coalesces_and_forgets(caplog) -> None:
     t = ft.ForcedTable(capacity=16, max_dead=3)
     h = np.array([1 << 41, 2 << 41, 3 << 41], np.int64)
     t.observe(h[:2], np.array([7, 8]), np.array([True, True]), 1)
@@ -374,8 +376,10 @@ def test_the_table_learns_kills_coalesces_and_forgets() -> None:
     assert t.lookup(h[:1]).tolist() == [4]
     full = ft.ForcedTable(capacity=8)  # one base slot: PROBES - 1 room past slot 0's skip, then full
     keys = [(x << 3) | (1 << 40) for x in range(8)]
-    for x in keys:
-        full.observe(np.array([x], np.int64), np.array([1]), np.array([True]), 1)
+    with caplog.at_level(logging.INFO, logger=ft.log.name):
+        for x in keys:
+            full.observe(np.array([x], np.int64), np.array([1]), np.array([True]), 1)
+    assert [(r.levelno, "refused a live key" in r.getMessage()) for r in caplog.records] == [(logging.INFO, True)]
     assert full.learned == ft.PROBES
     refused = [x for x in keys if x not in full.live]
     assert full.full == len(refused) and set(full.refused) == set(refused)
