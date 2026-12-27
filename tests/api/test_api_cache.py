@@ -1,6 +1,6 @@
-"""The prefix cache end to end: the real server (launcher, engine and frontend processes) against the strict fake
-runner, with the Qwen3.8 tokenizer and chat template. Outputs are predicted from the true context (the fake's tokens
-depend on it), so a hit that reused the wrong prefix would change them."""
+"""The prefix cache end to end with the strict fake runner and the real server (launcher, engine and frontend).
+The tests use Qwen3.8's tokenizer and chat template. The stop string test also runs on Gemma 4. The fake's tokens
+depend on the whole context, so a hit that reused the wrong prefix would change them."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ import pytest
 from llm_mini_infer.render.messages import to_template_messages
 
 from ..support.api_cache_cases import KW, SYSTEM
-from ..support.api_util import Predictor, Server, content_of
-from ..support.fixtures import require_qwen
+from ..support.api_util import Predictor, Server, content_of, env_has_model
+from ..support.fixtures import QWEN, model_dir, require_qwen
 
 
 @pytest.fixture(scope="module")
@@ -108,6 +108,37 @@ def test_multi_turn_reuses_the_first_turn(server) -> None:
     r2, p2 = ask(server, turn2, seed=22, cache_salt="chat")
     # the hint ends turn 1's user message; the rest of turn 1's prompt is the generation prompt, rendered the same
     assert cached(r2) >= len(p1) - 16 and p2[:cached(r2)] == p1[:cached(r2)]
+
+
+@pytest.mark.parametrize("model", [QWEN, model_dir("gemma-4-31b-it")], ids=["hybrid", "window"])
+def test_next_turn_after_a_stop_string(tmp_path, model) -> None:
+    """The frontend withholds the eleventh token as a stop string. The finish checkpoint includes that token, and
+    the engine can run further before it gets the abort. The next turn repeats only the ten visible tokens, so it
+    resumes at the decode checkpoint at position 64."""
+    if not env_has_model(model):
+        pytest.skip(f"{model} is absent: uv run tests/scripts/fetch_fixtures.py")
+    pred = Predictor(model) if model == QWEN else Predictor(model, vocab=262_144, eos_ids=(1, 106, 50))
+    kw = {"enable_thinking": model != QWEN}  # both templates repeat the generation prompt in the next turn
+    first = [{"role": "user", "content": "Describe a red lamp. " * 9}]
+    prompt = pred.prompt(first, **kw)
+    seed = 4  # the eleventh token's text first occurs there in both replies
+    tokens = pred.tokens(prompt, seed, 11)
+    _, pieces = pred.text(prompt, tokens)
+    stop = pieces[-1]
+    with Server(model, tmp_path, extra={"dev": {"cache": {"decode_checkpoint_interval": 64}}}).start() as srv:
+        events = srv.stream({"messages": first, "chat_template_kwargs": kw, "seed": seed,
+                             "max_tokens": 32, "stop": [stop]})
+        reply = content_of(events)
+        second = [*first, {"role": "assistant", "content": reply}, {"role": "user", "content": "And a green one?"}]
+        status, r = srv.post("/v1/chat/completions", {"messages": second, "chat_template_kwargs": kw, "max_tokens": 1})
+    assert events[-1] == "[DONE]" and events[-2]["choices"][0]["stop_reason"] == stop
+    assert reply == "".join(pieces[:-1])
+    assert status == 200, r
+    history = prompt + tokens[:-1]
+    next_prompt = pred.prompt(second, **kw)
+    assert len(prompt) < 64 < len(history)
+    assert next_prompt[:len(history)] == history and next_prompt[len(history)] != tokens[-1]
+    assert cached(r) == 64
 
 
 def test_salt_isolates(server) -> None:
