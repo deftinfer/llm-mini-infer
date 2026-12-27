@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+Breaking:
+- The operator setting `runner.cuda.fp8_cold_prefill`, retired in 0.10.0, is removed. A configuration that sets it fails the load (exit 2) at any value, `fp8` and `reuse` included, with ``Object contains unknown field `fp8_cold_prefill` - at `$.runner.cuda` ``. 0.10.0 starts without it too, so remove it before the upgrade. No reply changes: 0.10.0 ignored the setting.
+
 ## 0.10.0
 
 This release makes Gemma 4 faster, keeps the cached turns of its conversations under load, and moves to new libraries (CUDA 13.2, torch 2.16, FlashInfer 0.7.8, llguidance 1.11). On one RTX PRO 6000 Blackwell Server Edition at 600 W, against 0.9.0 and with one request in flight, Gemma 4 31B FP8 takes 12% less time for a scene request (an image, and JSON under a schema; over the prompts that both releases answer alike) and 5% less for a chat request. With 64 in flight it serves 5.8% and 2.3% more requests a second. Qwen3.8 27B FP8's speed is within about 1%; on scene requests its replies are 5% longer on average, so all of them together take 2.7% more time. Settings that 0.9.0 retired and a few dev settings and metrics are removed: [Upgrading from 0.9.0](docs/operations.md#upgrading-from-090) says what to check.

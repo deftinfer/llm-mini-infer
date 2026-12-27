@@ -496,9 +496,10 @@ def test_a_refusal_names_the_file_only_for_its_own_values(tmp_path, monkeypatch,
     (tmp_path / "scalar.yaml").write_text("server: 8001\n")  # the override cannot go in: the file's and its
     refused_on_both_routes(caplog, monkeypatch, tmp_path / "scalar.yaml", ["--port", "9000"], "server is not a group",
                            f"configuration {tmp_path / 'scalar.yaml'} and the command line: ")
-    refused_on_both_routes(caplog, monkeypatch, good, ["--set", "runner.cuda.fp8_cold_prefill=bf16"],
-                           'runner.cuda.fp8_cold_prefill "bf16": retired after 0.9.0',
-                           "configuration from the command line (runner.cuda.fp8_cold_prefill): ")
+    monkeypatch.setitem(config.RETIRED_OPERATOR, "server.stop_with_parent", ("0.9.0", (False,), "it never stops"))
+    refused_on_both_routes(caplog, monkeypatch, good, ["--set", "server.stop_with_parent=true"],
+                           "server.stop_with_parent true: retired after 0.9.0",
+                           "configuration from the command line (server.stop_with_parent): ")
     for extra, key, text in ((["--set", "server.port=x"], "server.port", "Expected `int`, got `str`"),
                              (["--set", "dev.runner.cuda.nope=1"], "dev.runner.cuda.nope", "unknown field `nope`")):
         refused_on_both_routes(caplog, monkeypatch, good, extra, text, f"configuration from the command line ({key}): ")
@@ -519,8 +520,8 @@ DELETED = [  # (group, key, a value it took): every deleted setting, refused wha
     ("speculative", "method", "mtp"),  # one value, mtp, the only method there is
     ("dev.runner.cuda", "fp8_small_m", 0),  # the small-M FP8 GEMM's switch; 0 its last default
     ("dev.runner.cuda", "prefill_split_from", 8192),  # added and removed between two releases: unknown, as any
-    # operator settings past their grace release, 0.9.0
-    ("server", "num_frontends", 1), ("server", "request_id_header", True),
+    # operator settings past their grace release (0.9.0; the last one 0.10.0)
+    ("server", "num_frontends", 1), ("server", "request_id_header", True), ("runner.cuda", "fp8_cold_prefill", "fp8"),
 ]
 
 
@@ -629,98 +630,52 @@ def test_a_retired_operator_setting_loads_at_its_old_default_with_a_warning(tmp_
     assert config.load(None, {"server.stop_with_parent": False}).server.stop_with_parent is False
 
 
-def test_a_retired_operator_setting_loads_at_a_noted_value_with_its_note(tmp_path, caplog) -> None:
-    """A retired operator setting's notes by value (`config.RETIRED_OPERATOR`'s fourth element): runner.cuda.
-    fp8_cold_prefill, retired after 0.9.0, loads at its old default, `reuse`, and at `fp8`, from a file or an override,
-    without it and each with its own warning; `bf16`, or a value that is not one of them (a type that merely compares
-    equal included), is refused naming the values still accepted."""
-    import logging
-
-    import pytest
-    import yaml
-
-    name = "runner.cuda.fp8_cold_prefill"
-    head = f"{name}: retired after 0.9.0 (every prompt is computed and reused on the FP8 path): ignored "
-    warned = {"reuse": head + "at its old default, reuse, which now runs the FP8 path; remove it",
-              "fp8": head + "at fp8, which is what holds; remove it"}
-    path = tmp_path / "config.yaml"
-    for value, want in warned.items():
-        path.write_text(yaml.safe_dump({"runner": {"cuda": {"fp8_cold_prefill": value}}}))
-        for path_, overrides in ((str(path), {}), (None, {name: value})):
-            caplog.clear()
-            with caplog.at_level(logging.WARNING, logger="llm_mini_infer.config"):
-                cfg = config.load(path_, overrides)
-            assert [r.getMessage() for r in caplog.records] == [want]
-            assert not hasattr(cfg.runner.cuda, "fp8_cold_prefill")
-    for value, shown in (("bf16", '"bf16"'), ("FP8", '"FP8"'), (True, "true"), (8, "8")):
-        with pytest.raises(ValueError) as err:
-            config.load(None, {name: value})
-        assert str(err.value) == (f"invalid configuration: {name} {shown}: retired after 0.9.0 (every prompt is "
-                                  'computed and reused on the FP8 path): only its old default, "reuse", and "fp8" '
-                                  "are still accepted; remove it")
-
-
-RETIRED_OPERATOR = [  # (dotted name, its release, its old default, another value, the values still accepted, the
-    # warning's note)
-    ("runner.cuda.fp8_cold_prefill", "0.9.0", "reuse", "bf16", 'its old default, "reuse", and "fp8" are',
-     "at its old default, reuse, which now runs the FP8 path"),
-]
 START = """
-import sys
-from llm_mini_infer import cli, entrypoint
+import json, os, sys
+from llm_mini_infer import cli, config, entrypoint
+for name, (release, olds, now) in json.loads(os.environ["RETIRED"]).items():
+    config.RETIRED_OPERATOR[name] = (release, tuple(olds), now)
 cli.main(sys.argv[2:]) if sys.argv[1] == "cli" else entrypoint.main(sys.argv[2:])
 """
 
 
-def start(route: str, path: Path, extra: list[str]) -> subprocess.CompletedProcess:
+def start(route: str, path: Path, extra: list[str], retired: dict | None = None) -> subprocess.CompletedProcess:
     """`llm-mini-infer serve --config <path> <extra>`, or the container's entrypoint on the same, in a process of its
-    own: its exit code and its log."""
+    own, with `retired` in `config.RETIRED_OPERATOR`: its exit code and its log."""
+    import json
     import os
 
     env = {k: v for k, v in os.environ.items() if k not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
-    env["LLM_MINI_INFER_CONFIG"] = str(path)
+    env |= {"LLM_MINI_INFER_CONFIG": str(path), "RETIRED": json.dumps(retired or {})}
     argv = ["serve", "--config", str(path), *extra] if route == "cli" else ["serve", *extra]
     return subprocess.run([sys.executable, "-c", START, route, *argv], env=env, capture_output=True, text=True,
                           timeout=120)
 
 
-@pytest.mark.parametrize(("name", "release", "old", "other", "accepted", "note"), RETIRED_OPERATOR,
-                         ids=[r[0] for r in RETIRED_OPERATOR])
-def test_retired_operator_settings_start_at_their_old_default_with_a_warning(tmp_path, monkeypatch, caplog, name,
-                                                                             release, old, other, accepted,
-                                                                             note) -> None:
+def test_a_retired_operator_setting_starts_at_its_old_default_with_a_warning(tmp_path, monkeypatch, caplog) -> None:
     """For one minor release, from a file or `--set`, on the cli and the container's entrypoint: at its old default a
     retired operator setting starts with a warning in the launcher's format that names the release (here the start then
     stops at the missing model, exit 2); any other value is refused, exit 2, naming the release."""
-    import json
-
     import yaml
 
-    assert config.RETIRED_OPERATOR[name][0] == release
-    now = config.RETIRED_OPERATOR[name][2]
-
-    def nested(value) -> dict:  # the setting at `value`, as a file's groups hold it
-        *parents, leaf = name.split(".")
-        out: dict = {leaf: value}
-        for part in reversed(parents):
-            out = {part: out}
-        return out
-
-    refused = f"{name} {json.dumps(other)}: retired after {release} ({now}): only {accepted} still accepted; remove it"
+    name, release, old, now = "server.port", "0.8.0", 8000, "the port is chosen for you"
     path = tmp_path / "config.yaml"
-    path.write_text(yaml.safe_dump(nested(other)))
-    refused_on_both_routes(caplog, monkeypatch, path, [], refused)
-    path.write_text(yaml.safe_dump({"model": {"path": str(tmp_path / "nothing")}}))
-    refused_on_both_routes(caplog, monkeypatch, path, ["--set", f"{name}={json.dumps(other)}"], refused)
-    warned = f"] {name}: retired after {release} ({now}): ignored {note}; remove it\n"
+    nothing = {"model": {"path": str(tmp_path / "nothing")}}
+    warned = f"] {name}: retired after {release} ({now}): ignored at its old default; remove it\n"
     for route in ("cli", "entrypoint"):
-        for extra in ([], ["--set", f"{name}={json.dumps(old)}"]):
-            path.write_text(yaml.safe_dump({"model": {"path": str(tmp_path / "nothing")},
-                                            **({} if extra else nested(old))}))
-            p = start(route, path, extra)
+        for extra in ([], ["--set", f"{name}={old}"]):
+            path.write_text(yaml.safe_dump(nothing | ({} if extra else {"server": {"port": old}})))
+            p = start(route, path, extra, {name: (release, [old], now)})
             assert p.returncode == 2 and p.stderr.count(warned) == 1, p.stderr[-3000:]
             assert "WARNING" in p.stderr.split(warned)[0].splitlines()[-1] and "[launcher" in p.stderr, p.stderr
             assert "has no config.json" in p.stderr.split(warned)[1], p.stderr  # past the load: the next check
+    monkeypatch.setitem(config.RETIRED_OPERATOR, name, (release, (old,), now))
+    refused = (f"{name} 8001: retired after {release} ({now}): only its old default, {old}, is still accepted; "
+               "remove it")
+    path.write_text(yaml.safe_dump({"server": {"port": 8001}}))
+    refused_on_both_routes(caplog, monkeypatch, path, [], refused)
+    path.write_text(yaml.safe_dump(nothing))
+    refused_on_both_routes(caplog, monkeypatch, path, ["--set", f"{name}=8001"], refused)
 
 
 def test_the_frontends_flag_is_gone(tmp_path) -> None:
