@@ -569,8 +569,6 @@ def _retired(data: dict[str, Any]) -> list[tuple[str, str]]:
 # or a noted value loads without it, with a warning; any other value is refused naming the release. Then each goes, and
 # the schema refuses it as unknown
 RETIRED_OPERATOR: dict[str, tuple[str, tuple[Any, ...], str] | tuple[str, tuple[Any, ...], str, dict[Any, str]]] = {
-    "server.num_frontends": ("0.8.0", (None, 1), "one frontend process serves"),
-    "server.request_id_header": ("0.8.0", (True,), "X-Request-Id is always echoed"),
     "runner.cuda.fp8_cold_prefill": ("0.9.0", ("reuse",), _FP8_PATH,
                                      {"reuse": "at its old default, reuse, which now runs the FP8 path",
                                       "fp8": "at fp8, which is what holds"}),

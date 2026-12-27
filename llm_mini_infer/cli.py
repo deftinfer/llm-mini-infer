@@ -40,12 +40,6 @@ def serve_args(s: argparse.ArgumentParser) -> argparse.ArgumentParser:
     s.add_argument("--host", help="server bind address (default: 0.0.0.0)")
     s.add_argument("--port", type=int, help="TCP port for the server (default: 8000)")
     s.add_argument(
-        "--frontends",
-        type=int,
-        help=("retired after 0.8.0: one frontend process serves; 1 is still accepted with a warning that names "
-              "server.num_frontends, any other value refused"),
-    )
-    s.add_argument(
         "--served-model-name",
         nargs="+",
         metavar="NAME",
@@ -107,8 +101,8 @@ def overrides(args: argparse.Namespace) -> dict[str, Any]:
     names = args.served_model_name
     served_name = names[0] if names and len(names) == 1 else names
     flags = {"model.path": args.model, "runner.kind": args.runner, "server.host": args.host,
-             "server.port": args.port, "server.num_frontends": args.frontends,
-             "model.served_model_name": served_name, "model.max_model_len": args.max_model_len,
+             "server.port": args.port, "model.served_model_name": served_name,
+             "model.max_model_len": args.max_model_len,
              "scheduler.max_num_seqs": args.max_num_seqs, "scheduler.max_num_batched_tokens":
              args.max_num_batched_tokens, "scheduler.max_num_queued_reqs": args.max_num_queued_reqs,
              "scheduler.max_num_queued_tokens": args.max_num_queued_tokens, "dev.cache.page_size": args.page_size,
