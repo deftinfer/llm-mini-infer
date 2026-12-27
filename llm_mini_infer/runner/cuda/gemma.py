@@ -141,6 +141,8 @@ from .step import (
     _Staging,
     _Static,
     check_free_memory,
+    copies_overlap,
+    copy_rows,
     default_decode_buckets,
     default_token_buckets,
     exact_kv_lens,
@@ -218,9 +220,9 @@ class _Arena:
         return (np.asarray(idx, np.int64)[:, None] * g + j).reshape(-1), \
             (j * self.num_pages + np.asarray(page, np.int64)[:, None]).reshape(-1)
 
-    def copy(self, src: torch.Tensor, dst: torch.Tensor) -> None:
-        """Whole pages src -> dst, either kind (every slab's chunk; gather, then scatter)."""
-        self.mem.index_copy_(1, dst, self.mem.index_select(1, src))
+    def copy(self, src: torch.Tensor, dst: torch.Tensor, *, whole: bool = False) -> None:
+        """Whole pages src -> dst, either kind (every slab's chunk; `copy_rows`, `whole` as there)."""
+        copy_rows(self.mem, 1, src, dst, whole=whole)
 
 
 class _Tables:
@@ -275,9 +277,9 @@ class _Mirror:
 
 
 class _Effects:
-    __slots__ = ("explicit", "n_admit", "n_free", "n_kvc", "n_pages", "n_wpages", "o_adm", "o_admseq", "o_f", "o_free",
-                 "o_kvc", "o_maxlen", "o_pid", "o_pidx", "o_pslot", "o_seed", "o_stop", "o_topk", "o_wid", "o_widx",
-                 "o_wslot", "terms")
+    __slots__ = ("explicit", "kvc_whole", "n_admit", "n_free", "n_kvc", "n_pages", "n_wpages", "o_adm", "o_admseq",
+                 "o_f", "o_free", "o_kvc", "o_maxlen", "o_pid", "o_pidx", "o_pslot", "o_seed", "o_stop", "o_topk",
+                 "o_wid", "o_widx", "o_wslot", "terms")
 
 
 _EMPTY = np.zeros(0, np.int64)
@@ -1527,7 +1529,7 @@ class GemmaRunner(CudaRunnerBase):
             kv = np.concatenate([plan.kv_copy_src, plan.wkv_copy_src, plan.kv_copy_dst,
                                  plan.wkv_copy_dst]).astype(np.int64)
             check_kv_copy(plan.step_id, kv, n_arena)
-            fx.o_kvc = st.put(kv)
+            fx.o_kvc, fx.kvc_whole = st.put(kv), copies_overlap(kv)
         fx.explicit = stage_explicit(plan, m, st, self.cfg.vocab_size) if self.penalties else None
         return fx
 
@@ -1560,7 +1562,7 @@ class GemmaRunner(CudaRunnerBase):
             t.wpage_table[st.i(fx.o_wslot, n), st.i(fx.o_widx, n)] = st.i(fx.o_wid, n).to(torch.int32)
         if fx.n_kvc:  # copy-on-write of shared partial pages of either kind: whole arena pages
             n = fx.n_kvc
-            self.arena.copy(st.i(fx.o_kvc, n), st.i(fx.o_kvc + n, n))
+            self.arena.copy(st.i(fx.o_kvc, n), st.i(fx.o_kvc + n, n), whole=fx.kvc_whole)
         if fx.terms is not None:  # penalties and the logit bias: the admissions' rows, then the explicit rows' tokens
             apply_admit(t.pen, fx.terms, st)
         if fx.explicit is not None:

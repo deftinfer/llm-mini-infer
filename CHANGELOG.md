@@ -33,6 +33,7 @@ Changed:
 - What a library prints after the engine has stopped (triton 3.9 lists there what Python did not free) stays out of the log. If the engine crashes or hangs there, the launcher logs a warning with the signal's name and the printed lines.
 - The spaces and tabs at the end of a request header's value are dropped, as RFC 9110 asks. An API key that ends in some works with and without them.
 - The README names the minimum NVIDIA driver, 580 (#41).
+- A step copies cached states and pages in parts of at most 256 MiB (at least one state or page a part), where it copied them all at once.
 - Under speculative decoding, a request that a stop string ends now logs its `verify_steps` and `verify_tokens` and is observed in `llm_mini_infer:request_tokens_per_verify_step`. It logged `-` and was left out (#80). Its counts run up to the step that held the stop string, that step's tokens after it included. So the log lines of such requests no longer sum to the `vllm:spec_decode_*` counters, which count the steps until the engine's abort. See [Observability](docs/architecture.md#observability).
 
 Fixed:

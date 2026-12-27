@@ -27,6 +27,7 @@ from . import sync_check
 from .penalties import PenaltyTables, commit_mtp, stage_admit
 
 PROFILE_MARGIN_BYTES = 512 << 20  # left unused on top of the measured peak (fragmentation, lazy allocations)
+COPY_PART_BYTES = PROFILE_MARGIN_BYTES // 2  # the most a part of `copy_rows` takes: it fits in the margin
 CPU_POOL_BYTES = 1 << 30  # pool memory reported on CPU unless dev.runner.cuda.memory_gb says otherwise
 _HOOK_CHUNK = 256  # tokens per logits-hook call (256 × 248k × 4 B = 254 MB of fp32 logits)
 _LEAD_CYCLES = 200_000_000  # a device sleep of about 70-100 ms (2-3 GHz) ahead of a timed profile step
@@ -272,6 +273,23 @@ def _bucket(buckets: list[int], n: int) -> int | None:
         if b >= n:
             return b
     return None
+
+
+def copies_overlap(ids: np.ndarray) -> bool:
+    """Whether a source of a plan's copies (`ids`: the sources, then as many destinations) is also a destination."""
+    src, dst = np.split(ids, 2)
+    return bool(np.isin(src, dst).any())
+
+
+def copy_rows(t: torch.Tensor, dim: int, src: torch.Tensor, dst: torch.Tensor, *, whole: bool = False) -> None:
+    """Copy the rows `src` of `t` along `dim` onto its rows `dst`, at most `COPY_PART_BYTES` (and at least one row) at a
+    time: each part is gathered, then scattered, in memory that the memory profile's margin holds. `whole`: gather every
+    row first, for copies that overlap (`copies_overlap`): a plan's sources are all read before any destination is
+    written (`sched.plan`)."""
+    n = src.shape[0]
+    part = n if whole else max(1, COPY_PART_BYTES // (t.numel() // t.shape[dim] * t.element_size()))
+    for i in range(0, n, part):
+        t.index_copy_(dim, dst[i:i + part], t.index_select(dim, src[i:i + part]))
 
 
 def mtp_verify(s: _Static, tb: Any, r_slot: torch.Tensor, rp: int, cr: int, st: int,
