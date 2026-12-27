@@ -564,23 +564,17 @@ def _retired(data: dict[str, Any]) -> list[tuple[str, str]]:
 
 
 # Operator settings retired (CHANGELOG.md): the release they were retired after, the values their old default took (the
-# last one shown), what holds now and, optionally, notes by value: a noted value loads too, and its warning says what it
-# gets in place of "at its old default". For one minor release a file or an override that sets one to its old default
-# or a noted value loads without it, with a warning; any other value is refused naming the release. Then each goes, and
-# the schema refuses it as unknown
-RETIRED_OPERATOR: dict[str, tuple[str, tuple[Any, ...], str] | tuple[str, tuple[Any, ...], str, dict[Any, str]]] = {
-    "runner.cuda.fp8_cold_prefill": ("0.9.0", ("reuse",), _FP8_PATH,
-                                     {"reuse": "at its old default, reuse, which now runs the FP8 path",
-                                      "fp8": "at fp8, which is what holds"}),
-}
+# last one shown) and what holds now. For one minor release a file or an override that sets one to its old default loads
+# without it, with a warning; any other value is refused naming the release. Then each goes, and the schema refuses it
+# as unknown
+RETIRED_OPERATOR: dict[str, tuple[str, tuple[Any, ...], str]] = {}
 
 
 def _retired_operator(data: dict[str, Any]) -> None:
-    """The retired operator settings (`RETIRED_OPERATOR`) a file or override sets: each at its old default or a noted
-    value is taken out of `data` with a warning; any other value is refused (`Refused`) naming the release."""
+    """The retired operator settings (`RETIRED_OPERATOR`) a file or override sets: each at its old default is taken out
+    of `data` with a warning; any other value is refused (`Refused`) naming the release."""
     warned, refused, names = [], [], []
-    for name, (release, olds, now, *rest) in RETIRED_OPERATOR.items():
-        notes: dict[Any, str] = rest[0] if rest else {}
+    for name, (release, olds, now) in RETIRED_OPERATOR.items():
         *parents, leaf = name.split(".")
         node: Any = data
         for p in parents:
@@ -588,18 +582,13 @@ def _retired_operator(data: dict[str, Any]) -> None:
         if not isinstance(node, dict) or leaf not in node:
             continue
         value = node[leaf]
-        also = [v for v in notes if v not in olds]  # noted values beside the old default's
-        found = [old for old in (*olds, *also) if value is old or (type(value) is type(old) and value == old)]
-        if found:  # True is not 1
+        if any(value is old or (type(value) is type(old) and value == old) for old in olds):  # True is not 1
             del node[leaf]
-            warned.append(f"{name}: retired after {release} ({now}): ignored "
-                          f"{notes.get(found[0], 'at its old default')}; remove it")
+            warned.append(f"{name}: retired after {release} ({now}): ignored at its old default; remove it")
         else:
             names.append(name)
-            accepted = f"its old default, {json.dumps(olds[-1])}, " + (
-                f"and {' and '.join(json.dumps(v) for v in also)} are" if also else "is")
-            refused.append(f"{name} {json.dumps(value, default=str)}: retired after {release} ({now}): only "
-                           f"{accepted} still accepted; remove it")
+            refused.append(f"{name} {json.dumps(value, default=str)}: retired after {release} ({now}): only its old "
+                           f"default, {json.dumps(olds[-1])}, is still accepted; remove it")
     for warning in warned:  # also beside a refusal: both are to fix
         log.warning("%s", warning)
     if refused:
@@ -608,11 +597,10 @@ def _retired_operator(data: dict[str, Any]) -> None:
 
 def load(path: str | None, overrides: dict[str, Any]) -> Config:
     """YAML file, then dotted overrides (`scheduler.max_num_seqs: 128`), validated against the schema. A retired
-    operator setting is dropped with a warning at its old default (or a value it notes) and refused at any other value,
-    first. The state fields are refused (a value there would be used as given, or overwritten), and so are dev settings
-    given outside the dev group, naming where they go, and removed dev settings or values, naming what holds now. A
-    refusal of the settings themselves is a `Refused` that names them; a file that is not a YAML mapping, a plain
-    ValueError."""
+    operator setting is dropped with a warning at its old default and refused at any other value, first. The state
+    fields are refused (a value there would be used as given, or overwritten), and so are dev settings given outside the
+    dev group, naming where they go, and removed dev settings or values, naming what holds now. A refusal of the
+    settings themselves is a `Refused` that names them; a file that is not a YAML mapping, a plain ValueError."""
     data: dict[str, Any] = {}
     if path:
         try:
