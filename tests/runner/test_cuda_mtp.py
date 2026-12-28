@@ -22,8 +22,8 @@ from llm_mini_infer.sched.plan import FOLD_ALL, SAMPLE, PlanBuilder, reserve_pos
 
 from ..support import tiny_qwen
 from ..support.fake_grammar import FakeGrammar
-from ..support.mtp_common import EOS, draft_positions_spy, seq
-from ..support.qwen_mtp import Run
+from ..support.mtp_common import EOS, MANY_SLOTS, Slots, draft_positions_spy, seq
+from ..support.qwen_mtp import Run, check_slots
 from ..support.qwen_mtp import model as model  # the fixture
 
 
@@ -190,6 +190,30 @@ def test_drafter_kv_and_drafts_at_a_cache_hit(model) -> None:
     common = sorted(set(cold) & set(hit))
     assert len(common) >= 3
     assert all(cold[s] == hit[s] for s in common), [(s, cold[s], hit[s]) for s in common if cold[s] != hit[s]]
+
+
+@pytest.mark.parametrize("oracle", [False, True], ids=["drafter", "oracle"])
+def test_drafts_on_several_slots_are_those_of_one_slot(model, oracle) -> None:
+    """Five requests of different lengths on three slots. The last two wait, then take the first two slots that become
+    free. Some steps hold explicit rows beside verify rows. Each slot's drafts are those that its request's committed
+    sequence gives alone on one slot (`qwen_mtp.check_slots`). A drafter that read another row's hidden state or KV, or
+    stored its drafts in another slot, changes no token but fails here. The random MTP layer's drafts are almost never
+    accepted, so the oracle variant (a random number of each slot's drafts right) also covers drafts made after
+    accepted ones."""
+    ref = None
+    if oracle:
+        base = Run(model, 0, max_num_seqs=3)
+        for i, (p, n) in enumerate(MANY_SLOTS):
+            base.add(i, p, max_tokens=n)
+        ref = base.run().out
+    r = Run(model, 3, max_num_seqs=3)
+    for i, (p, n) in enumerate(MANY_SLOTS):
+        r.add(i, p, max_tokens=n)
+    rec = Slots(r, ref, np.random.default_rng(4))
+    r.run()
+    if ref is not None:
+        assert r.out == ref
+    check_slots(rec, Run(model, 3, max_num_seqs=1), near=1e-3, oracle=oracle)
 
 
 @pytest.mark.parametrize("params", [(0.0, 1.0, 0), (0.8, 1.0, 0), (1.0, 0.9, 20)])
