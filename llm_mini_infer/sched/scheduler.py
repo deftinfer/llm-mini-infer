@@ -98,6 +98,7 @@ from ..engine.messages import (
     FinishReason,
 )
 from ..grammar import GrammarError
+from ..grammar.engine import Prefix
 from ..logutil import traceback_without_messages
 from .draft_counts import DraftCounts
 from .forced_table import CONTEXT, MAX_DELTAS, START, ForcedTable, grammar_id, hashes
@@ -160,8 +161,8 @@ MAX_LOGPROBS = 20  # runner.base.MAX_LOGPROBS: the top entries a sample's logpro
 def forced_logprobs(tokens: list[int]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The logprobs of tokens no sampler drew (the forced prefix, the EOS-free finish), as `process` carries them (each
     token's logprob [n], the top ids [n, MAX_LOGPROBS], their logprobs): each one's mask allows it alone
-    (`Grammars.forced_prefix`, a stopped grammar's one EOS), so its logprob is 0 whatever the logits, and the rest of
-    its top entries are the lowest other ids at −inf, as a sampled step under that mask gives them
+    (`Prefix.strict`, a stopped grammar's one EOS), so its logprob is 0 whatever the logits, and the rest of its top
+    entries are the lowest other ids at −inf, as a sampled step under that mask gives them
     (`runner.base.LogprobRows`)."""
     n = len(tokens)
     ids = np.zeros((n, MAX_LOGPROBS), np.int32)
@@ -380,9 +381,9 @@ class Req:
         self.future: Any = None
         self.matcher = None
         self.aside: tuple[Any, Any, list[int]] | None = None
-        # The forced prefix (architecture.md, "Grammar-aware heads"): the tokens its grammar forces at its start (cut
-        # before a stop token), and the output tokens it was given that its frontend has not received yet (forced ones,
-        # while the chunk that computes them is in flight, or after a preemption dropped their result)
+        # The forced prefix (architecture.md, "Grammar-aware heads"): the tokens its grammar forces at its start (cut by
+        # `_set_grammar`), and the output tokens it was given that its frontend has not received yet (forced ones, while
+        # the chunk that computes them is in flight, or after a preemption dropped their result)
         self.forced: tuple[int, ...] = ()
         self.unrep: list[int] = []
         self.logprobs = msg.logprobs  # its tokens' logprobs, with this many top entries (-1: none)
@@ -1054,13 +1055,16 @@ class Scheduler:
         """Whether a request's grammar gives it a forced prefix: not when its frontend ends it on stop strings."""
         return self.forced_prefix and not stop_strings
 
-    def _set_grammar(self, req: Req, compiled: Any, forced: tuple[int, ...] | None) -> None:
+    def _set_grammar(self, req: Req, compiled: Any, forced: Prefix | None) -> None:
         """The request's compiled grammar and, when it wants one, its forced prefix: the build's (`forced`), or else
         `Grammars.forced_prefix`'s (computed here without compile threads, a cache hit with them), cut before a stop
-        token."""
+        token. The end of a key, past `Prefix.strict`, is for a request that takes the token the model prefers: at
+        temperature 0, without a penalty or a bias, and without logprobs, since that token's is not 0."""
         req.compiled = compiled
         if self._wants_prefix(req.stop_strings):
             f = forced if forced is not None else self.grammars.forced_prefix(req.grammar)
+            if req.temperature > 0 or req.logprobs >= 0 or req.pen is not None or req.bias is not None:
+                f = f[:f.strict]
             stop = {*req.stop_ids.tolist(), *(() if req.ignore_eos else self.eos_ids.tolist())}
             req.forced = f[:next((j for j, t in enumerate(f) if t in stop), len(f))]  # cut before a stop token
 

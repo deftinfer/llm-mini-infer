@@ -339,9 +339,9 @@ class DevImageConfig(_Group):
 
 class DevStructuredOutputConfig(_Group):
     threads: int | None = None  # llguidance's mask-filling threads; default: 1 (GRAMMAR_THREADS)
-    # The forced prefix (architecture.md, "Grammar-aware heads"): the tokens a grammar forces at its start go into the
-    # request's final prefill chunk as decided output tokens, not sampled in steps of their own. Default: on with
-    # structured output
+    # The forced prefix (architecture.md, "Grammar-aware heads"): the tokens a grammar forces at its start, and for some
+    # greedy requests the end of a key after them, go into the request's final prefill chunk as decided output tokens,
+    # not sampled in steps of their own. Default: on with structured output
     forced_prefix: bool | None = None
     # The EOS-free finish (architecture.md, "Grammar-aware heads"): once a request's grammar has stopped (only the EOS
     # may follow), it finishes at once with the EOS appended and counted, unless it is alone in the step in flight.

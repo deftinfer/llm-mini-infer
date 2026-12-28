@@ -7,6 +7,7 @@ Breaking:
 
 Changed:
 - Qwen3.8 on CUDA: FlashInfer's GDN prefill now writes a step's mid-prompt checkpoints into the state pool itself, in the step's one call. Before, the runner cut the rows at each checkpoint and made a call for each part (#131). A prefill step with such checkpoints is faster on the GPU and the host. The replies do not change: the outputs, states and checkpoints have the same bits. The checkpoints' workspace is gone (96 MiB on Qwen3.8 27B at the default `scheduler.max_num_batched_tokens`), so the KV pool can be larger. The start compiles the prefill's kernel beside the load of the weights.
+- Under the `guidance` backend, a greedy reply to a JSON schema can have one more token in its forced prefix: the `":` at the end of a key, mostly the first. On Gemma 4 this is before a number, on Qwen3.8 before a boolean. Such a reply can take one step less. Without drafts there is mostly no room for this token. The grammar allows other tokens there, so this rests on what the models write: Gemma 4 31B and Qwen3.8 27B always chose this token when we measured them. If another model or a fine-tune prefers a different one, its reply can differ from before. Sampled requests, and requests with `logprobs`, a `logit_bias` or a penalty, keep the prefix they had ([the end of a key](docs/architecture.md#grammar-aware-heads)).
 
 ## 0.10.0
 

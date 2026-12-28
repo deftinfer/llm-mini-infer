@@ -30,6 +30,7 @@ longer on many threads than on one: `dev.structured_output.threads` is 1 by defa
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections import deque
@@ -52,6 +53,20 @@ CACHE_SIZE, CACHE_BYTES = 128, 512 << 20
 # of the compile's CPU time
 BYTES_PER_TEXT_BYTE, BYTES_PER_CPU_SECOND = 8, 150_000_000
 FORCED_MAX = 16  # the most tokens a grammar's forced prefix takes (`Grammars.forced_prefix`)
+KEY_END = b'":'  # the end of a key in compact JSON, and how the value after it can start (`LLGuidance.key_end`)
+VALUE_STARTS = (b'"', b"[", b"{", b'{"', *(bytes([c]) for c in b"-0123456789tfn"))
+
+
+class Prefix(tuple[int, ...]):
+    """A grammar's forced prefix (`Grammars.forced_prefix`). A mask allows each of its first `strict` tokens alone. At
+    most one more follows: the end of a key, where the mask allows other tokens too (`LLGuidance.key_end`)."""
+
+    strict: int
+
+    def __new__(cls, tokens: Sequence[int], strict: int) -> Prefix:
+        self = super().__new__(cls, tokens)
+        self.strict = strict
+        return self
 
 
 class Matcher(Protocol):
@@ -94,6 +109,8 @@ class Backend(Protocol):
     # buffer or call that `fill` shares
     def only(self, m: Any, token: int, own: bool = False) -> bool: ...
 
+    # Optional: `key_end(m, out)`, the token that ends a key after the forced prefix `out` (`LLGuidance.key_end`)
+
 
 def words(vocab_size: int) -> int:
     """int32 words of one mask."""
@@ -125,6 +142,11 @@ class LLGuidance:
         self.vocab_size, self.eos, self.threads = vocab_size, tuple(eos), threads
         self._one = np.zeros((1, words(vocab_size)), np.int32)  # `only`'s mask, on the engine thread
         self._own = threading.local()  # `only`'s mask on another thread (a build job's): its `one`
+        # `key_end`'s token, if the tokenizer has one, and the starts of a value that it does not split from it
+        split = self.tokenizer.tokenize_bytes
+        end = split(KEY_END)
+        self._key_end = end[0] if len(end) == 1 else None
+        self._joined = [split(s) for s in VALUE_STARTS if split(KEY_END + s)[0] != self._key_end]
         self.build_s = time.perf_counter() - t0
 
     def compile(self, text: str) -> Any:
@@ -165,6 +187,23 @@ class LLGuidance:
         return 0 <= token < self.vocab_size and np.count_nonzero(w) == 1 and \
             int(w[0].view(np.uint32)[token >> 5]) == 1 << (token & 31)
 
+    def key_end(self, m: Any, out: Sequence[int]) -> int | None:
+        """The token `":` where the tokenizer writes it next, whatever value follows; else None. `out`: the tokens of a
+        JSON text up to the matcher's state, at which the grammar's fixed text has to be the end of a key.
+
+        llguidance does not force the token when others could reach past it, also some that the tokenizer never writes
+        there: before a number `"` and `:-` could replace `":`, but Gemma 4's tokenizer splits `{"n":-5}` into `{"`,
+        `n`, `":`, `-`, `5`. Qwen3.8's writes `":-`, so there the value must not start with a minus sign. Only the
+        value's start can change the token before it: the tokens of a BPE text are the only ones in which each pair of
+        neighbours, tokenized alone, stays that pair."""
+        tok, end = self.tokenizer, self._key_end
+        if end is None or m.compute_ff_bytes() != KEY_END:
+            return None
+        text = tok.decode_bytes(list(out)) + KEY_END
+        if re.sub(rb"\\.", b"", text).count(b'"') % 2 or tok.tokenize_bytes(text) != [*out, end]:
+            return None  # its quote starts a string or is escaped in one, or the tokenizer writes other tokens
+        return None if any(m.validate_tokens([end, *s]) > len(s) for s in self._joined) else end
+
 
 class Built(NamedTuple):
     """What a build job (`Grammars.submit`) returns from its thread: the compiled grammar or its `GrammarError` (a
@@ -172,7 +211,7 @@ class Built(NamedTuple):
     compile's ns (None: the grammar was cached, the job computed its prefix only) and CPU ns."""
 
     got: Any
-    forced: tuple[int, ...] | None
+    forced: Prefix | None
     ns: int | None
     cpu_ns: int
 
@@ -201,7 +240,7 @@ class Grammars:
         self.wake = wake  # called on a job's thread when its build is done (the engine loop's wake-up)
         self.eos = frozenset(backend.eos)
         self._cache = Lru(cache_size, cache_bytes)  # a compiled grammar or its `GrammarError`, by grammar text
-        self._forced: dict[str, tuple[int, ...]] = {}  # `forced_prefix`, by grammar text, as long as its compile stays
+        self._forced: dict[str, Prefix] = {}  # `forced_prefix`, by grammar text, as long as its compile stays
         # The builds in flight, by (text, prefix): the build's future; and the builds whose jobs are done, for `settle`:
         # (key, the build's future, the job's)
         self._inflight: dict[tuple[str, bool], Future] = {}
@@ -289,7 +328,8 @@ class Grammars:
             ns = time.perf_counter_ns() - t0
             if isinstance(compiled, GrammarError):
                 return Built(compiled, None, ns, cpu_ns)
-        return Built(compiled, self._prefix(compiled, own=True) if prefix else None, ns, cpu_ns)
+        forced = self._with_key_end(text, compiled, self._prefix(compiled, own=True)) if prefix else None
+        return Built(compiled, forced, ns, cpu_ns)
 
     def _done(self, key: tuple[str, bool], fut: Future, job: Future) -> None:
         """A job's done-callback, on its thread (or on the caller's, if done before it was added)."""
@@ -374,17 +414,19 @@ class Grammars:
     def only(self, m: Matcher, token: int) -> bool:
         return self.backend.only(m, token)
 
-    def forced_prefix(self, text: str) -> tuple[int, ...]:
+    def forced_prefix(self, text: str) -> Prefix:
         """The tokens a grammar forces at its start, cached by its text: along a fresh matcher, llguidance's first
-        fast-forward token while the mask allows it alone, one at a time, never an EOS, at most `FORCED_MAX`. Compact
-        JSON with a fixed first key forces `{"` and the key's tokens (two for a one-token key). The `":` after the key
-        is forced bytes, not a forced token, when the first value can start in a way that merges with it (`":-`,
-        `":"...`); where none does (an integer with a minimum of 1, an enum of such, an object, on Gemma 4 a
+        fast-forward token while the mask allows it alone, one at a time, never an EOS, at most `FORCED_MAX`; and then
+        the end of a key, past `Prefix.strict` (`_with_key_end`). Compact JSON with a fixed first key forces `{"` and
+        the key's tokens (two for a one-token key). The `":` after the key is forced bytes, not a forced token, when a
+        token could reach past it into the first value (`":"`; before a minus sign Qwen3.8's `":-`, and Gemma 4's `:-`
+        after a `"`); where none could (an integer with a minimum of 1, an enum of such, an object, on Gemma 4 a
         boolean) the prefix goes on with the `":`-led token. `no_forcing` grammars (auto, xgrammar) force none."""
         got = self._forced.get(text)
         if got is None:
             compiled = self.compile(text)
-            got = self._forced[text] = self._on_thread(lambda: self._prefix(compiled))
+            got = self._forced[text] = self._on_thread(
+                lambda: self._with_key_end(text, compiled, self._prefix(compiled)))
         else:
             self._cache.renew(text)
         return got
@@ -402,6 +444,21 @@ class Grammars:
                 break
             out.append(int(ff[0]))
         return tuple(out)
+
+    def _with_key_end(self, text: str, compiled: Any, strict: tuple[int, ...]) -> Prefix:
+        """The forced prefix: the tokens that the masks allow alone (`strict`), and the `":` after them if they end in
+        a key (`LLGuidance.key_end`).
+
+        The mask allows other tokens in its place, so the grammar does not make the model write it, and that the
+        tokenizer does is no proof: at other fixed text that a mask leaves open like this, Gemma 4 31B and Qwen3.8 27B
+        often preferred other tokens than their tokenizers write. This token both always preferred in the JSON schema
+        replies measured. So the rule is for this token, in a JSON schema's grammar (a tool call's is not one), and for
+        the requests that take the preferred token (`Scheduler._set_grammar`)."""
+        end = None
+        if text.startswith("{") and len(strict) < FORCED_MAX and hasattr(self.backend, "key_end"):
+            m = self.matcher(compiled)
+            end = self.backend.key_end(m, strict) if m.consume_tokens(list(strict)) else None
+        return Prefix(strict if end is None else (*strict, end), len(strict))
 
     def copy(self, m: Matcher) -> Matcher:
         """A copy of a matcher, timed with the masks (`Scheduler.fill_masks` copies a row's matcher before walking its

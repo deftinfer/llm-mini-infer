@@ -12,7 +12,8 @@ still sampled does. The fake grammar's forced runs (`fake_grammar`, `lead` and `
 up to k = 7), Qwen's (`gdn`: a hybrid GDN model, its state checkpoints CKPT records, its MTP layer's drafter with KV)
 and attention-only mode, with every turn's accounting checked and each request's unreported tokens (`Req.unrep`)
 followed through preemption, held samples, readmission and aborts (`Probe`). The catalog schema is checked on
-llguidance over Gemma 4's tokenizer with ids and counts only.
+llguidance over Gemma 4's tokenizer with ids and counts only. The last token of its prefix is one its mask leaves a
+choice about, which the fake grammar has none of: tests/structured/test_key_end.py.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from hypothesis import given
 
 from llm_mini_infer import config
 from llm_mini_infer.cache.pools import pages_for_one_request
-from llm_mini_infer.grammar.engine import FORCED_MAX, Grammars, words
+from llm_mini_infer.grammar.engine import FORCED_MAX, Grammars, Prefix, words
 from llm_mini_infer.runner.fake import unpack_mask
 from llm_mini_infer.sched.plan import FOLD_ALL, reserve_positions
 from llm_mini_infer.sched.scheduler import Scheduler
@@ -255,39 +256,42 @@ def mask_ids(g: Grammars, m: Any, vocab: int) -> np.ndarray:
     return np.flatnonzero(unpack_mask(buf[0], vocab))
 
 
-def test_guidance_compact_json_forces_two_tokens(gemma) -> None:
+def test_guidance_compact_json_forces_the_first_key(gemma) -> None:
     """The catalog schema under guidance with compact JSON: its first two masks allow one token each (`{"` then the
     first key's token), the third several (llguidance cannot force the `":` split: Gemma has `:-` tokens, and the first
-    property is an integer without a minimum). The forced prefix is those two, each the token its mask allows, and is
-    computed once per grammar text."""
+    property is an integer without a minimum). The forced prefix is those two, each the token its mask allows (its
+    strict part), and the end of the key, `":`. It is computed once per grammar text."""
     from llm_mini_infer.grammar.spec import GrammarSpecs
 
     g, vocab, schema = gemma
     text = GrammarSpecs(backend="guidance", disable_any_whitespace=True).json_schema(schema)
     f = g.forced_prefix(text)
-    assert len(f) == 2 and f[0] == 14937 and g.forced_prefix(text) is f
+    assert (len(f), f.strict) == (3, 2) and f[0] == 14937 and g.forced_prefix(text) is f
     m = g.matcher(g.compile(text))
-    for t in f:
+    for t in f[:2]:
         assert mask_ids(g, m, vocab).tolist() == [t] and g.only(m, t) and t not in g.eos
         assert m.consume_tokens([t])
     third = mask_ids(g, m, vocab)
     assert len(third) > 1 and not any(g.only(m, int(t)) for t in third)
+    assert f[2] in third and g.backend.tokenizer.decode_bytes([f[2]]) == b'":'
 
 
-def test_the_prefix_ends_before_a_value_that_can_be_zero(gemma) -> None:
-    """It may start with the minus sign of `-0`, and Gemma has tokens for `":-`, so the end of the key before it is not
-    forced, nor what follows, even where the value is fixed."""
+def test_the_strict_prefix_ends_before_a_value_that_can_be_zero(gemma) -> None:
+    """It may start with the minus sign of `-0`, and Gemma has a `:-` token, so the masks do not force the end of the
+    key before it, nor what follows, even where the value is fixed. The prefix takes the end of the key past its strict
+    tokens, and ends."""
     from llm_mini_infer.grammar.spec import json_schema_grammar
 
-    def prefix(node: dict) -> tuple[int, ...]:
+    def prefix(node: dict) -> Prefix:
         return gemma[0].forced_prefix(json_schema_grammar(
             {"type": "object", "properties": {"a": node, "b": {"const": "xyz"}}, "required": ["a", "b"]}, "guidance",
             True))
 
     one = prefix({"type": "integer", "minimum": 1})
-    assert len(one) == 3 and len(prefix({"const": 1})) > 6
+    assert len(one) == one.strict == 3 and len(prefix({"const": 1})) > 6
     for node in ({"type": "integer", "minimum": 0}, {"const": 0}, {"enum": [0, 1]}, {"minimum": 0, "maximum": 0}):
-        assert prefix({"type": "integer", **node}) == one[:2]
+        zero = prefix({"type": "integer", **node})
+        assert zero == one and zero.strict == 2
 
 
 def test_flexible_whitespace_and_the_auto_backend_force_nothing(gemma) -> None:
