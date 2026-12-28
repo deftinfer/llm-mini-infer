@@ -38,10 +38,11 @@ Struct-of-arrays numpy views, handed to the runner by reference. Sections and th
 5. The forward pass over **SCHED** (rows are independent within a step, so a runner may run them in any order; results
    and masks follow plan order). **CKPT** `ckpt_sched/ckpt_offset/ckpt_dst` snapshots the state of SCHED row
    `ckpt_sched` into state slot `ckpt_dst` at `ckpt_offset` tokens after its `pos0`: a multiple of `CKPT_GRID`
-   strictly inside the chunk (mid-chunk), `n_query` (end of the chunk), or −1 (end of the step, after sampling; used
-   for decode checkpoints). Under MTP a −1 checkpoint of a device-input row holds the state at the step's committed
-   position: the live state folded with the step's commit, written to `ckpt_dst` without changing the live slot. A
-   checkpoint also holds the drafter's hidden vector at its position − 1 (MTP).
+   strictly inside the chunk (mid-chunk; one CKPT at most at such a position), `n_query` (end of the chunk), or −1
+   (end of the step, after sampling; used for decode checkpoints). Under MTP a −1 checkpoint of a device-input row
+   holds the state at the step's committed position: the live state folded with the step's commit, written to
+   `ckpt_dst` without changing the live slot. A checkpoint also holds the drafter's hidden vector at its position − 1
+   (MTP).
 6. Sampling, which advances `seq_len` and the pending token; then the −1 CKPTs. It is enqueued by the time
    `launch_sample` returns; a step without MASKED rows may sample in `launch_forward`.
 

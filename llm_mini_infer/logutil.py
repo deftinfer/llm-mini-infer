@@ -249,7 +249,8 @@ class Exit:
     `os._exit`: Python's own exit would wait for the stuck write twice, in logging's shutdown and in the last flush of
     stderr.
 
-    `writer` None: the process logs directly so far, and leaves as Python does."""
+    `writer` None: the process logs directly so far, and leaves as Python does, or by `engine_main`'s own `os._exit`
+    when a failed start leaves a thread at work."""
 
     def __init__(self, writer: Any, failed: Callable[[BaseException], str], by: Callable[[], float] = lambda: math.inf):
         self.writer, self.failed, self.by = writer, failed, by

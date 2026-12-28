@@ -133,7 +133,7 @@ def test_a_clean_stop_logs_to_the_last_line_and_the_engine_logs_nothing_while_it
 # the process, or a second SIGTERM (Python drops the process's handlers as it ends), or it hangs until the launcher's
 # kill. The engine's start fails where the test says so. sitecustomize loads as Python starts
 LIBRARY = """
-import atexit, ctypes, multiprocessing, os, signal, time
+import atexit, ctypes, multiprocessing, os, signal, threading, time
 
 
 @atexit.register
@@ -149,10 +149,12 @@ def end():
             time.sleep(60)
 
 
-if os.environ["ENGINE"] == "fails":
+if os.environ["ENGINE"].startswith("fails"):
     from llm_mini_infer.engine import process
 
     def build_runner(*_):
+        if os.environ["ENGINE"] == "fails beside a thread":
+            threading.Thread(target=time.sleep, args=(60,)).start()
         raise RuntimeError("no runner")
 
     process.build_runner = build_runner
@@ -182,6 +184,21 @@ def test_the_log_takes_what_a_library_prints_as_the_engine_ends_if_it_crashes_or
     assert bool(re.search(f"^{said}", log, re.M)) is ("leaked" in log) is bool(ends), log[-3000:]
     assert log.count("as its interpreter ended") == bool(ends), log[-3000:]
     assert re.fullmatch(rf"INFO \S+ \S+ \[launcher\] stopped \(exit code {code}\)", log.splitlines()[-1]), log[-3000:]
+
+
+def test_a_failed_start_does_not_wait_for_a_thread_still_at_work(tmp_path, monkeypatch) -> None:
+    """As a CUDA runner's compile beside the weights' load: the engine leaves at once with its exit code, before the
+    launcher's kill."""
+    (tmp_path / "sitecustomize.py").write_text(LIBRARY)
+    monkeypatch.setenv("LIBRARY", "reports")
+    monkeypatch.setenv("ENGINE", "fails beside a thread")
+    monkeypatch.setenv("PYTHONPATH", f"{tmp_path}{os.pathsep}{ROOT}")
+    srv = PipedServer(require_qwen(), tmp_path, extra=LOG)
+    with pytest.raises(RuntimeError, match="server exited"):
+        srv.start()
+    code, log = srv.stop(), srv.log_path.read_text()
+    assert code == 1 and "engine startup failed: RuntimeError: no runner" in log, log[-3000:]
+    assert "engine did not stop" not in log and "as its interpreter ended" not in log, log[-3000:]
 
 
 def test_a_stop_signal_ends_an_engine_whose_interpreter_ends(tmp_path) -> None:

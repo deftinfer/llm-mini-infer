@@ -25,6 +25,7 @@ a fault can reach (not the row count, the token budget, CKPT without rows: the s
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import importlib
 import os
@@ -591,6 +592,27 @@ def test_fake_reuses_a_state_slot_freed_in_the_same_plan() -> None:
     b.add_admit(2, 1, 0, 0.0, 1.0, 0, 0.0, 2)
     r.launch_forward(b.finish(2))
     assert not r.admitted[1] and r.admitted[2] and r.state_owner[1] == 2
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_two_ckpts_at_one_position_raise(full: bool) -> None:
+    """Two CKPTs after the same 64 tokens of a row, into two slots, fail the plan (the GDN prefill writes one slot a
+    position); at two positions, and two at the row's end, they pass."""
+    pc = PoolConfig(page_size=4, num_pages=64, num_state_slots=6, max_num_seqs=2, max_num_batched_tokens=256,
+                    max_model_len=256, eos_token_ids=(999,))
+    b = PlanBuilder(pc.max_num_seqs, pc.max_num_batched_tokens, pc.page_size)
+    for offs, bad in (((64, 64), True), ((64, 128), False), ((150, 150), False)):
+        r = FakeRunner(vocab_size=1000, max_positions=256, full_checks=full)
+        r.configure(pc)
+        b.begin()
+        b.add_admit(1, 1, 0, 0.0, 1.0, 0, 0.0, 1)
+        b.add_pages(1, 0, list(range(1, 40)))
+        b.add_explicit_row(1, np.arange(150, dtype=np.int32), 0, STATE_ZERO)
+        for dst, off in enumerate(offs, 3):
+            b.add_ckpt(0, off, dst)
+        with (pytest.raises(PlanError, match="two CKPTs at one position inside a row") if bad
+              else contextlib.nullcontext()):
+            r.launch_forward(b.finish(1))
 
 
 @pytest.mark.parametrize("slot", [-1, 3])

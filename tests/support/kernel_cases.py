@@ -243,69 +243,242 @@ def _gdn_seq(n: int, seed: int) -> dict:
                 s=torch.randn(48, 128, 128, generator=g, device=DEV) * 0.1)
 
 
-def _gdn_step(rows: list[dict], ckpts: dict[int, list[int]] | None = None):
-    """A step of `rows` packed for the GDN prefill, `ckpts` {row: offsets} its mid-chunk checkpoints: (the packed
-    inputs, its meta, the checkpoints (row, offset) and their workspace indices)."""
-    from llm_mini_infer.kernels.flashinfer import gdn_segments
-    from llm_mini_infer.models.qwen3_5.backend import CkptMeta
+def _on_device(a) -> torch.Tensor:
+    return torch.as_tensor(np.array(a, np.int64), device=DEV)
 
-    lens = np.asarray([r["q"].shape[0] for r in rows], np.int64)
-    cu = np.concatenate([[0], np.cumsum(lens)])
+
+def _ckpt_meta(cu: np.ndarray, want: list[tuple[int, int, int]], put=_on_device):
+    """The runner's `CkptMeta` for prefill rows of tokens [cu[r], cu[r + 1]) with checkpoints `want` (row, offset, state
+    slot); `put` stages a host array."""
+    from llm_mini_infer.models.qwen3_5.backend import CkptMeta, ckpt_positions
+
+    every, starts, into = ckpt_positions(cu, *np.asarray(want, np.int64).reshape(-1, 3).T)
+    return CkptMeta(every=every, starts=put(starts), into=put(into))
+
+
+def _gdn_step(rows: list[dict], ckpts: dict[int, list[int]] | None = None, dst: list[int] | None = None):
+    """A step of `rows` packed for the GDN prefill, `ckpts` {row: offsets} its mid-chunk checkpoints, in order into the
+    state slots `dst` (None: the slots after one a row): (the packed inputs, its meta, whose `want` lists the
+    checkpoints: (row, offset, slot))."""
+    cu = np.concatenate([[0], np.cumsum([r["q"].shape[0] for r in rows])]).astype(np.int64)
     cat = {x: torch.cat([r[x] for r in rows]).contiguous() for x in ("q", "k", "v", "a", "b")}
-    meta = SimpleNamespace(pf_cu=torch.as_tensor(cu, device=DEV), pf_cu_host=cu, ckpt=None)
-    want = sorted((r, o) for r, offs in (ckpts or {}).items() for o in offs)
-    src = np.zeros(0, np.int64)
-    if want:
-        counts = lens // 64
-        starts = np.concatenate([[0], np.cumsum(counts)])
-        src = np.asarray([starts[r] + o // 64 - 1 for r, o in want], np.int64)
-        ws = torch.full((int(starts[-1]), 48, 128, 128), float("nan"), device=DEV)
-        seg = gdn_segments(cu, np.asarray([r for r, _ in want]), np.asarray([o for _, o in want]), src,
-                           lambda a: torch.as_tensor(np.asarray(a, np.int64), device=DEV))
-        meta.ckpt = CkptMeta(every=64, cu_starts_host=starts, workspace=ws,
-                             src=None, dst=None, conv=None, segments=seg)
-    return cat, meta, want, src
+    at = sorted((r, o) for r, offs in (ckpts or {}).items() for o in offs)
+    want = [(r, o, int(d)) for (r, o), d in zip(at, dst or range(len(rows), len(rows) + len(at)), strict=True)]
+    return cat, SimpleNamespace(pf_cu=_on_device(cu), pf_cu_host=cu, ckpt=_ckpt_meta(cu, want), want=want)
 
 
-def _gdn_call(rows: list[dict], ckpts: dict[int, list[int]] | None = None):
-    """`flashinfer_gdn_prefill` over `rows` packed in one step, from a state pool of their own (row i in slot i),
-    `ckpts` {row: offsets} its mid-chunk checkpoints; returns per row (output, final state, its checkpoints' states by
-    offset)."""
+def _gdn_call(rows: list[dict], ckpts: dict[int, list[int]] | None = None, prefill=None):
+    """The GDN prefill (None: `flashinfer_gdn_prefill`) over `rows` packed in one step, from a state pool of their own
+    (row i in slot i), `ckpts` {row: offsets} its mid-chunk checkpoints; returns per row (output, final state, its
+    checkpoints' states by offset)."""
     from llm_mini_infer.kernels.flashinfer import flashinfer_gdn_prefill
 
-    cat, meta, want, src = _gdn_step(rows, ckpts)
-    pool = torch.stack([r["s"] for r in rows]).contiguous()
-    ids = torch.arange(len(rows), device=DEV)
-    o = flashinfer_gdn_prefill(cat["q"], cat["k"], cat["v"], cat["a"], cat["b"], pool, ids, meta)
+    cat, meta = _gdn_step(rows, ckpts)
+    free = torch.full((len(meta.want), 48, 128, 128), float("nan"), device=DEV)
+    pool = torch.cat([torch.stack([r["s"] for r in rows]), free])
+    o = (prefill or flashinfer_gdn_prefill)(cat["q"], cat["k"], cat["v"], cat["a"], cat["b"], pool,
+                                            _on_device(range(len(rows))), meta)
     torch.cuda.synchronize()
-    cu, out = meta.pf_cu_host, []
-    for i in range(len(rows)):
-        cks = {o_: meta.ckpt.workspace[int(src[j])].clone() for j, (r, o_) in enumerate(want) if r == i}
-        out.append((o[cu[i]:cu[i + 1]].clone(), pool[i].clone(), cks))
-    return out
+    cu = meta.pf_cu_host
+    return [(o[cu[i]:cu[i + 1]].clone(), pool[i].clone(), {off: pool[d].clone() for r, off, d in meta.want if r == i})
+            for i in range(len(rows))]
+
+
+def _gdn_segments(cu: np.ndarray, want: list[tuple[int, int, int]], put=_on_device) -> list[tuple]:
+    """The calls that take a step's checkpoints `want` (row, offset, state slot) by cutting its rows (tokens
+    [cu[r], cu[r + 1])) there, at multiples of 64 from a row's start, where a call replays the same chunks: segment j of
+    every row in call j. Per call, staged by `put`: its segments' token indices, cu_seqlens and rows, and which of its
+    sequences end at a checkpoint with that checkpoint's slot (None, None: no one)."""
+    cuts: list[dict[int, int]] = [{} for _ in range(len(cu) - 1)]
+    for r, o, d in want:
+        cuts[r][o] = d
+    bounds = [[0, *sorted(c), int(cu[r + 1] - cu[r])] for r, c in enumerate(cuts)]
+    calls = []
+    for j in range(max(len(b) for b in bounds) - 1):
+        live = [r for r in range(len(bounds)) if len(bounds[r]) - 1 > j]
+        span = [(int(cu[r]) + bounds[r][j], int(cu[r]) + bounds[r][j + 1]) for r in live]
+        ends = [(i, cuts[r][bounds[r][j + 1]]) for i, r in enumerate(live) if j + 2 < len(bounds[r])]
+        calls.append((put(np.concatenate([np.arange(a, b) for a, b in span])),
+                      put(np.concatenate([[0], np.cumsum([b - a for a, b in span])])), put(np.asarray(live)),
+                      *((put(np.asarray(x)) for x in zip(*ends)) if ends else (None, None))))
+    return calls
 
 
 def _packed_reference(q, k, v, a, b, pool: torch.Tensor, slots: torch.Tensor, meta) -> torch.Tensor:
-    """FlashInfer's per-sequence call on the rows' states gathered into a packed tensor, the final states scattered
-    back to their slots (cut rows: each segment's call from the gathered states, as without `state_indices`)."""
+    """The step on FlashInfer's plain per-sequence call, the reference for `flashinfer_gdn_prefill`'s bits: the rows'
+    states gathered into a packed tensor and the final states scattered back to their slots; a step with checkpoints
+    (`meta.want`) cut into consecutive calls there (`_gdn_segments`), each checkpoint its segment's final state."""
     from flashinfer.gdn_prefill import chunk_gated_delta_rule
 
-    kw = dict(scale=None, output_final_state=True, use_qk_l2norm_in_kernel=False, use_cp=False,
-              backend="flashinfer")
+    kw = dict(scale=None, output_final_state=True, use_qk_l2norm_in_kernel=False, use_cp=False, backend="flashinfer")
     state = pool[slots]
-    if meta.ckpt is None:
-        o, state = chunk_gated_delta_rule(q=q, k=k, v=v, g=a, beta=b, initial_state=state, cu_seqlens=meta.pf_cu,
-                                          **kw)
+    if not meta.want:
+        o, state = chunk_gated_delta_rule(q=q, k=k, v=v, g=a, beta=b, initial_state=state, cu_seqlens=meta.pf_cu, **kw)
     else:
         o = torch.empty_like(v)
-        for tok, cu, rows, ck_seq, ck_src in meta.ckpt.segments:
-            oj, fj = chunk_gated_delta_rule(q=q.index_select(0, tok), k=k.index_select(0, tok),
-                                            v=v.index_select(0, tok), g=a.index_select(0, tok),
-                                            beta=b.index_select(0, tok), initial_state=state.index_select(0, rows),
-                                            cu_seqlens=cu, **kw)
+        for tok, cu, live, ends, dst in _gdn_segments(meta.pf_cu_host, meta.want):
+            part = (x.index_select(0, tok) for x in (q, k, v, a, b))
+            oj, fj = chunk_gated_delta_rule(**dict(zip(("q", "k", "v", "g", "beta"), part)), cu_seqlens=cu,
+                                            initial_state=state.index_select(0, live), **kw)
             o.index_copy_(0, tok, oj)
-            state.index_copy_(0, rows, fj)
-            if ck_seq is not None:
-                meta.ckpt.workspace.index_copy_(0, ck_src, fj.index_select(0, ck_seq))
+            state.index_copy_(0, live, fj)
+            if ends is not None:
+                pool.index_copy_(0, dst, fj.index_select(0, ends))
     pool[slots] = state
     return o
+
+
+GDN_LAYERS = 48  # Qwen3.8 27B's GDN layers: a layer's view of the runner's state pool steps over all of them
+
+
+def _gdn_arm(arm: str, x: dict, cu: np.ndarray, cu_dev: torch.Tensor, slots: torch.Tensor,
+             want: list[tuple[int, int, int]], put, ws: torch.Tensor | None = None):
+    """A way to run a packed GDN prefill step and take its mid-chunk checkpoints, on a layer's view of a state pool.
+    `x`: the packed inputs of the rows of `cu`; row r's state is in slot slots[r]; `want`: (row, offset, destination
+    slot) of each checkpoint. Builds the arm's indices, each host int64 array staged by `put`, which returns its device
+    view, and returns fn(pool) -> the outputs: it leaves the final states in the rows' slots and each checkpoint in its
+    destination. The arms:
+    - `ours`: `flashinfer_gdn_prefill`, one call that writes the wanted states into their slots;
+    - `none`: `ours` with nothing wanted (`want` is not read);
+    - `plain`: one per-sequence call without the checkpoint arguments (`want` is not read);
+    - `direct`: `ours` with a position every 64 tokens, not as far apart as the wanted ones allow;
+    - `every64`: one call that writes the state every 64 tokens of every row into `ws`, then a copy of the wanted ones;
+    - `cut`: the rows cut into calls at the checkpoints (`_gdn_segments`), each checkpoint copied out of its row's slot
+      into `ws` before the next call and from there to its destination: how the engine took them up to 0.10.0;
+    - `slices`: the same cuts, a call whose segments lie in one run of tokens reading and writing in place, and each
+      checkpoint copied straight from its row's slot."""
+    from flashinfer.gdn_prefill import chunk_gated_delta_rule
+
+    from llm_mini_infer.kernels.flashinfer import flashinfer_gdn_prefill
+
+    kw = dict(scale=None, output_final_state=True, use_qk_l2norm_in_kernel=False, use_cp=False, backend="flashinfer")
+    whole = dict(q=x["q"], k=x["k"], v=x["v"], g=x["a"], beta=x["b"], cu_seqlens=cu_dev, state_indices=slots, **kw)
+    if arm in ("ours", "none"):
+        meta = SimpleNamespace(pf_cu=cu_dev, ckpt=_ckpt_meta(cu, want if arm == "ours" else [], put))
+        return lambda pool: flashinfer_gdn_prefill(*(x[key] for key in ("q", "k", "v", "a", "b")), pool, slots, meta)
+    if arm == "plain":
+        return lambda pool: chunk_gated_delta_rule(initial_state=pool, output_state=pool, **whole)[0]
+    rows, offs, dst = np.asarray(want, np.int64).reshape(-1, 3).T
+    starts = np.concatenate([[0], np.cumsum(np.diff(cu) // 64)]).astype(np.int64)
+    src = starts[rows] + offs // 64 - 1  # each checkpoint's entry among the step's 64-token positions
+    if arm == "direct":
+        into = np.full(int(starts[-1]), -1, np.int64)
+        into[src] = dst
+        at, into = put(starts), put(into)
+        return lambda pool: chunk_gated_delta_rule(initial_state=pool, output_state=pool, state_checkpoints=pool,
+                                                   checkpoint_cu_starts=at, checkpoint_state_indices=into,
+                                                   checkpoint_every_n_tokens=64, **whole)[0]
+    if arm == "every64":
+        at, s, d = put(starts), put(src), put(dst)
+
+        def every64(pool: torch.Tensor) -> torch.Tensor:
+            o, _ = chunk_gated_delta_rule(initial_state=pool, output_state=pool, state_checkpoints=ws,
+                                          checkpoint_cu_starts=at, checkpoint_every_n_tokens=64, **whole)
+            pool[d] = ws[s]
+            return o
+
+        return every64
+    if arm == "cut":
+        s, d = put(src), put(dst)
+        calls = _gdn_segments(cu, list(zip(rows.tolist(), offs.tolist(), src.tolist())), put)  # into `ws` first
+
+        def cut(pool: torch.Tensor) -> torch.Tensor:
+            o = torch.empty_like(x["v"])
+            for tok, cu_j, live, ends, at_ws in calls:
+                ids = slots.index_select(0, live)
+                oj, _ = chunk_gated_delta_rule(*(x[key].index_select(0, tok) for key in ("q", "k", "v", "a", "b")),
+                                               initial_state=pool, output_state=pool, state_indices=ids,
+                                               cu_seqlens=cu_j, **kw)
+                o.index_copy_(0, tok, oj)
+                if ends is not None:
+                    ws.index_copy_(0, at_ws, pool.index_select(0, ids.index_select(0, ends)))
+            pool[d] = ws[s]
+            return o
+
+        return cut
+    if arm != "slices":
+        raise ValueError(f"unknown arm {arm!r}")
+    at_row: list[dict[int, int]] = [{} for _ in range(len(cu) - 1)]
+    for r, o, d in want:
+        at_row[r][o] = d
+    bounds = [[0, *sorted(c), int(cu[r + 1] - cu[r])] for r, c in enumerate(at_row)]
+    calls = []
+    for j in range(max(len(b) for b in bounds) - 1):
+        live = [r for r in range(len(bounds)) if len(bounds[r]) - 1 > j]
+        lo = np.asarray([cu[r] + bounds[r][j] for r in live], np.int64)
+        hi = np.asarray([cu[r] + bounds[r][j + 1] for r in live], np.int64)
+        tok = slice(int(lo[0]), int(hi[-1])) if (lo[1:] == hi[:-1]).all() else \
+            put(np.concatenate([np.arange(a, b) for a, b in zip(lo, hi)]))
+        ends = [(r, at_row[r][bounds[r][j + 1]]) for r in live if j + 2 < len(bounds[r])]
+        calls.append((tok, put(np.concatenate([[0], np.cumsum(hi - lo)])),
+                      None if len(live) == len(bounds) else put(np.asarray(live, np.int64)),
+                      put(np.asarray([r for r, _ in ends], np.int64)) if ends else None,
+                      put(np.asarray([d for _, d in ends], np.int64)) if ends else None))
+
+    def slices(pool: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x["v"])
+        for tok, cu_j, live, ends, d in calls:
+            run = isinstance(tok, slice)
+            part = [x[key][tok] if run else x[key].index_select(0, tok) for key in ("q", "k", "v", "a", "b")]
+            o, _ = chunk_gated_delta_rule(*part, initial_state=pool, output_state=pool, cu_seqlens=cu_j,
+                                          state_indices=slots if live is None else slots.index_select(0, live),
+                                          output=out[tok] if run else None, **kw)
+            if not run:
+                out.index_copy_(0, tok, o)
+            if ends is not None:
+                pool.index_copy_(0, d, pool.index_select(0, slots.index_select(0, ends)))
+        return out
+
+    return slices
+
+
+class _GdnPool:
+    """A GDN prefill step of `rows` (`_gdn_seq`'s) on a state pool laid out as the runner's ([slots, 48 GDN layers, 48,
+    128, 128] fp32), `ckpts` {row: offsets} its mid-chunk checkpoints. The rows' states and the checkpoints' slots lie
+    in shuffled slots of one layer; every other state of the pool, and the checkpoints' slots before a call, hold a NaN
+    of a fixed bit pattern, so a state read from there shows in the outputs and a write there in `stray`."""
+
+    PATTERN = 0x7FC0BEEF
+
+    def __init__(self, rows: list[dict], ckpts: dict[int, list[int]] | None = None, *, spare: int = 8, layer: int = 7,
+                 seed: int = 0):
+        self.lens = np.asarray([r["q"].shape[0] for r in rows], np.int64)
+        self.cu = np.concatenate([[0], np.cumsum(self.lens)]).astype(np.int64)
+        self.x = {key: torch.cat([r[key] for r in rows]).contiguous() for key in ("q", "k", "v", "a", "b")}
+        n, at = len(rows), sorted((r, o) for r, offs in (ckpts or {}).items() for o in offs)
+        free = np.random.default_rng(seed).permutation(n + len(at) + spare)
+        self.slots, self.layer = free[:n].astype(np.int64), layer
+        self.want = [(r, o, int(d)) for (r, o), d in zip(at, free[n:])]
+        self.saved = torch.empty((len(free), GDN_LAYERS, 48, 128, 128), dtype=torch.float32, device=DEV)
+        self.saved.view(torch.int32).fill_(self.PATTERN)
+        for r, s in zip(rows, self.slots.tolist()):
+            self.saved[s, layer] = r["s"]
+        self.pool = self.saved.clone()
+        self.cu_dev, self.ids = _on_device(self.cu), _on_device(self.slots)
+        self.ws = torch.empty((max(1, int((self.lens // 64).sum())), 48, 128, 128), device=DEV)
+        self.fns: dict = {}
+        self.stray: list[tuple[int, int]] = []  # (slot, layer) of the states the last call wrote and should not have
+
+    def arm(self, arm: str, put=None):
+        """`_gdn_arm`'s call for this step."""
+        return _gdn_arm(arm, self.x, self.cu, self.cu_dev, self.ids, self.want, put or _on_device, self.ws)
+
+    def run(self, arm: str) -> torch.Tensor:
+        """The arm from the saved states: its outputs; the pool is then what it left."""
+        if arm not in self.fns:
+            self.fns[arm] = self.arm(arm)
+        self.pool.copy_(self.saved)
+        self.ws.view(torch.int32).fill_(self.PATTERN)
+        o = self.fns[arm](self.pool[:, self.layer])
+        torch.cuda.synchronize()
+        return o
+
+    def call(self, arm: str) -> list[tuple[torch.Tensor, torch.Tensor, dict[int, torch.Tensor]]]:
+        """`run`, per row as `_gdn_call`: (output, final state, its checkpoints' states by offset); sets `stray`."""
+        o = self.run(arm)
+        wrote = (self.pool.view(torch.int32) != self.saved.view(torch.int32)).flatten(2).any(2)
+        mine = {(s, self.layer) for s in [*self.slots.tolist(), *(d for _, _, d in self.want)]}
+        self.stray = sorted(set(map(tuple, wrote.nonzero().tolist())) - mine)
+        view = self.pool[:, self.layer]
+        return [(o[self.cu[r]:self.cu[r + 1]].clone(), view[int(self.slots[r])].clone(),
+                 {off: view[d].clone() for q, off, d in self.want if q == r}) for r in range(len(self.lens))]

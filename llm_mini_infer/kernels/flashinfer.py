@@ -68,21 +68,23 @@ passed as alpha = exp(g), fp32 beta, int64 `cu_seqlens`; q and k are L2-normalis
 (`use_qk_l2norm_in_kernel=False`). It takes more value heads than q/k heads (16 and 48). The states stay in the layer's
 view of the state pool `[S, H_v, V, K]` (fp32, strided across the layers): `state_indices` names each sequence's slot,
 which the kernel reads at the start and writes at the end, in place. A call reads no device memory on the host, but for
-a process's first on a GPU: FlashInfer 0.7.8 probes `%nsmid` there to size its workspace (normally in the start's
-memory profile). The native kernels by name (`backend="flashinfer"`): "auto" takes them for these calls too, and could
-take another route in a later version.
+a process's first on a GPU: FlashInfer 0.7.8 probes `%nsmid` there to size its workspace (at the start, in
+`compile_gdn_prefill`). The native kernels by name (`backend="flashinfer"`): "auto" takes them for these calls too, and
+could take another route in a later version.
 
-**The per-sequence route at every step** (`use_cp` off). FlashInfer's own choice takes its context-parallel route on
-SM120 for few sequences (a call of one sequence on a 188-SM card). That route computes otherwise, as close to the fp32
-recurrence, and is the slower one at the chunks the default budget makes: measured on an RTX PRO 6000 per GDN layer at
-Qwen3.8 27B's heads, one sequence of 2,048 tokens takes 0.217 ms against 0.184, and only from 4,096 does it win.
+**The per-sequence route at every step** (`use_cp` off; FlashInfer 0.7.8 also takes it for a call with
+`checkpoint_state_indices`). For few sequences (one on a 188-SM card), FlashInfer's own choice without them is its
+context-parallel route on SM120. That route computes otherwise, as close to the fp32 recurrence, and is the slower one
+at the chunks the default budget makes: measured on an RTX PRO 6000 per GDN layer at Qwen3.8 27B's heads, one sequence
+of 2,048 tokens takes 0.217 ms against 0.184, and only from 4,096 does it win.
 
-**Checkpoints by cutting rows** (`_gdn_cut_rows`). A step's mid-chunk checkpoints cut their rows into consecutive calls
-(`gdn_segments`), each starting from the states the call before left in the pool; a checkpoint is its segment's final
-state. The cuts lie at multiples of 64 from the row's start, where the route computes the same chunks as one call.
-FlashInfer's checkpointing variant (the state every 64 tokens of every row) is not taken: up to 0.7.2 its outputs and
-states moved between identical packed calls on SM120 (fixed in 0.7.3, flashinfer-ai/flashinfer#7785), and cutting rows
-gives the same bits as one call over the row.
+**One call for every step** (`state_checkpoints`, `checkpoint_state_indices`). The kernel writes a step's mid-chunk
+checkpoints into their slots of the same pool while it runs, each the fp32 state after a multiple of 64 tokens of its
+row, with the bits of the state that a call stopped there leaves. A step without checkpoints takes the same call with
+none asked for: it is as fast as the call without the arguments, with its bits, and FlashInfer compiles each set of
+arguments as a kernel of its own (`compile_gdn_prefill`; in the process at every start in the image, which turns
+FlashInfer's disk cache off). A compiled kernel takes the strides of its first call: `CkptMeta.into` is never empty,
+since an empty array can have stride 0.
 
 **Batch invariance** (docs/architecture.md, "Batch invariance") takes the same calls:
 tests/kernels/test_qwen_kernels_gpu.py fails on an upgrade that breaks the route's invariance. A NaN in a sequence's
@@ -96,7 +98,9 @@ from __future__ import annotations
 
 import contextlib
 import os
+import sys
 import warnings
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -741,67 +745,43 @@ def flashinfer_gdn_prefill(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, al
     """q, k [Tp, HK, K] normalised (model dtype), v [Tp, HV, V] contiguous, the decay alpha = exp(g) and beta
     [Tp, HV] fp32; pool [S, HV, V, K] fp32, the layer's view of the recurrent state pool, and slots [n] (int64),
     each prefill row's: unique, or the slot's state is undefined after it (the runner's profile and capture steps
-    share one scratch slot). Each sequence reads and writes its slot's state in place (`state_indices`). Returns
-    o [Tp, HV, V]. FlashInfer's per-sequence route at every step (module docstring, "The per-sequence route at every
-    step"). A step's mid-chunk checkpoints (`meta.ckpt`) cut their rows into consecutive calls (module docstring,
-    "Checkpoints by cutting rows")."""
+    share one scratch slot). Each sequence reads and writes its slot's state in place (`state_indices`), and its
+    mid-chunk checkpoints go into the slots `meta.ckpt` names, none of them a row's own. Returns o [Tp, HV, V].
+    FlashInfer's per-sequence route, in one call at every step (module docstring)."""
     from flashinfer.gdn_prefill import chunk_gated_delta_rule
 
-    if meta.ckpt is not None:
-        return _gdn_cut_rows(q, k, v, alpha, beta, pool, slots, meta.ckpt)
+    ck = meta.ckpt
     o, _ = chunk_gated_delta_rule(q=q, k=k, v=v, g=alpha, beta=beta, scale=None, initial_state=pool,
                                   output_state=pool, state_indices=slots, output_final_state=True,
-                                  cu_seqlens=meta.pf_cu, use_qk_l2norm_in_kernel=False, use_cp=False,
-                                  backend="flashinfer")
+                                  cu_seqlens=meta.pf_cu, state_checkpoints=pool, checkpoint_cu_starts=ck.starts,
+                                  checkpoint_state_indices=ck.into, checkpoint_every_n_tokens=ck.every,
+                                  use_qk_l2norm_in_kernel=False, use_cp=False, backend="flashinfer")
     return o
 
 
-def _gdn_cut_rows(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, alpha: torch.Tensor, beta: torch.Tensor,
-                  pool: torch.Tensor, slots: torch.Tensor, ck: Any) -> torch.Tensor:
-    """Runs the calls `gdn_segments` made (`ck.segments`) in order (module docstring, "Checkpoints by cutting rows"),
-    each on the state pool as `flashinfer_gdn_prefill`'s call; a checkpoint is its segment's final state, copied into
-    the workspace where FlashInfer's every-64 checkpoint would lie before the next call writes its slot (the caller
-    copies the requested ones out)."""
-    from flashinfer.gdn_prefill import chunk_gated_delta_rule
+def compile_gdn_prefill(device: torch.device, dtype: torch.dtype, hk: int, hv: int, dk: int) -> None:
+    """Compile the GDN prefill's kernel by a call on one small sequence (hk q and k heads, hv value heads, head dim dk):
+    FlashInfer keeps it for the process. Its key has the arguments' dtypes, inner strides and alignment, not their
+    sizes, so this is the kernel of every step. It takes seconds: the runner calls this on a thread. About half of that
+    time is Python code, which would keep the interpreter lock for 5 ms each time the weights' load asks for it, so the
+    switch interval is short until the compile ends."""
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(2e-4)
+    try:
+        load()
+        torch.cuda.set_device(device)  # a thread's own
+        with torch.inference_mode():
+            def ids(*x: int) -> torch.Tensor:
+                return torch.tensor(x, dtype=torch.int64, device=device)
 
-    kw = dict(scale=None, initial_state=pool, output_state=pool, output_final_state=True,
-              use_qk_l2norm_in_kernel=False, use_cp=False, backend="flashinfer")
-    o = torch.empty_like(v)
-    for tok, cu, rows, ck_seq, ck_src in ck.segments:
-        ids = slots.index_select(0, rows)
-        oj, _ = chunk_gated_delta_rule(q=q.index_select(0, tok), k=k.index_select(0, tok), v=v.index_select(0, tok),
-                                       g=alpha.index_select(0, tok), beta=beta.index_select(0, tok),
-                                       state_indices=ids, cu_seqlens=cu, **kw)
-        o.index_copy_(0, tok, oj)
-        if ck_seq is not None:
-            ck.workspace.index_copy_(0, ck_src, pool.index_select(0, ids.index_select(0, ck_seq)))
-    return o
-
-
-def gdn_segments(pf_cu: np.ndarray, rows: np.ndarray, offs: np.ndarray, src: np.ndarray,
-                 put: Any) -> list[tuple[Any, Any, Any, Any, Any]]:
-    """The calls `_gdn_cut_rows` makes for a step's mid-chunk checkpoints: prefill row r (of `pf_cu`'s,
-    tokens [pf_cu[r], pf_cu[r + 1])) cut at its checkpoints' offsets `offs` (multiples of 64 from its start, where a cut
-    replays the same chunks), its segment j in call j. Per call (device int64 views staged by `put`): the segments'
-    token indices, their cu_seqlens, their rows, and which of its sequences end at a checkpoint with that checkpoint's
-    workspace index (`src`), or None, None."""
-    n = len(pf_cu) - 1
-    cuts: list[dict[int, int]] = [{} for _ in range(n)]
-    for r, o, x in zip(rows.tolist(), offs.tolist(), src.tolist()):
-        cuts[r][int(o)] = int(x)
-    bounds = [[0, *sorted(c), int(pf_cu[r + 1] - pf_cu[r])] for r, c in enumerate(cuts)]
-    calls = []
-    for j in range(max(len(b) for b in bounds) - 1):
-        live = [r for r in range(n) if len(bounds[r]) - 1 > j]
-        lo = np.asarray([pf_cu[r] + bounds[r][j] for r in live], np.int64)
-        hi = np.asarray([pf_cu[r] + bounds[r][j + 1] for r in live], np.int64)
-        lens = hi - lo
-        tok = np.repeat(lo - np.concatenate([[0], np.cumsum(lens)[:-1]]), lens) + np.arange(int(lens.sum()))
-        ends = [(i, cuts[r][bounds[r][j + 1]]) for i, r in enumerate(live) if j + 2 < len(bounds[r])]
-        view = lambda a: torch.as_tensor(a) if put is None else put(np.asarray(a, np.int64))  # noqa: E731
-        calls.append((view(tok), view(np.concatenate([[0], np.cumsum(lens)])), view(np.asarray(live, np.int64)),
-                      view([i for i, _ in ends]) if ends else None, view([x for _, x in ends]) if ends else None))
-    return calls
+            q, v = (torch.zeros((128, h, dk), dtype=dtype, device=device) for h in (hk, hv))
+            ab = torch.zeros((128, hv), device=device)
+            meta: Any = SimpleNamespace(pf_cu=ids(0, 128),
+                                        ckpt=SimpleNamespace(every=64, starts=ids(0, 2), into=ids(-1, -1)))
+            flashinfer_gdn_prefill(q, q, v, ab, ab, torch.zeros((1, hv, dk, dk), device=device), ids(0), meta)
+            torch.cuda.synchronize(device)
+    finally:
+        sys.setswitchinterval(interval)
 
 
 def versions() -> dict[str, Any]:

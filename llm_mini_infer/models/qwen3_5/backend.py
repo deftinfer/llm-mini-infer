@@ -45,6 +45,7 @@ import torch.nn.functional as F
 
 from ...kernels import fp8, ops
 from ...kernels.fp8 import QuantAct
+from ...sched.plan import CKPT_GRID
 from ..common import weak_view
 
 if TYPE_CHECKING:
@@ -79,20 +80,30 @@ class MtpMeta:
 
 @dataclass
 class CkptMeta:
-    """Mid-chunk checkpoints of one step (prefill rows only): a workspace with one fp32 state per 64 tokens of each
-    prefill row, counted from the row's start (`cu_starts_host`). The reference prefill fills every slot, FlashInfer's
-    path only the requested ones (`kernels.flashinfer.gdn_segments`); `src`/`dst` copy them to their checkpoint slots,
-    and the conv kernel writes the conv state at each one (docs/architecture.md, "Checkpoints")."""
+    """Where a step's GDN prefill leaves the states inside its rows (the mid-chunk checkpoints; docs/architecture.md,
+    "Checkpoints"): row r's fp32 state after o tokens, o a multiple of `every`, goes into the state slot
+    into[starts[r] + o // every - 1], and nowhere where that is -1 (`ckpt_positions`). A step without checkpoints has
+    one too: FlashInfer's prefill takes them in the same call. The conv kernel writes the conv state at each
+    checkpoint."""
 
-    every: int  # the workspace's spacing in tokens: 64, the GDN chunk
-    cu_starts_host: np.ndarray  # [n_prefill_rows + 1]: workspace offset of each prefill row's every-64 slots
-    workspace: torch.Tensor  # [>= the step's every-64 slots, HV, V, K] fp32, reused by every layer
-    src: torch.Tensor  # int64 [n]: workspace index of each requested checkpoint
-    dst: torch.Tensor  # int64 [n]: its checkpoint state slot
-    conv: tuple[torch.Tensor, torch.Tensor, torch.Tensor]  # for the conv: (ptr [R + 1], offset, dst slot) by row
-    # FlashInfer's prefill: the calls that take these checkpoints by cutting their rows
-    # (`kernels.flashinfer.gdn_segments`); None on the torch reference
-    segments: Any = None
+    every: int  # tokens between two positions of a row
+    starts: torch.Tensor  # int64 [prefill rows + 1]: each row's first position in `into`
+    into: torch.Tensor  # int64 [positions]: a state slot, or -1
+    conv: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None  # (ptr [R + 1], offset, dst slot) by row
+
+
+def ckpt_positions(cu: np.ndarray, rows: np.ndarray, offs: np.ndarray,
+                   dst: np.ndarray) -> tuple[int, np.ndarray, np.ndarray]:
+    """`CkptMeta`'s `every`, `starts` and `into` for the prefill rows of tokens [cu[r], cu[r + 1]), row rows[i]'s state
+    after offs[i] tokens (a multiple of 64) going to slot dst[i]. The kernel stops at every position, so they lie as far
+    apart as the checkpoints allow; without checkpoints past the longest row, which then has none. `into` has an entry
+    for each position of the step: the kernel reads them all, and nothing checks its length."""
+    lens = np.diff(cu)
+    every = int(np.gcd.reduce(offs)) if len(offs) else CKPT_GRID * (int(lens.max()) // CKPT_GRID + 1)
+    starts = np.concatenate([[0], np.cumsum(lens // every)]).astype(np.int64)
+    into = np.full(max(1, int(starts[-1])), -1, np.int64)  # never empty: a compiled kernel may refuse that
+    into[starts[rows] + offs // every - 1] = dst
+    return every, starts, into
 
 
 @dataclass
@@ -116,7 +127,7 @@ class StepMeta:
     row_slot_host: np.ndarray  # [n_rows]
     page_table: torch.Tensor | None = None  # [max_num_seqs + 1, max_pages] int32 (the runner's device table)
     row_state_i32: torch.Tensor | None = None  # int32 copy of row_state (the verify kernel's slot indices)
-    ckpt: CkptMeta | None = None  # mid-chunk checkpoints, only on steps that take some
+    ckpt: CkptMeta | None = None  # the prefill rows' mid-chunk checkpoints; None without prefill rows
     attn_plan: Any = None  # set by the attention backend's plan()
     # The decode kernel's int32 inputs for rows [0, n_dec): (state slots [n_dec, 1], cu_seqlens 0..n_dec, accepted 1)
     decode_i32: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
@@ -252,13 +263,15 @@ def torch_gdn_prefill(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, alpha: 
 
     q, k [Tp, HK, K] (L2-normalised, model dtype), v [Tp, HV, V], the decay alpha = exp(g) and beta [Tp, HV] fp32;
     pool [S, HV, V, K] fp32, the layer's recurrent states, and slots [n] (int64), each prefill row's. Each row starts
-    from its slot's state and writes its final state there. Returns o [Tp, HV, V] in the model dtype."""
+    from its slot's state and writes its final state there, and its checkpoints into theirs (`meta.ckpt`). Returns
+    o [Tp, HV, V] in the model dtype."""
     rep = v.shape[1] // q.shape[1]
     scale = q.shape[-1] ** -0.5
     out = torch.empty(v.shape, dtype=torch.float32, device=v.device)
     final = pool[slots]
     cu = meta.pf_cu_host
     ck = meta.ckpt
+    starts, into = (ck.starts.tolist(), ck.into.tolist()) if ck is not None else ([], [])
     for r in range(len(cu) - 1):
         h = final[r:r + 1]  # a view: updated in place
         for t in range(int(cu[r]), int(cu[r + 1])):
@@ -267,8 +280,8 @@ def torch_gdn_prefill(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, alpha: 
                 qt, kt = qt.repeat_interleave(rep, 1), kt.repeat_interleave(rep, 1)
             out[t] = ops.recurrent_step(h, qt * scale, kt, v[t:t + 1].float(), alpha[t:t + 1], beta[t:t + 1])[0]
             done = t - int(cu[r]) + 1
-            if ck is not None and done % ck.every == 0:
-                ck.workspace[int(ck.cu_starts_host[r]) + done // ck.every - 1] = h[0]
+            if ck is not None and done % ck.every == 0 and (dst := into[starts[r] + done // ck.every - 1]) >= 0:
+                pool[dst] = h[0]
     pool[slots] = final
     return out.to(v.dtype)
 
@@ -322,12 +335,8 @@ class GDN:
     def prefill_rows(self, meta: StepMeta, layer: GatedDeltaNet, x: torch.Tensor, a: torch.Tensor,
                      b: torch.Tensor) -> torch.Tensor:
         """The prefill rows: `ops.gdn_prep`, then the prefill kernel from each row's state slot, which takes the final
-        states; the checkpoints go to their slots after it. Returns the recurrence output [Tp, HV, V] before the
-        norm."""
+        states; it writes the checkpoints into theirs. Returns the recurrence output [Tp, HV, V] before the norm."""
         nd, i = meta.n_dec + (meta.mtp.n if meta.mtp is not None else 0), layer.index  # the first prefill row
         qn, kn, v, alpha, beta = ops.gdn_prep(x, a, b, a_log=layer.A_log, dt_bias=layer.dt_bias, hk=layer.hk,
                                               hv=layer.hv, dk=layer.dk)
-        o = self.prefill(qn, kn, v, alpha, beta, self.pools.rec[:, i], meta.row_state[nd:], meta)
-        if meta.ckpt is not None:
-            self.pools.rec[meta.ckpt.dst, i] = meta.ckpt.workspace[meta.ckpt.src]
-        return o
+        return self.prefill(qn, kn, v, alpha, beta, self.pools.rec[:, i], meta.row_state[nd:], meta)

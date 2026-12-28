@@ -1,7 +1,7 @@
 """The Qwen runner's batch-invariant kernels on CUDA (docs/architecture.md, "Batch invariance"): full attention on
 `attn_window`'s kernels with no window at Qwen3.8's GQA group of 6 (`kernels.attn_window.FullAttention`), the BF16
 linear whose rows' bits do not depend on M (`ops.linear_rows`, in_proj_ba), and FlashInfer's GDN prefill pinned to its
-per-sequence kernel on the state pool, with checkpoints taken by cutting rows
+per-sequence kernel on the state pool, which writes the mid-chunk checkpoints there
 (`kernels.flashinfer.flashinfer_gdn_prefill`, both paths'). Each against its reference, and its bits alone against
 beside other rows, cut otherwise, or at another M. The GDN tests are FlashInfer's: an upgrade that breaks its
 per-sequence bits fails them.
@@ -18,10 +18,12 @@ import pytest
 import torch
 
 from llm_mini_infer.kernels import ops
+from llm_mini_infer.kernels.flashinfer import compile_gdn_prefill
 
 from ..support.kernel_cases import (
     BF,
     DEV,
+    _ckpt_meta,
     _gdn_call,
     _gdn_seq,
     _gdn_step,
@@ -376,42 +378,41 @@ def _same(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 def test_gdn_prefill_on_the_state_pool_is_the_packed_call() -> None:
     """The prefill reads and writes each sequence's slot in a layer's view of a state pool laid out as the runner's
-    ([slots, 48 GDN layers, 48, 128, 128] fp32, 9.7 GB: slot offsets past 2^31 elements), with the bits of the call on
-    states gathered into a packed tensor and scattered back: the outputs, the checkpoints and the whole pool after it,
-    so no other slot or layer is written. Packed rows of lengths about the 64-token chunk, one sequence alone, cut rows
-    with checkpoints and a 1-token tail, at the first and last layer and shuffled slots up to the last; a zero-length
-    sequence leaves its slot as it was."""
+    ([slots, 48 GDN layers, 48, 128, 128] fp32, 9.7 GB: slot offsets past 2^31 elements), and writes each mid-chunk
+    checkpoint into its slot there, with the bits of the plain call on states gathered into a packed tensor and
+    scattered back, its rows cut into calls at the checkpoints: the outputs and the whole pool after it, so no other
+    slot or layer is written. Packed rows of lengths about the 64-token chunk, one sequence alone, checkpoints at every
+    position, far apart, beside rows without any, and before a 1-token tail, at the first and last layer and shuffled
+    slots up to the last; a zero-length sequence leaves its slot as it was. (Fails if an entry of `ckpt_positions` is
+    off by one, or if a checkpoint goes to another slot or layer.)"""
     from llm_mini_infer.kernels.flashinfer import flashinfer_gdn_prefill
 
     torch.manual_seed(11)
     full = torch.randn(64, 48, 48, 128, 128, device=DEV).mul_(0.1)  # with its clone and a compare's mask: 29 GB
     rng = np.random.default_rng(12)
     cases = [([1, 63, 64, 65, 1400], None), ([2048], None), ([1000, 300, 129, 70], {0: [64, 512, 960], 2: [64, 128]}),
-             ([64 * 3 + 1, 30], {0: [64, 128, 192]}), ([5, 700], {1: [640]})]
+             ([64 * 3 + 1, 30], {0: [64, 128, 192]}), ([5, 700], {1: [640]}), ([2048, 1100], {0: [704, 1408]}),
+             ([64, 128, 40], {1: [64]})]
     for t, (lens, ckpts) in enumerate(cases):
         rows = [_gdn_seq(n, 600 + 10 * t + j) for j, n in enumerate(lens)]
-        slots = [int(s) for s in rng.choice(64, size=len(rows), replace=False)]
-        if t == 0:
+        n = len(rows)
+        slots = [int(s) for s in rng.choice(64, size=n + sum(map(len, (ckpts or {}).values())), replace=False)]
+        if 63 not in slots:
             slots[-1] = 63
         for layer in (0, 47):
-            cat, meta, _, _ = _gdn_step(rows, ckpts)
-            ids = torch.as_tensor(slots, dtype=torch.int64, device=DEV)
+            cat, meta = _gdn_step(rows, ckpts, slots[n:])
+            ids = torch.as_tensor(slots[:n], dtype=torch.int64, device=DEV)
             ref = full.clone()
             want = _packed_reference(*(cat[x] for x in ("q", "k", "v", "a", "b")), ref[:, layer], ids, meta)
-            want_ck = meta.ckpt.workspace.clone() if meta.ckpt is not None else None
-            if meta.ckpt is not None:
-                meta.ckpt.workspace.fill_(float("nan"))
             got = flashinfer_gdn_prefill(cat["q"], cat["k"], cat["v"], cat["a"], cat["b"], full[:, layer], ids, meta)
             torch.cuda.synchronize()
             assert _same(got, want), (t, layer, "outputs")
-            if want_ck is not None:
-                assert _same(meta.ckpt.workspace.nan_to_num(), want_ck.nan_to_num()), (t, layer, "checkpoints")
             assert _same(full, ref), (t, layer, "the pool")
             del ref
     rows = [_gdn_seq(n, 700 + n) for n in (130, 70)]  # a zero-length sequence between them
-    cat, meta, _, _ = _gdn_step(rows)
-    meta.pf_cu_host = np.asarray([0, 130, 130, 200], np.int64)
-    meta.pf_cu = torch.as_tensor(meta.pf_cu_host, device=DEV)
+    cat, meta = _gdn_step(rows)
+    cu = np.asarray([0, 130, 130, 200], np.int64)
+    meta.pf_cu, meta.ckpt = torch.as_tensor(cu, device=DEV), _ckpt_meta(cu, [])
     full[3, 5], full[9, 5] = rows[0]["s"], rows[1]["s"]
     before = full[:, 5].clone()
     flashinfer_gdn_prefill(cat["q"], cat["k"], cat["v"], cat["a"], cat["b"], full[:, 5],
@@ -423,11 +424,10 @@ def test_gdn_prefill_on_the_state_pool_is_the_packed_call() -> None:
 
 
 def test_gdn_prefill_is_batch_invariant() -> None:
-    """FlashInfer's GDN prefill on its per-sequence kernel (`use_cp` off, its checkpoints taken by cutting rows):
-    a sequence's outputs and final state have the same bits alone, packed between others of other lengths, cut into
-    calls at multiples of 64 from its start (the fp32 state handed on), with a 1-token tail, and with checkpoints in
-    its step, whose states are those of a call stopped there; and a repeat gives the same bits (its checkpointing
-    variant's do not). FlashInfer's: an upgrade that breaks its per-sequence bits fails here."""
+    """FlashInfer's GDN prefill on its per-sequence kernel: a sequence's outputs and final state have the same bits
+    alone, packed between others of other lengths, cut into calls at multiples of 64 from its start (the fp32 state
+    handed on), with a 1-token tail, and with checkpoints in its step, whose states are those of a call stopped there;
+    and a repeat gives the same bits. FlashInfer's: an upgrade that breaks its per-sequence bits fails here."""
     rng = np.random.default_rng(5)
     for t in range(12):
         n = int(rng.integers(65, 1400))
@@ -477,21 +477,24 @@ def test_a_nan_stays_in_its_packed_sequence(key) -> None:
         assert _same(got[0], alone[0]) and _same(got[1], alone[1]), (key, n)
 
 
-def test_gdn_prefill_takes_the_per_sequence_route(monkeypatch) -> None:
-    """The prefill runs the per-sequence route at every step, on the state pool, and takes a step's mid-chunk
-    checkpoints by cutting rows, never FlashInfer's checkpointing variant (which up to FlashInfer 0.7.2 moves between
-    identical calls on SM120, fixed in 0.7.3 by flashinfer-ai/flashinfer#7785; every FlashInfer call is watched, each
-    with the `flashinfer` backend):
-    repeated identical calls of packed rows of other lengths, several with checkpoints, give the same bits every time;
-    each checkpoint is the state of a call stopped there; and one sequence alone, which FlashInfer's own choice would
-    send to its context-parallel route, gives its bits from the packed, cut call."""
+def test_gdn_prefill_takes_one_call(monkeypatch) -> None:
+    """A step's prefill is one FlashInfer call on the per-sequence route, on the state pool, with and without mid-chunk
+    checkpoints, which the kernel writes into the pool itself (every FlashInfer call is watched: a second call, another
+    route or backend, a step that leaves out the checkpoint arguments and so needs a second kernel, or an index array of
+    another length than the step's positions fails here): repeated identical calls of packed rows of other lengths,
+    several with checkpoints, give the same bits every time (up to FlashInfer 0.7.2 its checkpointing kernel's moved on
+    SM120: flashinfer-ai/flashinfer#7785); each checkpoint is the state of a call stopped there; and one sequence alone
+    gives its bits from the packed call."""
     import functools
     import inspect
 
     import flashinfer.gdn_prefill as fg
+    from flashinfer.gdn_kernels.delta_rule_dsl import custom_compile_cache
 
-    # an upgrade that drops the route's pin fails here by name, not with a TypeError at the first prefill
-    assert {"use_cp", "state_indices", "backend"} <= set(inspect.signature(fg.chunk_gated_delta_rule).parameters)
+    # an upgrade that drops one of these fails here by name, not with a TypeError at the first prefill
+    assert {"use_cp", "state_indices", "backend", "state_checkpoints", "checkpoint_cu_starts",
+            "checkpoint_state_indices", "checkpoint_every_n_tokens"} <= \
+        set(inspect.signature(fg.chunk_gated_delta_rule).parameters)
     calls: list[dict] = []
     orig = fg.chunk_gated_delta_rule
 
@@ -501,7 +504,12 @@ def test_gdn_prefill_takes_the_per_sequence_route(monkeypatch) -> None:
         return orig(*a, **kw)
 
     monkeypatch.setattr(fg, "chunk_gated_delta_rule", spy)
-    rows = [_gdn_seq(int(n), 300 + i) for i, n in enumerate((1000, 300, 2048, 70, 700, 129))]
+    monkeypatch.setattr(custom_compile_cache, "_in_mem_compile_cache", {})  # earlier tests compiled the steps' kernel
+    compile_gdn_prefill(torch.device(DEV, 0), torch.bfloat16, 16, 48, 128)
+    compiled = set(custom_compile_cache._in_mem_compile_cache)
+    calls.clear()
+    lens = (1000, 300, 2048, 70, 700, 129)
+    rows = [_gdn_seq(n, 300 + i) for i, n in enumerate(lens)]
     ckpts = {0: [64, 512, 960], 2: [1024, 1984], 4: [128], 5: [64, 128]}
     first = _gdn_call(rows, ckpts)
     for rep in range(30):
@@ -509,15 +517,22 @@ def test_gdn_prefill_takes_the_per_sequence_route(monkeypatch) -> None:
             want = first[i]
             assert _same(o, want[0]) and _same(s, want[1]), (rep, i)
             assert all(_same(cks[c], want[2][c]) for c in ckpts.get(i, [])), (rep, i, "checkpoints")
+    assert len(calls) == 31, "one call a step"
     for i, offs in ckpts.items():
         for c in offs:
             head = {**{x: rows[i][x][:c] for x in ("q", "k", "v", "a", "b")}, "s": rows[i]["s"]}
             assert _same(first[i][2][c], _gdn_call([head])[0][1]), (i, c, "a call stopped there")
-    alone = _gdn_call([rows[2]])[0]
-    assert _same(alone[0], first[2][0]) and _same(alone[1], first[2][1]), "alone"
-    assert calls and all(kw.get("use_cp") is False and "state_checkpoints" not in kw for kw in calls)
-    assert all(kw.get("backend") == "flashinfer" for kw in calls)
-    assert all(kw["state_indices"] is not None and kw["initial_state"] is kw["output_state"] for kw in calls)
+    for i in ckpts:
+        alone = _gdn_call([rows[i]], {0: ckpts[i]})[0]
+        assert _same(alone[0], first[i][0]) and _same(alone[1], first[i][1]), (i, "alone")
+        assert all(_same(alone[2][c], first[i][2][c]) for c in ckpts[i]), (i, "alone: checkpoints")
+    assert all(kw.get("use_cp") is False and kw.get("backend") == "flashinfer" for kw in calls)
+    assert all(kw["state_indices"] is not None and kw["initial_state"] is kw["output_state"] and
+               kw["state_checkpoints"] is kw["initial_state"] for kw in calls)
+    for kw in calls:
+        n = int((kw["cu_seqlens"].diff() // kw["checkpoint_every_n_tokens"]).sum())
+        assert kw["checkpoint_state_indices"].numel() == max(1, n) and int(kw["checkpoint_cu_starts"][-1]) == n
+    assert len(compiled) == 1 and set(custom_compile_cache._in_mem_compile_cache) == compiled, "the start's kernel"
 
 
 def test_gdn_prefill_matches_the_recurrence() -> None:
